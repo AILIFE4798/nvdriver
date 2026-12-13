@@ -1466,51 +1466,55 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			KMS_MARK("core-channel-alloc");
 			if (st == 0) {
 				dev->core_ch_ready = true;
-				/* Program the core window bounds the engine needs before
-				 * any window channel runs (nouveau corec57d_init()).
-				 * The batch is one notifier packet plus three packets per
-				 * window for all eight windows: 25 * 8 = 200 bytes.
-				 * C9+ splits the notifier address over two methods instead
-				 * of one ctxdma packet; the 200-byte reservation covers the
-				 * extra word. */
-				if (dev->notify_ready && dev->disp_bar0 &&
-				    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
-							&dev->core_put, 200U)) {
-					u32 b;
+				if (kms_is_evo(dev)) {
+					dev->hw_channels_ready = true;
+				} else {
+					/* Program the core window bounds the engine needs before
+					 * any window channel runs (nouveau corec57d_init()).
+					 * The batch is one notifier packet plus three packets per
+					 * window for all eight windows: 25 * 8 = 200 bytes.
+					 * C9+ splits the notifier address over two methods instead
+					 * of one ctxdma packet; the 200-byte reservation covers the
+					 * extra word. */
+					if (dev->notify_ready && dev->disp_bar0 &&
+					    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
+								&dev->core_put, 200U)) {
+						u32 b;
 
-					if (!nvdisp_core_is_c9_plus(dev)) {
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
-								NV_KMS_H_SYNC_PB_CTX);
-					} else {
-						u64 addr = dev->notify_pb.dma_addr;
+						if (!nvdisp_core_is_c9_plus(dev)) {
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+									NV_KMS_H_SYNC_PB_CTX);
+						} else {
+							u64 addr = dev->notify_pb.dma_addr;
 
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_NOTIFIER_ADDR_HI,
-								(u32)(addr >> 32));
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
-								((u32)addr & ~0xfU) |
-								NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
-								NVDISP_C9_ADDR_VALID);
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_SET_NOTIFIER_ADDR_HI,
+									(u32)(addr >> 32));
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
+									((u32)addr & ~0xfU) |
+									NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
+									NVDISP_C9_ADDR_VALID);
+						}
+						for (b = 0; b < 8U; b++) {
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
+									0x0000000fU);
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF + b * 0x80U,
+									0x00000000U);
+							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + b * 0x80U,
+									0x00117fffU);
+						}
+						nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+						core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
+										  dev->core_put);
 					}
-					for (b = 0; b < 8U; b++) {
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
-								0x0000000fU);
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF + b * 0x80U,
-								0x00000000U);
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + b * 0x80U,
-								0x00117fffU);
-					}
-					nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
-					core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
-									  dev->core_put);
+					if (!core_init_ok)
+						pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
 				}
-				if (!core_init_ok)
-					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
 				for (h = 0; h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
