@@ -23,6 +23,7 @@ import math
 import os
 import statistics
 import sys
+import tempfile
 
 STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 
@@ -176,13 +177,19 @@ def main(argv=None):
             print("  not bounds: the clock during a pair may have been outside the two readings.")
 
     if args.csv:
-        with open(args.csv, "w", newline="") as stream:
+        # Write a new file next to the output and rename it over the output, so an input that the
+        # output name came to point at while the files loaded is never opened for writing.
+        directory = os.path.dirname(os.path.abspath(args.csv))
+        with tempfile.NamedTemporaryFile("w", newline="", dir=directory, delete=False,
+                                         prefix=".compare_stride_sweeps-", suffix=".tmp") as stream:
+            tmp_path = stream.name
             out = csv.writer(stream)
             out.writerow(["span_bytes", "stride_bytes", "distinct_addresses", "a_mreads_per_s", "b_mreads_per_s",
                           "b_over_a", "a_spread", "b_spread"])
             for key in keys:
                 out.writerow([key[0], key[1], key[0] // key[1], f"{ma[key]:.4f}", f"{mb[key]:.4f}",
                               f"{ratios[key]:.5f}", f"{sa[key]:.5f}", f"{sb[key]:.5f}"])
+        os.replace(tmp_path, args.csv)
 
     failed = []
     if args.expect_min_ratio is not None and min(ratios.values()) < args.expect_min_ratio:
