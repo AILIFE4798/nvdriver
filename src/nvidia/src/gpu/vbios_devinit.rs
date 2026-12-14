@@ -107,6 +107,32 @@ pub fn gp104_posted_vram_bytes<I: RegisterIo>(io: &mut I) -> Option<u64> {
 /// Single-GPU cold path in _nv000283rm before _nv000286rm. The clock
 /// constructor has run, and ClockManager+8a0 is still null at this stage.
 pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Result<(), NvStatus> {
+    prepare_devinit(io, gpu_4de4, false)
+}
+
+/// GP107 (`PMC_BOOT_42` arch 0x137) cold path before `_nv000286rm`.
+///
+/// A GP107 that is not the boot display is never POSTed by the system BIOS and
+/// comes up with `NV_PMC_ENABLE` = `0x40002020`. The stock driver enables every
+/// unit (`0xffffffff`) before Devinit `[T]` (580 BAR0 trace of a cold Quadro P400,
+/// VFIO guest); without it the Devinit HS image runs to completion but cannot
+/// program the memory controller and the board stays un-POSTed `[O]`.
+///
+/// The ClockManager+378 hook differs from GP104 `[A]`: `_nv005865rm` installs
+/// `_nv020722rm` for HAL index group 1 bits 0..2 (GP106/GP107/GP108) instead of
+/// `_nv020721rm`. It reads `0x205e4` first, runs ClockManager+380 (`_nv020717rm`,
+/// the same `0x1373xx` writes as GP104) only when bit 0 is clear, and never writes
+/// `0xe9f8`.
+pub fn gp107_prepare_devinit<I: RegisterIo>(io: &mut I) -> Result<(), NvStatus> {
+    io.read32(NV_PMC_ENABLE)?;
+    io.write32(NV_PMC_ENABLE, 0xffff_ffff)?;
+    io.read32(NV_PMC_ENABLE)?;
+    prepare_devinit(io, false, true)
+}
+
+const NV_PMC_ENABLE: u32 = 0x200;
+
+fn prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool, gp107: bool) -> Result<(), NvStatus> {
     // GPU+780 (_nv031068rm), then GPU+610 (_nv031273rm) for selector 2.
     io.write32(bus_stage::BUS_INTR_0, 0xe)?;
     io.write32(bus_stage::TIMEOUT_ADDRESS, 0)?;
@@ -115,6 +141,9 @@ pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Resul
 
     // _nv031059rm selects the empty GP104 MC+1b0 and ClockManager+378
     // (_nv020721rm), which invokes ClockManager+380 (_nv020717rm).
+    if gp107 && io.read32(0x2_05e4)? & 1 != 0 {
+        return Ok(());
+    }
     io.write32(0x13_73f0, 1)?;
     io.write32(0x13_7380, 0)?;
     io.write32(0x13_7360, 3)?;
@@ -123,6 +152,9 @@ pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Resul
     io.write32(0x13_7310, value)?;
     if divider & (1 << 27) != 0 {
         io.write32(0x13_7310, value & !(1 << 27))?;
+    }
+    if gp107 {
+        return Ok(());
     }
     if io.read32(0x2_05e4)? & 1 == 0 || gpu_4de4 {
         io.write32(0xe9f8, 3)?;
@@ -1240,6 +1272,39 @@ mod tests {
             let mut io = model("fail=", fields.next().unwrap(), "", &[]);
             gp104_prepare_devinit(&mut io, gpu_4de4).unwrap();
             assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    fn gp107_devinit_preparation_matches_original() {
+        use crate::gpu::acr_load::tests::model;
+
+        for row in include_str!("../../../../tests/oracles/gp107-devinit-prepare.txt").lines() {
+            let mut fields = row.split('|');
+            let mut io = model("fail=", fields.next().unwrap(), "", &[]);
+            gp107_prepare_devinit(&mut io).unwrap();
+            assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    fn gp107_devinit_preparation_never_writes_e9f8() {
+        use crate::gpu::acr_load::tests::model;
+
+        for e4 in [0u32, 1, 2, 3] {
+            let mut io = model(
+                "fail=",
+                &std::format!("200=40002020 2240c=0 137310=1100000 205e4={e4:x}"),
+                "",
+                &[],
+            );
+            gp107_prepare_devinit(&mut io).unwrap();
+            assert!(io.trace.iter().all(|t| !t.starts_with("w:e9f8:")), "{e4:x}");
+            assert_eq!(
+                io.trace.iter().any(|t| t.starts_with("w:1373f0:")),
+                e4 & 1 == 0,
+                "{e4:x}"
+            );
         }
     }
 

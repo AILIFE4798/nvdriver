@@ -8,6 +8,9 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#ifdef CONFIG_X86
+#include <asm/cacheflush.h>
+#endif
 #ifndef NV_RS_DMA_HOST_FIXTURE
 #include <linux/module.h>
 #endif
@@ -389,7 +392,22 @@ static int sync_range(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_back
         mutex_unlock(&ctx->lock); return -EINVAL;
     }
     /* Coherent memory needs no streaming DMA sync, but ordering remains explicit.
-     * Neither barrier waits for GPU work; caller must retain in-flight pins. */
+     * Neither barrier waits for GPU work; caller must retain in-flight pins.
+     * On x86, dma_alloc_coherent() memory is write-back cached and only coherent for
+     * snooped accesses. Falcon loaders fetch through FBIF "non-coherent sysmem"
+     * (TRANSCFG 6, e.g. the Devinit loader's DMA context 4), which does not snoop,
+     * so write the CPU cache back before handing the range to the device. Under
+     * VFIO/KVM the IOMMU forces snooping, which hides this in VMs. */
+#if defined(CONFIG_X86) && !defined(NV_RS_DMA_HOST_FIXTURE)
+    if (for_device) {
+        u64 done = 0;
+        while (done < bytes) {
+            u64 chunk = min_t(u64, bytes - done, (u64)SZ_1G);
+            clflush_cache_range((char *)s->cpu + offset + done, (unsigned int)chunk);
+            done += chunk;
+        }
+    }
+#endif
     if (for_device) dma_wmb(); else dma_rmb();
     mutex_unlock(&ctx->lock); return 0;
 }

@@ -656,7 +656,14 @@ fn run_gp104_devinit(
         monotonic_timeout: true,
     };
     io.guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
-    if vbios_devinit::gp104_prepare_devinit(&mut io, false).is_err() {
+    // GP107 (PMC_BOOT_0 arch 0x137) takes its own pre-Devinit sequence.
+    let gp107 = io.guard.read(0x0).is_ok_and(|boot0| (boot0 >> 20) & 0x1ff == 0x137);
+    let prepared = if gp107 {
+        vbios_devinit::gp107_prepare_devinit(&mut io)
+    } else {
+        vbios_devinit::gp104_prepare_devinit(&mut io, false)
+    };
+    if prepared.is_err() {
         return Err(-5);
     }
     let mut falcon = acr_unload::PmuFalcon {
@@ -816,7 +823,9 @@ pub(crate) fn gp104_runtime_vram(
 ) -> Result<Option<u64>, i32> {
     const TESLA_P4: u16 = 0x1bb3;
     const GTX_1070: u16 = 0x1b81;
-    if !matches!(device, TESLA_P4 | GTX_1070) {
+    // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
+    const QUADRO_P400: u16 = 0x1cb3;
+    if !matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400) {
         return Ok(None);
     }
     let progress = guard.devinit_progress().get();
