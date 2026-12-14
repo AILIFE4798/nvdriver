@@ -4411,7 +4411,10 @@ fn blackwell2_sked_refuses_512m_and_256g_pages() {
         )
         .0
     };
-    for (base, length) in [(0x2000_0000u64, 0x2000_0000u64), (0x40_0000_0000, 0x40_0000_0000)] {
+    for (base, length) in [
+        (0x2000_0000u64, 0x2000_0000u64),
+        (0x40_0000_0000, 0x40_0000_0000),
+    ] {
         assert_eq!(
             sked(&mut file, &mut mock, base, length),
             status::INVALID_ADDRESS.0,
@@ -4473,7 +4476,9 @@ fn blackwell2_replacement_keeps_the_map_when_bounds_fail() {
     );
     assert_eq!(mock.mapped(0x101), vec![(base, base + 0x1000)]);
     assert!(
-        mock.log.iter().all(|line| !line.starts_with("unmap_external")),
+        mock.log
+            .iter()
+            .all(|line| !line.starts_with("unmap_external")),
         "{:?}",
         mock.log
     );
@@ -4525,7 +4530,9 @@ fn blackwell2_replacement_keeps_the_map_when_offset_is_unaligned() {
     );
     assert_eq!(mock.mapped(0x101), vec![(base, base + 0x1000)]);
     assert!(
-        mock.log.iter().all(|line| !line.starts_with("unmap_external")),
+        mock.log
+            .iter()
+            .all(|line| !line.starts_with("unmap_external")),
         "{:?}",
         mock.log
     );

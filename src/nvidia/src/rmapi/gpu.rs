@@ -3297,9 +3297,11 @@ impl GpuFacts {
     /// Architecture `DisplayProfile` for this GPU, when `boot0` resolves to a known family.
     pub fn display_profile(&self) -> Option<crate::gpu::display::DisplayProfile> {
         let [architecture, implementation, _] = self.arch();
-        let family = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(architecture >> 4)?;
+        let boot42_arch = architecture >> 4;
+        let family = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(boot42_arch)?;
         Some(crate::gpu::display::DisplayProfile::for_chip(
             family,
+            boot42_arch,
             implementation,
         ))
     }
