@@ -110,6 +110,22 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertTrue((tmp / "pairs.csv").read_text().startswith("span_bytes,"))
 
+    def test_csv_failure_leaves_no_temp_file_and_a_symlinked_output_is_updated(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "a.csv").write_text(sweep("a", 400, 400, [100, 200, 400]))
+            (tmp / "b.csv").write_text(sweep("b", 400, 400, [200, 400, 800]))
+            (tmp / "outdir").mkdir()
+            done = self.run_tool(tmp / "a.csv", tmp / "b.csv", "--csv", tmp / "outdir")
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+            self.assertEqual([p.name for p in tmp.glob(".compare_stride_sweeps-*")], [])
+            (tmp / "real.csv").write_text("old\n")
+            (tmp / "link.csv").symlink_to(tmp / "real.csv")
+            done = self.run_tool(tmp / "a.csv", tmp / "b.csv", "--csv", tmp / "link.csv")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue((tmp / "link.csv").is_symlink())
+            self.assertTrue((tmp / "real.csv").read_text().startswith("span_bytes,"))
     def test_a_missing_input_with_an_existing_csv_output_is_an_input_error(self):
         with TemporaryDirectory() as tmp:
             tmp = Path(tmp)
