@@ -599,7 +599,8 @@ static void nv_rs_gem_attach_bar1_revoker_fn(
 	struct nv_rs_gem_object *nv_gem,
 	void (*revoke_fn)(struct nv_rs_kms_bar1_revoker *))
 {
-	if (!nv_gem || !nv_gem->kms_mem || !nv_gem->kms_mem->bar1_cookie)
+	if (!nv_gem || !nv_gem->kms_mem ||
+	    !(nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys))
 		return;
 	INIT_LIST_HEAD(&nv_gem->bar1_revoker.link);
 	nv_gem->bar1_revoker.revoke = revoke_fn;
@@ -697,30 +698,48 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 	void *vaddr;
 
 	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
-		if (nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys) {
-			if (nv_gem->kms_mem->bar1_cookie)
+		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
+
+		if (mem->is_vidmem && mem->bar1_phys) {
+			int idx;
+
+			if (mem->bar1_cookie)
 				return -EOPNOTSUPP;
-			if (!nv_gem->kms_mem->kmap_addr) {
-				void __iomem *io = ioremap_wc(nv_gem->kms_mem->bar1_phys,
-							      nv_gem->kms_mem->size);
-				if (!io)
-					return -ENOMEM;
-				nv_gem->kms_mem->kmap_addr = (void __force *)io;
+			if (!obj->dev || !drm_dev_enter(obj->dev, &idx))
+				return -ENODEV;
+			mutex_lock(&mem->bar1_lock);
+			if (mem->bar1_revoked || !mem->bar1_phys) {
+				mutex_unlock(&mem->bar1_lock);
+				drm_dev_exit(idx);
+				return -ENODEV;
 			}
+			if (!mem->kmap_addr) {
+				void __iomem *io = ioremap_wc(mem->bar1_phys,
+							      mem->size);
+				if (!io) {
+					mutex_unlock(&mem->bar1_lock);
+					drm_dev_exit(idx);
+					return -ENOMEM;
+				}
+				mem->kmap_addr = (void __force *)io;
+			}
+			mem->bar1_vmap_count++;
 			iosys_map_set_vaddr_iomem(
-				map, (void __iomem __force *)nv_gem->kms_mem->kmap_addr);
+				map, (void __iomem __force *)mem->kmap_addr);
+			mutex_unlock(&mem->bar1_lock);
+			drm_dev_exit(idx);
 			return 0;
 		}
-		if (nv_gem->kms_mem->pages) {
-			if (!nv_gem->kms_mem->kmap_addr) {
-				vaddr = vmap(nv_gem->kms_mem->pages,
-					     nv_gem->kms_mem->page_count,
+		if (mem->pages) {
+			if (!mem->kmap_addr) {
+				vaddr = vmap(mem->pages,
+					     mem->page_count,
 					     VM_MAP, PAGE_KERNEL);
 				if (!vaddr)
 					return -ENOMEM;
-				nv_gem->kms_mem->kmap_addr = vaddr;
+				mem->kmap_addr = vaddr;
 			}
-			iosys_map_set_vaddr(map, nv_gem->kms_mem->kmap_addr);
+			iosys_map_set_vaddr(map, mem->kmap_addr);
 			return 0;
 		}
 	}
@@ -729,8 +748,33 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 
 static void nv_rs_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
-	(void)obj;
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+
 	iosys_map_clear(map);
+	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem &&
+	    nv_gem->kms_mem->is_vidmem && !nv_gem->kms_mem->bar1_cookie) {
+		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
+		void __iomem *deferred_io = NULL;
+		bool wake = false;
+
+		mutex_lock(&mem->bar1_lock);
+		if (mem->bar1_vmap_count > 0) {
+			mem->bar1_vmap_count--;
+			if (mem->bar1_vmap_count == 0) {
+				wake = true;
+				if (mem->bar1_revoked && mem->kmap_addr) {
+					deferred_io =
+						(void __iomem __force *)mem->kmap_addr;
+					mem->kmap_addr = NULL;
+				}
+			}
+		}
+		mutex_unlock(&mem->bar1_lock);
+		if (deferred_io)
+			iounmap(deferred_io);
+		if (wake)
+			wake_up_all(&mem->bar1_vmap_wq);
+	}
 }
 #endif
 
@@ -853,17 +897,11 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
 #endif
 			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
-			if (nv_gem->kms_mem->bar1_cookie) {
-				/* Keep `vma->vm_pgoff` rooted at `obj->vma_node` so
-				 * `unmap_mapping_range` zaps every VMA on BAR1 revocation. */
-				vma->vm_ops = &nv_rs_gem_bar1_vm_ops;
-				return 0;
-			}
-			vma->vm_pgoff = rel_pgoff;
-			return io_remap_pfn_range(vma, vma->vm_start,
-						  (nv_gem->kms_mem->bar1_phys >> PAGE_SHIFT) +
-						  rel_pgoff,
-						  size, vma->vm_page_prot);
+			/* Keep `vma->vm_pgoff` rooted at `obj->vma_node` for both static and
+			 * dynamic BAR1 so `unmap_mapping_range` zaps every VMA on GPU removal,
+			 * matching stock 580 `__nv_drm_gem_nvkms_handle_vma_fault` (#1525). */
+			vma->vm_ops = &nv_rs_gem_bar1_vm_ops;
+			return 0;
 		}
 		if (!nv_gem->kms_mem->pages)
 			return -EINVAL;
@@ -1066,7 +1104,7 @@ static bool nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem, u32 *ou
 	byte_off = (size_t)ctx_gem->fence_sem_index * 16U;
 	if (byte_off + sizeof(u32) > mem->size)
 		return false;
-	if (mem->is_vidmem && mem->bar1_cookie) {
+	if (mem->is_vidmem) {
 		bool ok = false;
 
 		mutex_lock(&mem->bar1_lock);
@@ -1079,10 +1117,7 @@ static bool nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem, u32 *ou
 	}
 	if (!mem->kmap_addr)
 		return false;
-	if (mem->is_vidmem)
-		*out_val = readl((void __iomem __force *)((u8 *)mem->kmap_addr + byte_off));
-	else
-		*out_val = READ_ONCE(*(const u32 *)((const u8 *)mem->kmap_addr + byte_off));
+	*out_val = READ_ONCE(*(const u32 *)((const u8 *)mem->kmap_addr + byte_off));
 	return true;
 }
 
@@ -1140,7 +1175,7 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 
 	if (!ctx_gem || ctx_gem->kind != NV_RS_GEM_PRIME_FENCE_CTX ||
 	    !ctx_gem->kms_mem ||
-	    (!ctx_gem->kms_mem->kmap_addr && !ctx_gem->kms_mem->bar1_cookie))
+	    (!ctx_gem->kms_mem->kmap_addr && !ctx_gem->kms_mem->is_vidmem))
 		return ERR_PTR(-EINVAL);
 
 	if (!nv_rs_prime_fence_read_sem(ctx_gem, &sem_val))
@@ -1970,7 +2005,7 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	nv_gem->kind = NV_RS_GEM_PRIME_FENCE_CTX;
 	nv_gem->kms_mem = mem;
 
-	if (mem->is_vidmem && mem->bar1_phys && mem->bar1_cookie) {
+	if (mem->is_vidmem && mem->bar1_phys) {
 		void __iomem *io;
 
 		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_prime_fence_revoke_bar1);
@@ -1992,17 +2027,6 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 		}
 		nv_gem->prime_bar1_io = io;
 		mutex_unlock(&mem->bar1_lock);
-	} else if (mem->is_vidmem && mem->bar1_phys) {
-		if (!mem->kmap_addr) {
-			void __iomem *io = ioremap_wc(mem->bar1_phys, mem->size);
-
-			if (!io) {
-				kfree(nv_gem);
-				ret = -ENOMEM;
-				goto err_free_mem;
-			}
-			mem->kmap_addr = (void __force *)io;
-		}
 	} else if (mem->pages) {
 		if (!mem->kmap_addr) {
 			void *vaddr = vmap(mem->pages, mem->page_count,

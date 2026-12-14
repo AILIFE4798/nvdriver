@@ -10,6 +10,7 @@
 #include <linux/ioctl.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/wait.h>
 
 struct sg_table;
 struct module;
@@ -175,6 +176,8 @@ struct nv_rs_kms_memory {
 	struct mutex bar1_lock;
 	bool bar1_revoked;
 	bool bar1_zap_done;
+	u32 bar1_vmap_count;
+	wait_queue_head_t bar1_vmap_wq;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
 	u32 rm_mem_handle;

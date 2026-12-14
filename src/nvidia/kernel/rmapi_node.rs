@@ -5747,6 +5747,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
         } else {
             0x00
         };
+        let Some(gpu_gen) = node.gpus.instance_gen(gpu_id) else {
+            return -19; // -ENODEV
+        };
         if node
             .classes
             .memory
@@ -5779,7 +5782,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
             vram_offset: granted.offset,
             bar1_phys: out_bar1_phys,
             size: granted.size,
-            token: (u64::from(MODESET_VRAM_CLIENT) << 32) | u64::from(handle),
+            token: nv_rs_core::rmapi::system::GpuTable::encode_modeset_vram_token(gpu_gen, handle),
             pte_kind,
             bar1_mappable: u8::from(is_bar1),
             pad: [0; 6],
@@ -5796,9 +5799,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
 #[inline(never)]
 pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
     unsafe {
-        let client = (token >> 32) as u32;
-        let handle = token as u32;
-        if client != MODESET_VRAM_CLIENT || handle == 0 {
+        let (token_gen, handle) =
+            nv_rs_core::rmapi::system::GpuTable::decode_modeset_vram_token(token);
+        if token_gen == 0 || handle == 0 {
             return;
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -5811,7 +5814,11 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
         let node = &mut *node_ptr;
         if let Some(obj) = node.classes.memory.find(MODESET_VRAM_CLIENT, handle) {
             let obj_gpu = obj.gpu;
-            if gpu_id == 0 || obj_gpu == gpu_id {
+            if node
+                .gpus
+                .modeset_vram_token_matches(gpu_id, obj_gpu, token)
+                .is_some()
+            {
                 node.classes
                     .memory
                     .drop_mappings(MODESET_VRAM_CLIENT, handle, |mapping| {

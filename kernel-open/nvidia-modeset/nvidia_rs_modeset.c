@@ -1180,12 +1180,17 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
+static void kms_revoke_dyn_bar1(u32 gpu_id);
+
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
+	/* Revoke all static and dynamic BAR1 mappings (and drain active kernel vmap
+	 * holders) BEFORE nv_rs_rmapi_gpu_remove() releases device-bound VRAM (#1525). */
+	kms_revoke_dyn_bar1(gpu_id);
 }
 
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
@@ -2239,6 +2244,8 @@ static void kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 	mutex_init(&entry->mem.bar1_lock);
 	mutex_init(&entry->mem.bar1_revoke_lock);
 	INIT_LIST_HEAD(&entry->mem.bar1_revokers);
+	entry->mem.bar1_vmap_count = 0;
+	init_waitqueue_head(&entry->mem.bar1_vmap_wq);
 }
 
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
@@ -2247,13 +2254,25 @@ static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 	mutex_destroy(&entry->mem.bar1_revoke_lock);
 }
 
+static bool kms_bar1_vmap_idle(struct nv_rs_kms_memory *mem)
+{
+	bool idle;
+
+	mutex_lock(&mem->bar1_lock);
+	idle = (mem->bar1_vmap_count == 0);
+	mutex_unlock(&mem->bar1_lock);
+	return idle;
+}
+
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
 {
 	struct nv_rs_kms_bar1_revoker *rev;
+	void __iomem *unmap_io = NULL;
+	u32 remaining_vmaps = 0;
 
-	/* Mark revoked under bar1_lock so any in-flight fault finishes vmf_insert_pfn()
+	/* Mark revoked under bar1_lock so any in-flight fault or kernel vmap finishes
 	 * before we zap all VMAs via unmap_mapping_range(), and any subsequent fault
-	 * observes bar1_revoked == true and returns VM_FAULT_SIGBUS. */
+	 * or nv_rs_gem_vmap() observes bar1_revoked == true and fails safely. */
 	mutex_lock(&mem->bar1_lock);
 	mem->bar1_revoked = true;
 	mutex_unlock(&mem->bar1_lock);
@@ -2264,6 +2283,25 @@ static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
 			rev->revoke(rev);
 	}
 	mutex_unlock(&mem->bar1_revoke_lock);
+
+	/* Coordinate with active static BAR1 kernel vmap holders (e.g. PRIME importers)
+	 * so we never iounmap or release VRAM out from under a live kernel consumer. */
+	if (mem->is_vidmem && !mem->bar1_cookie) {
+		wait_event_timeout(mem->bar1_vmap_wq, kms_bar1_vmap_idle(mem),
+				   msecs_to_jiffies(3000));
+		mutex_lock(&mem->bar1_lock);
+		remaining_vmaps = mem->bar1_vmap_count;
+		if (remaining_vmaps == 0 && mem->kmap_addr) {
+			unmap_io = (void __iomem __force *)mem->kmap_addr;
+			mem->kmap_addr = NULL;
+		}
+		mutex_unlock(&mem->bar1_lock);
+		if (unmap_io)
+			iounmap(unmap_io);
+		else if (remaining_vmaps > 0)
+			pr_warn_ratelimited("nvidia_rs_modeset: BAR1 revoke timed out with %u active kernel vmap(s); deferring iounmap until vunmap\n",
+					    remaining_vmaps);
+	}
 }
 
 static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
@@ -2274,12 +2312,18 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	if (!entry)
 		return;
 	if (entry->mem.is_vidmem) {
-		if (entry->mem.bar1_cookie)
+		void __iomem *kmap_io = NULL;
+
+		if (entry->mem.bar1_phys)
 			kms_zap_mem_bar1_revokers(&entry->mem);
+		mutex_lock(&entry->mem.bar1_lock);
 		if (entry->mem.kmap_addr) {
-			iounmap((void __iomem __force *)entry->mem.kmap_addr);
+			kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
 			entry->mem.kmap_addr = NULL;
 		}
+		mutex_unlock(&entry->mem.bar1_lock);
+		if (kmap_io)
+			iounmap(kmap_io);
 		if (dev && entry->mem.bar1_cookie) {
 			nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
 			entry->mem.bar1_cookie = 0;
@@ -10669,8 +10713,8 @@ struct nv_rs_modeset_rm_ops_layout {
 static const char nv_rs_modeset_version[] = "580.178.04";
 static struct nv_rs_modeset_rm_ops_layout nv_rs_rm_ops;
 
-/* Revokes every dynamic BAR1 KMS/DRM mapping on `gpu_id` before runtime teardown,
- * suspend, or PCI removal releases dynamic BAR1 PTEs. */
+/* Revokes every static and dynamic BAR1 KMS/DRM mapping on `gpu_id` before runtime
+ * teardown, suspend, or PCI removal releases BAR1 PTEs / VRAM (#1525). */
 static void kms_revoke_dyn_bar1(u32 gpu_id)
 {
 	for (;;) {
@@ -10683,7 +10727,8 @@ static void kms_revoke_dyn_bar1(u32 gpu_id)
 				continue;
 			dev->bar1_revoke_epoch++;
 			list_for_each_entry(entry, &dev->mem_list, link) {
-				if (entry->mem.bar1_cookie && !entry->mem.bar1_zap_done) {
+				if (entry->mem.is_vidmem && entry->mem.bar1_phys &&
+				    !entry->mem.bar1_zap_done) {
 					entry->mem.bar1_zap_done = true;
 					entry->mem.refcount++;
 					dev->refcount++;
