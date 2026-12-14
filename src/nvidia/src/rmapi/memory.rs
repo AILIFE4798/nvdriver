@@ -4067,6 +4067,25 @@ impl<A: RmAlloc> Table<A> {
         }
         Some(removed)
     }
+    /// Retires all memory objects owned by `client` on `gpu` (used on GPU removal for
+    /// internal clients such as `MODESET_VRAM_CLIENT` that are not children of a `0x0080`
+    /// device handle, so surviving GEM objects cannot leak VRAM extents across reprobe).
+    pub fn remove_client_gpu(&mut self, os: &mut dyn OsMemory, client: u32, gpu: u32) {
+        let len = self.objects.len();
+        for slot in 0..len {
+            let Some(obj) = self.objects[slot] else {
+                continue;
+            };
+            if obj.client != client || obj.gpu != gpu {
+                continue;
+            }
+            let handle = obj.handle;
+            self.drop_mappings(client, handle, |mapping| {
+                release_video_mapping(os, gpu, mapping);
+            });
+            let _ = self.remove(client, handle);
+        }
+    }
     /// Returns `true` if any remaining live memory handle or FD export slot still references
     /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
     /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.

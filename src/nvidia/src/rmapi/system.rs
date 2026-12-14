@@ -1010,7 +1010,31 @@ mod tests {
             Some(handle)
         );
 
-        // Remove GPU: instance_gen clears and deferred free is rejected.
+        // Remove GPU: retire MODESET_VRAM_CLIENT objects, clear instance_gen, and verify
+        // VRAM occupancy returns to 0 while deferred frees are rejected.
+        let mut mem: super::super::memory::Table = super::super::memory::Table::new();
+        let modeset_client = 0xc1d0_f000u32;
+        mem.insert(super::super::memory::Object {
+            client: modeset_client,
+            handle,
+            gpu: gpu_id,
+            size: 0x10_0000,
+            backing: super::super::memory::Backing::Video {
+                offset: 0x10_0000,
+                bytes: 0x10_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            duped: false,
+        })
+        .expect("insert gen1 modeset vram");
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0x10_0000));
+        mem.remove_client_gpu(&mut super::super::memory::NoOs, modeset_client, gpu_id);
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0));
+        assert!(mem.find(modeset_client, handle).is_none());
+
         assert_eq!(table.remove(gpu_id), Ok(()));
         assert_eq!(table.instance_gen(gpu_id), None);
         assert_eq!(
@@ -1023,13 +1047,33 @@ mod tests {
         let gen2 = table.instance_gen(gpu_id).expect("gen2 assigned");
         assert_ne!(gen2, gen1);
 
-        // Even if the reprobed instance reuses the same handle, the stale token from gen1
-        // must NOT match (neither with explicit gpu_id nor with wildcard gpu_id=0).
+        // Reprobed GPU allocates a new modeset VRAM object reusing the same 32-bit handle.
+        mem.insert(super::super::memory::Object {
+            client: modeset_client,
+            handle,
+            gpu: gpu_id,
+            size: 0x20_0000,
+            backing: super::super::memory::Backing::Video {
+                offset: 0x20_0000,
+                bytes: 0x20_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            duped: false,
+        })
+        .expect("insert gen2 modeset vram");
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0x20_0000));
+
+        // Even with the same handle, the stale token from gen1 must NOT match (neither with
+        // explicit gpu_id nor with wildcard gpu_id=0), leaving gen2's allocation intact.
         assert_eq!(
             table.modeset_vram_token_matches(gpu_id, gpu_id, token1),
             None
         );
         assert_eq!(table.modeset_vram_token_matches(0, gpu_id, token1), None);
+        assert!(mem.find(modeset_client, handle).is_some());
 
         // A token issued for gen2 matches normally.
         let token2 = GpuTable::encode_modeset_vram_token(gen2, handle);
