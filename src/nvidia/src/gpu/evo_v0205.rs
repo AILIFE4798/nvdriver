@@ -279,6 +279,21 @@ impl PreGspDisplayTopology {
         }
     }
 
+    /// Hybrid (DP AUX / I2C) pad index for PMGR I2C `port`: the CCB entry driving `port`
+    /// with AUX access (`access_type == 6`) and a valid AUX channel.
+    fn hybrid_pad_for_i2c_port(&self, port: u32) -> Option<u32> {
+        let mut i = 0usize;
+        while i < self.board.i2c_ports.len() {
+            if let Some(e) = self.board.i2c_ports[i] {
+                if u32::from(e.write_port) == port && e.access_type == 6 && e.aux_channel < 16 {
+                    return Some(u32::from(e.aux_channel));
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Probes live PMGR DDC I2C for every queried physical display bit in `query_mask`,
     /// deduplicating reads per physical PMGR I2C port (`0..10`) so shared-connector pairs
     /// (e.g., DVI-I TMDS + CRT or DP++ DP + TMDS) only issue one DDC transfer per port.
@@ -319,6 +334,18 @@ impl PreGspDisplayTopology {
             }
             if port_needed {
                 idx::zero(&mut self.probe_buf);
+                // Pascal DP++ connectors: the DDC lines are the AUX pair of a hybrid pad, which
+                // must be powered and switched to I2C mode around the transfer (stock 580.196.07
+                // P400 trace: pad+0xc bit0 0, 0x23a2 -> 0x23a3 -> 0xe3a1, DDC on the CCB I2C port,
+                // 0xe3a0 -> 0x23a2, pad+0xc bit0 1; pad = CCB AUX channel, regs 0xd970 + pad*0x50).
+                let pad = if matches!(self.family, ArchFamily::Pascal) {
+                    self.hybrid_pad_for_i2c_port(port)
+                } else {
+                    None
+                };
+                if let Some(pad) = pad {
+                    hybrid_pad_set_i2c(regs, pad, &mut *delay_us);
+                }
                 let ok = match pmgr_i2c::snapshot_port(regs, port) {
                     Ok(snap) if snap.lines_idle_high() => {
                         match pmgr_i2c::i2c_read_edid(
@@ -339,6 +366,9 @@ impl PreGspDisplayTopology {
                     }
                     _ => false,
                 };
+                if let Some(pad) = pad {
+                    hybrid_pad_set_aux(regs, pad);
+                }
 
                 // Update every physical output sharing this DDC port so sibling outputs
                 // (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state when a sink
@@ -852,6 +882,8 @@ pub const REG_PDISP_PBBASE_CORE: u32 = 0x610494;
 pub const REG_PDISP_SUBDEV_CORE: u32 = 0x610498;
 /// `NV_PDISP_CLIENT_ID(ch)` (`0x61049c + ch * 0x10`).
 pub const REG_PDISP_CLIENT_ID_CORE: u32 = 0x61049c;
+/// Pascal GP102+ `PBBASE(ch)` (`0x611494 + ch * 0x10`); `SUBDEV`/`CLIENT_ID` follow at `+4`/`+8`.
+pub const REG_PDISP_PBBASE_CORE_GP102: u32 = 0x611494;
 /// `NV_PDISP_CLK_REM_VPLL(h)` (`0x612200 + h * 0x800`).
 pub const REG_PDISP_CLK_REM_VPLL0: u32 = 0x612200;
 /// `NV_PDISP_CLK_REM_SOR(s)` (`0x612300 + s * 0x800`).
@@ -1192,6 +1224,9 @@ pub struct EvoRuntimeState {
     pub bar1_inst_phys: u64,
     pub bar1_pdb_phys: u64,
     pub instmem_phys: u64,
+    /// Pascal GP102+ (`0x9870` / `NV987D`): DMA pushbuffer registers at `0x611494` and
+    /// `SUBDEV = 0x0001_0000` (stock 580.196.07 Quadro P400 BAR0 trace).
+    pub pascal: bool,
     pub mems: [EvoMemEntry; EVO_MAX_MEM_HANDLES],
     pub ctxdmas: [EvoCtxDmaEntry; EVO_MAX_CTXDMA_HANDLES],
     pub channels: [EvoChannelEntry; EVO_MAX_CHANNELS],
@@ -1208,6 +1243,7 @@ impl EvoRuntimeState {
             bar1_inst_phys: 0,
             bar1_pdb_phys: 0,
             instmem_phys: 0,
+            pascal: false,
             mems: [EvoMemEntry::empty(); EVO_MAX_MEM_HANDLES],
             ctxdmas: [EvoCtxDmaEntry::empty(); EVO_MAX_CTXDMA_HANDLES],
             channels: [EvoChannelEntry::empty(); EVO_MAX_CHANNELS],
@@ -1222,6 +1258,7 @@ impl EvoRuntimeState {
         self.bar1_inst_phys = 0;
         self.bar1_pdb_phys = 0;
         self.instmem_phys = 0;
+        self.pascal = false;
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
             self.mems[i].in_use = false;
@@ -1629,8 +1666,122 @@ impl EvoRuntimeState {
 const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const NV_ERR_STATE_IN_USE: u32 = nv_rs_abi::NvStatus::STATE_IN_USE.0;
 
+/// GM200+ hybrid pad registers: `0xd970 + pad * 0x50` (mode), `+0xc` (bit 0 = power down).
+const HYBRID_PAD_BASE: u32 = 0xd970;
+const HYBRID_PAD_STRIDE: u32 = 0x50;
+
+fn hybrid_pad_set_i2c<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, pad: u32, delay_us: &mut D) {
+    let base = HYBRID_PAD_BASE + pad * HYBRID_PAD_STRIDE;
+    if let Ok(pwr) = regs.read32(base + 0xc) {
+        let _ = regs.write32(base + 0xc, pwr & !1);
+    }
+    if let Ok(mode) = regs.read32(base) {
+        let _ = regs.write32(base, mode | 0x1);
+        let _ = regs.write32(base, (mode & !0xc003) | 0xc001);
+    }
+    delay_us(100);
+}
+
+fn hybrid_pad_set_aux<R: RegisterIo>(regs: &mut R, pad: u32) {
+    let base = HYBRID_PAD_BASE + pad * HYBRID_PAD_STRIDE;
+    if let Ok(mode) = regs.read32(base) {
+        let _ = regs.write32(base, mode & !0x1);
+        let _ = regs.write32(base, (mode & !0xc003) | 0x2);
+    }
+    if let Ok(pwr) = regs.read32(base + 0xc) {
+        let _ = regs.write32(base + 0xc, pwr | 1);
+    }
+}
+
+/// GP102+ (`NV9870`) VPLL coefficients for `pclk_khz` from the 27 MHz reference:
+/// `out = 27 MHz * (N + 1/2 + SDM/8192) / M / P` with `M = 1` and `P = floor(1620 MHz / pclk)`
+/// (the highest VCO <= 1620 MHz, P <= 31). Returns `(NV_PDISP_VPLL_COEFF, NV_PDISP_VPLL_SSD0)`, i.e.
+/// `P << 16 | N << 8 | M` and `SDM << 16`.
+///
+/// `[T]` Stock 580.196.07 on a Quadro P400 (VPLL of head 3 read back in seven modes):
+/// 148.5 MHz `0x000a3601`/`0x1000_0000`, 146.25 MHz `0x000b3b01`/`0x02ab_0000`,
+/// 135 MHz `0x000c3b01`, 108 MHz `0x000f3b01`, 65 MHz `0x00183901`, 40 MHz `0x001f2d01`.
+pub fn gp10x_vpll_coeffs(pclk_khz: u32) -> Option<(u32, u32)> {
+    if !(20_000..=600_000).contains(&pclk_khz) {
+        return None;
+    }
+    // P is at most 31 (stock 40 MHz: P 31, not 40).
+    let p = (1_620_000 / pclk_khz).clamp(1, 31);
+    // N_eff * 8192 = pclk * P * 8192 / 27000, rounded; N_eff = N + 1/2 + SDM / 8192.
+    let n_eff_q13 = (u64::from(pclk_khz) * u64::from(p) * 8192 + 13_500) / 27_000;
+    let n_q13 = n_eff_q13.checked_sub(4096)?;
+    let n = (n_q13 >> 13) as u32;
+    let sdm = (n_q13 & 0x1fff) as u32;
+    if !(8..=255).contains(&n) {
+        return None;
+    }
+    Some(((p << 16) | (n << 8) | 1, sdm << 16))
+}
+
+/// GP102+ single-link TMDS route: `(NV_PDISP_CLK_REM_LINK_CTRL register, route byte)`.
+/// Register `0x612308 + pad_macro * 0x100 + (B ? 0x80 : 0)`, route `(SOR + 1) | (B ? 0x30 : 0)`.
+/// `[T]` Stock P400 outputs: SOR0/A `0x612308 = 0x501`, SOR0/B `0x612388 = 0x531`,
+/// SOR1/B on pad macro 1 `0x612488 = 0x532` (after the `0x500` step).
+pub const fn gp10x_tmds_link_route(pad_macro: u32, sor: u32, sublink_b: bool) -> (u32, u32) {
+    let macro_idx = if pad_macro > 3 { 3 } else { pad_macro };
+    let reg = 0x0061_2308 + macro_idx * 0x100 + if sublink_b { 0x80 } else { 0 };
+    let route = ((sor & 0xf) + 1) | if sublink_b { 0x30 } else { 0 };
+    (reg, route)
+}
+
+/// GP102+ supervisor-3 OR route mask written to `0x619e08 + head * 0x10`:
+/// bit `4 * SOR + (B ? 1 : 3)`. `[T]` Stock P400: SOR0/A `0x8`, SOR0/B `0x2`, SOR1/B `0x20`.
+pub const fn gp10x_sv3_or_route(sor: u32, sublink_b: bool) -> u32 {
+    1u32 << (4 * (sor & 3) + if sublink_b { 1 } else { 3 })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gp10x_vpll_coeffs_match_stock_p400() {
+        for (pclk, coeff, ssd0) in [
+            (148_500, 0x000a_3601, 0x1000_0000),
+            (146_250, 0x000b_3b01, 0x02ab_0000),
+            (135_000, 0x000c_3b01, 0x1000_0000),
+            (108_000, 0x000f_3b01, 0x1000_0000),
+        ] {
+            assert_eq!(
+                super::gp10x_vpll_coeffs(pclk),
+                Some((coeff, ssd0)),
+                "{pclk}"
+            );
+        }
+        assert_eq!(
+            super::gp10x_vpll_coeffs(65_000).map(|c| c.0),
+            Some(0x0018_3901)
+        );
+        assert_eq!(
+            super::gp10x_vpll_coeffs(40_000).map(|c| c.0),
+            Some(0x001f_2d01)
+        );
+        assert_eq!(super::gp10x_vpll_coeffs(19_999), None);
+        assert_eq!(super::gp10x_vpll_coeffs(600_001), None);
+    }
+
+    #[test]
+    fn gp10x_tmds_routes_match_stock_p400() {
+        assert_eq!(
+            super::gp10x_tmds_link_route(0, 0, false),
+            (0x0061_2308, 0x01)
+        );
+        assert_eq!(
+            super::gp10x_tmds_link_route(0, 0, true),
+            (0x0061_2388, 0x31)
+        );
+        assert_eq!(
+            super::gp10x_tmds_link_route(1, 1, true),
+            (0x0061_2488, 0x32)
+        );
+        assert_eq!(super::gp10x_sv3_or_route(0, false), 0x08);
+        assert_eq!(super::gp10x_sv3_or_route(0, true), 0x02);
+        assert_eq!(super::gp10x_sv3_or_route(1, true), 0x20);
+    }
+
     use super::*;
     use crate::gpu::display_outputs::BoardOutputs;
     use nv_rs_abi::NvStatus;

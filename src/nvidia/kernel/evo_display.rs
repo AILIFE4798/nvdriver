@@ -24,12 +24,13 @@ use nv_rs_core::gpu::evo_v0205::{
     REG_PDISP_CLK_REM_VPLL0, REG_PDISP_DSI_INST_MEM0, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN,
     REG_PDISP_DSI_RM_INTR_EN0_SV, REG_PDISP_DSI_RM_INTR_SV, REG_PDISP_DSI_SUPERVISOR_HEAD0,
     REG_PDISP_DSI_SUPERVISOR_MAIN,
-    REG_PDISP_PBBASE_CORE, REG_PDISP_RG0_DPCA, REG_PDISP_SOR0_LANE_SEQ_CTL, REG_PDISP_SOR0_PLL0,
+    REG_PDISP_PBBASE_CORE, REG_PDISP_PBBASE_CORE_GP102, REG_PDISP_RG0_DPCA, REG_PDISP_SOR0_LANE_SEQ_CTL, REG_PDISP_SOR0_PLL0,
     REG_PDISP_SOR0_PLL1, REG_PDISP_SOR0_PLL2, REG_PDISP_SOR0_PLL3, REG_PDISP_SOR0_PWR,
     REG_PDISP_SUBDEV_CORE, REG_PDISP_USER_BASE, REG_PDISP_VPLL0_CFG, REG_PDISP_VPLL0_COEFF,
     REG_PDISP_VPLL0_SSD0, REG_PFB_PRI_MMU_CTRL, REG_PFB_PRI_MMU_INVALIDATE,
     REG_PFB_PRI_MMU_INVALIDATE_PDB, REG_PRAMIN_BASE,
 };
+use nv_rs_core::gpu::evo_v0205::{gp10x_sv3_or_route, gp10x_tmds_link_route, gp10x_vpll_coeffs};
 use nv_rs_core::gpu::registers::RegisterIo;
 
 unsafe extern "C" {
@@ -543,6 +544,314 @@ unsafe fn quiesce_channel(
 }
 
 /// Initializes EVO v02_05 Display Instance Memory (32 KiB, 64 KiB aligned) in top of VRAM.
+/// Pascal GP102+ display software-capability init, as stock 580.196.07 does at RM init on a
+/// Quadro P400 that the system BIOS never initialised (`[T]` BAR0 trace, VFIO guest):
+/// `SYS_CAP 0x6101a0 <- 0x612004`, per SOR `0x6301c4 <- 0x61c000`, per PIOR-like unit
+/// `0x6101c8 = 0x100`, per head `HEAD_CAP 0x6101b4..bc <- 0x616104..0c` (no half swap, unlike
+/// GM200), `0x610684 = 0x85`, `0x616124 = 0`, `0x610038 = 0x78`, plus the cleared misc state.
+unsafe fn init_pascal_sw_caps(pci: *mut c_void) {
+    unsafe {
+        wr32(pci, 0x625010, 0);
+        let mut h = 0u32;
+        while h < 4 {
+            wr32(pci, 0x610020 + h * 0x800, 0);
+            h += 1;
+        }
+        wr32(pci, 0x610024, 0);
+        wr32(pci, 0x6194e8, 0);
+        wr32(pci, 0x6101a4, 0);
+        wr32(pci, 0x6101a8, 0);
+        let sys_cap = rd32(pci, 0x612004);
+        if sys_cap == 0 || sys_cap == u32::MAX {
+            return;
+        }
+        let mut s = 0u32;
+        while s < 4 {
+            wr32(pci, 0x6101a0, sys_cap);
+            wr32(pci, 0x6301c4 + s * 0x800, rd32(pci, 0x61c000 + s * 0x800));
+            s += 1;
+        }
+        let mut p = 0u32;
+        while p < 3 {
+            wr32(pci, 0x6101a0, sys_cap);
+            wr32(pci, 0x6101c8 + p * 0x800, 0);
+            wr32(pci, 0x6101c8 + p * 0x800, 0x100);
+            p += 1;
+        }
+        h = 0;
+        while h < 4 {
+            let hb = h * 0x800;
+            let mut r = 0u32;
+            while r < 3 {
+                wr32(pci, 0x6101b4 + hb + r * 4, rd32(pci, 0x616104 + hb + r * 4));
+                r += 1;
+            }
+            wr32(pci, 0x6101a0, sys_cap);
+            wr32(pci, 0x610684 + hb, 0x85);
+            wr32(pci, 0x616124 + hb, 0);
+            h += 1;
+        }
+        h = 0;
+        while h < 4 {
+            wr32(pci, 0x610038 + h * 0x800, 0x78);
+            h += 1;
+        }
+        wr32(pci, 0x619494, 8);
+        // Stock display state load also brings up two PLLs at 0xe808/0xe828 in steps and
+        // sets the pad block 0xe600..0xe61c / 0xe1b8 / 0xe2f0..f4 (P400 trace).
+        wr32(pci, 0xe1b4, 0);
+        let mut v = rd32(pci, 0xe808);
+        if v != u32::MAX && v >> 20 != 0xbad {
+            v |= 0x0080_0000;
+            wr32(pci, 0xe808, v);
+            v |= 0x0040_0000;
+            wr32(pci, 0xe808, v);
+            delay_us(20);
+            v |= 0x0200_0000;
+            wr32(pci, 0xe808, v);
+            v |= 0x0100_0000;
+            wr32(pci, 0xe808, v);
+            delay_us(20);
+            let mut w = rd32(pci, 0xe828) | 0x0080_0000;
+            wr32(pci, 0xe828, w);
+            w |= 0x0040_0000;
+            wr32(pci, 0xe828, w);
+            delay_us(20);
+            wr32(pci, 0xe828, rd32(pci, 0xe828) | 0x0100_0000);
+            pascal_pad_cycle(pci);
+        }
+        // Stock (P400 trace, display state load and again before its modeset) switches a
+        // display clock: 0xeac4 low bits 1 -> 6, 0xeac0 enable bits 1:0 = 3, 0xe8c0 = 0,
+        // 0xeb80 select 1 -> 0 -> 2, 0xe9a0 = 0x1000_0000. Without it nvdriver's heads flicker
+        // at 119/135/146.25 MHz on a P400 + ASUS VA24E (stock: steady, identical VPLL).
+        let eac4 = rd32(pci, 0xeac4);
+        if eac4 != u32::MAX && eac4 >> 20 != 0xbad {
+            wr32(pci, 0xeac4, (eac4 & !0x7) | 0x6);
+            wr32(pci, 0xeac0, (rd32(pci, 0xeac0) & !0x3) | 0x3);
+            delay_us(50);
+            wr32(pci, 0xe8c0, 0);
+            let sel = rd32(pci, 0xeb80) & !0x7;
+            wr32(pci, 0xeb80, sel | 1);
+            wr32(pci, 0xeb80, sel);
+            delay_us(20);
+            wr32(pci, 0xeb80, sel | 2);
+            wr32(pci, 0xe9a0, 0x1000_0000);
+        }
+        display_note(pci, 0x4556_0006, rd32(pci, 0xeb80));
+        display_note(pci, 0x4556_0003, rd32(pci, 0xe808));
+        display_note(pci, 0x4556_0004, rd32(pci, 0xe828));
+        // Stock then (RM state load): 0x6100b8 bit 9 off, 0x610168 = 0x200, every SOR to
+        // NORMAL power-up (0x8000_0001 -> reads 0x1000_0001), 0x624800 bit 1 off.
+        wr32(pci, 0x6100b8, rd32(pci, 0x6100b8) & !0x200);
+        wr32(pci, 0x610108, 0);
+        wr32(pci, 0x610168, 0x200);
+        let mut s = 0u32;
+        while s < 4 {
+            wr32(pci, 0x61c004 + s * 0x800, 0x8000_0001);
+            let mut t = 0;
+            while t < 100 && rd32(pci, 0x61c004 + s * 0x800) & 0x8000_0000 != 0 {
+                delay_us(10);
+                t += 1;
+            }
+            s += 1;
+        }
+        wr32(pci, 0x624800, rd32(pci, 0x624800) & !0x2);
+        // Per-head interrupt enable bit 6, set by stock right after the Core channel connects.
+        h = 0;
+        while h < 4 {
+            wr32(pci, 0x6100c0 + h * 0x800, rd32(pci, 0x6100c0 + h * 0x800) | 0x40);
+            h += 1;
+        }
+    }
+}
+
+/// Pad block refresh stock runs at display init and again during SV2 (P400 trace):
+/// `0xe610/0xe61c` low nibble `a`, `0xe1b8` bits 24:23 off, `0xe2f0/f4` rewrite,
+/// `0xe600` bits 22:21/6:5 off, then `0xe610/0xe61c` low nibble `f`.
+unsafe fn pascal_pad_cycle(pci: *mut c_void) {
+    unsafe {
+        for r in [0xe610u32, 0xe61c] {
+            wr32(pci, r, (rd32(pci, r) & !0xf) | 0xa);
+        }
+        wr32(pci, 0xe1b8, rd32(pci, 0xe1b8) & !0x0180_0000);
+        rmw_same(pci, 0xe2f0);
+        rmw_same(pci, 0xe2f4);
+        wr32(pci, 0xe600, rd32(pci, 0xe600) & !0x0060_0060);
+        for r in [0xe610u32, 0xe61c] {
+            wr32(pci, r, rd32(pci, r) | 0xf);
+        }
+    }
+}
+
+unsafe fn display_note(pci: *mut c_void, code: u32, value: u32) {
+    unsafe extern "C" {
+        fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    }
+    unsafe { nv_rs_bringup_note(pci, code, value) };
+}
+
+/// Pascal (MMU v2) BAR1 identity map for CPU framebuffer access: BAR1 VA `[0, n)` -> VRAM
+/// `[0, n)`, `n = min(BAR1, 256 MiB)`, 64 KiB pages. Only when BAR1 is unbound (the legacy
+/// runtime binds a USERD BAR1 table on GP100/GP104 only; GP107 leaves `0x1704` invalid).
+/// Tables at VRAM top - 1 MiB: instance block, PD3, PD2, PD1, PD0 (dual entries), then
+/// the big-page tables packed 256 bytes apart (PDE big address is `addr >> 8`).
+unsafe fn setup_pascal_bar1(
+    pci: *mut c_void,
+    rt: &mut EvoRuntimeState,
+    bar1_attempted: &mut bool,
+    bar1_identity_bytes: &mut u64,
+    vram_bytes: u64,
+    bar1_size: u64,
+) {
+    use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal as v2;
+    use nv_rs_core::gpu::legacy_hal::MmioOp;
+    use nv_rs_core::mmu::ramin;
+    unsafe {
+        let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
+        if cur == u32::MAX || cur >> 20 == 0xbad || cur & 0x8000_0000 != 0 {
+            return;
+        }
+        *bar1_attempted = true;
+        *bar1_identity_bytes = 0;
+        let mapped = bar1_size.min(MAX_BAR1_IDENTITY_BYTES) & !0x1f_ffff;
+        if vram_bytes < 0x2000_0000 || mapped < 0x0200_0000 {
+            return;
+        }
+        let base = (vram_bytes & !0x000f_ffff).saturating_sub(0x0010_0000);
+        let inst = base;
+        let pd3 = base + 0x1000;
+        let pd2 = base + 0x2000;
+        let pd1 = base + 0x3000;
+        let pd0 = base + 0x4000;
+        let pts = base + 0x5000;
+        let pdes = (mapped >> 21) as u32;
+        if pramin_zero_vram(pci, base, 0x5000 + u64::from(pdes) * 0x100).is_err() {
+            return;
+        }
+        let single = |addr: u64| {
+            v2::encode_pde_single(v2::PdeSingleParams {
+                aperture: v2::Aperture::VideoMemory,
+                volatile: false,
+                addr,
+            })
+        };
+        let w64 = |a: u64, v: u64| pramin_write_words(pci, a, &[v as u32, (v >> 32) as u32]);
+        if w64(pd3, single(pd2)).is_err() || w64(pd2, single(pd1)).is_err() || w64(pd1, single(pd0)).is_err() {
+            return;
+        }
+        let mut i = 0u32;
+        while i < pdes {
+            let pt = pts + u64::from(i) * 0x100;
+            let dual = v2::encode_pde_multi(v2::PdeMultiParams {
+                aperture_big: v2::Aperture::VideoMemory,
+                vol_big: false,
+                addr_big: pt,
+                aperture_small: v2::Aperture::Invalid,
+                vol_small: false,
+                addr_small: 0,
+            });
+            let mut e = 0u64;
+            while e < 32 {
+                // GP10x PTE (dev_mmu VER2_PTE): VALID bit 0, APERTURE 2:1 with VIDEO_MEMORY = 0
+                // (unlike PDEs, where 1 = video), ATOMIC_DISABLE bit 7, ADDRESS_VID 32:8 (>> 12).
+                let pa = (u64::from(i) << 21) + (e << 16);
+                let pte = 1u64 | (1 << 7) | ((pa >> 12) << 8);
+                if w64(pt + e * 8, pte).is_err() {
+                    return;
+                }
+                e += 1;
+            }
+            if pramin_write_words(
+                    pci,
+                    pd0 + u64::from(i) * 16,
+                    &[dual[0] as u32, (dual[0] >> 32) as u32, dual[1] as u32, (dual[1] >> 32) as u32],
+                )
+                .is_err()
+            {
+                return;
+            }
+            i += 1;
+        }
+        let Ok(pdb) = ramin::encode_pdb(
+            Some(ramin::RootDescriptor {
+                dma_address: pd3,
+                aperture: ramin::Aperture::Video,
+                volatile: false,
+            }),
+            ramin::Target::Base,
+            false,
+            ramin::BaseFeatures {
+                version2: true,
+                big_page_64k: true,
+            },
+        ) else {
+            return;
+        };
+        let limit = mapped - 1;
+        if pramin_write_words(pci, inst + u64::from(pdb.low.offset), &[pdb.low.value]).is_err()
+            || pramin_write_words(pci, inst + u64::from(pdb.high.offset), &[pdb.high.value]).is_err()
+            || pramin_write_words(pci, inst + 0x208, &[limit as u32, (limit >> 32) as u32]).is_err()
+        {
+            return;
+        }
+        wr32(pci, 0x7_0000, 1);
+        wr32(pci, REG_PBUS_BAR1_BLOCK, 0x8000_0000 | (inst >> 12) as u32);
+        let mut ok = false;
+        let mut t = 0;
+        while t < 1000 {
+            if rd32(pci, REG_PBUS_BIND_STATUS) & 3 == 0 {
+                ok = true;
+                break;
+            }
+            delay_us(10);
+            t += 1;
+        }
+        rt.bar1_bound = true;
+        rt.bar1_inst_phys = inst;
+        rt.bar1_pdb_phys = pd3;
+        if !ok {
+            return;
+        }
+        // HUB-only TLB invalidate of this PDB, then a bus flush (runtime invalidate_pascal_bar1).
+        let ops = v2::encode_tlb_invalidate_mmio(v2::TlbInvalidateParams {
+            pdb_phys: pd3,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: false,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        });
+        t = 0;
+        while t < 10_000 && rd32(pci, v2::NV_PFB_PRI_MMU_CTRL) & v2::MMU_CTRL_PRI_FIFO_SPACE == 0 {
+            delay_us(1);
+            t += 1;
+        }
+        for op in &ops[..3] {
+            let MmioOp::Write32 { reg, mut val } = *op else {
+                return;
+            };
+            if reg == v2::NV_PFB_PRI_MMU_INVALIDATE {
+                val |= 1 << 2;
+            }
+            wr32(pci, reg, val);
+        }
+        t = 0;
+        while t < 10_000 && rd32(pci, v2::NV_PFB_PRI_MMU_CTRL) & v2::MMU_CTRL_PRI_FIFO_EMPTY == 0 {
+            delay_us(1);
+            t += 1;
+        }
+        wr32(pci, 0x7_0000, 1);
+        t = 0;
+        while t < 10_000 && rd32(pci, 0x7_0000) & 3 != 0 {
+            delay_us(1);
+            t += 1;
+        }
+        *bar1_identity_bytes = mapped;
+    }
+}
+
 #[inline(never)]
 unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes: u64) {
     unsafe {
@@ -640,8 +949,13 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
         // Populate EVO DSI software capability registers (`0x6101a0` SYS_CAP: bits `[3:0]` heads,
         // bits `[11:8]` SORs; `0x6101b4..bc` HEAD_CAP from HW `0x616104..0c`; and `0x6301c4`
         // SOR_CAP per `_nv035466rm` / `_nv057085rm`) if cleared (e.g., after a PDISP reset).
+        if rt.pascal {
+            init_pascal_sw_caps(pci);
+        }
         let cur_sys_cap = rd32(pci, 0x6101a0);
-        if (cur_sys_cap & 0x0000_0101) != 0x0000_0101 || rd32(pci, 0x6301c4) == 0 {
+        if !rt.pascal
+            && ((cur_sys_cap & 0x0000_0101) != 0x0000_0101 || rd32(pci, 0x6301c4) == 0)
+        {
             let sys_cap = cur_sys_cap | 0x0000_0f0f;
             let mut h = 0u32;
             while h < 4 {
@@ -685,6 +999,9 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
             return;
         }
 
+        if rt.pascal {
+            display_note(pci, 0x4556_0002, inst_val);
+        }
         // Clear any pending awaken/exception/supervisor interrupts and enable SV1/SV2/SV3 + awaken.
         if wr32_checked(pci, 0x61008c, 0x0001_ffff).is_err()
             || wr32_checked(pci, 0x61009c, 0x0001_ffff).is_err()
@@ -957,7 +1274,27 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         if ok {
             slot.topo.finalize_init(gpu_id, family, u32::from(prof.max_heads));
             // Maxwell1/Maxwell2 (0x110..=0x12f) use GMMU V1 BAR1 + EVO v02_04/v02_05 PDISP.
-            if (0x110..=0x12f).contains(&arch) {
+            if (0x132..=0x13f).contains(&arch) {
+                // Pascal GP102..GP108 (EVO v02_08, 0x9870/NV987D). The legacy runtime owns BAR1
+                // (USERD span), so do not install the Maxwell identity BAR1; the Core pushbuffer
+                // is coherent sysmem and scanout needs no CPU mapping.
+                slot.rt.pascal = true;
+                setup_pascal_bar1(
+                    pci,
+                    &mut slot.rt,
+                    &mut slot.bar1_attempted,
+                    &mut slot.bar1_identity_bytes,
+                    vram_bytes,
+                    bar1_size,
+                );
+                display_note(pci, 0x4556_0005, (slot.bar1_identity_bytes >> 20) as u32);
+                init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                if slot.rt.instmem_phys != 0 {
+                    slot.rt.active = true;
+                    slot.rt.gpu_id = gpu_id;
+                }
+                display_note(pci, 0x4556_0001, slot.rt.instmem_phys as u32 | u32::from(slot.rt.active));
+            } else if (0x110..=0x12f).contains(&arch) {
                 setup_maxwell_bar1(
                     pci,
                     &mut slot.rt,
@@ -1289,13 +1626,19 @@ pub(crate) unsafe fn alloc_channel(
         let mut ready = false;
         if let Some(ctx) = dma_ctx {
             let stride = info.chn_num * 0x10;
-            wr32(
-                pci,
-                REG_PDISP_PBBASE_CORE + stride,
-                evo_pbbase_reg(ctx.phys_base, ctx.target),
-            );
-            wr32(pci, REG_PDISP_SUBDEV_CORE + stride, 0x8001_0000);
-            wr32(pci, REG_PDISP_CLIENT_ID_CORE + stride, EVO_HW_CLIENT_ID);
+            // GP102+ moved PBBASE/SUBDEV/CLIENT_ID to 0x611494 and dropped SUBDEV bit 31
+            // (stock 580.196.07 on a Quadro P400: 0x611494 = 0x101, 0x611498 = 0x10000,
+            // 0x61149c = 1 for the Core channel).
+            let (pb_reg, subdev) = if slot.rt.pascal {
+                (REG_PDISP_PBBASE_CORE_GP102, 0x0001_0000)
+            } else {
+                (REG_PDISP_PBBASE_CORE, 0x8001_0000)
+            };
+            debug_assert!(REG_PDISP_SUBDEV_CORE == REG_PDISP_PBBASE_CORE + 4);
+            debug_assert!(REG_PDISP_CLIENT_ID_CORE == REG_PDISP_PBBASE_CORE + 8);
+            wr32(pci, pb_reg + stride, evo_pbbase_reg(ctx.phys_base, ctx.target));
+            wr32(pci, pb_reg + 4 + stride, subdev);
+            wr32(pci, pb_reg + 8 + stride, EVO_HW_CLIENT_ID);
             // `_nv023124rm` enables PUTPTR_WRITE (0x10) before resetting PUT = 0 so hardware
             // latches the initial PUT register before ALLOC/CONN transition.
             wr32(pci, info.chnctl_reg, 0x0000_0010);
@@ -1306,7 +1649,12 @@ pub(crate) unsafe fn alloc_channel(
             let mut tries = 0u32;
             while tries < 2000 {
                 let st = (rd32(pci, info.chnctl_reg) >> 16) & 0x1f;
-                if (0x0a..=0x0d).contains(&st) || (!info.is_core && st == 0x05) {
+                // GP102+ Base channels settle in state 0x03 after connect (stock 580.196.07
+                // on a Quadro P400 reads CHNCTL_BASE 0x4003009b and continues), GM200 in 0x05.
+                if (0x0a..=0x0d).contains(&st)
+                    || (!info.is_core && st == 0x05)
+                    || (slot.rt.pascal && !info.is_core && st == 0x03)
+                {
                     ready = true;
                     break;
                 }
@@ -1325,6 +1673,23 @@ pub(crate) unsafe fn alloc_channel(
                 }
                 delay_us(10);
                 tries += 1;
+            }
+        }
+        if ready && slot.rt.pascal && info.is_dma {
+            // Stock per-channel exception enable after connect (0x610090 |= 1 << chn).
+            wr32(pci, 0x610090, rd32(pci, 0x610090) | (1 << info.chn_num));
+            if info.is_core {
+                // Stock right after the Core connects (P400 trace): SV interrupt enable bit 31,
+                // 0x6100d0 = 0x000f00ff, then a 16-entry indirect table at 0x610340 (data word at
+                // +4 first, then 0xc000_0080 at +0): data = (i & 3) << 21 | (i >> 2) << 13 | 0xa.
+                wr32(pci, 0x6100b0, rd32(pci, 0x6100b0) | 0x8000_0000);
+                wr32(pci, 0x6100d0, 0x000f_00ff);
+                let mut i = 0u32;
+                while i < 16 {
+                    wr32(pci, 0x610344 + i * 8, ((i & 3) << 21) | ((i >> 2) << 13) | 0xa);
+                    wr32(pci, 0x610340 + i * 8, 0xc000_0080);
+                    i += 1;
+                }
             }
         }
         if !ready {
@@ -1818,6 +2183,218 @@ unsafe fn program_sor_tmds(
     }
 }
 
+#[inline(always)]
+unsafe fn rmw_same(pci: *mut c_void, reg: u32) {
+    unsafe { wr32(pci, reg, rd32(pci, reg)) }
+}
+
+/// Pascal GP102+ single-link TMDS supervisor-2 work for `head`/`sor`, following the stock
+/// 580.196.07 BAR0 sequence on a Quadro P400 (`[T]`, 1920x1080@60 on DFP-1 = SOR0, head 3).
+unsafe fn pascal_sv2_tmds(
+    pci: *mut c_void,
+    head: u32,
+    sor: u32,
+    pad_macro: u32,
+    sublink_b: bool,
+    pclk_khz: u32,
+) -> Result<(), i32> {
+    unsafe {
+        let hb = head * 0x800;
+        let sb = sor * 0x800;
+        let (coeff, sdm) = gp10x_vpll_coeffs(pclk_khz).ok_or(-22)?;
+        wr32(pci, 0x6100bc + hb, 0x0033_3f85);
+        wr32(pci, 0x6100c0 + hb, rd32(pci, 0x6100c0 + hb) | 0x5);
+        // 0x610044 + head, 0x62c03c + head, 0x62c064 + head and 0x62502c are NOT written: stock
+        // programs mode-dependent isochronous/fetch values there (P400: 0x47/0x287/0x17 at 148.5 MHz,
+        // 0x3a/0x1fe/0x15 at 135 MHz, ...). Copying the 1080p constants made 119/135/146.25 MHz
+        // flicker; nouveau leaves them at their reset values.
+        wr32(pci, 0xe90c, rd32(pci, 0xe90c) | 0x0800_0000);
+        // VPLL (head): SDM, coefficients, then CFG2 SDM enables.
+        wr32(pci, 0x614150 + hb, sdm);
+        wr32(pci, 0x614144 + hb, coeff);
+        wr32(pci, 0x61414c + hb, rd32(pci, 0x61414c + hb) | 0x900);
+        // SOR TMDS drive current of the ACTIVE sublink only (A: 0x61c118.., B: 0x61c198..),
+        // stock value for <= 165 MHz; stock leaves the other sublink's registers alone
+        // (P400 traces: DFP-1/A, DFP-3/B on SOR0, DFP-5/B on SOR1).
+        let drv = if sublink_b { 0x61c198 } else { 0x61c118 } + sb;
+        wr32(pci, drv, 0x2020_2020);
+        wr32(pci, drv + 4, 0x20);
+        wr32(pci, drv + 8, 0);
+        wr32(pci, 0x61c144 + sb, (rd32(pci, 0x61c144 + sb) & 0x00ff_ffff) | 0x4400_0000);
+        wr32(pci, 0x61c1c4 + sb, (rd32(pci, 0x61c1c4 + sb) & 0x00ff_ffff) | 0x4400_0000);
+        let pad = rd32(pci, 0x61c138 + sb);
+        if pad == u32::MAX || pad >> 20 == 0xbad {
+            return Err(-5);
+        }
+        wr32(pci, 0x61c138 + sb, (pad & !0xf) | 0x2);
+        wr32(pci, 0x61c00c + sb, 0x0505_0000);
+        wr32(pci, 0x61c010 + sb, 0x0000_0d00);
+        wr32(pci, 0x61c1b8 + sb, 0x4800_0500);
+        wr32(pci, 0x61c014 + sb, 0x0002_0000);
+        wr32(pci, 0x61c018 + sb, 0x0024_5af8);
+        delay_us(50);
+        wr32(pci, 0x61c138 + sb, (pad & !0x2f0f) | 0x0400);
+        // SOR clock: keep the low link/PLL bits, set bits 17:16.
+        let rem = REG_PDISP_CLK_REM_SOR0 + sb;
+        let rem_v = rd32(pci, rem) | 0x0003_0000;
+        wr32(pci, rem, rem_v);
+        rmw_same(pci, 0x61c1b0 + sb);
+        // Link routing: CLK_REM_LINK_CTRL of pad macro `pad_macro`, pad link A (+0) or B (+0x80),
+        // route byte = (SOR + 1) | 0x30 for sublink B. Stock step sequence on all three P400
+        // outputs: 0x880, 0x080, 0x400, 0x600, 0x480, 0x500 | route (0x612308 = 0x501,
+        // 0x612388 = 0x531 for SOR0, 0x612488 = 0x532 for SOR1).
+        let (link_reg, route) = gp10x_tmds_link_route(pad_macro, sor, sublink_b);
+        for v in [0x880 | route, 0x080 | route, 0x400 | route, 0x600 | route, 0x480 | route, 0x500 | route] {
+            wr32(pci, link_reg, (rd32(pci, link_reg) & !0xfff) | v);
+            delay_us(20);
+        }
+        // Sublink A: 0x4000 on both pad controls; sublink B: only on 0x61c1b0 (stock).
+        if !sublink_b {
+            wr32(pci, 0x61c130 + sb, rd32(pci, 0x61c130 + sb) | 0x4000);
+        }
+        wr32(pci, 0x61c1b0 + sb, rd32(pci, 0x61c1b0 + sb) | 0x4000);
+        const SEQ_INST: [u32; 16] = [
+            0x1f0b_0000, 0x060a_0000, 0x0608_0000, 0x0604_2000,
+            0x0000_8000, 0x0000_8000, 0x0000_8000, 0x0000_8000,
+            0x0000_2000, 0x1f00_2000, 0x1f0c_0000, 0x1f0a_0000,
+            0x1f0b_8000, 0x1f0b_8000, 0x1f0b_8000, 0x1f0b_8000,
+        ];
+        for (i, w) in SEQ_INST.iter().enumerate() {
+            wr32(pci, 0x61c040 + sb + (i as u32) * 4, *w);
+        }
+        wr32(pci, 0x61c130 + sb, rd32(pci, 0x61c130 + sb) | 0x0040_0600);
+        wr32(pci, 0x61c1b0 + sb, rd32(pci, 0x61c1b0 + sb) | 0x00c0_0600);
+        wr32(pci, rem, rem_v);
+        wr32(pci, 0x61c1b8 + sb, rd32(pci, 0x61c1b8 + sb) | 0x8000_0000);
+        rmw_same(pci, 0x612200 + hb);
+        rmw_same(pci, 0x616798 + hb);
+        // Bits 22:20 step 1 -> 2 (stock 0x009b7080 -> 0x00ab7080).
+        wr32(pci, rem, (rem_v & !0x0070_0000) | 0x0020_0000);
+        rmw_same(pci, 0x61630c + hb);
+        pascal_pad_cycle(pci);
+        let mut i = 0u32;
+        while i < 3 {
+            rmw_same(pci, 0x620018 + i * 0x800);
+            wr32(pci, 0x620028 + i * 0x800, 0);
+            wr32(pci, 0x620034 + i * 0x800, 0);
+            i += 1;
+        }
+        let after = rd32(pci, 0x61c004 + sb);
+        if after == u32::MAX || after >> 20 == 0xbad {
+            return Err(-5);
+        }
+        Ok(())
+    }
+}
+
+/// Pascal GP102+ supervisor pump. Stock 580.196.07 (Quadro P400 trace): SV1 = ack, clear
+/// `0x619494` and every head's `0x610798`, restart; SV2 = ack, program VPLL/SOR, *no* restart;
+/// SV3 = ack, OnInt3 clears, per-head/SOR state, restart, `0x619494 = 8`.
+unsafe fn service_supervisor_pascal(
+    pci: *mut c_void,
+    head: u32,
+    sor: u32,
+    pad_macro: u32,
+    sublink_b: bool,
+    enable_mode: u32,
+    pclk_khz: u32,
+) -> i32 {
+    unsafe {
+        let program = enable_mode == 1 && pclk_khz != 0;
+        let hb = head * 0x800;
+        let sb = sor * 0x800;
+        let mut seen = 0u32;
+        let mut sv2_err = 0i32;
+        let mut iter = 0u32;
+        let mut rc = -110;
+        while iter < 20000 {
+            let Ok(sv) = rd32_checked(pci, REG_PDISP_DSI_RM_INTR_SV) else {
+                return -5;
+            };
+            if sv == u32::MAX {
+                return -5;
+            }
+            if sv & 0x1 != 0 {
+                seen |= 1;
+                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x1);
+                wr32(pci, 0x619494, 0);
+                let mut h = 0u32;
+                while h < 4 {
+                    wr32(pci, 0x610798 + h * 0x800, 0);
+                    h += 1;
+                }
+                resume_supervisor(pci);
+            } else if sv & 0x2 != 0 {
+                seen |= 2;
+                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2);
+                if program {
+                    if let Err(e) = pascal_sv2_tmds(pci, head, sor, pad_macro, sublink_b, pclk_khz) {
+                        sv2_err = e;
+                    }
+                }
+                // Stock leaves the SV2 restart to its display falcon (no 0x6101d0 write in the
+                // BAR0 trace); without that falcon, restart it here as nouveau does.
+                resume_supervisor(pci);
+            } else if sv & 0x4 != 0 {
+                seen |= 4;
+                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x4);
+                if program {
+                    rmw_same(pci, 0x61c10c + sb);
+                    rmw_same(pci, 0x616600 + hb);
+                    let mut i = 0u32;
+                    while i < 4 {
+                        wr32(pci, 0x619e0c + i * 0x10, 0);
+                        // SOR/sublink bitmask: bit 4 * SOR + (B ? 1 : 3) (stock: SOR0/A 0x8,
+                        // SOR0/B 0x2, SOR1/B 0x20).
+                        let route = gp10x_sv3_or_route(sor, sublink_b);
+                        wr32(pci, 0x619e08 + i * 0x10, if i == head { route } else { 0 });
+                        i += 1;
+                    }
+                    i = 0;
+                    while i < 4 {
+                        wr32(pci, 0x619e04 + i * 0x10, u32::from(i == 0));
+                        i += 1;
+                    }
+                    wr32(pci, 0x6100bc + hb, 0x0033_3f85);
+                    wr32(pci, 0x6100c0 + hb, rd32(pci, 0x6100c0 + hb) & !0x5);
+                    wr32(pci, 0x619480, rd32(pci, 0x619480) | 0x4000);
+                }
+                let mut h = 0u32;
+                while h < 4 {
+                    wr32(pci, 0x610798 + h * 0x800, 0);
+                    h += 1;
+                }
+                resume_supervisor(pci);
+                wr32(pci, 0x619494, 8);
+            } else {
+                let exc = rd32(pci, 0x61009c);
+                if exc == u32::MAX || exc & 0x1 != 0 {
+                    display_note(pci, 0x4556_001e, exc);
+                    // GP102+ exception details: 0x6111f0 + chid * 12 (method/type, data, info).
+                    display_note(pci, 0x4556_001d, rd32(pci, 0x6111f0));
+                    rc = -5;
+                    break;
+                }
+                let put = rd32(pci, REG_PDISP_USER_BASE);
+                let get = rd32(pci, REG_PDISP_USER_BASE + 4);
+                let done = put == get
+                    && if enable_mode == 1 { seen & 0x6 == 0x6 } else { seen & 0x4 != 0 || (seen == 0 && iter >= 200) };
+                if done {
+                    rc = 0;
+                    break;
+                }
+                delay_us(50);
+            }
+            iter += 1;
+        }
+        display_note(pci, 0x4556_001f, (seen << 24) | (rc as u32 & 0xffff));
+        if rc == 0 && sv2_err != 0 {
+            return sv2_err;
+        }
+        rc
+    }
+}
+
 /// Resumes EVO supervisor state machine via `NV_PDISP_DSI_SUPERVISOR_HEAD(0..3)` +
 /// `NV_PDISP_DSI_SUPERVISOR_MAIN` (`0x6101d0`, `_nv022940rm`).
 #[inline(never)]
@@ -1901,6 +2478,25 @@ pub(crate) unsafe fn service_supervisor(
         };
         let has_sor_crossbar = slot.topo.has_sor_crossbar();
         let pci = slot.pci;
+        if slot.rt.pascal {
+            // DCB link field 2 = sublink B (SOR protocol SINGLE_TMDS_B = 2).
+            let sublink_b = sor_proto == 2;
+            let rc = service_supervisor_pascal(pci, head, sor, pad_macro, sublink_b, enable_mode, pclk_khz);
+            if rc == 0 {
+                if enable_mode == 1 {
+                    slot.topo.set_head_active(
+                        head,
+                        if target_dpy != 0 { target_dpy } else { 1u32 << head },
+                        true,
+                    );
+                } else if enable_mode == 2 {
+                    slot.topo.set_head_active(head, 0, false);
+                }
+            } else if enable_mode == 1 {
+                slot.topo.clear_head_active_keep_sor(head);
+            }
+            return rc;
+        }
         let mut sv_seen = 0u32;
         let mut sv2_err: Option<i32> = None;
         let mut iter = 0u32;
