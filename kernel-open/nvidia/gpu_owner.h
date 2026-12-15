@@ -42,6 +42,7 @@ unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 bool nv_rs_runtime_engines(void);
 /* Opt-in storm-guarded PGRAPH-only PCI IRQ arming (`live_pci_irq=1`). */
 bool nv_rs_live_pci_irq(void);
+bool nv_rs_uvm_pma_window_enabled(void);
 bool nv_rs_unlock_ada_tensor(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
 bool nv_rs_unlock_nvenc_sessions(void);

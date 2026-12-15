@@ -5845,57 +5845,83 @@ fn log_p0_gpc_clamp(pci: *mut c_void, requested: u16, applied: u16) {
     }
 }
 
+/// Single-lock serializer for shared PMGR I2C BAR0 windows (`0x0000_d0xx`), preventing
+/// concurrent bit-bang / HW-I2C sequences across thermal/power polling and display/probe paths.
+static PMGR_I2C_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn with_pmgr_i2c_lock<R>(f: impl FnOnce() -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while PMGR_I2C_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PMGR_I2C_LOCK.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+    f()
+}
+
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-    // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
-    // port across 0..PMGR_I2C_MAX_PORTS for V100-PCIe and SXM2-to-PCIe adapter boards).
-    const PORT_ORDER: [u32; 10] = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
-    for port in PORT_ORDER {
-        if port != 0 && port != 2 {
-            let Ok(snap) = pmgr_i2c::snapshot_port(regs, port) else {
-                continue;
-            };
-            if !snap.lines_idle_high() {
-                continue;
-            }
-        }
-        for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
-            if let Ok(r) =
-                pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
-                    nv_rs_os_busy_us(us)
-                })
-            {
-                let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
-                let loc_word = (port << 8) | u32::from(addr);
-                unsafe {
-                    nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+    with_pmgr_i2c_lock(|| {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+        // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
+        // port across 0..PMGR_I2C_MAX_PORTS for V100-PCIe and SXM2-to-PCIe adapter boards).
+        const PORT_ORDER: [u32; 10] = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
+        for port in PORT_ORDER {
+            if port != 0 && port != 2 {
+                let Ok(snap) = pmgr_i2c::snapshot_port(regs, port) else {
+                    continue;
+                };
+                if !snap.lines_idle_high() {
+                    continue;
                 }
-                if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
-                    && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
+            }
+            for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
+                if let Ok(r) =
+                    pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
+                        nv_rs_os_busy_us(us)
+                    })
                 {
-                    return Some((port, addr));
+                    let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+                    let loc_word = (port << 8) | u32::from(addr);
+                    unsafe {
+                        nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+                    }
+                    if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
+                        && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
+                    {
+                        return Some((port, addr));
+                    }
                 }
             }
         }
-    }
-    unsafe {
-        nv_rs_pmgr_power_log(gpu_id, 0, 0xdead, 0, 0);
-    }
-    None
+        unsafe {
+            nv_rs_pmgr_power_log(gpu_id, 0, 0xdead, 0, 0);
+        }
+        None
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> Option<u32> {
-    let r = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 0, 1], |us| unsafe {
-        nv_rs_os_busy_us(us)
+    with_pmgr_i2c_lock(|| {
+        let r = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 0, 1], |us| unsafe {
+            nv_rs_os_busy_us(us)
+        })
+        .ok()?;
+        if (10_000..=350_000).contains(&r.total_mw) {
+            Some(r.total_mw)
+        } else {
+            None
+        }
     })
-    .ok()?;
-    if (10_000..=350_000).contains(&r.total_mw) {
-        Some(r.total_mw)
-    } else {
-        None
-    }
 }
 
 // ---------------------------------------------------------------------------------------

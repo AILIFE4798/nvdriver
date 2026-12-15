@@ -15,6 +15,9 @@
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
 # Exit 3 specifically reports failed udev settling after replacement and alias restoration.
+# Exit 4 comes from tools/dev_health.sh post: the module loaded but /dev/nvidiactl or /dev/nvidia0
+# does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Bind the nodes and rerun the
+# health check; no reload retry is needed.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.

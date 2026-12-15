@@ -102,6 +102,17 @@ class BuildReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"unable to read module metadata"):
                 ORIGINAL_METADATA(self.root/"module")
 
+    def test_distinct_artifact_names_cannot_share_a_file(self):
+        config = self.root / "kernel_config"
+        log = self.root / "build_log"
+        config.unlink()
+        config.hardlink_to(log)
+        with self.assertRaisesRegex(ValueError, "build artifact paths reused"):
+            self.capture()
+        config.unlink()
+        config.write_bytes(log.read_bytes())
+        self.capture()
+
     def test_wrong_module_or_kernel_and_paths(self):
         r = self.capture()
         for commit,module,kernel in (("a"*40,self.audit["module_sha256"],"fixture"),

@@ -71,6 +71,9 @@ check:
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_dma_direction.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py

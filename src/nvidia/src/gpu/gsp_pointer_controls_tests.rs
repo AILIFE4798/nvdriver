@@ -207,3 +207,49 @@ fn nested_buffer_controls_never_go_flat() {
         "the nested-buffer plans moved: {planned:x?}"
     );
 }
+
+#[test]
+fn ga10x_route_refuses_v1_caps_controls_without_a_nested_buffer() {
+    for cmd in [
+        0x0080_1102,
+        0x0080_1301,
+        0x0080_1401,
+        0x0080_1701,
+        0x0080_1801,
+        0x2080_2a01,
+    ] {
+        assert!(!ga10x_route_forwards_flat(cmd, true), "{cmd:#x}");
+    }
+}
+
+/// The GA10x route (`gsp_route::pre`) never forwards a pointer control flat, whether or not
+/// the caller's block came with a nested buffer: every `NvP64` control of either ABI and every
+/// POINTER_CONTROLS entry. The examples from the finding are named. The three ROUTE_TO_PHYSICAL
+/// controls stock forwards flat, and ordinary inline controls, still go.
+#[test]
+fn ga10x_route_never_forwards_a_pointer_control_flat() {
+    for cmd in [
+        0x2080_0122,
+        0x0080_180f,
+        0x2080_016e,
+        0x2080_0610,
+        0xb06f_010c,
+    ] {
+        assert!(!ga10x_route_forwards_flat(cmd, true), "{cmd:#x}");
+    }
+    let all = NVP64_CONTROLS_620
+        .iter()
+        .chain(NVP64_CONTROLS_580.iter())
+        .chain(POINTER_CONTROLS.iter());
+    for &cmd in all {
+        assert!(!ga10x_route_forwards_flat(cmd, true), "{cmd:#x}");
+        assert!(!ga10x_route_forwards_flat(cmd, false), "{cmd:#x}");
+    }
+    for cmd in STOCK_FLAT
+        .into_iter()
+        .chain([0x2080_0102, 0x2080_1303, 0x0080_1307, 0x2080_0170])
+    {
+        assert!(ga10x_route_forwards_flat(cmd, true), "{cmd:#x}");
+        assert!(!ga10x_route_forwards_flat(cmd, false), "{cmd:#x} nested");
+    }
+}

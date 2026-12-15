@@ -192,6 +192,17 @@ static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
+static bool uvm_pma_window = false;
+module_param(uvm_pma_window, bool, 0444);
+MODULE_PARM_DESC(uvm_pma_window, "GV100/legacy: carve a PMA window for nvidia_rs_uvm_bridge out of the RM user heap (default 0: full heap, the bridge gets no PMA frames)");
+bool nv_rs_uvm_pma_window_enabled(void)
+{
+    if (!uvm_pma_window) {
+        pr_info_once("nvidia_rs: UVM bridge PMA window is disabled by default (fail-closed); "
+                     "pass nvidia_rs.uvm_pma_window=1 to carve PMA frames for nvidia_rs_uvm_bridge\n");
+    }
+    return uvm_pma_window;
+}
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
@@ -1364,6 +1375,7 @@ void nv_rs_firmware_release(void *handle)
     release_firmware(handle);
 }
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
+bool nv_rs_rm_api_trylock(void) { return mutex_trylock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
 void nv_rs_gsp_sessions_lock(void) { mutex_lock(&gsp_sessions_lock); }
 void nv_rs_gsp_sessions_unlock(void) { mutex_unlock(&gsp_sessions_lock); }

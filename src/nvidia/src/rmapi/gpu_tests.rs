@@ -1678,12 +1678,11 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
-    // The handler bodies below include PRIVILEGED, kernel-only and INTERNAL commands; an
-    // in-kernel client reaches all of them past the control prologue
-    // (`control_privilege_prologue_through_the_node` covers the user side).
+    // Kernel caller: this test covers the handlers. Some controls are PRIVILEGED or
+    // kernel-only (BUS_SET_KBIF_PCIE_GEN, NVLINK_SET_*); the user policy has its own tests.
     let who = Caller {
         owner: super::server::KERNEL_MODESET_OWNER,
-        ..caller(0, false, 1)
+        ..caller(0, true, 1)
     };
     let client = root(&mut node, &who);
     let block = device_block(client);
@@ -6003,7 +6002,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         &map_priv,
         &mut empty_map,
     );
-    assert_eq!(word(&map_r, 40), status::INSUFFICIENT_PERMISSIONS.0);
+    assert_eq!(word(&map_r, 40), status::PROTECTION_FAULT.0);
 
     // 7. Duplicated FERMI_VASPACE_A (0x90f1) handles share ONE extent set so virtual allocations
     //    through the original and duplicate handles cannot overlap.
@@ -9356,8 +9355,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
 
     // Class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED): a non-admin client may allocate it
-    // (the GL eglCreateContext path) but may only map the 64 KiB compatibility
-    // window, not the whole BAR0 aperture.
+    // (the GL eglCreateContext path), but stock 580.178.04 refuses all non-admin CPU
+    // mappings of 0x3f with PROTECTION_FAULT (0x5f) regardless of offset or length.
     assert_eq!(
         alloc_obj(
             &mut node,
@@ -9390,8 +9389,11 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         &mut [],
         &mut writes,
     );
-    assert_eq!(u32::from_le_bytes(reg_map[40..44].try_into().unwrap()), 0);
-    // Anything past the 64 KiB window is refused for the non-admin client.
+    assert_eq!(
+        u32::from_le_bytes(reg_map[40..44].try_into().unwrap()),
+        status::PROTECTION_FAULT.0
+    );
+    // Past 64 KiB is likewise refused with PROTECTION_FAULT for the non-admin client.
     let mut reg_high = [0u8; 56];
     reg_high[0..4].copy_from_slice(&uclient.to_le_bytes());
     reg_high[4..8].copy_from_slice(&0x101u32.to_le_bytes());
@@ -9410,7 +9412,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(
         u32::from_le_bytes(reg_high[40..44].try_into().unwrap()),
-        status::INSUFFICIENT_PERMISSIONS.0
+        status::PROTECTION_FAULT.0
     );
 
     // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
@@ -12716,6 +12718,549 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
 }
 
+/// A UVM GPU VA space is refused for a `0x90f1` space of another GPU (stock
+/// `nvGpuOpsDupAddressSpace` `NV_ERR_OTHER_DEVICE_FOUND`), so a page tree built for GPU A never
+/// becomes the PDB of GPU B's space.
+#[test]
+fn uvm_space_on_gpu_refuses_a_space_of_another_gpu() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (result, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(result, 0);
+    let mut vas_p = [0u8; 0x38];
+    vas_p[0x04..0x08].copy_from_slice(&crate::rmapi::vaspace::FLAG_EXTERNALLY_OWNED.to_le_bytes());
+    let (result, space) = alloc(&mut node, &who, device, 0x90f1, &vas_p);
+    assert_eq!(result, 0);
+    let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+    assert_ne!(gpu, 0);
+    // The space's own GPU: accepted.
+    assert_eq!(
+        node.classes.uvm_space_on_gpu(client, space, gpu),
+        status::OK
+    );
+    // Another GPU: refused with OTHER_DEVICE_FOUND (0x5a).
+    assert_eq!(
+        node.classes.uvm_space_on_gpu(client, space, gpu + 1),
+        crate::uvm::status::OTHER_DEVICE_FOUND
+    );
+    // No GPU id (an unknown minor) never matches.
+    assert_eq!(
+        node.classes.uvm_space_on_gpu(client, space, 0),
+        crate::uvm::status::OTHER_DEVICE_FOUND
+    );
+    // Not a VA space, or no such object.
+    assert_ne!(
+        node.classes.uvm_space_on_gpu(client, device, gpu),
+        status::OK
+    );
+    assert_ne!(
+        node.classes.uvm_space_on_gpu(client, 0x7777, gpu),
+        status::OK
+    );
+}
+
+#[test]
+fn uvm_space_on_gpu_refuses_zero_even_for_a_space_with_gpu_id_zero() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.gpu_id = 0;
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (result, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(result, 0);
+    let (result, space) = alloc(
+        &mut node,
+        &who,
+        device,
+        super::vaspace::CLASS_VASPACE,
+        &[0; 0x38],
+    );
+    assert_eq!(result, 0);
+    assert_eq!(
+        node.classes.uvm_space_on_gpu(client, space, 0),
+        crate::uvm::status::OTHER_DEVICE_FOUND
+    );
+}
+
+/// A node with GV100 GPUs (minor 0 and 1), or GA102 GPUs with `gsp`. GV100 clients share
+/// a default page directory on each GPU. GSP clients can register distinct directories.
+fn shared_dir_node(gpus: u32, gsp: bool) -> Box<Node> {
+    let mut node = Box::new(Node::new());
+    for minor in 0..gpus {
+        let mut g = v100(minor);
+        g.card.gpu_id += minor * 0x100;
+        g.card.pci_info.bus += minor as u8;
+        if gsp {
+            g.facts = Some(GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1));
+        }
+        if let Some(ref mut facts) = g.facts {
+            facts.video = Some(super::memory::VideoRegion {
+                base: 0x0080_0000,
+                last: 0x2_dff0_0000,
+            });
+        }
+        node.gpus.add(g).unwrap();
+        node.gpu_open(minor).unwrap();
+    }
+    node
+}
+
+/// A new user (`file`) allocates a device on `device`, a `0x70` DMA handle and 64 KiB of video memory, then
+/// maps 4 KiB of it with `NV_ESC_RM_MAP_MEMORY_DMA`: `DMA_OFFSET_FIXED` at `fixed` or dynamic. Returns (status, VA).
+fn shared_dir_map(node: &mut Node, file: u64, device: u32, fixed: Option<u64>) -> (u32, u64) {
+    use crate::rmapi::channel::NoEngine;
+    shared_dir_map_with(node, file, device, fixed, None, &mut NoEngine)
+}
+
+fn shared_dir_map_with(
+    node: &mut Node,
+    file: u64,
+    device: u32,
+    fixed: Option<u64>,
+    pdb: Option<u64>,
+    engine: &mut dyn crate::rmapi::channel::Engine,
+) -> (u32, u64) {
+    use crate::rmapi::channel::PageDir;
+    use crate::rmapi::memory::{self, NoOs};
+
+    let (mut os, mut writes) = (NoOs, UserWrites::default());
+    let user = caller(file, false, 0b11);
+    let client = root(node, &user);
+    let mut run = |node: &mut Node, escape: u32, top: &mut [u8], params: &mut [u8]| {
+        let call = Call {
+            caller: user,
+            escape,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(&mut os, engine, &call, top, params, &mut [], &mut writes),
+            0
+        );
+    };
+    let mut dev = device_block(client).to_vec();
+    dev[0..4].copy_from_slice(&device.to_le_bytes());
+    let objects: [(u32, u32, u32, Vec<u8>); 3] = [
+        (client, 0x101, CLASS_DEVICE, dev),
+        (0x101, 0x102, 0x70, std::vec![0u8; 24]),
+        (0x101, 0x103, memory::CLASS_VIDEO, {
+            let mut p = std::vec![0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+            p[64..72].copy_from_slice(&0x0001_0000u64.to_le_bytes());
+            p
+        }),
+    ];
+    for (parent, handle, class, mut params) in objects {
+        let mut top = [0u8; 48];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&parent.to_le_bytes());
+        top[8..12].copy_from_slice(&handle.to_le_bytes());
+        top[12..16].copy_from_slice(&class.to_le_bytes());
+        top[16..24].copy_from_slice(&1u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        run(node, escape::RM_ALLOC, &mut top, &mut params);
+        assert_eq!(word(&top, 40), 0, "alloc {handle:#x}");
+    }
+    if let Some(address) = pdb {
+        let dir = PageDir {
+            address,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_device_default_directory(client, 0x101, Some(dir)),
+            status::OK
+        );
+    }
+    let mut top = [0u8; 0x40];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+    top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+    top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    if let Some(va) = fixed {
+        top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+    }
+    run(node, 0x57, &mut top, &mut []);
+    (
+        word(&top, 0x38),
+        u64::from_le_bytes(top[0x30..0x38].try_into().unwrap()),
+    )
+}
+
+/// `DMA_OFFSET_FIXED` on an un-ranged DMA handle takes the caller's VA as given, and the overlap check was per
+/// client. A second user must not get PTEs at a VA that another client maps in the shared directory.
+#[test]
+fn map_memory_dma_fixed_va_of_two_clients_in_the_shared_default_directory() {
+    let mut node = shared_dir_node(1, false);
+    assert_eq!(
+        shared_dir_map(&mut node, 21, 0, Some(0x2_0000_0000)),
+        (0, 0x2_0000_0000)
+    );
+    let attacker = shared_dir_map(&mut node, 22, 0, Some(0x2_0000_0000));
+    assert_ne!(attacker.0, 0, "second client got {attacker:x?}");
+    // A VA next to the first mapping stays free for the second client.
+    assert_eq!(
+        shared_dir_map(&mut node, 22, 0, Some(0x2_0000_1000)),
+        (0, 0x2_0000_1000)
+    );
+}
+
+/// A dynamic map must not get a VA that another client already maps with `DMA_OFFSET_FIXED` in the shared
+/// directory (`alloc_dma_va` only looked at the caller's own records).
+#[test]
+fn map_memory_dma_dynamic_va_skips_other_clients_in_the_shared_default_directory() {
+    let mut node = shared_dir_node(1, false);
+    assert_eq!(
+        shared_dir_map(&mut node, 21, 0, Some(0x1_2000_0000)),
+        (0, 0x1_2000_0000)
+    );
+    let (st, va) = shared_dir_map(&mut node, 22, 0, None);
+    assert_eq!(st, 0);
+    assert!(
+        va > 0x1_2000_0fff,
+        "dynamic VA {va:#x} overlaps the other client"
+    );
+}
+
+#[test]
+fn dynamic_dma_va_skips_another_clients_virtual_object_on_the_shared_gpu() {
+    use super::memory::{Backing, Extent, Object};
+    let mut node = shared_dir_node(1, false);
+    let client = root(&mut node, &caller(21, false, 1));
+    let base = 0x1_2000_0000;
+    let size = 0x1_0000;
+    node.classes
+        .memory
+        .insert(Object {
+            client,
+            handle: 0x104,
+            gpu: node.gpus.gpu_id_of_minor(0).unwrap(),
+            size,
+            backing: Backing::Virtual {
+                space: 0,
+                range: Some(Extent {
+                    base,
+                    last: base + size - 1,
+                }),
+                pte_kind: 0,
+                page_size: 0,
+                sparse: false,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .unwrap();
+    assert_eq!(shared_dir_map(&mut node, 22, 0, None), (0, base + size));
+}
+
+/// Regression: each GPU has its own default directory, so two clients may map the same fixed VA on two GPUs.
+#[test]
+fn map_memory_dma_fixed_va_on_two_gpus_keeps_working() {
+    let mut node = shared_dir_node(2, false);
+    assert_eq!(
+        shared_dir_map(&mut node, 21, 0, Some(0x2_0000_0000)),
+        (0, 0x2_0000_0000)
+    );
+    assert_eq!(
+        shared_dir_map(&mut node, 22, 1, Some(0x2_0000_0000)),
+        (0, 0x2_0000_0000)
+    );
+}
+
+/// The UVM bridge for stock `nvidia-uvm.ko` (`DupAddressSpace`, `RetainChannel`) gets RM handles but
+/// no control file. It may use an object only under the RM dup share policy (same process, admin or shared) and
+/// only on the UVM device's GPU (`nvGpuOpsDupAddressSpace`, `nvGpuOpsVerifyChannel`).
+#[test]
+fn uvm_bridge_may_use_only_own_objects_on_its_gpu() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let owner = Caller {
+        pid: 77,
+        ..caller(31, false, 1)
+    };
+    let client = root(&mut node, &owner);
+    let (res, device) = alloc(
+        &mut node,
+        &owner,
+        client,
+        CLASS_DEVICE,
+        &device_block(client),
+    );
+    assert_eq!(res, 0);
+    let gpu = v100(0).card.gpu_id;
+    // The bridge has no control file: owner u64::MAX, the calling process's tgid.
+    let bridge = |pid: u32, admin: bool| Caller {
+        owner: u64::MAX,
+        pid,
+        admin,
+        gpu_access: 0,
+        pinned: false,
+    };
+    assert_eq!(
+        node.uvm_bridge_may_use(&bridge(77, false), client, device, gpu),
+        status::OK
+    );
+    assert_eq!(
+        node.uvm_bridge_may_use(&bridge(99, true), client, device, gpu),
+        status::OK
+    );
+    assert_ne!(
+        node.uvm_bridge_may_use(&bridge(99, false), client, device, gpu),
+        status::OK,
+        "another process may not name this client's objects"
+    );
+    assert_eq!(
+        node.uvm_bridge_may_use(&bridge(77, false), client, device, gpu + 1),
+        crate::uvm::status::OTHER_DEVICE_FOUND
+    );
+    // GPU 0 (dup_memory: peer memory is valid): the owner check only.
+    assert_eq!(
+        node.uvm_bridge_may_use(&bridge(77, false), client, device, 0),
+        status::OK
+    );
+    assert_ne!(
+        node.uvm_bridge_may_use(&bridge(99, false), client, device, 0),
+        status::OK
+    );
+    assert_ne!(
+        node.uvm_bridge_may_use(&bridge(77, false), client, 0x4242, gpu),
+        status::OK
+    );
+}
+
+/// Sinks: the UVM bridge stores (client, handle) at dup time and resolves it again at each later call.
+/// A user can free its client and re-create the same client and object handles (`alloc_client` takes the
+/// handle the user picks), so the re-check uses the dup-time owner and the client's creator pid.
+#[test]
+fn uvm_bridge_recheck_refuses_a_reused_client_handle() {
+    use crate::uvm::interface_dispatch::BridgeOwner;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let gpu = v100(0).card.gpu_id;
+    let bridge = |pid: u32, admin: bool| Caller {
+        owner: u64::MAX,
+        pid,
+        admin,
+        gpu_access: 0,
+        pinned: false,
+    };
+    let user_a = Caller {
+        pid: 77,
+        ..caller(31, false, 1)
+    };
+    let client = root(&mut node, &user_a);
+    let (res, device) = alloc(
+        &mut node,
+        &user_a,
+        client,
+        CLASS_DEVICE,
+        &device_block(client),
+    );
+    assert_eq!(res, 0);
+    let owner = node
+        .uvm_bridge_owner(&bridge(77, false), client, device, gpu)
+        .unwrap();
+    assert_eq!(
+        owner,
+        BridgeOwner {
+            pid: 77,
+            admin: false,
+            client_pid: 77,
+            object_id: node.server.resource_instance_id(client, device).unwrap(),
+        }
+    );
+    assert!(node
+        .uvm_bridge_owner(&bridge(99, false), client, device, gpu)
+        .is_err());
+    let admin_owner = node
+        .uvm_bridge_owner(&bridge(5, true), client, device, gpu)
+        .unwrap();
+    assert_eq!(
+        node.uvm_bridge_recheck(owner, client, device, gpu),
+        status::OK
+    );
+    assert_eq!(
+        node.uvm_bridge_recheck(admin_owner, client, device, gpu),
+        status::OK
+    );
+    assert_eq!(
+        node.uvm_bridge_recheck(owner, client, device, gpu + 1),
+        crate::uvm::status::OTHER_DEVICE_FOUND
+    );
+
+    // User A frees its client; user B re-creates the same client handle and device handle.
+    let mut top = [0u8; 0x10];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[8..12].copy_from_slice(&client.to_le_bytes());
+    let free = Call {
+        caller: user_a,
+        escape: escape::RM_FREE,
+        control_node: true,
+    };
+    let (res, top) = escape_call(&mut node, &free, &top, &mut Vec::new());
+    assert_eq!((res, word(&top, 12)), (0, 0));
+    assert_ne!(
+        node.uvm_bridge_recheck(owner, client, device, gpu),
+        status::OK,
+        "a freed client must not pass"
+    );
+    let user_b = Caller {
+        pid: 99,
+        ..caller(32, false, 1)
+    };
+    let mut request = [0u8; 0x30];
+    request[0..4].copy_from_slice(&client.to_le_bytes());
+    let new_root = Call {
+        caller: user_b,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let (res, top) = escape_call(&mut node, &new_root, &request, &mut Vec::new());
+    assert_eq!((res, word(&top, 40), word(&top, 8)), (0, 0, client));
+    let (res, device_b) = alloc(
+        &mut node,
+        &user_b,
+        client,
+        CLASS_DEVICE,
+        &device_block(client),
+    );
+    assert_eq!((res, device_b), (0, device));
+
+    assert_ne!(
+        node.uvm_bridge_recheck(owner, client, device, gpu),
+        status::OK,
+        "user A's stored handle must not reach user B's object"
+    );
+    assert_ne!(
+        node.uvm_bridge_recheck(admin_owner, client, device, gpu),
+        status::OK,
+        "an admin's dup of user A's object must not pass for user B's object"
+    );
+    // User B's own dup of its object still works.
+    let owner_b = node
+        .uvm_bridge_owner(&bridge(99, false), client, device, gpu)
+        .unwrap();
+    assert_eq!(
+        node.uvm_bridge_recheck(owner_b, client, device, gpu),
+        status::OK
+    );
+    // Teardown (unset page directory, stop channel) refuses only a different object.
+    assert_ne!(
+        node.uvm_bridge_same_object(owner, client, device, gpu),
+        status::OK,
+        "teardown must not reach user B's object"
+    );
+}
+
+/// Teardown: a share can be revoked (`share_resource`) while the object stays the same. Unset page
+/// directory and stop channel must still undo what UVM did to that object, so they check only that the stored
+/// handle names the same object (creator pid, object on the GPU), not the share policy.
+#[test]
+fn uvm_bridge_teardown_check_survives_a_revoked_share() {
+    use crate::uvm::interface_dispatch::BridgeOwner;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let gpu = v100(0).card.gpu_id;
+    let user_a = Caller {
+        pid: 77,
+        ..caller(31, false, 1)
+    };
+    let client = root(&mut node, &user_a);
+    let (res, device) = alloc(
+        &mut node,
+        &user_a,
+        client,
+        CLASS_DEVICE,
+        &device_block(client),
+    );
+    assert_eq!(res, 0);
+    // pid 99 duped A's object through a share that A then revoked.
+    let orig_id = node.server.resource_instance_id(client, device).unwrap();
+    let revoked = BridgeOwner {
+        pid: 99,
+        admin: false,
+        client_pid: 77,
+        object_id: orig_id,
+    };
+    assert_ne!(
+        node.uvm_bridge_recheck(revoked, client, device, gpu),
+        status::OK
+    );
+    assert_eq!(
+        node.uvm_bridge_same_object(revoked, client, device, gpu),
+        status::OK,
+        "teardown of the same object must still run"
+    );
+    assert_eq!(
+        node.uvm_bridge_same_object(revoked, client, device, gpu + 1),
+        crate::uvm::status::OTHER_DEVICE_FOUND
+    );
+    assert_ne!(
+        node.uvm_bridge_same_object(revoked, client, 0x4242, gpu),
+        status::OK
+    );
+    let other_creator = BridgeOwner {
+        client_pid: 55,
+        ..revoked
+    };
+    assert_ne!(
+        node.uvm_bridge_same_object(other_creator, client, device, gpu),
+        status::OK
+    );
+    // Same-creator handle reuse: freeing the bound object and recreating a new object
+    // with the same (client, handle) must NOT pass `uvm_bridge_same_object`.
+    let mut free_req = [0u8; 16];
+    free_req[0..4].copy_from_slice(&client.to_le_bytes());
+    free_req[4..8].copy_from_slice(&client.to_le_bytes());
+    free_req[8..12].copy_from_slice(&device.to_le_bytes());
+    let (fres, fout) = escape_call(
+        &mut node,
+        &Call {
+            caller: user_a,
+            escape: escape::RM_FREE,
+            control_node: true,
+        },
+        &free_req,
+        &mut Vec::new(),
+    );
+    assert_eq!((fres, word(&fout, 12)), (0, 0));
+    let mut reuse_dev = device_block(client);
+    let mut reuse_req = [0u8; 0x30];
+    reuse_req[0..4].copy_from_slice(&client.to_le_bytes());
+    reuse_req[4..8].copy_from_slice(&client.to_le_bytes());
+    reuse_req[8..12].copy_from_slice(&device.to_le_bytes());
+    reuse_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    reuse_req[16..24].copy_from_slice(&(reuse_dev.as_mut_ptr() as u64).to_le_bytes());
+    reuse_req[24..28].copy_from_slice(&(reuse_dev.len() as u32).to_le_bytes());
+    let (ares, aout) = escape_call(
+        &mut node,
+        &Call {
+            caller: user_a,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &reuse_req,
+        &mut Vec::new(),
+    );
+    assert_eq!((ares, word(&aout, 40)), (0, 0));
+    assert_eq!(
+        node.uvm_bridge_same_object(revoked, client, device, gpu),
+        status::OBJECT_NOT_FOUND,
+        "teardown must reject a same-creator replacement object reusing the handle"
+    );
+}
+
 /// Maxwell's VBIOS gives only the virtual P-state 0x400 clock, so the other three fields
 /// come from the GM10x architecture defaults instead of reporting a zero clock.
 #[test]
@@ -13342,6 +13887,42 @@ mod pr10_tests {
         self, Backing, MappingContext, NoOs, OsMemory, OsToken, VideoRegion,
     };
     use alloc::vec;
+
+    #[test]
+    fn map_memory_dma_fixed_va_of_two_clients_on_gsp_without_registered_roots() {
+        let mut node = shared_dir_node(1, true);
+        let mut engine = TestEngine::active();
+        let va = 0x2_0000_0000;
+        assert!(node.gpus.facts_mut(0xb300).is_some_and(|f| f.uses_gsp_rm()));
+        assert_eq!(
+            shared_dir_map_with(&mut node, 21, 0, Some(va), None, &mut engine),
+            (0, va)
+        );
+        assert_eq!(engine.vram_maps.len(), 1);
+        assert_eq!((engine.vram_maps[0].1, engine.vram_maps[0].2), (0, va));
+        assert_eq!(
+            shared_dir_map_with(&mut node, 22, 0, Some(va), None, &mut engine).0,
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(engine.vram_maps.len(), 1);
+    }
+
+    #[test]
+    fn map_memory_dma_fixed_va_of_two_clients_on_gsp_keeps_working() {
+        let mut node = shared_dir_node(1, true);
+        let mut engine = TestEngine::active();
+        let va = 0x2_0000_0000;
+        assert!(node.gpus.facts_mut(0xb300).is_some_and(|f| f.uses_gsp_rm()));
+        for (file, pdb) in [(21, 0x3000_0000), (22, 0x4000_0000)] {
+            assert_eq!(
+                shared_dir_map_with(&mut node, file, 0, Some(va), Some(pdb), &mut engine),
+                (0, va)
+            );
+            let write = engine.vram_maps.last().unwrap();
+            assert_eq!((write.1, write.2), (pdb, va));
+        }
+        assert_eq!(engine.vram_maps.len(), 2);
+    }
 
     mod mem_mapper_tests {
         include!("mem_mapper_tests.rs");
@@ -15134,6 +15715,7 @@ mod pr10_tests {
             os_token: u64,
             start_page: u64,
             page_count: u64,
+            _: bool,
         ) -> nv_rs_abi::NvStatus {
             self.default_sysmem_maps
                 .push((gpu, va, os_token, start_page, page_count));
@@ -16246,13 +16828,14 @@ mod pr10_tests {
                 0x1_0000,
                 0x1_0000,
                 true,
+                None,
             )
             .is_some());
         let dev1_sid = node.classes.device_default_space_id(cl1, dev1);
         let (alloc_va, _) = node
             .classes
             .alloc_dma_va(
-                cl1, 0, 0x7002, 0x3e02, gpu1, 0, dev1_sid, 0x1_0000, 0x1_0000,
+                cl1, 0, 0x7002, 0x3e02, gpu1, 0, dev1_sid, 0x1_0000, 0x1_0000, None,
             )
             .expect("dynamic VA allocation on GPU 1");
         assert!(
@@ -19798,7 +20381,7 @@ mod pr10_tests {
         let (dyn_va, _) = node
             .classes
             .alloc_dma_va(
-                cl, 0, 0x70f9, 0x3e99, gpu_id, 0, dev_sid, 0x1_0000, 0x1_0000,
+                cl, 0, 0x70f9, 0x3e99, gpu_id, 0, dev_sid, 0x1_0000, 0x1_0000, None,
             )
             .expect("dynamic VA alloc must succeed outside quarantined range");
         assert!(
@@ -20416,6 +20999,7 @@ mod pr10_tests {
                     },
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .is_ok());
@@ -20849,9 +21433,9 @@ mod pr10_tests {
                 length: u64,
                 read_only: bool,
                 _: i32,
-            ) -> Result<(u64, u64), NvStatus> {
+            ) -> Result<(u64, u64, u64), NvStatus> {
                 let (bar1_off, cookie) = self.reserve_one(offset, length, read_only)?;
-                Ok((BAR1_PHYS + bar1_off, cookie))
+                Ok((BAR1_PHYS + bar1_off, cookie, 0))
             }
             fn kernel_map_video_with_cookie(
                 &mut self,

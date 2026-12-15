@@ -174,6 +174,40 @@ impl RmAlloc for HostAlloc {
 
 #[cfg(test)]
 pub type DefaultAlloc = HostAlloc;
+
+/// Host test allocator with at most N slots per slab.
+#[cfg(test)]
+pub(crate) struct LimitedAlloc<const N: usize>;
+
+#[cfg(test)]
+pub(crate) struct LimitedSlots<T, const N: usize>(std::vec::Vec<Option<T>>);
+
+#[cfg(test)]
+impl<T, const N: usize> SlotStorage<T> for LimitedSlots<T, N> {
+    const EMPTY: Self = Self(std::vec::Vec::new());
+
+    fn as_slice(&self) -> &[Option<T>] {
+        self.0.as_slice()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+        self.0.as_mut_slice()
+    }
+
+    fn push_none(&mut self) -> Option<usize> {
+        if self.0.len() == N {
+            return None;
+        }
+        self.0.push_none()
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> RmAlloc for LimitedAlloc<N> {
+    type Slots<T> = LimitedSlots<T, N>;
+    type Vec<T> = std::vec::Vec<T>;
+}
+
 #[cfg(not(test))]
 pub type DefaultAlloc = NoAlloc;
 

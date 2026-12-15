@@ -20,6 +20,7 @@ use nv_rs_core::gpu::display::{
 
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
+    fn nv_rs_rm_api_trylock() -> bool;
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
@@ -115,14 +116,23 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
     }
 }
 
-struct LockGuard;
+pub(crate) struct LockGuard;
 
 impl LockGuard {
     #[inline(always)]
-    unsafe fn acquire() -> Self {
+    pub(crate) unsafe fn acquire() -> Self {
         unsafe {
             nv_rs_rm_api_lock();
             Self
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn try_acquire() -> Option<Self> {
+        if unsafe { nv_rs_rm_api_trylock() } {
+            Some(Self)
+        } else {
+            None
         }
     }
 }
@@ -403,11 +413,8 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     user_data: usize,
 ) -> i32 {
     unsafe {
-        let ev = match kind {
-            1 => DispIrqEventKind::Hotplug,
-            2 => DispIrqEventKind::Vblank,
-            3 => DispIrqEventKind::RgLine,
-            _ => return -22,
+        let Some(ev) = DispIrqEventKind::from_u32(kind) else {
+            return -22;
         };
         let _guard = LockGuard::acquire();
         let slot = match irqs_mut().register(
@@ -474,6 +481,7 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
 
 /// Dispatches hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callbacks
 /// without holding `nv_rs_rm_api_lock` during callback invocation.
+/// Process/workqueue entry point. IRQ threads use `try_dispatch_irq`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
@@ -482,13 +490,45 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
     head_or_dpy: u32,
     extra_unplug_mask: u32,
 ) -> u32 {
+    let Some(ev) = DispIrqEventKind::from_u32(kind) else {
+        return 0;
+    };
     unsafe {
-        let ev = match kind {
-            1 => DispIrqEventKind::Hotplug,
-            2 => DispIrqEventKind::Vblank,
-            3 => DispIrqEventKind::RgLine,
-            _ => return 0,
+        dispatch_irq_locked(
+            LockGuard::acquire(),
+            ev,
+            gpu_id,
+            head_or_dpy,
+            extra_unplug_mask,
+        )
+    }
+}
+
+/// Returns false on contention, before any IRQ state or callback slot changes.
+pub(crate) fn try_dispatch_irq(
+    ev: DispIrqEventKind,
+    gpu_id: u32,
+    head_or_dpy: u32,
+    extra_unplug_mask: u32,
+) -> bool {
+    unsafe {
+        let Some(guard) = LockGuard::try_acquire() else {
+            return false;
         };
+        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask);
+        true
+    }
+}
+
+#[inline(never)]
+unsafe fn dispatch_irq_locked(
+    guard: LockGuard,
+    ev: DispIrqEventKind,
+    gpu_id: u32,
+    head_or_dpy: u32,
+    extra_unplug_mask: u32,
+) -> u32 {
+    unsafe {
         let mut batch = [IrqDispatchItem::default(); 4];
         let mut vb_batch =
             [core::mem::MaybeUninit::<VblankDispatchItem>::uninit(); MAX_NVOS61_VBLANK_CBS];
@@ -496,7 +536,6 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
         let mut count = 0usize;
         let mut vb_count = 0usize;
         {
-            let _guard = LockGuard::acquire();
             match ev {
                 DispIrqEventKind::Hotplug => {
                     irqs_mut().record_hotplug(head_or_dpy, extra_unplug_mask)
@@ -548,6 +587,7 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
                 }
                 slot += 1;
             }
+            drop(guard);
         }
         let mut i = 0;
         while i < count {

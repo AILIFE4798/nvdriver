@@ -21,6 +21,7 @@ use crate::uvm::interface_abi::{
 };
 use core::num::NonZeroU64;
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const NV_ERR_IN_USE: NvStatus = NvStatus(0x17);
@@ -52,6 +53,9 @@ pub const MAX_UVM_DUPED_HANDLES: usize = 2048;
 pub const MAX_UVM_RETAINED_CHANNELS: usize = 512;
 pub const MAX_UVM_FAULT_INFOS: usize = 32;
 pub const MAX_UVM_CSL_CONTEXTS: usize = 32;
+/// PMA frame size: `UVM_CHUNK_SIZE_MAX` (2 MiB, `uvm_pmm_gpu.h:90`), the only size the stock
+/// root-chunk path sends (`uvm_pmm_gpu.c:2009`, `:2099`).
+pub const PMA_CHUNK: u64 = 0x20_0000;
 
 /// Static hardware description of a GPU exposed to `nvidia-uvm.ko`.
 #[derive(Clone, Copy, Debug)]
@@ -518,6 +522,9 @@ struct RegisteredGpu {
     refcount: u32,
     pma_floor: u64,
     pma_next_phys: u64,
+    /// End of the PMA frame window (`set_gpu_pma_window`): `pma_alloc_pages` hands out no frame
+    /// at or past it. `u64::MAX`: the frame buffer bounds it; 0: no window, every frame refused.
+    pma_limit: u64,
 }
 
 impl RegisteredGpu {
@@ -617,6 +624,28 @@ pub enum UvmChannelState {
     Retiring,
 }
 
+/// The identity that passed the share check when the UVM bridge stored a user RM handle: the
+/// caller's tgid and admin bit, and the creator pid of the user's client. A user can free its client and
+/// re-create the same client and object handles, so each later use re-checks the stored handle as this owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BridgeOwner {
+    pub pid: u32,
+    pub admin: bool,
+    pub client_pid: u32,
+    /// Monotonic RM resource `instance_id` captured at dup time so handle reuse
+    /// (even by the same creator process) cannot match a replacement object.
+    pub object_id: u64,
+}
+
+/// The stored handles when `check` (run with the dup-time owner) gives OK, else its status.
+fn bridge_checked<T>(st: NvStatus, handles: T) -> Result<Option<T>, NvStatus> {
+    if st == NvStatus::OK {
+        Ok(Some(handles))
+    } else {
+        Err(st)
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct DeviceSlot {
@@ -626,6 +655,40 @@ struct DeviceSlot {
     retiring: bool,
     owns_page_fault_intr: bool,
     prefetch_faults_enabled: bool,
+}
+
+/// Handle-only view for fault queries that can run with interrupts disabled.
+pub struct FaultDeviceHandles {
+    slots: [AtomicU64; MAX_UVM_DEVICES],
+}
+
+impl Default for FaultDeviceHandles {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FaultDeviceHandles {
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { AtomicU64::new(0) }; MAX_UVM_DEVICES],
+        }
+    }
+
+    /// The caller serializes refreshes with device creation and destruction.
+    pub fn refresh<S: PmaStorage>(&self, registry: &UvmInterfaceRegistry<S>) {
+        for (slot, device) in self.slots.iter().zip(&registry.devices) {
+            slot.store(device.map_or(0, |d| d.handle), Ordering::Release);
+        }
+    }
+
+    pub fn contains(&self, device: u64) -> bool {
+        device != 0
+            && self
+                .slots
+                .iter()
+                .any(|slot| slot.load(Ordering::Acquire) == device)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -652,6 +715,7 @@ struct AddressSpaceSlot {
     hw_engine_lifetime: u64,
     user_client: u32,
     user_va_space: u32,
+    owner: BridgeOwner,
 }
 
 impl AddressSpaceSlot {
@@ -838,6 +902,101 @@ impl AccessBitsBufSlot {
     };
 }
 
+pub trait TeardownLocks {
+    fn api_lock(&mut self);
+    fn api_unlock(&mut self);
+    fn node_lock(&mut self);
+    fn node_unlock(&mut self);
+}
+
+/// Teardown never holds rm_api and the node mutex together. The node mutex covers only the RM step.
+pub fn run_teardown<L: TeardownLocks, S, R>(
+    l: &mut L,
+    snapshot: impl FnOnce() -> Option<S>,
+    rm: impl FnOnce(S),
+    bridge: impl FnOnce() -> R,
+) -> R {
+    l.api_lock();
+    let handles = snapshot();
+    l.api_unlock();
+    if let Some(handles) = handles {
+        l.node_lock();
+        rm(handles);
+        l.node_unlock();
+    }
+    l.api_lock();
+    let result = bridge();
+    l.api_unlock();
+    result
+}
+
+/// Pins awaiting a successful node trylock. Only the first `len` entries are live.
+pub struct PendingUnpins<T = u32, const N: usize = MAX_UVM_DUPED_HANDLES> {
+    pins: [T; N],
+    len: usize,
+}
+
+impl PendingUnpins {
+    pub const fn new() -> Self {
+        Self::empty(0)
+    }
+}
+
+impl<T: Copy + Default + PartialEq, const N: usize> PendingUnpins<T, N> {
+    pub const fn empty(zero: T) -> Self {
+        Self {
+            pins: [zero; N],
+            len: 0,
+        }
+    }
+
+    /// Defer a nonzero pin from a just-freed registry slot. Creating any new slot
+    /// requires a successful node trylock, which drains the entire table first.
+    pub fn push(&mut self, pin: T) -> bool {
+        if pin == T::default() {
+            return false;
+        }
+        let Some(entry) = self.pins.get_mut(self.len) else {
+            return false;
+        };
+        *entry = pin;
+        self.len += 1;
+        true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn drain(&mut self, mut unpin: impl FnMut(T)) {
+        for &pin in &self.pins[..self.len] {
+            unpin(pin);
+        }
+        self.len = 0;
+    }
+}
+
+impl Default for PendingUnpins {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Never drops a nonzero pin silently: `defer` queues it; if the queue refuses it (a full
+/// table, which the capacity invariant forbids), `release` tries to unpin it now; if that
+/// fails too, `leak` records it.
+pub fn defer_or_release<T: Copy + Default + PartialEq>(
+    pin: T,
+    defer: impl FnOnce(T) -> bool,
+    release: impl FnOnce(T) -> bool,
+    leak: impl FnOnce(T),
+) {
+    if pin == T::default() || defer(pin) || release(pin) {
+        return;
+    }
+    leak(pin);
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct DupedHandleSlot {
@@ -845,6 +1004,9 @@ struct DupedHandleSlot {
     device_handle: u64,
     user_client: u32,
     user_object: u32,
+    owner: BridgeOwner,
+    /// Kernel memory pin, or zero in the educational guest.
+    pin: u32,
 }
 
 #[allow(dead_code)]
@@ -854,6 +1016,7 @@ struct RetainedChannelSlot {
     va_space_handle: u64,
     user_client: u32,
     user_channel: u32,
+    owner: BridgeOwner,
     stopped: bool,
     bound_resources: u32,
 }
@@ -964,6 +1127,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     refcount: 0,
                     pma_floor: self.pma_floor,
                     pma_next_phys: self.pma_floor,
+                    pma_limit: u64::MAX,
                 });
                 return Ok(idx);
             }
@@ -1078,15 +1242,21 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     /// `nvUvmInterfaceSessionDestroy` (`nv_uvm_interface.c:220-230`).
-    pub fn session_destroy(&mut self, session: u64) -> NvStatus {
-        self.finish_session_destroy(session, false)
+    /// `unpin` gets the kernel pin of every duped memory handle the session's devices held.
+    pub fn session_destroy(&mut self, session: u64, unpin: impl FnMut(u32)) -> NvStatus {
+        self.finish_session_destroy(session, false, unpin)
     }
 
-    pub fn complete_retiring_session(&mut self, session: u64) -> NvStatus {
-        self.finish_session_destroy(session, true)
+    pub fn complete_retiring_session(&mut self, session: u64, unpin: impl FnMut(u32)) -> NvStatus {
+        self.finish_session_destroy(session, true, unpin)
     }
 
-    fn finish_session_destroy(&mut self, session: u64, await_acknowledgment: bool) -> NvStatus {
+    fn finish_session_destroy(
+        &mut self,
+        session: u64,
+        await_acknowledgment: bool,
+        mut unpin: impl FnMut(u32),
+    ) -> NvStatus {
         let Some(slot) = find_first_slot(&mut self.sessions, |slot| slot.handle == session) else {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         };
@@ -1102,7 +1272,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         for idx in 0..MAX_UVM_DEVICES {
             if let Some(d) = self.devices[idx] {
                 if d.session_handle == session {
-                    self.device_destroy(d.handle);
+                    self.device_destroy(d.handle, &mut unpin);
                 }
             }
         }
@@ -1144,7 +1314,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     /// `nvUvmInterfaceDeviceDestroy` (`nv_uvm_interface.c:258-266`).
-    pub fn device_destroy(&mut self, device: u64) {
+    pub fn device_destroy(&mut self, device: u64, mut unpin: impl FnMut(u32)) {
         let mut found = false;
         for slot in &mut self.devices {
             if slot.is_some_and(|d| d.handle == device) {
@@ -1183,8 +1353,10 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             }
         }
         for slot in self.duped_handles.iter_mut() {
-            if slot.is_some_and(|s| s.device_handle == device) {
-                *slot = None;
+            if let Some(h) = slot.take_if(|h| h.device_handle == device) {
+                if h.pin != 0 {
+                    unpin(h.pin);
+                }
             }
         }
         for slot in self.fault_infos.iter_mut() {
@@ -1415,6 +1587,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     hw_engine_lifetime: 0,
                     user_client: 0,
                     user_va_space: 0,
+                    owner: BridgeOwner::default(),
                 });
                 let (time0_offset, time1_offset) = if g.bar0_vaddr != 0 {
                     // Exact per-family NV_USERMODE_TIME_0 / TIME_1 offsets:
@@ -2469,6 +2642,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         device: u64,
         user_client: u32,
         user_va_space: u32,
+        owner: BridgeOwner,
     ) -> Result<(u64, UvmGpuAddressSpaceInfo), NvStatus> {
         if user_client == 0 || user_va_space == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -2478,6 +2652,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             if slot.handle == handle {
                 slot.user_client = user_client;
                 slot.user_va_space = user_va_space;
+                slot.owner = owner;
                 break;
             }
         }
@@ -2502,6 +2677,17 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         }
     }
 
+    /// Sets the PMA frame window `[base, limit)` of one GPU (by UUID). `limit` bounds
+    /// `pma_alloc_pages` below the RM-internal VRAM pool (`mmu::vram::uvm_pma_layout`).
+    pub fn set_gpu_pma_window(&mut self, uuid: &[u8; 16], base: u64, limit: u64) {
+        self.set_gpu_pma_base(uuid, base);
+        if let Some(idx) = self.find_gpu_index(uuid) {
+            if let Some(gpu) = self.gpus[idx].as_mut() {
+                gpu.pma_limit = limit;
+            }
+        }
+    }
+
     /// Returns `(user_client, user_va_space)` for a duped user VA space, or `None` for
     /// UVM-internal VA spaces.
     pub fn vas_user_handles(&self, va_space: u64) -> Option<(u32, u32)> {
@@ -2513,22 +2699,72 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         }
     }
 
-    /// Returns `(device_handle, user_client, user_object)` for a duped RM memory handle.
-    pub fn duped_handle_info(&self, duped_handle: u32) -> Option<(u64, u32, u32)> {
-        self.duped_handles
+    /// [`Self::vas_user_handles`] once `check(owner, client, handle)`, run with the dup-time
+    /// owner, gives OK; else its status.
+    pub fn vas_user_handles_checked(
+        &self,
+        va_space: u64,
+        check: impl FnOnce(BridgeOwner, u32, u32) -> NvStatus,
+    ) -> Result<Option<(u32, u32)>, NvStatus> {
+        let Some(s) = self.address_space_slot(va_space) else {
+            return Ok(None);
+        };
+        if s.user_client == 0 || s.user_va_space == 0 {
+            return Ok(None);
+        }
+        bridge_checked(
+            check(s.owner, s.user_client, s.user_va_space),
+            (s.user_client, s.user_va_space),
+        )
+    }
+
+    /// The device, original user handles and kernel pin of a duped memory handle after `check` gives OK.
+    pub fn duped_handle_info(
+        &self,
+        duped_handle: u32,
+        check: impl FnOnce(BridgeOwner, u32, u32) -> NvStatus,
+    ) -> Result<Option<(u64, u32, u32, u32)>, NvStatus> {
+        let Some(h) = self
+            .duped_handles
             .iter()
             .flatten()
             .find(|h| h.handle == duped_handle)
-            .map(|h| (h.device_handle, h.user_client, h.user_object))
+        else {
+            return Ok(None);
+        };
+        bridge_checked(
+            check(h.owner, h.user_client, h.user_object),
+            (h.device_handle, h.user_client, h.user_object, h.pin),
+        )
     }
 
-    /// Returns `(va_space_handle, user_client, user_channel)` for a retained user channel.
-    pub fn retained_channel_info(&self, retained_channel: u64) -> Option<(u64, u32, u32)> {
+    /// The bridge's own VA space handle of a retained channel; it gives no user handle.
+    pub fn retained_channel_va_space(&self, retained_channel: u64) -> Option<u64> {
         self.retained_channels
             .iter()
             .flatten()
             .find(|c| c.handle == retained_channel)
-            .map(|c| (c.va_space_handle, c.user_client, c.user_channel))
+            .map(|c| c.va_space_handle)
+    }
+
+    /// `(va_space_handle, user_client, user_channel)` of a retained user channel after `check` gives OK.
+    pub fn retained_channel_info(
+        &self,
+        retained_channel: u64,
+        check: impl FnOnce(BridgeOwner, u32, u32) -> NvStatus,
+    ) -> Result<Option<(u64, u32, u32)>, NvStatus> {
+        let Some(c) = self
+            .retained_channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == retained_channel)
+        else {
+            return Ok(None);
+        };
+        bridge_checked(
+            check(c.owner, c.user_client, c.user_channel),
+            (c.va_space_handle, c.user_client, c.user_channel),
+        )
     }
 
     /// Returns the 16-byte GPU UUID for a UVM device handle.
@@ -2582,6 +2818,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         device: u64,
         user_client: u32,
         user_memory: u32,
+        owner: BridgeOwner,
+        pin: u32,
     ) -> Result<u32, NvStatus> {
         let _ = self.device_gpu(device)?;
         if user_client == 0 || user_memory == 0 {
@@ -2595,6 +2833,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     device_handle: device,
                     user_client,
                     user_object: user_memory,
+                    owner,
+                    pin,
                 });
                 return Ok(handle);
             }
@@ -2603,10 +2843,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     /// `nvUvmInterfaceFreeDupedHandle` (`nv_uvm_interface.c:779-792`).
-    pub fn free_duped_handle(&mut self, device: u64, duped_handle: u32) -> NvStatus {
-        free_first(&mut self.duped_handles, |h| {
+    pub fn free_duped_handle(&mut self, device: u64, duped_handle: u32) -> (NvStatus, u32) {
+        match take_first_matching(&mut self.duped_handles, |h| {
             h.device_handle == device && h.handle == duped_handle
-        })
+        }) {
+            Some(h) => (NvStatus::OK, h.pin),
+            None => (NV_ERR_INVALID_OBJECT_HANDLE, 0),
+        }
     }
 
     /// `nvUvmInterfaceMemoryCpuMap` (`nv_uvm_interface.c:524-543`).
@@ -2648,6 +2891,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         va_space: u64,
         user_client: u32,
         user_channel: u32,
+        owner: BridgeOwner,
     ) -> Result<u64, NvStatus> {
         if user_client == 0 || user_channel == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -2661,6 +2905,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     va_space_handle: va_space,
                     user_client,
                     user_channel,
+                    owner,
                     stopped: false,
                     bound_resources: 0,
                 });
@@ -3394,7 +3639,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if !page_size.is_power_of_two() || out_pages.is_empty() {
             return NvStatus::INVALID_ARGUMENT;
         }
-        let limit = NonZeroU64::new(gpu.desc.fb_size_bytes).map_or(u64::MAX, NonZeroU64::get);
+        // The configured PMA window ends below the RM-internal VRAM pool, or is off (0).
+        let limit = NonZeroU64::new(gpu.desc.fb_size_bytes)
+            .map_or(u64::MAX, NonZeroU64::get)
+            .min(gpu.pma_limit);
+        if limit <= gpu.pma_floor {
+            return NV_ERR_INSUFFICIENT_RESOURCES;
+        }
         let base = gpu
             .pma_next_phys
             .checked_next_multiple_of(page_size)
@@ -3959,11 +4210,11 @@ pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
 /// Clears the first slot of `slots` whose object `matches`: `OK`, or `NV_ERR_INVALID_OBJECT_HANDLE` when none does.
 /// The shared body of the interface's destroy and free calls, which drop one tracked object by its handle.
 fn free_first<T: Copy>(slots: &mut [Option<T>], matches: impl Fn(T) -> bool) -> NvStatus {
-    let Some(slot) = find_first_slot(slots, matches) else {
-        return NV_ERR_INVALID_OBJECT_HANDLE;
-    };
-    *slot = None;
-    NvStatus::OK
+    take_first_matching(slots, matches).map_or(NV_ERR_INVALID_OBJECT_HANDLE, |_| NvStatus::OK)
+}
+
+fn take_first_matching<T: Copy>(slots: &mut [Option<T>], matches: impl Fn(T) -> bool) -> Option<T> {
+    find_first_slot(slots, matches).and_then(Option::take)
 }
 
 fn find_first_slot<T: Copy>(
@@ -3975,6 +4226,7 @@ fn find_first_slot<T: Copy>(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     type UvmInterfaceRegistry = super::UvmInterfaceRegistry<TestPmaStorage>;
 
     impl UvmInterfaceRegistry {
@@ -3987,6 +4239,351 @@ mod tests {
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
 
     #[test]
+    fn duped_memory_rechecks_user_handles_and_returns_its_pin() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x31; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(session, &uuid).unwrap();
+        let other = reg.device_create(session, &uuid).unwrap();
+        let owner = BridgeOwner {
+            pid: 41,
+            admin: false,
+            client_pid: 27,
+            object_id: 0,
+        };
+        let (client, object, pin) = (0x123, 0x234, 0x345);
+        assert_eq!(
+            reg.dup_memory(dev, 0, object, owner, pin),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            reg.dup_memory(dev, client, 0, owner, pin),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let dup = reg.dup_memory(dev, client, object, owner, pin).unwrap();
+        let refused = crate::uvm::status::OTHER_DEVICE_FOUND;
+        assert_eq!(reg.duped_handle_info(dup, |_, _, _| refused), Err(refused));
+        assert_eq!(
+            reg.duped_handle_info(dup, |o, c, h| {
+                assert_eq!((o, c, h), (owner, client, object));
+                NvStatus::OK
+            }),
+            Ok(Some((dev, client, object, pin)))
+        );
+        assert_eq!(
+            reg.free_duped_handle(other, dup),
+            (NV_ERR_INVALID_OBJECT_HANDLE, 0)
+        );
+        assert_eq!(reg.free_duped_handle(dev, dup), (NvStatus::OK, pin));
+        assert_eq!(
+            reg.free_duped_handle(dev, dup),
+            (NV_ERR_INVALID_OBJECT_HANDLE, 0)
+        );
+        assert_eq!(
+            reg.duped_handle_info(dup, |_, _, _| panic!("freed slot")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn destroying_devices_and_sessions_returns_only_their_live_pins() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x32; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let (other, _) = reg.session_create().unwrap();
+        let first = reg.device_create(session, &uuid).unwrap();
+        let second = reg.device_create(session, &uuid).unwrap();
+        let third = reg.device_create(other, &uuid).unwrap();
+        for (dev, pin) in [
+            (first, 10),
+            (first, 0),
+            (second, 20),
+            (third, 30),
+            (second, 21),
+        ] {
+            reg.dup_memory(dev, 1, 2, BridgeOwner::default(), pin)
+                .unwrap();
+        }
+        let mut released = std::vec::Vec::new();
+        reg.device_destroy(first, |pin| released.push(pin));
+        assert_eq!(released, [10]);
+        reg.device_destroy(first, |_| panic!("device already destroyed"));
+        assert_eq!(
+            reg.session_destroy(session, |pin| released.push(pin)),
+            NvStatus::OK
+        );
+        released.sort_unstable();
+        assert_eq!(released, [10, 20, 21]);
+        assert_eq!(
+            reg.session_destroy(session, |_| panic!("session already destroyed")),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.session_destroy(other, |pin| released.push(pin)),
+            NvStatus::OK
+        );
+        assert_eq!(released, [10, 20, 21, 30]);
+    }
+
+    struct TestTeardownLocks<'a> {
+        api_held: bool,
+        node_held: bool,
+        node_available: bool,
+        waited_for_node: bool,
+        events: &'a core::cell::RefCell<std::vec::Vec<&'static str>>,
+    }
+
+    impl TeardownLocks for TestTeardownLocks<'_> {
+        fn api_lock(&mut self) {
+            assert!(
+                !self.node_held,
+                "node lock held while acquiring the API lock"
+            );
+            assert!(!self.api_held);
+            self.api_held = true;
+            self.events.borrow_mut().push("api_lock");
+        }
+
+        fn api_unlock(&mut self) {
+            assert!(self.api_held);
+            self.api_held = false;
+            self.events.borrow_mut().push("api_unlock");
+        }
+
+        fn node_lock(&mut self) {
+            assert!(
+                !self.api_held,
+                "API lock held while acquiring the node lock"
+            );
+            assert!(!self.node_held);
+            self.waited_for_node = !self.node_available;
+            self.node_held = true;
+            self.events.borrow_mut().push("node_lock");
+        }
+
+        fn node_unlock(&mut self) {
+            assert!(self.node_held);
+            self.node_held = false;
+            self.events.borrow_mut().push("node_unlock");
+        }
+    }
+
+    const USER_TEARDOWN_ORDER: &[&str] = &[
+        "api_lock",
+        "snapshot",
+        "api_unlock",
+        "node_lock",
+        "rm",
+        "node_unlock",
+        "api_lock",
+        "bridge",
+        "api_unlock",
+    ];
+
+    fn assert_teardown_order(node_available: bool, handle: Option<u32>, expected: &[&str]) {
+        let events = core::cell::RefCell::new(std::vec::Vec::new());
+        let mut locks = TestTeardownLocks {
+            api_held: false,
+            node_held: false,
+            node_available,
+            waited_for_node: false,
+            events: &events,
+        };
+        let result = run_teardown(
+            &mut locks,
+            || {
+                events.borrow_mut().push("snapshot");
+                handle
+            },
+            |saved_handle| {
+                assert_eq!(Some(saved_handle), handle);
+                events.borrow_mut().push("rm");
+            },
+            || {
+                events.borrow_mut().push("bridge");
+                NV_ERR_INVALID_OBJECT_HANDLE
+            },
+        );
+        assert_eq!(result, NV_ERR_INVALID_OBJECT_HANDLE);
+        assert_eq!(events.borrow().as_slice(), expected);
+        assert_eq!(locks.waited_for_node, handle.is_some() && !node_available);
+        assert!(!locks.api_held && !locks.node_held);
+    }
+
+    #[test]
+    fn teardown_split_order_with_user_handles() {
+        assert_teardown_order(false, Some(0x234), USER_TEARDOWN_ORDER);
+    }
+
+    #[test]
+    fn teardown_split_order_without_snapshot() {
+        assert_teardown_order(
+            false,
+            None,
+            &[
+                "api_lock",
+                "snapshot",
+                "api_unlock",
+                "api_lock",
+                "bridge",
+                "api_unlock",
+            ],
+        );
+    }
+
+    #[test]
+    fn teardown_split_order_when_node_is_free() {
+        assert_teardown_order(true, Some(0x234), USER_TEARDOWN_ORDER);
+    }
+
+    #[test]
+    fn pending_channel_unpins_keep_the_full_retained_handle() {
+        let mut channels = PendingUnpins::<u64, MAX_UVM_RETAINED_CHANNELS>::empty(0);
+        let retained = (1u64 << 32) | 12;
+        assert!(channels.push(retained));
+        let mut released = std::vec::Vec::new();
+        channels.drain(|pin| released.push(pin));
+        assert_eq!(released, [retained]);
+        channels.drain(|_| panic!("channel unpinned twice"));
+    }
+
+    #[test]
+    fn pending_unpins_refuse_the_zero_pin() {
+        let mut pending = PendingUnpins::new();
+        assert!(!pending.push(0));
+        pending.drain(|pin| panic!("unexpected deferred pin {pin}"));
+    }
+
+    #[test]
+    fn full_pending_table_refuses_an_extra_pin() {
+        let mut pending = PendingUnpins::new();
+        for pin in 1..=MAX_UVM_DUPED_HANDLES as u32 {
+            pending.push(pin);
+        }
+        assert!(!pending.push(u32::MAX));
+        let mut released = std::vec::Vec::new();
+        pending.drain(|pin| released.push(pin));
+        assert_eq!(
+            released,
+            (1..=MAX_UVM_DUPED_HANDLES as u32).collect::<std::vec::Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_pin_the_full_table_refuses_is_released_or_counted() {
+        let mut pending = PendingUnpins::new();
+        for pin in 1..=MAX_UVM_DUPED_HANDLES as u32 {
+            assert!(pending.push(pin));
+        }
+        let mut released = std::vec::Vec::new();
+        let mut leaked = std::vec::Vec::new();
+        // The table is full: the pin is released now.
+        defer_or_release(
+            u32::MAX,
+            |pin| pending.push(pin),
+            |pin| {
+                released.push(pin);
+                true
+            },
+            |pin| leaked.push(pin),
+        );
+        assert_eq!(released, [u32::MAX]);
+        assert!(leaked.is_empty());
+        // The release fails too: the pin is counted, not dropped.
+        defer_or_release(
+            u32::MAX - 1,
+            |pin| pending.push(pin),
+            |_| false,
+            |pin| leaked.push(pin),
+        );
+        assert_eq!(leaked, [u32::MAX - 1]);
+        // Room in the table: the pin is only deferred.
+        pending.drain(|_| {});
+        defer_or_release(
+            7,
+            |pin| pending.push(pin),
+            |_| panic!("released"),
+            |_| panic!("leaked"),
+        );
+        // The zero pin is no pin.
+        defer_or_release(
+            0u32,
+            |_| panic!("deferred"),
+            |_| panic!("released"),
+            |_| panic!("leaked"),
+        );
+        let mut deferred = std::vec::Vec::new();
+        pending.drain(|pin| deferred.push(pin));
+        assert_eq!(deferred, [7]);
+    }
+
+    #[test]
+    fn pending_unpins_drain_all_deferred_pins_once() {
+        let mut pending = PendingUnpins::new();
+        pending.push(12);
+        pending.push(45);
+        let mut released = std::vec::Vec::new();
+        pending.drain(|pin| released.push(pin));
+        assert_eq!(released, [12, 45]);
+        pending.drain(|_| panic!("pin returned twice"));
+        pending.push(67);
+        pending.drain(|pin| released.push(pin));
+        assert_eq!(released, [12, 45, 67]);
+    }
+
+    #[test]
+    fn pending_unpins_fit_every_live_slot_between_successful_trylocks() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x33; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(session, &uuid).unwrap();
+        let mut pending = PendingUnpins::new();
+        let mut dup = std::vec::Vec::new();
+        let capacity = MAX_UVM_DUPED_HANDLES as u32;
+        assert_eq!(capacity, 2048);
+        for pin in 1..=capacity {
+            dup.push(
+                reg.dup_memory(dev, 1, 2, BridgeOwner::default(), pin)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            reg.dup_memory(dev, 1, 2, BridgeOwner::default(), capacity + 1),
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+        // A busy free and a busy bulk teardown can defer every live slot.
+        for &handle in dup.iter().step_by(2) {
+            let (status, pin) = reg.free_duped_handle(dev, handle);
+            assert_eq!(status, NvStatus::OK);
+            pending.push(pin);
+        }
+        reg.device_destroy(dev, |pin| {
+            pending.push(pin);
+        });
+        let mut released = std::vec::Vec::new();
+        pending.drain(|pin| released.push(pin));
+        released.sort_unstable();
+        assert_eq!(released, (1..=capacity).collect::<std::vec::Vec<_>>());
+        // The successful trylock that permits the next dup drained every deferred pin first.
+        let next = reg.device_create(session, &uuid).unwrap();
+        let handle = reg
+            .dup_memory(next, 1, 2, BridgeOwner::default(), capacity + 1)
+            .unwrap();
+        let (status, pin) = reg.free_duped_handle(next, handle);
+        assert_eq!(status, NvStatus::OK);
+        pending.push(pin);
+        pending.drain(|pin| released.push(pin));
+        assert_eq!(released.last(), Some(&(capacity + 1)));
+        assert_eq!(released.len(), MAX_UVM_DUPED_HANDLES + 1);
+    }
+
+    #[test]
     fn unread_session_completions_are_bounded_and_leave_room_for_all_live_sessions() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let retire = |reg: &mut UvmInterfaceRegistry| {
@@ -3997,13 +4594,16 @@ mod tests {
         };
         let completed: [u64; MAX_UVM_SESSION_COMPLETIONS] = core::array::from_fn(|_| {
             let session = retire(&mut reg);
-            assert_eq!(reg.complete_retiring_session(session), NvStatus::OK);
+            assert_eq!(reg.complete_retiring_session(session, |_| {}), NvStatus::OK);
             assert!(!reg.has_session(session));
             session
         });
         let waiting: [u64; MAX_UVM_SESSIONS] = core::array::from_fn(|_| {
             let session = retire(&mut reg);
-            assert_eq!(reg.complete_retiring_session(session), status::BUSY_RETRY);
+            assert_eq!(
+                reg.complete_retiring_session(session, |_| {}),
+                status::BUSY_RETRY
+            );
             assert!(reg.has_session(session));
             assert!(!reg.take_completed_retiring_session(session));
             session
@@ -4016,7 +4616,7 @@ mod tests {
         for (&session, waiting) in completed.iter().zip(waiting) {
             assert!(reg.take_completed_retiring_session(session));
             assert!(!reg.take_completed_retiring_session(session));
-            assert_eq!(reg.complete_retiring_session(waiting), NvStatus::OK);
+            assert_eq!(reg.complete_retiring_session(waiting, |_| {}), NvStatus::OK);
             assert!(!reg.has_session(waiting));
             assert!(reg.take_completed_retiring_session(waiting));
         }
@@ -4256,16 +4856,44 @@ mod tests {
 
         // DupAddressSpace, DupAllocation, DupMemory/FreeDupedHandle, CpuMap/Unmap,
         // Retain/Bind/Stop/ReleaseChannel, PagingChannelsMap/Unmap/PushStream, Faults, PMA.
-        let (vas2, _) = reg.dup_address_space(d0, 0xc1d0_0001, 0xbeef_0001).unwrap();
+        let (vas2, _) = reg
+            .dup_address_space(d0, 0xc1d0_0001, 0xbeef_0001, BridgeOwner::default())
+            .unwrap();
         let va2 = reg.memory_alloc_fb(vas, 4096, &mut fb_alloc).unwrap();
         let dup_va = reg.dup_allocation(vas, va2, vas2, 4096).unwrap();
         assert_eq!(reg.memory_cpu_map(vas2, dup_va, 4096), Ok(dup_va));
         assert_eq!(reg.memory_cpu_unmap(vas2, dup_va), NvStatus::OK);
         assert_eq!(reg.memory_free(vas2, dup_va), NvStatus::OK);
         assert_eq!(reg.memory_free(vas, va2), NvStatus::OK);
-        let dm = reg.dup_memory(d0, 0xc1d0_0001, 0xfeed_0001).unwrap();
-        assert_eq!(reg.free_duped_handle(d0, dm), NvStatus::OK);
-        let rch = reg.retain_channel(vas, 0xc1d0_0001, 0xaaaa_0001).unwrap();
+        let dm = reg
+            .dup_memory(d0, 0xc1d0_0001, 0xfeed_0001, BridgeOwner::default(), 0)
+            .unwrap();
+        assert_eq!(reg.free_duped_handle(d0, dm), (NvStatus::OK, 0));
+        // The slot keeps the user handles for revalidation and the kernel pin for table reads.
+        let pinned = reg
+            .dup_memory(
+                d0,
+                0xc1d0_0001,
+                0xfeed_0001,
+                BridgeOwner::default(),
+                0xa000_0001,
+            )
+            .unwrap();
+        assert_eq!(
+            reg.duped_handle_info(pinned, |_, _, _| NvStatus::OK),
+            Ok(Some((d0, 0xc1d0_0001, 0xfeed_0001, 0xa000_0001)))
+        );
+        assert_eq!(
+            reg.free_duped_handle(d0, pinned),
+            (NvStatus::OK, 0xa000_0001)
+        );
+        assert_eq!(
+            reg.dup_memory(d0, 0, 0, BridgeOwner::default(), 0),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let rch = reg
+            .retain_channel(vas, 0xc1d0_0001, 0xaaaa_0001, BridgeOwner::default())
+            .unwrap();
         assert_eq!(reg.bind_channel_resources(rch, 4), NvStatus::OK);
         assert_eq!(reg.stop_channel(rch, true), NvStatus::OK);
         assert_eq!(reg.release_channel(rch), NvStatus::OK);
@@ -4288,13 +4916,15 @@ mod tests {
         // FaultInfo, ExternalAllocPtes/PhysAddrs, ChannelResourcePtes, PMA pages, CSL (non-CC).
         assert_eq!(reg.init_fault_info(d0), Ok((64 * 1024, 16 * 1024)));
         assert_eq!(reg.destroy_fault_info(d0), NvStatus::OK);
-        let dm2 = reg.dup_memory(d0, 0xc1d0_0001, 0xfeed_0002).unwrap();
+        let dm2 = reg
+            .dup_memory(d0, 0xc1d0_0001, 0xfeed_0002, BridgeOwner::default(), 0)
+            .unwrap();
         assert_eq!(reg.get_external_alloc_ptes(vas, dm2, 0, 8192), Ok(2));
         assert_eq!(
             reg.get_external_alloc_phys_addrs(vas, dm2, 4096, 4096),
             Ok(0x200_1000)
         );
-        assert_eq!(reg.free_duped_handle(d0, dm2), NvStatus::OK);
+        assert_eq!(reg.free_duped_handle(d0, dm2), (NvStatus::OK, 0));
         assert_eq!(reg.get_channel_resource_ptes(vas, 1, 0, 4096), Ok(1));
         let mut pages = [0u64; 2];
         assert_eq!(reg.pma_alloc_pages(d0, 64 * 1024, &mut pages), NvStatus::OK);
@@ -4359,7 +4989,7 @@ mod tests {
         assert_eq!(reg.fatal_error(), NvStatus(0x60));
 
         // Teardown cascades devices when session is destroyed.
-        assert_eq!(reg.session_destroy(sess), NvStatus::OK);
+        assert_eq!(reg.session_destroy(sess, |_| {}), NvStatus::OK);
         assert_eq!(reg.query_caps(d0), Err(NV_ERR_INVALID_OBJECT_HANDLE));
         reg.deregister_uvm_ops();
         assert!(!reg.uvm_callbacks_registered());
@@ -4699,7 +5329,7 @@ mod tests {
         );
 
         // Destroying dev1 must release all of its access-bits buffer slots.
-        reg.device_destroy(dev1);
+        reg.device_destroy(dev1, |_| {});
         let dev2 = reg.device_create(sess1, &uuid).unwrap();
         for _ in 0..MAX_UVM_ACCESS_BITS_BUFS {
             assert!(reg.access_bits_buf_alloc(dev2).is_ok());
@@ -4711,7 +5341,7 @@ mod tests {
 
         // Destroying the owning session must cascade through device_destroy and release
         // all access-bits buffer slots (plus child resources) owned by its devices.
-        assert_eq!(reg.session_destroy(sess1), NvStatus::OK);
+        assert_eq!(reg.session_destroy(sess1, |_| {}), NvStatus::OK);
         let (sess2, _) = reg.session_create().unwrap();
         let dev3 = reg.device_create(sess2, &uuid).unwrap();
         let h = reg.access_bits_buf_alloc(dev3).unwrap();
@@ -4906,7 +5536,7 @@ mod tests {
 
         // Direct session_destroy without explicit hardware unbind must retain the
         // hardware-bound channel metadata so hw_chid cannot be reused before unbind.
-        assert_eq!(reg.session_destroy(sess), NvStatus::OK);
+        assert_eq!(reg.session_destroy(sess, |_| {}), NvStatus::OK);
         assert_eq!(reg.channel_hw_info(ch), Some((1, 2, 3, chid)));
 
         // Explicit channel_destroy removes the hardware-bound channel slot cleanly.
@@ -5065,6 +5695,50 @@ mod tests {
     }
 
     #[test]
+    fn pma_alloc_pages_stays_inside_the_pma_window() {
+        // a 1 GiB card: internal pool floor at 512 MiB, PMA window [256 MiB, 512 MiB)
+        let (base, limit) = (0x1000_0000u64, 0x2000_0000u64);
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let desc = UvmGpuDescriptor::tesla_v100([0x66; 16], 0x1db1, 1 << 30);
+        reg.add_probed_gpu(desc).unwrap();
+        reg.set_gpu_pma_window(&[0x66; 16], base, limit);
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0x66; 16]).unwrap();
+        let frames = (limit - base) / 0x20_0000;
+        for i in 0..frames {
+            let mut page = [0u64; 1];
+            assert_eq!(reg.pma_alloc_pages(dev, 0x20_0000, &mut page), NvStatus::OK);
+            assert_eq!(page[0], base + i * 0x20_0000);
+        }
+        // the next frame would be the RM-internal pool at the floor: refused
+        let mut page = [0u64; 1];
+        assert_eq!(
+            reg.pma_alloc_pages(dev, 0x20_0000, &mut page),
+            NV_ERR_INSUFFICIENT_RESOURCES,
+            "PMA handed out {:#x}, at or past its limit {limit:#x}",
+            page[0]
+        );
+    }
+
+    #[test]
+    fn pma_alloc_pages_refuses_every_frame_with_no_window() {
+        // register_live_gv100 with the window off: (0, 0). No frame may come from the RM heap.
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let desc = UvmGpuDescriptor::tesla_v100([0x67; 16], 0x1db1, 32 << 30);
+        reg.add_probed_gpu(desc).unwrap();
+        reg.set_gpu_pma_window(&[0x67; 16], 0, 0);
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0x67; 16]).unwrap();
+        let mut page = [0u64; 1];
+        assert_eq!(
+            reg.pma_alloc_pages(dev, 0x20_0000, &mut page),
+            NV_ERR_INSUFFICIENT_RESOURCES,
+            "PMA with no window handed out {:#x}",
+            page[0]
+        );
+    }
+
+    #[test]
     fn internal_gpu_va_stays_inside_pde0_window() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let window_size = UVM_HW_PDE0_WINDOW_END - UVM_HW_PDE0_WINDOW_BASE;
@@ -5129,13 +5803,13 @@ mod tests {
         assert_eq!(reg.alloc_internal_gpu_va(0, 0x1000, 0x3000), None);
         assert_eq!(reg.next_gpu_va, before);
 
-        // PMA allocation exceeding VRAM fails atomically without mutating pma_next_phys.
+        // PMA allocation exceeding VRAM fails atomically and takes no frame.
         let mut pages = [0u64; 33]; // 33 * 2 MiB = 66 MiB > 64 MiB
         assert_eq!(
             reg.pma_alloc_pages(dev, 0x20_0000, &mut pages),
             NV_ERR_INSUFFICIENT_RESOURCES
         );
-        // Smaller allocation still succeeds cleanly starting at 0x100_0000 (initial pma_next_phys).
+        // Smaller allocation still succeeds cleanly starting at 0x100_0000 (initial pma_base).
         let mut ok_pages = [0u64; 2];
         assert_eq!(
             reg.pma_alloc_pages(dev, 0x20_0000, &mut ok_pages),
@@ -5144,6 +5818,129 @@ mod tests {
         assert!(ok_pages[1] > ok_pages[0]);
     }
 
+    /// Sinks: each accessor of a stored user RM handle (set/unset page directory: `vas_user_handles`;
+    /// external PTEs and phys addrs: `duped_handle_info`; bind and stop channel: `retained_channel_info`) runs the
+    /// caller's re-check with the dup-time owner, and gives no handle when the check refuses.
+    #[test]
+    fn bridge_accessors_recheck_the_stored_owner() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid0 = [0x11u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid0))
+            .unwrap();
+        reg.register_gpu(&uuid0).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let d0 = reg.device_create(sess, &uuid0).unwrap();
+        let owner = BridgeOwner {
+            pid: 77,
+            admin: false,
+            client_pid: 77,
+            object_id: 0,
+        };
+        let refused = crate::uvm::status::OTHER_DEVICE_FOUND;
+        let (client, vas_h, mem_h, ch_h) = (0xc1d0_0001, 0xbeef_0001, 0xfeed_0001, 0xaaaa_0001);
+        let (vas, _) = reg.dup_address_space(d0, client, vas_h, owner).unwrap();
+        let dm = reg.dup_memory(d0, client, mem_h, owner, 0).unwrap();
+        let rch = reg.retain_channel(vas, client, ch_h, owner).unwrap();
+
+        // The check sees the stored owner and handles; an OK check gives the handles.
+        let mut seen = None;
+        assert_eq!(
+            reg.vas_user_handles_checked(vas, |o, c, h| {
+                seen = Some((o, c, h));
+                NvStatus::OK
+            }),
+            Ok(Some((client, vas_h)))
+        );
+        assert_eq!(seen, Some((owner, client, vas_h)));
+        assert_eq!(
+            reg.duped_handle_info(dm, |o, c, h| {
+                seen = Some((o, c, h));
+                NvStatus::OK
+            }),
+            Ok(Some((d0, client, mem_h, 0)))
+        );
+        assert_eq!(seen, Some((owner, client, mem_h)));
+        assert_eq!(
+            reg.retained_channel_info(rch, |o, c, h| {
+                seen = Some((o, c, h));
+                NvStatus::OK
+            }),
+            Ok(Some((vas, client, ch_h)))
+        );
+        assert_eq!(seen, Some((owner, client, ch_h)));
+
+        // A refused check gives its status and no handle, at each accessor.
+        assert_eq!(
+            reg.vas_user_handles_checked(vas, |_, _, _| refused),
+            Err(refused),
+            "set/unset page directory must not reach a re-used VA space handle"
+        );
+        assert_eq!(
+            reg.duped_handle_info(dm, |_, _, _| refused),
+            Err(refused),
+            "external PTEs/phys addrs must not reach a re-used memory handle"
+        );
+        assert_eq!(
+            reg.retained_channel_info(rch, |_, _, _| refused),
+            Err(refused),
+            "bind/stop channel must not reach a re-used channel handle"
+        );
+
+        // No stored user handle: no check runs, and the accessor gives none.
+        let (own_vas, _) = reg.address_space_create(d0, 0, 1 << 40, false).unwrap();
+        assert_eq!(
+            reg.vas_user_handles_checked(own_vas, |_, _, _| panic!("no user handle to check")),
+            Ok(None)
+        );
+        assert_eq!(
+            reg.duped_handle_info(0x7777, |_, _, _| panic!("no user handle to check")),
+            Ok(None)
+        );
+        assert_eq!(
+            reg.retained_channel_info(0x7777, |_, _, _| panic!("no user handle to check")),
+            Ok(None)
+        );
+    }
+
+    fn pma_registry(fb_size_bytes: u64, uuid: [u8; 16]) -> (UvmInterfaceRegistry, u64) {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.fb_size_bytes = fb_size_bytes;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        (reg, dev)
+    }
+
+    #[test]
+    fn pma_small_and_large_pages_are_unique_aligned_and_come_back() {
+        let (mut reg, dev) = pma_registry(0x0400_0000, [0x5a; 16]);
+        let mut small = [0u64; 3];
+        assert_eq!(reg.pma_alloc_pages(dev, 0x1_0000, &mut small), NvStatus::OK);
+        assert!(small[0] != small[1] && small[1] != small[2] && small[0] != small[2]);
+        let mut large = [0u64; 2];
+        assert_eq!(
+            reg.pma_alloc_pages(dev, 0x40_0000, &mut large),
+            NvStatus::OK
+        );
+        for p in large {
+            assert_eq!(p & 0x3f_ffff, 0, "4 MiB page {p:#x} is aligned");
+            for s in small {
+                assert!(s < p || s >= p + 0x40_0000, "pages overlap");
+            }
+        }
+        assert_eq!(reg.pma_free_pages(dev, &small, 0x1_0000), NvStatus::OK);
+        assert_eq!(reg.pma_free_pages(dev, &large, 0x40_0000), NvStatus::OK);
+        let mut all = [0u64; 14];
+        assert_eq!(reg.pma_alloc_pages(dev, 0x20_0000, &mut all), NvStatus::OK);
+        assert_eq!(reg.pma_free_pages(dev, &all, 0x20_0000), NvStatus::OK);
+        // A page larger than the whole window fails cleanly (no index overflow).
+        let mut huge = [0u64; 1];
+        assert_eq!(
+            reg.pma_alloc_pages(dev, 1 << 63, &mut huge),
+            NV_ERR_INSUFFICIENT_RESOURCES
+        );
+    }
     #[test]
     fn contiguous_fb_alloc_supports_over_4gib_and_tracks_true_phys_offset_with_pending_frees() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
@@ -5204,7 +6001,7 @@ mod tests {
         let dev = reg.device_create(sess, &uuid).unwrap();
         let (vas1, _) = reg.address_space_create(dev, 0, 1 << 40, false).unwrap();
         let (vas2, _) = reg
-            .dup_address_space(dev, 0xc1d0_0001, 0xbeef_0002)
+            .dup_address_space(dev, 0xc1d0_0001, 0xbeef_0002, BridgeOwner::default())
             .unwrap();
 
         let mut info = UvmGpuAllocInfo {

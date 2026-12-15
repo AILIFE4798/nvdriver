@@ -195,6 +195,13 @@ pub struct KernelIds {
     pub channels: u32,
 }
 
+/// Whether a freed 4 KiB internal block may go on the provider's reuse list. The
+/// top-down arena handed out only aligned blocks at or above its cursor `arena_low`; a
+/// block that is already on the list `free` would be handed to two owners.
+pub fn reusable_block(addr: u64, arena_low: u64, free: &[u64]) -> bool {
+    addr != 0 && addr.is_multiple_of(0x1000) && addr >= arena_low && !free.contains(&addr)
+}
+
 /// An instance block the provider allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instance {
@@ -297,6 +304,11 @@ pub trait Engine {
     /// Unmaps and frees what `method_buffers_alloc` made (`kchangrpDestroy`). Level 4.
     fn method_buffers_free(&mut self, gpu: u32, group: u32);
 
+    /// After `method_buffers_free`: no channel can reach these buffers any more, so the
+    /// provider may hand them out again. Not called while a retired channel of the
+    /// GPU may still be on an in-flight runlist.
+    fn method_buffers_reuse(&mut self, _gpu: u32, _buffers: [u64; RUNQUEUES]) {}
+
     /// `kchannelAllocMem` / `_kchannelAllocOrDescribeInstMem`: one instance block
     /// (`kfifoGetInstMemInfo`, 4 KiB) from the internal heap (top-down), video memory, and
     /// its 4 KiB zeroed through a BAR2 mapping (map with flag 0x800, fill, unmap). No
@@ -305,6 +317,10 @@ pub trait Engine {
 
     /// Returns the instance block to its heap. Called after `unbind`.
     fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance);
+
+    /// Called once a channel has finished retirement and cleared its page-directory root
+    /// references, even when its instance block remains pinned by UVM.
+    fn channel_retired(&mut self, _gpu: u32) {}
 
     /// Maps the instance block for one phase of the channel construction
     /// (`_nv043739rm`, a BAR2 CPU mapping) and [`Engine::instance_end`] unmaps it:
@@ -720,6 +736,7 @@ pub trait Engine {
 
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
+    /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).
     fn map_default_sysmem(
         &mut self,
         _gpu: u32,
@@ -727,6 +744,7 @@ pub trait Engine {
         _os_token: u64,
         _start_page: u64,
         _page_count: u64,
+        _read_only: bool,
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
@@ -811,11 +829,13 @@ pub trait Engine {
         _restore_sparse: bool,
     ) -> NvStatus {
         let kind_ok = pte_kind == 0 || (pdb_phys == 0 && pte_kind == 0x06);
-        if !kind_ok || read_only || !volatile {
+        // The default mapper can install read-only PTEs for native kind 0.
+        let read_only_ok = pdb_phys == 0 && pte_kind == 0;
+        if !kind_ok || (read_only && !read_only_ok) || !volatile {
             return status::NOT_SUPPORTED;
         }
         if pdb_phys == 0 {
-            self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+            self.map_default_sysmem(gpu, va, os_token, start_page, page_count, read_only)
         } else {
             self.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count)
         }
@@ -1091,7 +1111,7 @@ impl Engine for NoEngine {
     ) -> NvStatus {
         status::OK
     }
-    fn map_default_sysmem(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64) -> NvStatus {
+    fn map_default_sysmem(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64, _: bool) -> NvStatus {
         status::OK
     }
     fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
@@ -1448,6 +1468,28 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
     system_roots: Slab<DynVec<u64, A>, 0, A>,
+    /// Instance blocks that nvidia-uvm holds through `nvUvmInterfaceRetainChannel`.
+    uvm_pins: Slab<UvmPin, 0, A>,
+    /// Retired channel instance blocks waiting for their last UVM retain to drop.
+    deferred_instances: Slab<DeferredInstance, 0, A>,
+}
+
+/// One UVM retain of a channel: stock pins the instance memdesc for the whole retain
+/// (`uvm_channel_retainer.c:75-83`), because nvidia-uvm routes faults by instance address.
+/// Scoped to `(gpu, address)` so another GPU with the same numeric offset is unaffected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UvmPin {
+    pub retained: u64,
+    pub gpu: u32,
+    pub address: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredInstance {
+    gpu: u32,
+    id: u32,
+    instance: Instance,
+    retired: bool,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1560,8 +1602,109 @@ impl<A: RmAlloc> Table<A> {
             unique: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
+            uvm_pins: Slab::new(),
+            deferred_instances: Slab::new(),
             system_roots: Slab::new(),
         }
+    }
+
+    /// Pins the instance block of channel `(client, handle)` for UVM retain `retained`.
+    /// An unknown channel needs no pin (UVM then gets instance 0). Reserves the deferred
+    /// release record up front so retirement while pinned cannot lose the block on OOM.
+    pub fn uvm_pin(&mut self, retained: u64, client: u32, handle: u32) -> NvStatus {
+        let Some(ch) = self.channel(client, handle) else {
+            return status::OK;
+        };
+        let has_deferred = self
+            .deferred_instances
+            .iter()
+            .flatten()
+            .any(|d| d.gpu == ch.gpu && d.instance.address == ch.instance.address);
+        let reserved_slot = if has_deferred {
+            None
+        } else {
+            match self.deferred_instances.insert(DeferredInstance {
+                gpu: ch.gpu,
+                id: ch.id,
+                instance: ch.instance,
+                retired: false,
+            }) {
+                Some(slot) => Some(slot),
+                None => return status::NO_MEMORY,
+            }
+        };
+        let pin = UvmPin {
+            retained,
+            gpu: ch.gpu,
+            address: ch.instance.address,
+        };
+        match self.uvm_pins.insert(pin) {
+            Some(_) => status::OK,
+            None => {
+                if let Some(slot) = reserved_slot {
+                    self.deferred_instances.clear_slot(slot);
+                }
+                status::NO_MEMORY
+            }
+        }
+    }
+
+    /// Drops the pin of UVM retain `retained` and returns any retired instance block
+    /// whose final pin just ended so the caller can return it to the engine pool.
+    /// Reclaims any unused reservation when release precedes channel retirement.
+    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+        let mut removed = None;
+        for slot in self.uvm_pins.iter_mut() {
+            if let Some(p) = *slot
+                && p.retained == retained
+            {
+                *slot = None;
+                removed = Some((p.gpu, p.address));
+            }
+        }
+        let (gpu, address) = removed?;
+        if self.uvm_pinned(gpu, address) {
+            return None;
+        }
+        for slot in self.deferred_instances.iter_mut() {
+            if let Some(d) = *slot
+                && d.gpu == gpu
+                && d.instance.address == address
+            {
+                *slot = None;
+                return if d.retired {
+                    Some((d.gpu, d.id, d.instance))
+                } else {
+                    None
+                };
+            }
+        }
+        None
+    }
+
+    /// Discards deferred channel instance records for `gpu` on runtime deactivation so
+    /// blocks from an old runtime generation can never enter a reactivated engine's free list.
+    pub fn clear_deferred_instances(&mut self, gpu: u32) {
+        for slot in self.deferred_instances.iter_mut() {
+            if slot.is_some_and(|d| d.gpu == gpu) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Drops the pin of UVM retain `retained` and recycles any retired instance block
+    /// through `engine` once the last pin on `(gpu, address)` ends.
+    pub fn uvm_unpin_with_engine(&mut self, engine: &mut dyn Engine, retained: u64) {
+        if let Some((gpu, ch_id, inst)) = self.uvm_unpin(retained) {
+            engine.instance_free(gpu, ch_id, inst);
+        }
+    }
+
+    fn uvm_pinned(&self, gpu: u32, address: u64) -> bool {
+        self.uvm_pins
+            .iter()
+            .flatten()
+            .any(|p| p.gpu == gpu && p.address == address)
     }
 
     pub fn group(&self, client: u32, handle: u32) -> Option<Group> {
@@ -1591,6 +1734,25 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .find(|c| !c.retire_pending && c.client == client && c.handle == handle)
             .map(|c| (c.gpu, c.userd, c.userd_aperture))
+    }
+
+    /// Whether the channel at instance `inst` on `gpu` is `faulting` or a channel of
+    /// the same group (FECS loads a TSG context through any member's instance block).
+    pub fn same_group_instance(&self, gpu: u32, inst: u64, faulting: u64) -> bool {
+        if inst == faulting {
+            return true;
+        }
+        let find = |addr: u64| {
+            self.channels
+                .iter()
+                .flatten()
+                .find(|ch| ch.gpu == gpu && ch.instance.address == addr)
+                .map(|ch| (ch.client, ch.group))
+        };
+        match (find(inst), find(faulting)) {
+            (Some(a), Some(b)) => a == b && a.1 != 0,
+            _ => false,
+        }
     }
 
     #[inline(always)]
@@ -1743,6 +1905,7 @@ impl<A: RmAlloc> Table<A> {
             (request.internal)(request.handle, CLASS_GRAPHICS_CONTEXT),
         ) else {
             engine.method_buffers_free(request.gpu, id);
+            engine.method_buffers_reuse(request.gpu, method_buffers);
             return status::INSUFFICIENT_RESOURCES;
         };
         let unique_id = self.next_unique();
@@ -1789,6 +1952,7 @@ impl<A: RmAlloc> Table<A> {
             .any(|ch| ch.gpu == group.gpu && ch.retire_pending && ch.group_id == group.id);
         if !has_unretired_member {
             engine.method_buffers_free(group.gpu, group.id);
+            engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
     }
 
@@ -2209,97 +2373,100 @@ impl<A: RmAlloc> Table<A> {
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
         let mut pascal_bar1_userd = false;
-        let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) = if userd_memory
-            == 0
-        {
-            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
-                let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
-                    match engine.pascal_userd_slot(request.gpu, id) {
-                        Ok(Some(slot)) => {
-                            pascal_bar1_userd = true;
-                            slot
+        let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
+            if userd_memory == 0 {
+                if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                    let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
+                    let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
+                        match engine.pascal_userd_slot(request.gpu, id) {
+                            Ok(Some(slot)) => {
+                                pascal_bar1_userd = true;
+                                slot
+                            }
+                            Ok(None) => (slot_off, slot_off),
+                            Err(error) => {
+                                cleanup_rm_group(self, engine);
+                                return error;
+                            }
                         }
-                        Ok(None) => (slot_off, slot_off),
-                        Err(error) => {
-                            cleanup_rm_group(self, engine);
-                            return error;
-                        }
-                    }
+                    } else {
+                        (slot_off, slot_off)
+                    };
+                    (base, userd, Aperture::Video, 0, 0, None)
                 } else {
-                    (slot_off, slot_off)
-                };
-                (base, userd, Aperture::Video, 0, 0, None)
-            } else {
-                cleanup_rm_group(self, engine);
-                return status::NOT_SUPPORTED;
-            }
-        } else {
-            let Some(memory) = resolver.memory(request.client, userd_memory) else {
-                cleanup_rm_group(self, engine);
-                return status::OBJECT_NOT_FOUND;
-            };
-            let slot_offset = userd_offset & !0x1ff;
-            let in_bounds = slot_offset
-                .checked_add(fifo::USERD_BYTES as u64)
-                .is_some_and(|end| end <= memory.size);
-            match memory.backing {
-                Backing::Video {
-                    offset: base,
-                    scatter_id: 0,
-                    ..
-                } => {
-                    let Some(addr) = base.checked_add(userd_offset).filter(|_| in_bounds) else {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    };
-                    (base, addr, Aperture::Video, memory.handle, 0, None)
-                }
-                Backing::System {
-                    pages,
-                    kernel_mapped,
-                    ..
-                } if request.allow_sysmem_userd => {
-                    if !in_bounds {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    }
-                    let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
-                        Ok(dma) => dma,
-                        Err(status) => {
-                            cleanup_rm_group(self, engine);
-                            return status;
-                        }
-                    };
-                    if page_dma & 0xfff != 0 {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    }
-                    let Some(addr) = page_dma.checked_add(userd_offset & 0xfff) else {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    };
-                    (
-                        0,
-                        addr,
-                        Aperture::SystemCoherent,
-                        memory.handle,
-                        pages,
-                        Some(SysmemUserd {
-                            pages,
-                            offset: slot_offset,
-                            size: memory.size,
-                            kernel_mapped,
-                        }),
-                    )
-                }
-                _ => {
                     cleanup_rm_group(self, engine);
-                    // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
                     return status::NOT_SUPPORTED;
                 }
-            }
-        };
+            } else {
+                let Some(memory) = resolver.memory(request.client, userd_memory) else {
+                    cleanup_rm_group(self, engine);
+                    return status::OBJECT_NOT_FOUND;
+                };
+                let slot_offset = userd_offset & !0x1ff;
+                let in_bounds = userd_offset
+                    .checked_add(fifo::USERD_BYTES as u64)
+                    .is_some_and(|end| end <= memory.size);
+                match memory.backing {
+                    Backing::Video {
+                        offset: base,
+                        scatter_id: 0,
+                        ..
+                    } => {
+                        let Some(addr) = base.checked_add(userd_offset) else {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        };
+                        if !in_bounds {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ARGUMENT;
+                        }
+                        (base, addr & !0x1ff, Aperture::Video, memory.handle, 0, None)
+                    }
+                    Backing::System {
+                        pages,
+                        kernel_mapped,
+                        ..
+                    } if request.allow_sysmem_userd => {
+                        if !in_bounds {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ARGUMENT;
+                        }
+                        let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
+                            Ok(dma) => dma,
+                            Err(status) => {
+                                cleanup_rm_group(self, engine);
+                                return status;
+                            }
+                        };
+                        if page_dma & 0xfff != 0 {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        }
+                        let Some(addr) = page_dma.checked_add(slot_offset & 0xfff) else {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        };
+                        (
+                            0,
+                            addr,
+                            Aperture::SystemCoherent,
+                            memory.handle,
+                            pages,
+                            Some(SysmemUserd {
+                                pages,
+                                offset: slot_offset,
+                                size: memory.size,
+                                kernel_mapped,
+                            }),
+                        )
+                    }
+                    _ => {
+                        cleanup_rm_group(self, engine);
+                        // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
+                        return status::NOT_SUPPORTED;
+                    }
+                }
+            };
         if pascal_bar1_userd
             && !self.channels.iter().flatten().any(|channel| {
                 channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
@@ -3977,6 +4144,16 @@ impl<A: RmAlloc> Table<A> {
         result
     }
 
+    /// `(client, space)` of the channel whose instance block is at `address` on
+    /// `gpu` (a fault packet's instance pointer), as `rc_recover_by_instance` finds it.
+    pub fn space_by_instance(&self, gpu: u32, address: u64) -> Option<(u32, u32)> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|ch| ch.gpu == gpu && ch.instance.address == address)
+            .map(|ch| (ch.client, ch.space))
+    }
+
     /// Robust Channel (RC) fault recovery matching 580.178.04
     /// (`_nv028158rm` -> `_nv053789rm` -> `_nv042146rm` -> `_nv042148rm` -> `_nv046736rm`):
     ///
@@ -4865,12 +5042,34 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
+    // Inlined so the callers keep reading `channel` field by field: an out-of-line call takes
+    // the whole copied `Channel`, which the kernel object may only move as a `memcpy` call.
+    #[inline(always)]
     fn free_channel_instance(&mut self, engine: &mut dyn Engine, index: usize, channel: &Channel) {
-        engine.instance_free(channel.gpu, channel.id, channel.instance);
         if let Some(slot) = channel.system_roots {
             self.system_roots.clear_slot(slot);
         }
         self.channels.clear_slot(index);
+        // A UVM retain pins the instance block: mark the pre-reserved deferred record as
+        // retired so the last `uvm_unpin` returns it to the engine pool without allocating
+        // during teardown, and always notify the UVM reclaimer that root refs are cleared.
+        if self.uvm_pinned(channel.gpu, channel.instance.address) {
+            let mut marked = false;
+            for slot in self.deferred_instances.iter_mut() {
+                if let Some(d) = slot.as_mut()
+                    && d.gpu == channel.gpu
+                    && d.instance.address == channel.instance.address
+                {
+                    d.retired = true;
+                    marked = true;
+                    break;
+                }
+            }
+            debug_assert!(marked, "uvm_pin must pre-reserve deferred_instances slot");
+        } else {
+            engine.instance_free(channel.gpu, channel.id, channel.instance);
+        }
+        engine.channel_retired(channel.gpu);
     }
 
     /// `kchannelDestruct_IMPL` `_nv039971rm` once the engine objects and the physical
@@ -5789,6 +5988,10 @@ mod unit_tests {
             NvStatus(0x65)
         );
         eng2.fail_submit = None;
+        // The fault's instance pointer finds the channel's space.
+        assert_eq!(t2.space_by_instance(0, 0x4000), Some((client, 0)));
+        assert_eq!(t2.space_by_instance(1, 0x4000), None);
+        assert_eq!(t2.space_by_instance(0, 0x5000), None);
         assert!(t2
             .rc_recover_by_instance(&mut eng2, &mut os2, 0, 0x4000, 31, 0)
             .is_some());
@@ -6749,6 +6952,7 @@ mod unit_tests {
                 gpu: 0,
                 size: 0x1000,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
                 backing: Backing::System {
                     pages: 0x77,
@@ -6768,6 +6972,7 @@ mod unit_tests {
                 gpu: 0,
                 size: 0x1000,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
                 backing: Backing::Video {
                     offset: 0x88_0000,

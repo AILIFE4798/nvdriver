@@ -1578,7 +1578,7 @@ pub(crate) fn channel_layout(g: &Ga10xGpu) -> nv_rs_core::gpu::gsp_gmc::rm_layou
 
 // ---- GR contexts ----
 
-const GOLD_CLIENT: u32 = 0xc1e0_f001;
+const GOLD_CLIENT: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_GOLDEN;
 const GOLD_DEVICE: u32 = 0xcaf0_0000;
 const GOLD_SUBDEV: u32 = 0xcaf0_0001;
 const GOLD_GROUP: u32 = 0xcaf0_0002;

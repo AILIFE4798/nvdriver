@@ -32,6 +32,7 @@ use nv_rs_core::gpu::chip_arch::{
     execute_ga10x_top, BootId, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
     PDISP_FE_INTR_RETRIGGER_LOW,
 };
+use nv_rs_core::gpu::display::display_channels::DispIrqEventKind;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
 unsafe extern "C" {
@@ -56,7 +57,7 @@ unsafe extern "C" {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
+pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
     unsafe extern "C" {
         fn nv_rs_rmapi_fast_post_nonstall(gpu: u32, mask: u32) -> u32;
     }
@@ -64,7 +65,7 @@ fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn fast_post_nonstall(_gpu: u32, mask: u32) -> u32 {
+pub(crate) fn fast_post_nonstall(_gpu: u32, mask: u32) -> u32 {
     mask
 }
 
@@ -526,41 +527,66 @@ impl Events {
         }
     }
 
-    /// Dispatches any pending VBLANK, hotplug, and kernel-callback events outside RM locks.
+    /// Dispatches pending display and kernel callbacks from the IRQ thread.
     ///
     /// # Safety
     /// Caller MUST NOT hold `nv_rs_rmapi_lock` or `nv_rs_rm_api_lock` (strict lock order).
     #[inline(never)]
     pub(crate) fn dispatch_modeset_pending(&self) {
-        let pm = self.take_pending_modeset();
-        dispatch_one_modeset(pm);
+        let pending = self.take_pending_modeset();
+        let gpu_id = pending.gpu_id;
+        let retry = dispatch_modeset_masks(pending, |kind, head_or_dpy, unplug_mask| {
+            crate::modeset_ffi::try_dispatch_irq(kind, gpu_id, head_or_dpy, unplug_mask)
+        });
+        if retry.vblank_heads != 0 || retry.plug_mask != 0 || retry.unplug_mask != 0 {
+            self.vblank_pending.fetch_or(retry.vblank_heads, Ordering::AcqRel);
+            self.queue_hotplug(retry.plug_mask, retry.unplug_mask);
+            // The acknowledged IRQ may be the last one, so kick the RM event worker.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
         self.dispatch_kernel_cbs();
     }
 }
 
-/// Dispatches one GPU's snapshotted VBLANK and hotplug masks to `modeset_ffi` outside all RM locks,
-/// plus any queued `0x78`/`0x7e` kernel callbacks for that GPU.
+/// Returns the undelivered portion of the snapshot after the first busy event.
+fn dispatch_modeset_masks(
+    mut pm: PendingModeset,
+    mut dispatch: impl FnMut(DispIrqEventKind, u32, u32) -> bool,
+) -> PendingModeset {
+    for head in 0..MAX_DISP_HEADS {
+        let bit = 1 << head;
+        if pm.vblank_heads & bit == 0 {
+            continue;
+        }
+        if !dispatch(DispIrqEventKind::Vblank, head, 0) {
+            return pm;
+        }
+        pm.vblank_heads &= !bit;
+    }
+    if (pm.plug_mask != 0 || pm.unplug_mask != 0)
+        && dispatch(DispIrqEventKind::Hotplug, pm.plug_mask, pm.unplug_mask)
+    {
+        pm.plug_mask = 0;
+        pm.unplug_mask = 0;
+    }
+    pm
+}
+
+/// Delivers a snapshot from the RM event worker, which has released the node mutex.
+/// IRQ teardown joins the IRQ thread only, so the worker can wait on `rm_api`.
 #[inline(never)]
 pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
-    if pm.vblank_heads != 0 {
-        for head in 0..MAX_DISP_HEADS {
-            if pm.vblank_heads & (1 << head) != 0 {
-                unsafe {
-                    crate::modeset_ffi::nv_rs_modeset_dispatch_irq(2, pm.gpu_id, head, 0);
-                }
-            }
-        }
-    }
-    if pm.plug_mask != 0 || pm.unplug_mask != 0 {
+    dispatch_modeset_masks(pm, |kind, head_or_dpy, unplug_mask| {
         unsafe {
             crate::modeset_ffi::nv_rs_modeset_dispatch_irq(
-                1,
+                kind as u32,
                 pm.gpu_id,
-                pm.plug_mask,
-                pm.unplug_mask,
+                head_or_dpy,
+                unplug_mask,
             );
         }
-    }
+        true
+    });
     if let Some(g) = crate::ga10x::get(pm.gpu_id) {
         g.ev.dispatch_kernel_cbs();
     }
@@ -1011,6 +1037,10 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
         core::hint::spin_loop();
     }
     if closed {
+        // The IRQ thread can no longer restore undelivered modeset events.
+        e.vblank_pending.store(0, Ordering::Release);
+        e.hotplug_plug_pending.store(0, Ordering::Release);
+        e.hotplug_unplug_pending.store(0, Ordering::Release);
         e.armed.store(false, Ordering::Release);
     }
 }
@@ -1651,7 +1681,13 @@ impl Gv100 {
             self.stuck.fetch_or(stuck, Ordering::AcqRel);
         }
         if got != 0 {
-            self.pending.fetch_or(got, Ordering::AcqRel);
+            let rem = fast_post_nonstall(self.gpu.load(Ordering::Acquire), got);
+            if rem != got {
+                self.posts.fetch_add(1, Ordering::Relaxed);
+            }
+            if rem != 0 {
+                self.pending.fetch_or(rem, Ordering::AcqRel);
+            }
         }
         true
     }

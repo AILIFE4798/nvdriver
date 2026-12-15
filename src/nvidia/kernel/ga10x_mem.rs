@@ -124,6 +124,9 @@ pub(crate) struct Ga10xMem {
     /// GSP-RM 615: the user register access map GSP-RM reports, which the stock CPU-RM's reserved heap includes
     /// (`Ga10xGpu::user_register_access_map`); 0 before the query or when GSP-RM reports none.
     pub access_map: u64,
+    /// The GPU's display is not fused off, so the stock CPU-RM has a KernelDisplay and its reserved memory holds
+    /// display instance memory (`fb_heap_gmc::cpu_rm_reserved`).
+    pub has_display: bool,
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
@@ -149,7 +152,8 @@ impl Ga10xMem {
     /// The heap size the stock CPU-RM reports for GSP-RM's region table (615: `HEAP_SIZE`, CUDA's total memory);
     /// 0 when the region table is not known (580).
     pub fn pma_total(&self) -> u64 {
-        self.info.pma.total(self.access_map)
+        let reserved = nv_rs_core::gpu::fb_heap_gmc::cpu_rm_reserved(self.has_display, self.v3);
+        self.info.pma.total(self.access_map, reserved)
     }
 
     #[inline(never)]
@@ -164,6 +168,7 @@ impl Ga10xMem {
     ) -> Result<(), i32> {
         self.regs = Regs(pci);
         self.v3 = v3;
+        self.has_display = pool.has_display;
         self.info = info;
         self.bar1_phys = bar1_phys;
         self.bar1_size = bar1_size;

@@ -54,6 +54,34 @@ void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32
         abort();
     *(u64 *)((unsigned char *)cpu + offset) = val;
 }
+static void nv_rs_uvm_store64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+                                            u32 first_offset, const u64 *vals, u32 count)
+{
+    size_t bytes;
+    u64 *dst;
+    u32 i;
+    if (dev || !cpu || dma != (uintptr_t)cpu || coherent ||
+        count == 0 || count > 4096 / sizeof(u64))
+        abort();
+    bytes = (size_t)count * sizeof(u64);
+    if (first_offset > 4096 - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
+        abort();
+    dst = (u64 *)((unsigned char *)cpu + first_offset);
+    for (i = 0; i < count; i++)
+        dst[i] = vals ? vals[i] : 0;
+}
+void nv_rs_uvm_write64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+                                     u32 first_offset, const u64 *vals, u32 count)
+{
+    if (!vals)
+        abort();
+    nv_rs_uvm_store64_batch_for_dev(dev, cpu, dma, coherent, first_offset, vals, count);
+}
+void nv_rs_uvm_zero64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+                                    u32 first_offset, u32 count)
+{
+    nv_rs_uvm_store64_batch_for_dev(dev, cpu, dma, coherent, first_offset, NULL, count);
+}
 void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coherent)
 {
     (void)dev;
@@ -91,6 +119,11 @@ struct nv_rs_fast_nonstall_gpu {
     u32 fallback_mask;
 };
 
+struct nv_rs_fast_nonstall_unposted {
+    u32 gpu_id;
+    u32 mask;
+};
+
 #define NV_RS_TEST_FAST_NONSTALL_MAX 64u
 #define NV_RS_TEST_FAST_NONSTALL_MAX_GPUS 32u
 #define NV_RS_TEST_POST_LOG_MAX 128u
@@ -100,10 +133,33 @@ static struct nv_rs_fast_nonstall_entry fast_nonstall_entries[NV_RS_TEST_FAST_NO
 static struct nv_rs_fast_nonstall_gpu fast_nonstall_gpus[NV_RS_TEST_FAST_NONSTALL_MAX_GPUS];
 static u32 fast_nonstall_count;
 static u32 fast_nonstall_gpu_count;
+static bool fast_nonstall_has_async;
 static bool fast_nonstall_overflow;
 static bool fast_nonstall_ready;
+static struct nv_rs_fast_nonstall_unposted fast_nonstall_unposted[NV_RS_TEST_FAST_NONSTALL_MAX_GPUS];
+static u32 fast_nonstall_unposted_count;
+static u32 fast_nonstall_unposted_all;
 static u64 fast_nonstall_posts[NV_RS_TEST_POST_LOG_MAX];
 static u32 fast_nonstall_post_count;
+
+static void fast_nonstall_mark_unposted_locked(u32 gpu_id, u32 mask)
+{
+    if (!mask)
+        return;
+    for (u32 i = 0; i < fast_nonstall_unposted_count; i++) {
+        if (fast_nonstall_unposted[i].gpu_id == gpu_id) {
+            fast_nonstall_unposted[i].mask |= mask;
+            return;
+        }
+    }
+    if (fast_nonstall_unposted_count < NV_RS_TEST_FAST_NONSTALL_MAX_GPUS) {
+        fast_nonstall_unposted[fast_nonstall_unposted_count].gpu_id = gpu_id;
+        fast_nonstall_unposted[fast_nonstall_unposted_count].mask = mask;
+        fast_nonstall_unposted_count++;
+    } else {
+        fast_nonstall_unposted_all |= mask;
+    }
+}
 
 void nv_rs_rmapi_file_post(u64 owner)
 {
@@ -115,6 +171,7 @@ void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entr
                                     u32 count,
                                     const struct nv_rs_fast_nonstall_gpu *gpus,
                                     u32 gpu_count,
+                                    bool has_async,
                                     bool overflow)
 {
     u32 n_ent = count > NV_RS_TEST_FAST_NONSTALL_MAX ? NV_RS_TEST_FAST_NONSTALL_MAX : count;
@@ -124,6 +181,7 @@ void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entr
 
     if (pthread_mutex_lock(&fast_nonstall_lock))
         abort();
+    fast_nonstall_has_async = has_async;
     if (overflow || count > NV_RS_TEST_FAST_NONSTALL_MAX ||
         gpu_count > NV_RS_TEST_FAST_NONSTALL_MAX_GPUS) {
         fast_nonstall_overflow = true;
@@ -155,29 +213,30 @@ void nv_rs_rmapi_nonstall_fast_invalidate(void)
 u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
 {
     u32 remaining = 0;
-    u32 fast_mask;
 
     if (!mask)
         return 0;
     if (pthread_mutex_lock(&fast_nonstall_lock))
         abort();
     if (!fast_nonstall_ready || fast_nonstall_overflow) {
+        fast_nonstall_mark_unposted_locked(gpu_id, mask);
         if (pthread_mutex_unlock(&fast_nonstall_lock))
             abort();
         return mask;
     }
-    for (u32 i = 0; i < fast_nonstall_gpu_count; i++) {
-        if (fast_nonstall_gpus[i].gpu_id == gpu_id) {
-            remaining = mask & fast_nonstall_gpus[i].fallback_mask;
-            break;
+    for (u32 i = 0; i < fast_nonstall_count; i++) {
+        if (fast_nonstall_entries[i].gpu_id == gpu_id &&
+            (fast_nonstall_entries[i].slot_mask & mask) != 0) {
+            nv_rs_rmapi_file_post(fast_nonstall_entries[i].owner);
         }
     }
-    fast_mask = mask & ~remaining;
-    if (fast_mask) {
-        for (u32 i = 0; i < fast_nonstall_count; i++) {
-            if (fast_nonstall_entries[i].gpu_id == gpu_id &&
-                (fast_nonstall_entries[i].slot_mask & fast_mask) != 0) {
-                nv_rs_rmapi_file_post(fast_nonstall_entries[i].owner);
+    if (fast_nonstall_has_async) {
+        remaining = mask;
+    } else {
+        for (u32 i = 0; i < fast_nonstall_gpu_count; i++) {
+            if (fast_nonstall_gpus[i].gpu_id == gpu_id) {
+                remaining = mask & fast_nonstall_gpus[i].fallback_mask;
+                break;
             }
         }
     }
@@ -186,14 +245,45 @@ u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
     return remaining;
 }
 
+u32 nv_rs_rmapi_nonstall_fast_take_unposted(u32 gpu_id, u32 mask)
+{
+    u32 unposted = 0;
+
+    if (!mask)
+        return 0;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    if (fast_nonstall_unposted_all != 0) {
+        unposted |= fast_nonstall_unposted_all & mask;
+        fast_nonstall_unposted_all &= ~mask;
+    }
+    for (u32 i = 0; i < fast_nonstall_unposted_count; i++) {
+        if (fast_nonstall_unposted[i].gpu_id == gpu_id) {
+            unposted |= fast_nonstall_unposted[i].mask & mask;
+            fast_nonstall_unposted[i].mask &= ~mask;
+            if (fast_nonstall_unposted[i].mask == 0) {
+                fast_nonstall_unposted[i] =
+                    fast_nonstall_unposted[--fast_nonstall_unposted_count];
+            }
+            break;
+        }
+    }
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return unposted;
+}
+
 void nv_rs_test_fast_nonstall_reset(void)
 {
     if (pthread_mutex_lock(&fast_nonstall_lock))
         abort();
     fast_nonstall_count = 0;
     fast_nonstall_gpu_count = 0;
+    fast_nonstall_has_async = false;
     fast_nonstall_overflow = false;
     fast_nonstall_ready = false;
+    fast_nonstall_unposted_count = 0;
+    fast_nonstall_unposted_all = 0;
     fast_nonstall_post_count = 0;
     if (pthread_mutex_unlock(&fast_nonstall_lock))
         abort();
@@ -245,6 +335,7 @@ u32 nv_rs_test_fast_nonstall_total_posts(void)
 }
 bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
+u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
@@ -326,9 +417,9 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_lock_user_pages, u64, u64, bool, u64 
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_doorbell, u32, u64, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_pascal_userd, u32, u64, u64, int, u64, u32, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_register, u32, u64, u64, bool, int, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video, u32, u64, u64, int, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video, u32, u64, u64, int, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_dyn, u32, const struct nv_rs_extent *, size_t, bool, u64, int, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const struct nv_rs_extent *, size_t, int, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const struct nv_rs_extent *, size_t, int, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
@@ -345,7 +436,6 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_node_trylock, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)

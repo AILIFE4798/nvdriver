@@ -3348,6 +3348,35 @@ impl GpuNiceTable {
 mod tests {
     use super::*;
 
+    /// Source guard (kernel-open has no host test runner): the `/proc/driver/nvidia/gpu-prio`
+    /// write handler (mode 0666) must decide privilege from the opener's credentials
+    /// (`file->f_cred`, `file_ns_capable`), not from the writing task. With `current`'s
+    /// credentials, a user's fd inherited by a setuid-root writer passed the admin checks.
+    #[test]
+    fn gpu_prio_write_checks_the_opener_credentials() {
+        let src = include_str!("../../../kernel-open/nvidia/rmapi_node.c");
+        let start = src
+            .find("static ssize_t nv_rs_proc_gpu_prio_write(")
+            .expect("write handler");
+        let len = src[start..]
+            .find("static const struct proc_ops nv_rs_proc_gpu_prio_ops")
+            .expect("end of write handler");
+        let body = &src[start..start + len];
+        for bad in [
+            "capable(CAP_",
+            "current_euid()",
+            "current_uid()",
+            "current_cred()",
+        ] {
+            assert!(
+                !body.replace("file_ns_capable(", "").contains(bad),
+                "gpu-prio write uses the writer's credentials: {bad}"
+            );
+        }
+        assert!(body.contains("file->f_cred->euid"));
+        assert!(body.contains("file_ns_capable(file, &init_user_ns, CAP_SYS_NICE)"));
+    }
+
     #[test]
     fn nice_validation_and_clamping() {
         assert_eq!(GpuNice::new(-21), None);

@@ -108,6 +108,8 @@ pub enum Unmap4k {
     NoMemory,
     /// The entry maps nothing.
     NotMapped,
+    /// The entry held a valid 2 MiB PTE ([`unmap_4k_now`]): it was split into a 4 KiB table in which the page is 0.
+    Split,
 }
 
 /// Unmaps 4 KiB page `index` (0..512) of the window of `entry`.
@@ -129,6 +131,60 @@ pub fn unmap_4k<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
     } else {
         Unmap4k::NoMemory
     }
+}
+
+/// Unmaps 4 KiB page `index` (0..512) of the window of `entry` so that no PTE maps it once the caller's TLB invalidate
+/// of the range completes.
+///
+/// - An entry with a 4 KiB table, or without a mapping: [`unmap_4k`].
+/// - A valid 2 MiB PTE: the window is split now, as stock's `block_gpu_unmap_split_2m` (uvm_va_block.c:7389-7396)
+///   does. The new table gets 0 at `index` and at every page [`unmap_4k`] recorded, and the 2 MiB PTE's page at every
+///   other one; then the entry points at the table. The split's own invalidates are the caller's invalidate of the
+///   whole range, so the entry is marked ([`Pde0Entry::set_pending_invalidate`]): a later [`write_4k`] invalidates
+///   first. Without memory for the table, or without the record of unmapped pages, the whole window is cleared
+///   ([`unmap_2m`]): an over-unmap, never a page that stays mapped.
+pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
+    let result = unmap_4k(entry, index);
+    if !matches!(result, Unmap4k::Recorded | Unmap4k::NoMemory) {
+        return result;
+    }
+    // ponytail: without the record, a table or the split's TLB lock the whole window goes (an
+    // over-unmap, never a page that stays mapped) and the caller's flush stands alone.
+    if !entry.unmapped_known() || !entry.begin_split() {
+        unmap_2m(entry);
+        return Unmap4k::NoMemory;
+    }
+    let pte_2m = entry.low();
+    let Some(table) = entry.alloc_table() else {
+        entry.end_split();
+        unmap_2m(entry);
+        return Unmap4k::NoMemory;
+    };
+    let unmapped = entry.unmapped();
+    for i in 0..512u16 {
+        let value = if i == index || unmapped[usize::from(i / 64)] >> (i % 64) & 1 != 0 {
+            0
+        } else {
+            split_pte(entry, pte_2m, i)
+        };
+        entry.write_pte(table, i, value);
+    }
+    entry.clear();
+    if !entry.invalidate() {
+        // The 2 MiB PTE is gone and stays gone: the window is unmapped until a later write.
+        entry.free_table(table);
+        entry.forget_unmapped();
+        entry.set_pending_invalidate(false);
+        entry.end_split();
+        return Unmap4k::NoMemory;
+    }
+    entry.forget_unmapped();
+    entry.write_pde(table);
+    // A failed second invalidate waits for the next write's retry (`write_4k`).
+    let invalidated = entry.invalidate();
+    entry.set_pending_invalidate(!invalidated);
+    entry.end_split();
+    Unmap4k::Split
 }
 
 /// Unmaps the whole window of `entry`: every PTE of its 4 KiB table is written to 0, or, without a table, both halves

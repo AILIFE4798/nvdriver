@@ -96,6 +96,8 @@ unsafe extern "C" {
         warp_esr: u32,
         reservation_epoch: u64,
     );
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id: u32, inst_ptr: u64);
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_request_hshub_update(
@@ -1404,6 +1406,9 @@ pub struct LiveEngine {
     pub bar2_hidden_next: u64,
     pub method_buf_bytes: u32,
     pub method_bufs: KernelVec<Bar2MethodBuf>,
+    /// Raw VRAM method buffers allocated when `bar2_plan` is absent, tracked by `group_id`
+    /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
+    pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
@@ -1436,6 +1441,8 @@ pub struct LiveEngine {
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+    /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
+    pub free_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) mapped into every GR channel VA space.
     pub bundle_cb_phys: u64,
@@ -1670,6 +1677,7 @@ impl LiveEngine {
             bar2_hidden_next: 0,
             method_buf_bytes: DEFAULT_GV100_METHOD_BUF_BYTES,
             method_bufs: KernelVec::new(),
+            raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
@@ -1693,6 +1701,7 @@ impl LiveEngine {
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
             tsg_gr_ctxs: KernelVec::new(),
+            free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
@@ -1834,9 +1843,11 @@ impl LiveEngine {
         if runlist_clean {
             self.tracked_tsgs.clear_and_free();
             self.tracked_channels.clear_and_free();
+            self.free_blocks.clear_and_free();
         }
         if clear_method_bufs {
             self.method_bufs.clear_and_free();
+        self.raw_method_bufs.clear_and_free();
         }
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
@@ -2236,6 +2247,23 @@ impl LiveEngine {
             unsafe {
                 let _ = nv_rs_pci_write32(self.pci, offset, val);
             }
+        }
+    }
+
+    /// A 4 KiB arena block: a freed one first, else a new one from the arena.
+    fn alloc_block(&mut self) -> Option<u64> {
+        self.free_blocks.pop().or_else(|| self.alloc_vram(0x1000, 0x1000))
+    }
+
+    /// Puts a freed 4 KiB arena block on the reuse list.
+    fn release_block(&mut self, addr: u64) {
+        if nv_rs_core::rmapi::channel::reusable_block(
+            addr,
+            self.vram_cursor,
+            self.free_blocks.as_slice(),
+        ) {
+            // ponytail: on a heap failure the block leaks, as before.
+            let _ = self.free_blocks.push(addr);
         }
     }
 
@@ -3973,19 +4001,14 @@ impl LiveEngine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
+        read_only: bool,
     ) -> NvStatus {
-        self.last_map_unconfirmed = false;
-        self.last_map_touched_ptes = false;
-        if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
+        match self.map_rm_default_sysmem_with_flags(
+            va_base, os_token, start_page, page_count, read_only, true, false,
+        ) {
+            Ok(()) => status::OK,
+            Err(st) => st,
         }
-        if !self.active || self.pci.is_null() {
-            return status::INVALID_STATE;
-        }
-        let Some(pde3) = self.ensure_rm_default_pdb() else {
-            return status::NO_MEMORY;
-        };
-        self.map_sysmem_in_pdb(pde3, va_base, os_token, start_page, page_count)
     }
 
     /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
@@ -5907,6 +5930,7 @@ impl LiveEngine {
             DEFAULT_GV100_METHOD_BUF_BYTES
         };
         self.method_bufs.clear_and_free();
+        self.raw_method_bufs.clear_and_free();
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
             hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
@@ -5929,6 +5953,7 @@ impl LiveEngine {
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.free_blocks.clear_and_free();
         self.disarm_pgraph_irq();
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.used_runlists = 0;
@@ -8741,10 +8766,12 @@ impl LiveEngine {
         self.bar2_hidden_next = 0;
         self.method_buf_bytes = 0x1000;
         self.method_bufs.clear_and_free();
+        self.raw_method_bufs.clear_and_free();
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
+        self.free_blocks.clear_and_free();
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
@@ -9101,7 +9128,8 @@ impl LiveEngine {
 
     /// Clears post-fault PFIFO/PGRAPH (and, when `cancel_mmu_faults` is true, HUB MMU)
     /// exception interrupts, resets stuck PGRAPH ctxsw state (only when `allow_gr0_reset`
-    /// is true and no uncaptured fatal exception is pending), preempts `runlist`, and
+    /// is true, `is_faulting_context` confirms the resident context belongs to the faulting
+    /// TSG, and no uncaptured fatal exception is pending), preempts `runlist`, and
     /// drains PGRAPH back to idle. Does NOT rearm the Linux IRQ handle; the caller
     /// rearms after dropping `&mut LiveEngine`. Any distinct fatal PGRAPH exception
     /// encountered before clearing is recorded into `follow_up`.
@@ -9113,6 +9141,7 @@ impl LiveEngine {
         cancel_mmu_faults: bool,
         allow_gr0_reset: bool,
         skip_inst_ptr: u64,
+        is_faulting_context: &dyn Fn(u64) -> bool,
         mut follow_up: Option<&mut FatalFaultBatch>,
     ) -> (u32, u32, u32, bool) {
         const ERR_EBUSY: i32 = -16;
@@ -9204,11 +9233,20 @@ impl LiveEngine {
         //    FECS/GPCCS bootstrap (`_nv033633rm`) on the live runtime bring-up thread.
         //    Fall back to FECS ctxsw pulse ONLY when the runtime does not still own GR0
         //    (i.e. not `-EBUSY` / `-EINPROGRESS`).
-        if !gr_reset_in_flight
+        //    Skip FECS reads entirely while `gr_reset_in_flight` is true, and use a checked
+        //    read so a transport error is never misread as an empty context.
+        let maybe_fecs_ctx = if !gr_reset_in_flight
             && allow_gr0_reset
             && pre_clear != PgraphClearStatus::CaptureRefused
+        {
+            self.pci_read32_checked(0x40_9b00).ok()
+        } else {
+            None
+        };
+        if let Some(fecs_ctx) = maybe_fecs_ctx
+            && nv_rs_core::gpu::gr_golden::rc_may_reset_gr(fecs_ctx, is_faulting_context)
             && (self.rd32(0x40_0700) != 0
-                || (self.rd32(0x40_9b00) & 0x8000_0000) != 0
+                || (fecs_ctx & 0x8000_0000) != 0
                 || (self.rd32(0x2640) & 0x8000_0000) != 0)
         {
             let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
@@ -9951,8 +9989,9 @@ impl Engine for LiveEngine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
+        read_only: bool,
     ) -> NvStatus {
-        self.map_rm_default_sysmem(va, os_token, start_page, page_count)
+        self.map_rm_default_sysmem(va, os_token, start_page, page_count, read_only)
     }
 
     fn map_default_vram(
@@ -10178,8 +10217,16 @@ impl Engine for LiveEngine {
             let slice = self.method_bufs.as_slice();
             return Ok([slice[s0].va, slice[s1].va]);
         }
-        let b0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
-        let b1 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let b0 = self.alloc_block().ok_or(status::NO_MEMORY)?;
+        let Some(b1) = self.alloc_block() else {
+            self.release_block(b0);
+            return Err(status::NO_MEMORY);
+        };
+        if self.raw_method_bufs.push((group, [b0, b1])).is_none() {
+            self.release_block(b1);
+            self.release_block(b0);
+            return Err(status::NO_MEMORY);
+        }
         self.pramin_zero(b0, 0x1000);
         self.pramin_zero(b1, 0x1000);
         Ok([b0, b1])
@@ -10192,10 +10239,32 @@ impl Engine for LiveEngine {
             }
         }
         self.unmap_bar2_method_buffers(Some(group));
+        let mut i = 0;
+        while i < self.raw_method_bufs.len() {
+            if self.raw_method_bufs.as_slice()[i].0 == group {
+                let (_, bufs) = self.raw_method_bufs.as_slice()[i];
+                let last = self.raw_method_bufs.len() - 1;
+                if i != last {
+                    let tail = self.raw_method_bufs.as_slice()[last];
+                    self.raw_method_bufs.as_mut_slice()[i] = tail;
+                }
+                let _ = self.raw_method_bufs.pop();
+                for b in bufs {
+                    self.release_block(b);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn method_buffers_reuse(&mut self, _gpu: u32, _buffers: [u64; RUNQUEUES]) {
+        // `method_buffers_free` owns recycling both BAR2 slots and raw VRAM blocks so
+        // deferred teardown and constructor rollback recycle identically to immediate free.
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
-        let addr = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let addr = self.alloc_block().ok_or(status::NO_MEMORY)?;
         self.pramin_zero(addr, 0x1000);
         self.flush_bus();
         Ok(Instance {
@@ -10204,7 +10273,21 @@ impl Engine for LiveEngine {
         })
     }
 
-    fn instance_free(&mut self, _gpu: u32, _channel: u32, _instance: Instance) {}
+    /// Called after `unbind` (the core defers it while removal from a runlist is pending).
+    fn instance_free(&mut self, gpu: u32, _channel: u32, instance: Instance) {
+        if instance.aperture == Aperture::Video {
+            // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
+            // instance address before returning the block to the free pool so a late
+            // worker can never attribute an old fault to a recycled channel.
+            #[cfg(not(nv_rs_edu_guest))]
+            unsafe {
+                nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu, instance.address);
+            }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = gpu;
+            self.release_block(instance.address);
+        }
+    }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         if self.pramin_depth == 0 {
@@ -12763,6 +12846,12 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn method_buffers_reuse(&mut self, gpu: u32, buffers: [u64; RUNQUEUES]) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.method_buffers_reuse(gpu, buffers);
+        }
+    }
+
     fn instance_alloc(&mut self, gpu: u32, channel: u32) -> Result<Instance, NvStatus> {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_alloc(gpu, channel),
@@ -12774,6 +12863,9 @@ impl Engine for LiveEnginePool {
         if let Some(e) = self.by_gpu_mut(gpu) {
             e.instance_free(gpu, channel, instance);
         }
+    }
+
+    fn channel_retired(&mut self, _gpu: u32) {
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
         crate::uvm_interface_ffi::notify_backing_retirement();
     }
@@ -13107,6 +13199,9 @@ impl Engine for LiveEnginePool {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        if bytes == 0 {
+            return status::OK;
+        }
         #[cfg(not(nv_rs_edu_guest))]
         match crate::gsp_route::zero_video(gpu, offset, bytes) {
             Some(true) => return status::OK,
@@ -13115,7 +13210,10 @@ impl Engine for LiveEnginePool {
         }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
+            #[cfg(nv_rs_edu_guest)]
             None => status::OK,
+            #[cfg(not(nv_rs_edu_guest))]
+            None => status::INVALID_STATE,
         }
     }
 
@@ -13170,9 +13268,10 @@ impl Engine for LiveEnginePool {
         os_token: u64,
         start_page: u64,
         page_count: u64,
+        read_only: bool,
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.map_default_sysmem(gpu, va, os_token, start_page, page_count),
+            Some(e) => e.map_default_sysmem(gpu, va, os_token, start_page, page_count, read_only),
             None => status::OK,
         }
     }
@@ -13549,6 +13648,9 @@ mod tests {
         _reservation_epoch: u64,
     ) {
     }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(_gpu_id: u32, _inst_ptr: u64) {}
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
@@ -15321,7 +15423,7 @@ mod tests {
             status::NOT_SUPPORTED
         );
         assert_eq!(
-            eng.map_default_sysmem(0, 0x1_0000, 1, 0, 1),
+            eng.map_default_sysmem(0, 0x1_0000, 1, 0, 1, false),
             status::NOT_SUPPORTED
         );
         assert_eq!(
@@ -19950,6 +20052,48 @@ mod tests {
             self.create_vas_with_parents(default, pde0).0
         }
 
+        /// Adds the fixture GPU to `node` as GPU 0 and opens it.
+        fn add_rm_gpu(node: &mut crate::rmapi_node::Node) {
+            use nv_rs_abi::{CardInfo, Wire};
+            use nv_rs_core::rmapi::{gpu::GpuFacts, system::Gpu};
+            let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
+            card.gpu_id = Self::GPU_ID;
+            node.gpus
+                .add(Gpu {
+                    card,
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0)),
+                    opens: 0,
+                })
+                .unwrap();
+            node.gpus.open(0).unwrap();
+        }
+
+        /// Registers `client` (creator pid 0) and its `objects` `(parent, handle, class)` with the RM
+        /// server, so a stored bridge handle passes the dup-time owner recheck. Returns that owner.
+        fn bridge_client(
+            node: &mut crate::rmapi_node::Node,
+            client: u32,
+            objects: &[(u32, u32, u32)],
+        ) -> nv_rs_core::uvm::interface_dispatch::BridgeOwner {
+            use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+            assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
+            for &(parent, handle, class) in objects {
+                let mut handle = handle;
+                node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
+            }
+            nv_rs_core::uvm::interface_dispatch::BridgeOwner {
+                pid: 0,
+                admin: true,
+                client_pid: 0,
+                object_id: 0,
+            }
+        }
+
         fn create_vas_with_parents(&self, default: u64, pde0: u64) -> (u64, u64, u64) {
             use crate::uvm_interface_ffi::test_iface_registry;
             use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
@@ -20046,13 +20190,11 @@ mod tests {
             nv_rs_uvm_iface_unset_page_directory, nv_rs_uvm_reclaim_backings, test_iface_registry,
             test_system_root_backings, test_system_root_dma,
         };
-        use nv_rs_abi::{CardInfo, Wire};
         use nv_rs_core::rmapi::{
             channel::{self, NoEngine, PageDir},
-            gpu::{Bound, GpuFacts},
+            gpu::Bound,
             memory::{self, NoOs},
             server::{Caller, ObjectRef, Objects, Scope},
-            system::Gpu,
             vaspace::FLAG_EXTERNALLY_OWNED,
         };
 
@@ -20061,13 +20203,7 @@ mod tests {
         let rm = crate::rmapi_node::test_rmapi_node();
         let node = unsafe { &mut *rm.node };
         let gpu_id = UvmFfiFixture::GPU_ID;
-        let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
-        card.gpu_id = gpu_id;
-        node.gpus.add(Gpu {
-            card, extra: 0, excluded: false, attached: None,
-            facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0)), opens: 0,
-        }).unwrap();
-        node.gpus.open(0).unwrap();
+        UvmFfiFixture::add_rm_gpu(node);
         let client = 1;
         let dev = 2;
         let vas = 3;
@@ -20089,6 +20225,23 @@ mod tests {
             construct(dev, vas, 0x90f1, &mut params);
         }
         assert_eq!(node.classes.dup_space(client, vas, client, alias), status::OK);
+        // The class entry a real dup (`Node::dup_object`) records next to the duplicated space.
+        let mut dup_entry = node.classes.find(client, vas).unwrap();
+        dup_entry.handle = alias;
+        node.classes.insert_entry(dup_entry).unwrap();
+        let (group, share, channel, userd) = (5u32, 6u32, 7u32, 8u32);
+        let owner = UvmFfiFixture::bridge_client(
+            node,
+            client,
+            &[
+                (client, dev, 0x80),
+                (dev, vas, 0x90f1),
+                (dev, alias, 0x90f1),
+                (dev, group, channel::CLASS_GROUP),
+                (group, share, channel::CLASS_SHARE),
+                (group, channel, channel::CLASS_CHANNEL),
+            ],
+        );
         let (uvm_vas, uvm_alias) = unsafe {
             let registry = test_iface_registry();
             let mut gpu = nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor::tesla_v100_32gb([42; 16]);
@@ -20096,8 +20249,8 @@ mod tests {
             registry.add_probed_gpu(gpu).unwrap();
             let (session, _) = registry.session_create().unwrap();
             let device = registry.device_create(session, &[42; 16]).unwrap();
-            let uvm_vas = registry.dup_address_space(device, client, vas).unwrap().0;
-            let uvm_alias = registry.dup_address_space(device, client, alias).unwrap().0;
+            let uvm_vas = registry.dup_address_space(device, client, vas, owner).unwrap().0;
+            let uvm_alias = registry.dup_address_space(device, client, alias, owner).unwrap().0;
             (uvm_vas, uvm_alias)
         };
         let phys = 0x1000_0000;
@@ -20131,7 +20284,6 @@ mod tests {
         assert_eq!(test_system_root_backings(), 1);
         mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
 
-        let (group, share, channel, userd) = (5u32, 6u32, 7u32, 8u32);
         let inst = {
             let node = unsafe { &mut *rm.node };
             let eng = unsafe { &mut (*fixture.pool).engines[0] };
@@ -20145,7 +20297,7 @@ mod tests {
             eng.vram_cursor  = cursor;
             let userd_address = eng.alloc_vram(0x1000, 0x1000).unwrap();
             node.classes.memory.insert(memory::Object {
-                client, handle: userd, gpu: gpu_id, size: 0x1000, p2p: 0, duped: false,
+                client, handle: userd, gpu: gpu_id, size: 0x1000, p2p: 0, device_read_only: false, duped: false,
                 backing: memory::Backing::Video {
                     offset: userd_address, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0,
                 },
@@ -20177,7 +20329,7 @@ mod tests {
             construct(group, channel, channel::CLASS_CHANNEL, &mut channel_params);
             node.classes.channels.channel(client, channel).unwrap().instance.address
         };
-        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, channel).unwrap() };
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, channel, owner).unwrap() };
         assert_eq!(unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &0, &0x40_0000, 1) }, status::OK.0);
         assert!(unsafe { (*rm.node).classes.channels.channel(client, channel).unwrap().context_bound });
         assert_eq!(mock.with(|p| p.read64(inst + 0x210)), 0x40_0004);
@@ -20981,7 +21133,7 @@ mod tests {
         let held: [u64; MAX_UVM_SESSION_COMPLETIONS] = core::array::from_fn(|_| {
             let (handle, _) = iface.session_create().unwrap();
             iface.begin_channel_scope_destroy(UvmChannelScope::Parent(UvmDestroyParent::Session(handle))).unwrap();
-            assert_eq!(iface.complete_retiring_session(handle), status::OK);
+            assert_eq!(iface.complete_retiring_session(handle, |_| {}), status::OK);
             handle
         });
         iface.begin_channel_scope_destroy(UvmChannelScope::Parent(UvmDestroyParent::Session(session))).unwrap();
@@ -21392,17 +21544,49 @@ mod tests {
         use crate::uvm_interface_ffi::{nv_rs_uvm_iface_bind_channel_resources, test_iface_registry};
         use nv_rs_core::uvm::interface_dispatch::NV_ERR_NOT_SUPPORTED;
 
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            gpu::Bound,
+            memory::NoOs,
+            server::{Caller, ObjectRef, Objects, Scope},
+        };
+
         let fixture = UvmFfiFixture::new();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        let node = unsafe { &mut *rm.node };
+        UvmFfiFixture::add_rm_gpu(node);
+        let (client, dev) = (1, 2);
+        {
+            let mut bound = Bound {
+                classes: &mut node.classes, gpus: &mut node.gpus,
+                os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
+            };
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
+            let object = ObjectRef { client, handle: dev, parent: client, class: 0x80, internal_class: 0x80 };
+            assert_eq!(bound.construct(&object, nv_rs_core::resources::lookup(0x80).unwrap(), &mut [0; 0x38], &scope), status::OK);
+        }
+        let owner = UvmFfiFixture::bridge_client(node, client, &[(client, dev, 0x80)]);
         let vas = fixture.create_vas(0x2000_0000, 0x2000_1000);
         let channel = unsafe {
             let reg = test_iface_registry();
             reg.set_page_directory(vas, 0x1000_0000, 4, false, 0).unwrap();
-            reg.retain_channel(vas, 1, 2).unwrap()
+            reg.retain_channel(vas, client, dev, owner).unwrap()
         };
 
         assert_eq!(
             unsafe { nv_rs_uvm_iface_bind_channel_resources(channel, &1, &0x4000, 1) },
             NV_ERR_NOT_SUPPORTED.0
+        );
+        // A handle stored by a caller the server does not let share the object is refused first.
+        let stranger = unsafe {
+            test_iface_registry()
+                .retain_channel(vas, client, dev, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default())
+                .unwrap()
+        };
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_bind_channel_resources(stranger, &1, &0x4000, 1) },
+            status::INSUFFICIENT_PERMISSIONS.0
         );
     }
 
@@ -21413,13 +21597,11 @@ mod tests {
             nv_rs_uvm_iface_bind_channel_resources, nv_rs_uvm_iface_release_channel,
             test_iface_registry,
         };
-        use nv_rs_abi::{CardInfo, Wire};
         use nv_rs_core::rmapi::{
             channel,
-            gpu::{Bound, GpuFacts},
+            gpu::Bound,
             memory::{self, NoOs},
             server::{Caller, ObjectRef, Objects, Scope},
-            system::Gpu,
         };
 
         let mock = MockPraminGuard::install();
@@ -21427,19 +21609,7 @@ mod tests {
         let rm = crate::rmapi_node::test_rmapi_node();
         let node = unsafe { &mut *rm.node };
         let gpu_id = UvmFfiFixture::GPU_ID;
-        let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
-        card.gpu_id = gpu_id;
-        node.gpus
-            .add(Gpu {
-                card,
-                extra: 0,
-                excluded: false,
-                attached: None,
-                facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0)),
-                opens: 0,
-            })
-            .unwrap();
-        node.gpus.open(0).unwrap();
+        UvmFfiFixture::add_rm_gpu(node);
 
         let (client, dev, vas, group, share, ch, userd) = (1u32, 2u32, 3u32, 5u32, 6u32, 7u32, 8u32);
         let (pde3, pde0, bundle_phys, pagepool_phys, inst) = unsafe {
@@ -21470,6 +21640,7 @@ mod tests {
                     gpu: gpu_id,
                     size: 0x1000,
                     p2p: 0,
+                    device_read_only: false,
                     duped: false,
                     backing: memory::Backing::Video {
                         offset: userd_address,
@@ -21541,8 +21712,19 @@ mod tests {
                 .address;
             (pde3, pde0, bundle_phys, pagepool_phys, inst)
         };
+        let owner = UvmFfiFixture::bridge_client(
+            node,
+            client,
+            &[
+                (client, dev, 0x80),
+                (dev, vas, 0x90f1),
+                (dev, group, channel::CLASS_GROUP),
+                (group, share, channel::CLASS_SHARE),
+                (group, ch, channel::CLASS_CHANNEL),
+            ],
+        );
         let uvm_vas = fixture.create_vas(pde3, pde0);
-        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch).unwrap() };
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch, owner).unwrap() };
 
         let floor = unsafe {
             let eng = &mut (*fixture.pool).engines[0];
@@ -23790,5 +23972,30 @@ mod tests {
         for eng in pool.engines.iter_mut() {
             eng.clear_and_free();
         }
+    }
+
+    /// `map_rm_default_sysmem` routes through `map_rm_default_sysmem_with_flags`: the two
+    /// refuse the same engine states with the same status.
+    #[test]
+    fn map_rm_default_sysmem_routes_through_the_flags_helper() {
+        const PAGE: u64 = 0x1000;
+        let mut eng = LiveEngine::new();
+        assert_eq!(
+            eng.map_rm_default_sysmem_with_flags(PAGE, 1, 0, 1, true, true, false),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            eng.map_rm_default_sysmem(PAGE, 1, 0, 1, true),
+            status::INVALID_STATE
+        );
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        assert_eq!(
+            eng.map_rm_default_sysmem_with_flags(PAGE, 1, 0, 1, false, true, false),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            eng.map_rm_default_sysmem(PAGE, 1, 0, 1, false),
+            status::NOT_SUPPORTED
+        );
     }
 }

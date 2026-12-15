@@ -823,6 +823,21 @@ pub const fn reserved_console_size(fb_console: u64, primary_vga: bool) -> u64 {
     size.div_ceil(0x1_0000).saturating_mul(0x1_0000)
 }
 
+/// `MemoryManager.bReserveZeroFbAddressAsRegion`, which `_kgspEncodeSystemInfo` sends as
+/// `NVGMC_SI_PLATFORM_FLAGS_RESERVE_ZERO_FB_ADDR_AS_REGION` (615.71.09 kernel_gsp.c:5165) and on which GSP-RM keeps the
+/// first 64 KiB of video memory out of use (the CPU-RM's own reservation, `memmgrReserveZeroFbAddressAsRegion`
+/// mem_mgr.c:633, runs only without GSP-RM, mem_mgr.c:699). Its HAL default (g_mem_mgr_nvoc.c:248-257) is set on TU10x,
+/// TU11x, GA102-GA107 and AD10x; `memmgrConstructEngine` (mem_mgr.c:103-121) clears it on zero-FB and broken-FB GPUs
+/// and with SR-IOV enabled, none of which applies to a discrete GPU this path runs (it sends `VF_TOTAL_VFS` 0).
+/// GA100 is left out: 620.85.02 and 621.73.03 add it to the HAL list, 615.71.09 does not, and no GMCAPI release boots
+/// a GA100 here (`gsp_ucode::booters_for`); running one makes this profile data.
+pub const fn reserve_zero_fb_addr_as_region(
+    family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
+) -> bool {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    matches!(family, F::Tu10x | F::Tu11x | F::Ga10x | F::Ad10x)
+}
+
 /// The driver version (NUL-terminated) and changelist the system info carries (`NVGMC_SI_KERNEL_DRIVER_VERSION_STRING`,
 /// `NVGMC_SI_KERNEL_DRIVER_CHANGELIST`): the active driver profile's.
 pub fn driver_version() -> &'static [u8] {

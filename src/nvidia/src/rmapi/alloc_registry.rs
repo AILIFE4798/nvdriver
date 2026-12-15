@@ -3347,8 +3347,8 @@ pub fn sysmem_may_release(kernel_uc: bool, attrs: &mut impl SysmemPageAttrs) -> 
     !kernel_uc || attrs.set_write_back()
 }
 
-/// The memory type of the kernel and user mappings of a range of user memory pinned for class 0x71
-/// (`nv_rs_rmapi_os_lock_user_pages`), from the user mappings of this driver's system memory the range lies in.
+/// The memory type the class 0x71 ioctl pre-pin uses for kernel and user mappings of a range.
+/// It comes from the user mappings of this driver's system memory that contain the range.
 ///
 /// The original pins the range (os_lock_user_pages, 580.178.04 os-mlock.c:216-309) without looking at what maps it,
 /// and gives every pinned range `NV_MEMORY_UNCACHED` (nv_register_user_pages, nv.c:3390), so its kernel mapping is
@@ -3407,9 +3407,9 @@ pub const fn pinned_area_bytes(start: u64, end: u64, vm_start: u64, vm_end: u64)
     high.saturating_sub(low)
 }
 
-/// The allocations of this driver a range of user memory pinned for class 0x71 holds (`nv_rs_rmapi_os_lock_user_pages`),
-/// gathered from the user areas of the range that map one (`nv_rs_rmapi_pin_scan`). The record takes one use of each
-/// and drops it when it is destroyed.
+/// The allocations of this driver held by the class 0x71 ioctl pre-pin.
+/// `nv_rs_rmapi_pin_scan` gathers them from the user mappings in the range.
+/// The record takes one reference to each allocation and drops it when the record is destroyed.
 ///
 /// The original keeps no such list: its record holds only the page references (os_lock_user_pages, 580.178.04
 /// os-mlock.c:216-309; 620.73.04 os-mlock.c:231-322). Here the record holds the allocations it was pinned through, so
@@ -3439,7 +3439,7 @@ pub struct PinnedSources<'a> {
 }
 
 /// A pinned range would lie in user mappings of more allocations, or hold more, than [`PinnedSources`] has room for.
-/// `nv_rs_rmapi_os_lock_user_pages` refuses it with NV_ERR_INSUFFICIENT_RESOURCES (0x1a, "Ran out of a critical
+/// The ioctl pre-pin refuses it with NV_ERR_INSUFFICIENT_RESOURCES (0x1a, "Ran out of a critical
 /// resource, other than memory", nvstatuscodes.h:55 in 580.178.04 and 620.73.04).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedSourcesFull;
@@ -3667,7 +3667,7 @@ mod pinned_range_tests {
         );
     }
 
-    /// The cache type the record keeps and `nv_rs_rmapi_os_lock_user_pages` maps with: the `NV_MEMORY_*` values.
+    /// The record stores the `NV_MEMORY_*` cache type used by the ioctl pre-pin.
     #[test]
     fn memory_types_are_the_nv_memory_values() {
         assert_eq!(PinnedRangeCache::Cached.memory_type(), Some(0));

@@ -210,6 +210,22 @@ pub fn escape_forwards_flat(abi: GspAbiVersion, escape: u32, top: &[u8]) -> bool
     forwards_flat(abi, u32::from_le_bytes([top[8], top[9], top[10], top[11]]))
 }
 
+/// The check the GA10x route (`gsp_route::pre`, `ga10x_gsp=1`) makes before it forwards the
+/// control `cmd` to GSP-RM as a flat block: not when the caller's block carries a nested buffer
+/// (`nested_empty` false), not for the v1 pointer controls nvdriver answers itself, and not
+/// when [`holds_user_pointer`] under either ABI. GA10x GSP-RM speaks R580 (`ga10x_gsp::RPC_ABI`)
+/// but the caller's block can be in the R620 layout, so both lists apply. A flat block puts
+/// the caller's `NvP64` into GSP-RM as a pointer in GSP-RM's own address space.
+pub fn ga10x_route_forwards_flat(cmd: u32, nested_empty: bool) -> bool {
+    nested_empty
+        && !matches!(
+            cmd,
+            0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701 | 0x0080_1801 | 0x2080_2a01
+        )
+        // NVP64_CONTROLS_620 holds every NVP64_CONTROLS_580 entry (tested), so this covers both.
+        && !holds_user_pointer(GspAbiVersion::R620, cmd)
+}
+
 #[cfg(test)]
 #[path = "gsp_pointer_controls_tests.rs"]
 mod tests;

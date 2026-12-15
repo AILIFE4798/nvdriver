@@ -34,10 +34,6 @@ use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
 pub const CLASS_LOCAL_PRIVILEGED: u32 = 0x3f;
-/// The only BAR0 window a non-admin `NV01_MEMORY_LOCAL_PRIVILEGED` client may map:
-/// the 64 KiB register-compatibility area the stock GL driver reads during
-/// `eglCreateContext`. The object itself still reports the full BAR0 limit.
-pub const LOCAL_PRIVILEGED_COMPAT_BYTES: u64 = 0x1_0000;
 pub const CLASS_SYSTEM: u32 = 0x3e;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
@@ -1968,6 +1964,54 @@ pub fn os_descriptor(flags: u32, address: u64, limit: u64) -> Result<OsDescripto
 /// A page allocation, a pinned user range or a kernel mapping the operating system made.
 pub type OsToken = u64;
 
+/// The ioctl's pin result for one OS descriptor allocation.
+#[repr(C)]
+pub struct OsDescPin {
+    pub address: u64,
+    pub pages: u64,
+    pub token: u64,
+    pub status: u32,
+    pub writable: bool,
+    pub taken: bool,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<OsDescPin>() == 32);
+    assert!(offset_of!(OsDescPin, address) == 0);
+    assert!(offset_of!(OsDescPin, pages) == 8);
+    assert!(offset_of!(OsDescPin, token) == 16);
+    assert!(offset_of!(OsDescPin, status) == 24);
+    assert!(offset_of!(OsDescPin, writable) == 28);
+    assert!(offset_of!(OsDescPin, taken) == 29);
+};
+
+/// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
+pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
+    if escape != super::escape::RM_ALLOC_MEMORY
+        || top.len() < 40
+        || word(top, 12) != CLASS_OS_DESCRIPTOR
+    {
+        return None;
+    }
+    os_descriptor(word(top, 16), quad(top, 24), quad(top, 32)).ok()
+}
+
+impl OsDescPin {
+    /// Transfers a successful pre-pin to the allocation once, for the range the ioctl pinned.
+    pub fn take(&mut self, address: u64, pages: u64, writable: bool) -> Result<OsToken, NvStatus> {
+        if self.taken || self.address != address || self.pages != pages || self.writable != writable
+        {
+            return Err(status::INVALID_STATE);
+        }
+        if self.status != 0 {
+            return Err(NvStatus(self.status));
+        }
+        self.taken = true;
+        Ok(self.token)
+    }
+}
+
 /// `nv_usermap_access_params_t` and the other arguments of
 /// `nv_add_mapping_context_to_file` for a system memory mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2092,6 +2136,11 @@ pub trait OsMemory {
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
         None
     }
+    /// The global (init-namespace) process id `pid` as the calling task's PID namespace
+    /// sees it (`os_find_ns_pid`: `pid_vnr`), or 0 when that namespace cannot see it.
+    fn caller_ns_pid(&self, pid: u32) -> u32 {
+        pid
+    }
     /// Validates and retains a `/dev/nvidia-caps` file descriptor for `minor`
     /// (`osRmCapAcquire` / `nv_cap_validate_and_dup_fd`, `os.c:4992-5073`, `nv-caps.c:506-559`).
     /// Returns `Err(status::NOT_SUPPORTED)` when `nvidia-caps` is not registered so callers can
@@ -2111,8 +2160,11 @@ pub trait OsMemory {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
-    /// Dynamic-BAR1-aware variant of [`Self::map_video`] returning `(address, bar1_cookie)`
-    /// (`bar1_cookie == 0` on static-identity GPUs).
+    /// Dynamic-BAR1-aware variant of [`Self::map_video`] returning `(address, bar1_cookie, owner)`
+    /// (`bar1_cookie == 0` on static-identity GPUs). `owner` is the token of the device file that
+    /// holds the mmap record, from the same lookup that made it: a user BAR1 map leaves a record
+    /// on that file which outlives `NV_ESC_RM_UNMAP_MEMORY` and the free of the object, so the
+    /// caller pins the memory for that file. 0: no per-file record (a dynamic BAR1 map).
     fn map_video_with_cookie(
         &mut self,
         gpu: u32,
@@ -2120,9 +2172,9 @@ pub trait OsMemory {
         length: u64,
         _read_only: bool,
         descriptor: i32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         self.map_video(gpu, offset, length, descriptor)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, 0))
     }
     /// Hardware: a CPU mapping of discontiguous (`scatter_id != 0`) video memory segments
     /// through BAR1 into a single contiguous user VMA.
@@ -2134,16 +2186,17 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Dynamic-BAR1-aware variant of [`Self::map_video_scatter`] returning `(address, bar1_cookie)`.
+    /// Dynamic-BAR1-aware variant of [`Self::map_video_scatter`] returning
+    /// `(address, bar1_cookie, owner)`, the `owner` as [`Self::map_video_with_cookie`].
     fn map_video_scatter_with_cookie(
         &mut self,
         gpu: u32,
         extents: &[Extent],
         _read_only: bool,
         descriptor: i32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         self.map_video_scatter(gpu, extents, descriptor)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, 0))
     }
     /// Hardware: the end of such a mapping.
     fn map_pascal_userd(
@@ -2398,6 +2451,9 @@ pub trait OsMemory {
     fn post_os_event_file(&mut self, _file: u64) {}
 }
 
+/// The client-0 handles of [`Table::pin_object`] (`0xa000_0000 | n`).
+pub const PIN_HANDLES: u32 = 0xa000_0000;
+
 /// No operating-system side: page allocation and pinning are unavailable.
 pub struct NoOs;
 impl OsMemory for NoOs {
@@ -2549,6 +2605,8 @@ pub fn hw_space_matches(
     }
 }
 
+pub const ATTR2_PROTECTION_DEVICE_READ_ONLY: u32 = 1 << 23;
+
 /// One memory object (the resource server holds its handle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object {
@@ -2560,8 +2618,31 @@ pub struct Object {
     pub backing: Backing,
     /// The ThirdPartyP2P object the video memory is registered with (0x503c0104).
     pub p2p: u32,
+    /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
+    pub device_read_only: bool,
     /// True when created via `NV_ESC_RM_DUP_OBJECT`; freeing does not release backing storage.
     pub duped: bool,
+}
+
+/// Whether a GPU map of `backing` with `flags` gets read-only PTEs. `flags` are NVOS46 flags
+/// (`NV_ESC_RM_MAP_MEMORY_DMA`, and the `0x00fe` MAP op `dmaFlags`, ctrl00fe.h:47); ACCESS is
+/// bits 1:0 (0 READ_WRITE, 1 READ_ONLY, 2 WRITE_ONLY). Pinned user pages without write access
+/// (NVOS02 USER_READ_ONLY) are DEVICE_READ_ONLY (stock `os_desc_mem.c:75-86`): any ACCESS but
+/// READ_ONLY is INVALID_ARGUMENT (`mapping.c:177`).
+pub fn dma_map_read_only(backing: &Backing, flags: u32) -> Result<bool, NvStatus> {
+    let read_only = flags & 3 == 1;
+    if !read_only
+        && matches!(
+            backing,
+            Backing::UserPages {
+                writable: false,
+                ..
+            }
+        )
+    {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    Ok(read_only)
 }
 
 /// How a video memory object counts in `NV2080_CTRL_GPU_PID_INFO_VIDEO_MEMORY_USAGE_DATA`.
@@ -2642,6 +2723,9 @@ pub struct DmaMapping {
     /// True when this dynamic DMA mapping owns/reserves VA space directly (e.g. un-ranged `0x70`
     /// `NV01_MEMORY_VIRTUAL`); false for sub-mappings inside an already-ranged `Backing::Virtual`.
     pub reserves_va: bool,
+    /// The GPU whose one RM default page directory holds the PTEs (a GPU without GSP-RM maps every client
+    /// there); `None` when each client has its own directory or no PTEs were written.
+    pub shared_gpu: Option<(u32, u64)>,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -2665,6 +2749,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
+    /// `(file owner, gpu, backing)` of user BAR1 video maps. The OS keeps the mmap record
+    /// of such a map on the device file until that file is released, so the frames stay
+    /// out of the allocator until then.
+    cpu_map_pins: Slab<(u64, u32, Backing), 0, A>,
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
@@ -2685,6 +2773,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    /// nvidia_rs: the last handle [`Table::pin_object`] gave (low 28 bits).
+    next_pin: u32,
     #[cfg(test)]
     pub pin_export_calls: usize,
 }
@@ -2748,6 +2838,7 @@ impl<A: RmAlloc> Table<A> {
             dma_index: HandleIndex::new(),
             last_unmap_dma_size: 0,
             export_pins: Slab::new(),
+            cpu_map_pins: Slab::new(),
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
@@ -2765,6 +2856,7 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            next_pin: 0,
             #[cfg(test)]
             pin_export_calls: 0,
         }
@@ -2924,6 +3016,96 @@ impl<A: RmAlloc> Table<A> {
         self.export_pins[idx] = Some((gpu, backing));
         self.video_cache_on_add(gpu, backing);
         true
+    }
+
+    /// A free slot for a CPU map pin, taken before the OS makes the map: the OS record
+    /// then never exists without its pin. `None`: no room.
+    pub fn reserve_cpu_map_pin(&mut self) -> Option<usize> {
+        self.cpu_map_pins.alloc_slot()
+    }
+
+    /// Fills the slot [`Self::reserve_cpu_map_pin`] gave: `backing` on `gpu` stays out of
+    /// the allocator until [`Self::release_cpu_map_pins`] for the device file `owner`.
+    pub fn commit_cpu_map_pin(&mut self, slot: usize, owner: u64, gpu: u32, backing: Backing) {
+        if let Some(entry) = self.cpu_map_pins.get_mut(slot) {
+            *entry = Some((owner, gpu, backing));
+            self.video_cache_on_add(gpu, backing);
+        }
+    }
+
+    /// The device file `owner` was released, with its mmap record and its last VMA: its
+    /// CPU map pins end. A scatter chain no object or pin holds any more is released.
+    pub fn release_cpu_map_pins(&mut self, owner: u64) {
+        for i in 0..self.cpu_map_pins.len() {
+            if !self.cpu_map_pins[i].is_some_and(|(o, _, _)| o == owner) {
+                continue;
+            }
+            let Some((_, gpu, backing)) = self.cpu_map_pins.clear_slot(i) else {
+                continue;
+            };
+            self.video_cache_on_remove(gpu, backing);
+            if matches!(backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
+                && !self.has_backing_ref(gpu, backing)
+            {
+                self.release_video_scatter(backing);
+            }
+        }
+    }
+
+    /// nvidia_rs: a kernel reference to the memory object `(client, handle)` (a UVM external
+    /// mapping, `nvUvmInterfaceDupMemory`), as the original's duped handle holds the memory: a
+    /// copy of the object under client 0 and a handle in `PIN_HANDLES`, so freeing the user
+    /// handle by any route leaves the pages, frames or user-page locks until
+    /// [`Table::unpin_object`]. Only system, user-page and video memory.
+    pub fn pin_object(&mut self, client: u32, handle: u32) -> Result<u32, NvStatus> {
+        let mut object = self.find(client, handle).ok_or(status::OBJECT_NOT_FOUND)?;
+        if !matches!(
+            object.backing,
+            Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+        ) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        // Wraps after 2^28 pins: skip a handle a live pin still has.
+        let mut pin;
+        loop {
+            self.next_pin = self.next_pin.wrapping_add(1) & 0x0fff_ffff;
+            pin = PIN_HANDLES | self.next_pin;
+            if self.next_pin != 0 && self.find(0, pin).is_none() {
+                break;
+            }
+        }
+        object.client = 0;
+        object.handle = pin;
+        object.duped = true;
+        self.insert(object)?;
+        Ok(pin)
+    }
+
+    /// A reused user handle must still refer to the GPU and backing held by the pin.
+    pub fn check_pin_backing(&self, client: u32, handle: u32, pin: u32) -> Result<(), NvStatus> {
+        let user = self.find(client, handle).ok_or(status::OBJECT_NOT_FOUND)?;
+        let pinned = self.find(0, pin).ok_or(status::OBJECT_NOT_FOUND)?;
+        if user.gpu == pinned.gpu
+            && backing_shares_resource(user.gpu, user.backing, pinned.gpu, pinned.backing)
+        {
+            Ok(())
+        } else {
+            Err(status::OBJECT_NOT_FOUND)
+        }
+    }
+
+    /// nvidia_rs: drops a pin [`Table::pin_object`] gave and releases the memory when no
+    /// object or pin holds it any more (as the free of its last handle would have).
+    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory) {
+        if pin & 0xf000_0000 != PIN_HANDLES {
+            return;
+        }
+        if let Some(object) = self.remove(0, pin) {
+            if !self.has_backing_ref(object.gpu, object.backing) {
+                self.release_video_scatter(object.backing);
+                release(&object, os);
+            }
+        }
     }
 
     /// Reserves capacity for at least `extra` additional export pins before mutating PTEs.
@@ -3126,6 +3308,15 @@ impl<A: RmAlloc> Table<A> {
                 )?;
             }
         }
+        for &(_, pin_gpu, pin_backing) in self.cpu_map_pins.iter().flatten() {
+            if pin_gpu == gpu {
+                collect_backing_extent_or_scatter(
+                    pin_backing,
+                    &mut self.scratch,
+                    &mut self.scatter_id_scratch,
+                )?;
+            }
+        }
         heapsort_by_key(self.scatter_id_scratch.as_mut_slice(), |&id| id);
         let mut prev_id = 0u32;
         let mut shared_scatter = false;
@@ -3239,6 +3430,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
     /// the cached sorted merged occupied extents for `gpu`.
+    #[cfg(test)]
     pub fn video_alloc(
         &mut self,
         gpu: u32,
@@ -3247,7 +3439,7 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Video, NvStatus> {
         self.video_alloc_for_arch(gpu, block, region, false)
     }
-    /// Architecture-aware [`Self::video_alloc`].
+    /// Allocates a video-memory extent or scatter chain using the architecture's PTE kinds.
     pub fn video_alloc_for_arch(
         &mut self,
         gpu: u32,
@@ -3654,6 +3846,7 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         mapped_size: u64,
+        shared_gpu: Option<(u32, u64)>,
         mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
         self.alloc_dma_va_in_space_with_extra(
@@ -3663,6 +3856,7 @@ impl<A: RmAlloc> Table<A> {
             memory,
             size,
             mapped_size,
+            shared_gpu,
             None,
             |c, _h, _g, s| same_space(c, s),
             |_| true,
@@ -3682,6 +3876,7 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         mapped_size: u64,
+        shared_gpu: Option<(u32, u64)>,
         hw_space: Option<(u32, u64, u64)>,
         mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
@@ -3695,13 +3890,19 @@ impl<A: RmAlloc> Table<A> {
         };
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
         self.scratch.clear();
+        // In the shared default directory, skip what any client holds there.
+        let on_shared = |gpu: u32| shared_gpu == Some((gpu, 0));
         for object in self.objects.iter().flatten() {
             let ext = match object.backing {
                 Backing::Virtual {
                     space: owner,
                     range: Some(ext),
                     ..
-                } if same_space(object.client, object.handle, object.gpu, owner) => Some(ext),
+                } if on_shared(object.gpu)
+                    || same_space(object.client, object.handle, object.gpu, owner) =>
+                {
+                    Some(ext)
+                }
                 Backing::QuarantinedVirtual {
                     space_pdb,
                     space_id,
@@ -3721,9 +3922,11 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         for mapping in self.dma_mappings.iter().flatten() {
+            let shared = shared_gpu.is_some() && mapping.shared_gpu == shared_gpu;
             let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
-            if mapping.reserves_va
-                && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space)
+            if shared
+                || (mapping.reserves_va
+                    && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space))
             {
                 let ext = Extent {
                     base: mapping.base,
@@ -3767,6 +3970,7 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va: true,
+            shared_gpu,
         })?;
         Some((base, slot))
     }
@@ -3786,6 +3990,7 @@ impl<A: RmAlloc> Table<A> {
             memory,
             size,
             size.max(0x1000),
+            None,
             |c, s| c == client && s == space,
         )
         .map(|(base, _)| base)
@@ -3804,9 +4009,13 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         reserves_va: bool,
+        shared_gpu: Option<(u32, u64)>,
     ) -> Option<(usize, Option<DmaMapping>)> {
         let span = size.max(0x1000);
         let last = base.checked_add(span - 1)?;
+        if self.shared_dma_va_taken(client, shared_gpu, base, last) {
+            return None;
+        }
         let key = dma_base_key(base);
         let mut prev = None;
         loop {
@@ -3839,6 +4048,7 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va,
+            shared_gpu,
         };
         match self.insert_dma_mapping(new_mapping) {
             Some(slot) => Some((slot, prev)),
@@ -3849,6 +4059,21 @@ impl<A: RmAlloc> Table<A> {
                 None
             }
         }
+    }
+    /// True when another client maps part of `[base, last]` in the same GPU-wide default directory.
+    // ponytail: O(n) scan of all DMA mappings (dma_index is keyed by client); index by GPU if maps grow large.
+    #[inline(never)]
+    fn shared_dma_va_taken(
+        &self,
+        client: u32,
+        shared_gpu: Option<(u32, u64)>,
+        base: u64,
+        last: u64,
+    ) -> bool {
+        shared_gpu.is_some()
+            && self.dma_mappings.iter().flatten().any(|m| {
+                m.shared_gpu == shared_gpu && m.client != client && m.base <= last && base <= m.last
+            })
     }
     /// Rolls back a DMA mapping installed at `slot`, restoring `prev` if it replaced one.
     pub fn rollback_dma_va(&mut self, slot: usize, prev: Option<DmaMapping>) {
@@ -3880,6 +4105,7 @@ impl<A: RmAlloc> Table<A> {
             size,
             size.max(0x1000),
             reserves_va,
+            None,
         )
         .is_some()
     }
@@ -4080,6 +4306,11 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
+            || self
+                .cpu_map_pins
+                .iter()
+                .flatten()
+                .any(|&(_, g, b)| backing_shares_resource(g, b, gpu, backing))
     }
     /// Returns `Some((other.client, other.handle))` for another live (non-orphan) memory handle
     /// besides `(client, handle)` holding a `FLAG_SPARSE` `Backing::Virtual` reservation on `gpu`
@@ -4578,6 +4809,34 @@ pub fn map_range(size: u64, offset: u64, length: u64) -> Result<(), NvStatus> {
     Ok(())
 }
 
+/// The video range a BAR1 CPU map of `[phys, phys + length)` reaches: the OS maps whole
+/// pages. `None`: the range wraps.
+pub fn cpu_map_window(phys: u64, length: u64) -> Option<Backing> {
+    let base = phys & !(PAGE_4K - 1);
+    let end = phys.checked_add(length)?.checked_add(PAGE_4K - 1)? & !(PAGE_4K - 1);
+    Some(Backing::Video {
+        offset: base,
+        bytes: end - base,
+        page: PAGE_4K,
+        pte_kind: 0,
+        scatter_id: 0,
+    })
+}
+
+/// Bytes a CPU map of a client-USERD channel can cover from the slot at `slot`, so that
+/// the page-rounded BAR1 window stays inside the USERD memory object `[base, base + size)`:
+/// at most 0x1000, never past the last whole page of the object. 0: no map.
+pub fn userd_map_bytes(slot: u64, base: u64, size: u64) -> u64 {
+    let Some(end) = base.checked_add(size) else {
+        return 0;
+    };
+    let page_end = end & !(PAGE_4K - 1);
+    if slot < base || slot & !(PAGE_4K - 1) < base || slot >= page_end {
+        return 0;
+    }
+    (page_end - slot).min(PAGE_4K)
+}
+
 /// `NV_PROTECT_*` of the user mapping from the access field of the flags.
 pub fn map_protection(flags: u32) -> u32 {
     match flags & 3 {
@@ -4783,6 +5042,26 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
     Ok(flags & !(3 << 15) | 1 << 15)
 }
 
+/// Tests whether the object belongs to the GPU. Video memory is local to its GPU.
+/// Stock maps system memory, including pinned user pages, through the target GPU's IOMMU.
+pub fn usable_on_gpu(obj: &Object, gpu: u32) -> bool {
+    obj.gpu == gpu
+}
+
+/// The share of a global `NV_MEMORY_MAPPER` table (`total` entries: mapper slots or queued
+/// operation nodes) that one owner (the kernel glue keys it on the uid) may hold. Stock gives each
+/// mapper its own queue (`memmapperConstruct_IMPL`, mem_mgr/mem_mapper.c), so one tenant cannot
+/// starve another.
+/// ponytail: 1024 nodes and 32 mappers per uid, not measured against a real Vulkan client; set 2
+/// if a real client trips it.
+pub const MEM_MAPPER_OWNER_SHARE: usize = 4;
+
+/// Whether an owner that already holds `owner_used` of `total` entries may take one more.
+/// The kernel's own owner (`kernel`) is not limited.
+pub fn mem_mapper_owner_may_take(owner_used: usize, total: usize, kernel: bool) -> bool {
+    kernel || owner_used < total / MEM_MAPPER_OWNER_SHARE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4898,6 +5177,7 @@ mod tests {
             size: PAGE_4K,
             backing: shared,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         let mut table: Table = Table::new();
@@ -4953,6 +5233,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -4965,6 +5246,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -4977,6 +5259,7 @@ mod tests {
                 size: 0x0100_0000,
                 backing: backing_b,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -4988,6 +5271,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5010,6 +5294,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5027,6 +5312,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5074,6 +5360,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5085,6 +5372,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5108,6 +5396,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5131,6 +5420,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5285,6 +5575,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5296,6 +5587,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5318,6 +5610,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5361,6 +5654,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5408,6 +5702,7 @@ mod tests {
                 scatter_id: granted.scatter_id,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         table.insert(scatter_obj).unwrap();
@@ -5525,6 +5820,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5556,6 +5852,7 @@ mod tests {
                 scatter_id: g2.scatter_id,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         assert_eq!(
@@ -5630,6 +5927,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5652,6 +5950,7 @@ mod tests {
             size: granted.size,
             backing,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         table.insert(obj).unwrap();
@@ -5660,6 +5959,7 @@ mod tests {
             .insert(Object {
                 client: 2,
                 handle: 3,
+                device_read_only: false,
                 duped: true,
                 ..obj
             })
@@ -5705,6 +6005,82 @@ mod tests {
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
     }
 
+    /// A CPU map pin keeps a freed scatter object's frames and chain until the device file
+    /// that holds the mmap record is released.
+    #[test]
+    fn cpu_map_pin_holds_a_freed_scatter_chain_until_its_file_is_released() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        let blocker = Backing::Video {
+            offset: 0x0040_0000,
+            bytes: 0x0040_0000,
+            page: PAGE_2M,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 5,
+                size: 0x0040_0000,
+                backing: blocker,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        let mut blk = make_video_block(0x00a0_0000, 3, 0, 0);
+        let granted = table.video_alloc(5, &mut blk, &region).unwrap();
+        assert_ne!(granted.scatter_id, 0);
+        let backing = Backing::Video {
+            offset: granted.offset,
+            bytes: granted.size,
+            page: granted.page,
+            pte_kind: granted.pte_kind,
+            scatter_id: granted.scatter_id,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 2,
+                gpu: 5,
+                size: granted.size,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        let slot = table.reserve_cpu_map_pin().unwrap();
+        table.commit_cpu_map_pin(slot, 0x55, 5, backing);
+        // The free of the object (gpu.rs destruct): the pin is a backing reference, so the
+        // chain is not released and its frames stay out of the allocator.
+        assert!(table.remove(1, 2).is_some());
+        assert!(table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
+        // The same after a rebuild of the extent cache.
+        assert_eq!(table.video_allocated_bytes(6), Ok(0));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
+        let mut next = make_video_block(0x0020_0000, 3, 0, 0);
+        assert_eq!(
+            table.video_alloc(5, &mut next, &region).unwrap().offset,
+            0x00e0_0000
+        );
+        // Another file's release changes nothing.
+        table.release_cpu_map_pins(0x66);
+        assert!(table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
+        // The release of the file: the chain and its frames are free.
+        table.release_cpu_map_pins(0x55);
+        assert!(!table.has_backing_ref(5, backing));
+        assert_eq!(table.scatter_segment_count(), 0);
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
+    }
+
     #[test]
     fn video_orphan_drop_keeps_an_export_pinned_scatter_chain() {
         let region = VideoRegion {
@@ -5726,6 +6102,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5747,6 +6124,7 @@ mod tests {
                 size: granted.size,
                 backing,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5822,6 +6200,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5839,6 +6218,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5877,6 +6257,7 @@ mod tests {
             },
             backing,
             p2p: 0,
+            device_read_only: false,
             duped,
         };
         let mut table: Table = Table::new();
@@ -6078,6 +6459,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6099,6 +6481,7 @@ mod tests {
             handle,
             gpu,
             size: bytes,
+            device_read_only: false,
             duped: false,
             p2p: 0,
             backing: Backing::Video {
@@ -6217,6 +6600,7 @@ mod tests {
             handle,
             gpu: 0,
             size,
+            device_read_only: false,
             duped: false,
             p2p: 0,
             backing: Backing::Virtual {
@@ -6309,5 +6693,304 @@ mod tests {
         check(&mut table, 1, 0x10);
         table.drop_orphans(1, 0x10);
         check(&mut table, 1, 0x10);
+    }
+
+    /// A GPU sink refuses memory of another GPU, for each backing; the own GPU passes.
+    #[test]
+    fn gpu_sink_refuses_memory_of_another_gpu() {
+        let on = |gpu, backing| Object {
+            client: 1,
+            handle: 0x10,
+            gpu,
+            size: PAGE_4K,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let video = Backing::Video {
+            offset: 0x10_0000,
+            bytes: PAGE_4K,
+            page: PAGE_4K,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        let virt = Backing::Virtual {
+            space: 0,
+            range: None,
+            pte_kind: 0,
+            page_size: 0,
+            sparse: false,
+        };
+        for backing in [video, virt] {
+            assert!(usable_on_gpu(&on(1, backing), 1), "own GPU {backing:?}");
+            assert!(
+                !usable_on_gpu(&on(2, backing), 1),
+                "GPU B on GPU A {backing:?}"
+            );
+            assert!(
+                !usable_on_gpu(&on(1, backing), 2),
+                "GPU A on GPU B {backing:?}"
+            );
+        }
+        let mut duped = on(2, video);
+        duped.duped = true;
+        duped.client = 7;
+        assert!(
+            usable_on_gpu(&duped, 2),
+            "a dup keeps the GPU of its memory"
+        );
+        assert!(!usable_on_gpu(&duped, 1));
+    }
+
+    /// One owner may hold at most 1/MEM_MAPPER_OWNER_SHARE of a mapper table; the kernel
+    /// owner is not limited.
+    #[test]
+    fn mem_mapper_owner_quota() {
+        for total in [128usize, 4096] {
+            let cap = total / MEM_MAPPER_OWNER_SHARE;
+            assert!(mem_mapper_owner_may_take(0, total, false));
+            assert!(mem_mapper_owner_may_take(cap - 1, total, false));
+            assert!(
+                !mem_mapper_owner_may_take(cap, total, false),
+                "total {total}"
+            );
+            assert!(!mem_mapper_owner_may_take(total, total, false));
+            assert!(mem_mapper_owner_may_take(cap, total, true));
+        }
+    }
+
+    /// An OS side that counts page frees and user-page unlocks.
+    struct CountFree(u32);
+    impl OsMemory for CountFree {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {
+            self.0 += 1;
+        }
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {
+            self.0 += 1;
+        }
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    #[test]
+    fn a_pinned_object_outlives_its_freed_handle() {
+        let mut table: Table = Table::new();
+        let system = Object {
+            client: 1,
+            handle: 2,
+            gpu: 5,
+            size: 2 * PAGE_4K,
+            backing: Backing::System {
+                pages: 0x77,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+                pte_kind: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        table.insert(system).unwrap();
+        let mut os = CountFree(0);
+        let first = table.pin_object(1, 2).unwrap();
+        let second = table.pin_object(1, 2).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first & 0xf000_0000, PIN_HANDLES);
+        // The user frees its handle: the pins keep the pages.
+        let freed = table.remove(1, 2).unwrap();
+        assert!(table.has_backing_ref(freed.gpu, freed.backing));
+        table.unpin_object(first, &mut os);
+        assert!(table.has_backing_ref(freed.gpu, freed.backing));
+        assert_eq!(os.0, 0);
+        table.unpin_object(second, &mut os);
+        assert!(!table.has_backing_ref(freed.gpu, freed.backing));
+        assert_eq!(os.0, 1);
+        // A pin is dropped once; a handle outside the pin range is not a pin.
+        table.unpin_object(second, &mut os);
+        assert_eq!(os.0, 1);
+        table.insert(system).unwrap();
+        table.unpin_object(2, &mut os);
+        assert!(table.find(1, 2).is_some());
+        // A missing object or a kind that holds no pages gives no pin.
+        assert_eq!(table.pin_object(1, 9), Err(status::OBJECT_NOT_FOUND));
+        let mut register = system;
+        register.handle = 3;
+        register.backing = Backing::Register {
+            offset: 0,
+            bytes: PAGE_4K,
+            write_only: false,
+            bar1: false,
+            compat_window: false,
+        };
+        table.insert(register).unwrap();
+        assert_eq!(table.pin_object(1, 3), Err(status::INVALID_ARGUMENT));
+    }
+
+    fn user_pages_object(client: u32, handle: u32) -> Object {
+        Object {
+            client,
+            handle,
+            gpu: 5,
+            size: PAGE_4K,
+            backing: Backing::UserPages {
+                lock: 1,
+                pages: 2,
+                writable: true,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        }
+    }
+
+    #[test]
+    fn wrapped_pin_handles_skip_a_live_pin() {
+        let mut table: Table = Table::new();
+        table.insert(user_pages_object(1, 2)).unwrap();
+        let live = table.pin_object(1, 2).unwrap();
+        table.next_pin = 0x0fff_ffff;
+        let after_wrap = table.pin_object(1, 2).unwrap();
+        assert_ne!(after_wrap, live);
+    }
+
+    #[test]
+    fn unpin_preserves_a_client_zero_object_outside_the_pin_range() {
+        let mut table: Table = Table::new();
+        let object = user_pages_object(0, 2);
+        table.insert(object).unwrap();
+        let mut os = CountFree(0);
+        table.unpin_object(object.handle, &mut os);
+        assert_eq!(table.find(0, object.handle), Some(object));
+        assert_eq!(os.0, 0);
+    }
+
+    #[test]
+    fn pinned_backing_check_refuses_a_reused_user_handle() {
+        let object = |gpu, lock| Object {
+            client: 1,
+            handle: 2,
+            gpu,
+            size: PAGE_4K,
+            backing: Backing::UserPages {
+                lock,
+                pages: 0x5678,
+                writable: true,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let mut table: Table = Table::new();
+        table.insert(object(5, 0x1234)).unwrap();
+        let pin = table.pin_object(1, 2).unwrap();
+        assert_eq!(table.check_pin_backing(1, 2, pin), Ok(()));
+
+        // Reuse the same client and handle with a different user-page lock.
+        table.remove(1, 2).unwrap();
+        table.insert(object(5, 0xabcd)).unwrap();
+        assert_eq!(
+            table.check_pin_backing(1, 2, pin),
+            Err(status::OBJECT_NOT_FOUND)
+        );
+
+        // Even an identical lock token must belong to the pin's GPU.
+        table.remove(1, 2).unwrap();
+        table.insert(object(6, 0x1234)).unwrap();
+        assert_eq!(
+            table.check_pin_backing(1, 2, pin),
+            Err(status::OBJECT_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn a_pinned_video_object_keeps_its_frames() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        let mut blk = make_video_block(0x0020_0000, 3, 0, 0);
+        let granted = table.video_alloc(5, &mut blk, &region).unwrap();
+        table
+            .insert(Object {
+                client: 1,
+                handle: 2,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: granted.pte_kind,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        let pin = table.pin_object(1, 2).unwrap();
+        let _ = table.remove(1, 2).unwrap();
+        assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
+        table.unpin_object(pin, &mut NoOs);
+        assert_eq!(table.video_allocated_bytes(5), Ok(0));
     }
 }
