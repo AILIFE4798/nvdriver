@@ -893,7 +893,18 @@ pub(crate) fn gp104_runtime_vram(
             return Ok(Some(bytes));
         }
     }
-    let posted = vbios_devinit::gp104_posted(guard).ok_or(-5)?;
+    let posted = match vbios_devinit::gp104_posted(guard) {
+        Some(posted) => posted,
+        // An unreadable completion marker is not evidence of a cold board: on a P400 that this
+        // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
+        // behaviour). Only a readable "not posted" marker starts the cold POST.
+        None if device == QUADRO_P400
+            && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) =>
+        {
+            return Ok(None);
+        }
+        None => return Err(-5),
+    };
     if !posted || progress == DevinitProgress::LaunchIncomplete {
         let firmware = firmware.as_ref().map_err(|e| match e {
             crate::firmware_pack::Error::Request(status) => *status,
