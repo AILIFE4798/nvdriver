@@ -20,7 +20,9 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
- * mapped is this driver's kernel mapping, never a userspace-visible address. */
+ * mapped is this driver's kernel mapping, never a userspace-visible address.
+ * Refuses missing mappings or current geometry that differs from the geometry
+ * retained at mapping creation. Error paths leave the outputs unchanged. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
 /* Caller quiesces engines/IRQs first; leases retain OS resources until drained. */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);

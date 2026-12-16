@@ -38,9 +38,9 @@ rc=0
 for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python3 tools/ioctl_capture/cuda_basic.py"; do
     name=${w%%:*}
     cmd=${w#*:}
-    # Allow baselined failing workloads to be judged solely by replay_diff.py while
-    # skipping diff/baseline updates if capture_stock.sh fails or records zero ioctls,
-    # and stopping the loop immediately on timeout (exit 124).
+    # Preserve records from a failed workload for diagnosis, but reject its
+    # nonzero verdict before diffing or updating a baseline. Stop the loop
+    # immediately on timeout (exit 124).
     # shellcheck disable=SC2086
     CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null
     cap_rc=$?
@@ -54,6 +54,12 @@ for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python
     fi
     if [ ! -s "captures/ours/$name.jsonl" ]; then
         echo "empty capture for $name despite exit=0; refusing to diff or update baseline" >&2
+        rc=1
+        continue
+    fi
+    verdict="captures/ours/$name.verdict"
+    if [ ! -s "$verdict" ] || ! grep -q '^exit=0 ' "$verdict"; then
+        echo "workload failed for $name; retaining stdout/stderr and refusing to diff or update baseline" >&2
         rc=1
         continue
     fi

@@ -1,9 +1,12 @@
 /* Which NVIDIA Vulkan semaphore paths work on this Kepler driver?
  *
- * The timeline-semaphore submit path fails with VK_ERROR_DEVICE_LOST on the
- * 470 driver. This probe tests the binary-semaphore path (what ggml falls
- * back to on RADV) and the timeline path separately, so the failing one is
- * unambiguous.
+ * Historical runs of the timeline section returned VK_ERROR_DEVICE_LOST, but
+ * those submits populated VkTimelineSemaphoreSubmitInfo without naming the
+ * timeline semaphore in VkSubmitInfo::pSignalSemaphores.  They also reused one
+ * command buffer without resetting it.  That does not establish a
+ * timeline-signal implementation failure.  The source below now supplies both
+ * sides of the Vulkan signal mapping and resets the command buffer between
+ * sections; no corrected run is recorded.
  */
 #define VK_NO_PROTOTYPES
 /* Section C submits work that can never retire.  A fence timeout only ends
@@ -29,6 +32,7 @@ static PFN_vkCreateCommandPool ccp;
 static PFN_vkAllocateCommandBuffers acb;
 static PFN_vkBeginCommandBuffer bcb;
 static PFN_vkEndCommandBuffer ecb;
+static PFN_vkResetCommandBuffer rcb;
 static PFN_vkQueueSubmit qs;
 static PFN_vkQueueWaitIdle qwi;
 static PFN_vkCreateSemaphore cs;
@@ -39,6 +43,46 @@ static PFN_vkWaitSemaphores ws;
 static double now_ms(void) {
   struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static int begin_probe_record(PFN_vkResetCommandBuffer rcb,
+                              VkCommandBuffer cb,
+                              const VkCommandBufferBeginInfo *cbbi) {
+  VkResult r = rcb(cb, 0);
+  if (r != VK_SUCCESS) {
+    printf("  vkResetCommandBuffer -> %d\n", r);
+    fflush(stdout);
+    return 0;
+  }
+  r = bcb(cb, cbbi);
+  if (r != VK_SUCCESS) {
+    printf("  vkBeginCommandBuffer -> %d\n", r);
+    fflush(stdout);
+    return 0;
+  }
+  return 1;
+}
+
+static int end_probe_record(PFN_vkEndCommandBuffer ecb, VkCommandBuffer cb) {
+  VkResult r = ecb(cb);
+  if (r != VK_SUCCESS) {
+    printf("  vkEndCommandBuffer -> %d\n", r);
+    fflush(stdout);
+    return 0;
+  }
+  return 1;
+}
+
+static int create_probe_semaphore(VkDevice dev, PFN_vkCreateSemaphore cs,
+                                  const VkSemaphoreCreateInfo *ci,
+                                  VkSemaphore *semaphore) {
+  VkResult r = cs(dev, ci, (const VkAllocationCallbacks *)0, semaphore);
+  if (r != VK_SUCCESS) {
+    printf("  vkCreateSemaphore -> %d\n", r);
+    fflush(stdout);
+    return 0;
+  }
+  return 1;
 }
 
 int main(int argc, char **argv) {
@@ -85,16 +129,22 @@ int main(int argc, char **argv) {
   acb = (PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
   bcb = (PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
   ecb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
+  rcb = (PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
   qs = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
   qwi = (PFN_vkQueueWaitIdle)gdpa(dev, "vkQueueWaitIdle");
   cs = (PFN_vkCreateSemaphore)gdpa(dev, "vkCreateSemaphore");
   gscv = (PFN_vkGetSemaphoreCounterValue)gdpa(dev, "vkGetSemaphoreCounterValue");
   ss = (PFN_vkSignalSemaphore)gdpa(dev, "vkSignalSemaphore");
   ws = (PFN_vkWaitSemaphores)gdpa(dev, "vkWaitSemaphores");
+  if (!rcb) {
+    printf("FAIL unresolved vkResetCommandBuffer\n");
+    return 1;
+  }
 
   VkQueue queue; gdq(dev, 0, 0, &queue);
   VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
   cpi.queueFamilyIndex = 0;
+  cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VkCommandPool pool; ccp(dev, &cpi, (const VkAllocationCallbacks *)0, &pool);
   VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
   cbai.commandPool = pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
@@ -104,15 +154,18 @@ int main(int argc, char **argv) {
 
   /* --- A: plain submit, no semaphore signalling at all --- */
   printf("=== A: plain submit (no semaphore) ===\n");
-  bcb(cb, &cbbi); ecb(cb);
+  if (!begin_probe_record(rcb, cb, &cbbi)) return 1;
+  if (!end_probe_record(ecb, cb)) return 1;
   VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
   si.commandBufferCount = 1; si.pCommandBuffers = &cb;
   double t0 = now_ms();
   VkResult r = qs(queue, 1, &si, VK_NULL_HANDLE);
   double t1 = now_ms();
   printf("  vkQueueSubmit -> %d (%.2f ms)\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
   t0 = now_ms(); r = qwi(queue); t1 = now_ms();
   printf("  vkQueueWaitIdle -> %d (%.2f ms)\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
   /* NOTE: vkQueueWaitIdle has no timeout. Safe here only because these
    * submissions carry no semaphore wait. Never call it after a wait on an
    * unsignalled semaphore. */
@@ -120,15 +173,19 @@ int main(int argc, char **argv) {
   /* --- B: submit signalling a plain BINARY semaphore --- */
   printf("=== B: submit signalling a BINARY semaphore ===\n");
   VkSemaphoreCreateInfo bsci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-  VkSemaphore bsem; cs(dev, &bsci, (const VkAllocationCallbacks *)0, &bsem);
-  bcb(cb, &cbbi); ecb(cb);
+  VkSemaphore bsem;
+  if (!create_probe_semaphore(dev, cs, &bsci, &bsem)) return 1;
+  if (!begin_probe_record(rcb, cb, &cbbi)) return 1;
+  if (!end_probe_record(ecb, cb)) return 1;
   VkSubmitInfo si2 = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
   si2.commandBufferCount = 1; si2.pCommandBuffers = &cb;
   si2.signalSemaphoreCount = 1; si2.pSignalSemaphores = &bsem;
   t0 = now_ms(); r = qs(queue, 1, &si2, VK_NULL_HANDLE); t1 = now_ms();
   printf("  vkQueueSubmit(binary signal) -> %d (%.2f ms)\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
   t0 = now_ms(); r = qwi(queue); t1 = now_ms();
   printf("  vkQueueWaitIdle -> %d (%.2f ms)\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
   /* NOTE: vkQueueWaitIdle has no timeout. Safe here only because these
    * submissions carry no semaphore wait. Never call it after a wait on an
    * unsignalled semaphore. */
@@ -144,8 +201,10 @@ int main(int argc, char **argv) {
    */
   printf("=== C: submit WAITING on an unsignalled binary semaphore (fenced, 2s timeout) ===\n");
   VkSemaphoreCreateInfo bsci2 = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-  VkSemaphore bsem2; cs(dev, &bsci2, (const VkAllocationCallbacks *)0, &bsem2);
-  bcb(cb, &cbbi); ecb(cb);
+  VkSemaphore bsem2;
+  if (!create_probe_semaphore(dev, cs, &bsci2, &bsem2)) return 1;
+  if (!begin_probe_record(rcb, cb, &cbbi)) return 1;
+  if (!end_probe_record(ecb, cb)) return 1;
   VkSubmitInfo si3 = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
   si3.commandBufferCount = 1; si3.pCommandBuffers = &cb;
   si3.waitSemaphoreCount = 1; si3.pWaitSemaphores = &bsem2;
@@ -156,6 +215,7 @@ int main(int argc, char **argv) {
   if (pcf && pwf) pcf(dev, &fci, (const VkAllocationCallbacks *)0, &fence);
   t0 = now_ms(); r = qs(queue, 1, &si3, fence); t1 = now_ms();
   printf("  vkQueueSubmit(binary wait, fenced) -> %d (%.2f ms)\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
   if (pcf && pwf) {
     t0 = now_ms();
     r = pwf(dev, 1, &fence, VK_TRUE, 2ull * 1000ull * 1000ull * 1000ull);
@@ -172,19 +232,24 @@ int main(int argc, char **argv) {
   stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE; stci.initialValue = 0;
   VkSemaphoreCreateInfo tsci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
   tsci.pNext = &stci;
-  VkSemaphore tsem; cs(dev, &tsci, (const VkAllocationCallbacks *)0, &tsem);
-  bcb(cb, &cbbi); ecb(cb);
+  VkSemaphore tsem;
+  if (!create_probe_semaphore(dev, cs, &tsci, &tsem)) return 1;
+  if (!begin_probe_record(rcb, cb, &cbbi)) return 1;
+  if (!end_probe_record(ecb, cb)) return 1;
   uint64_t sig = 1;
   VkTimelineSemaphoreSubmitInfo tl = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
   tl.signalSemaphoreValueCount = 1; tl.pSignalSemaphoreValues = &sig;
   VkSubmitInfo si4 = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
   si4.pNext = &tl; si4.commandBufferCount = 1; si4.pCommandBuffers = &cb;
+  si4.signalSemaphoreCount = 1; si4.pSignalSemaphores = &tsem;
   t0 = now_ms(); r = qs(queue, 1, &si4, VK_NULL_HANDLE); t1 = now_ms();
   printf("  vkQueueSubmit(timeline signal) -> %d (%.2f ms)\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
   uint64_t cv = 0;
   if (gscv) { gscv(dev, tsem, &cv); printf("  counter after submit = %llu\n", (unsigned long long)cv); }
   t0 = now_ms(); r = qwi(queue); t1 = now_ms();
   printf("  vkQueueWaitIdle -> %d (%.2f ms)\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
   /* NOTE: vkQueueWaitIdle has no timeout. Safe here only because these
    * submissions carry no semaphore wait. Never call it after a wait on an
    * unsignalled semaphore. */
@@ -199,6 +264,7 @@ int main(int argc, char **argv) {
     r = ws(dev, &wi, 5ull * 1000ull * 1000ull * 1000ull);
     t1 = now_ms();
     printf("  vkWaitSemaphores -> %d (%.2f ms)\n", r, t1 - t0); fflush(stdout);
+    if (r != VK_SUCCESS) return 1;
   }
   printf("DONE\n");
   return 0;

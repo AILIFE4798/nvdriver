@@ -75,6 +75,7 @@ alias_mount_state() {
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
+    sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
     # Keep the daemon if it can serve stock GPUs or the module state is unknown.
     if module_list=$(lsmod) &&
         grep -q '^nvidia_rs ' <<<"$module_list" &&
@@ -247,6 +248,7 @@ for f in \
   /etc/udev/rules.d/70-nvdriver.rules \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
   /usr/local/sbin/nvdriver-cdi-patch \
+  /usr/local/sbin/nvdriver-tune \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf; do
   if [ -e "$f" ]; then
     sudo rm -f -- "$f"
@@ -254,13 +256,15 @@ for f in \
   fi
 done
 sudo rmdir /etc/systemd/system/nvidia-cdi-refresh.service.d 2>/dev/null || true
-if [ -e /etc/systemd/system/nvdriver-devnodes.service ]; then
-  if have_systemd; then
-    sudo systemctl disable nvdriver-devnodes.service 2>/dev/null || true
+for unit in nvdriver-devnodes.service nvdriver-tune.service; do
+  if [ -e "/etc/systemd/system/$unit" ]; then
+    if have_systemd; then
+      sudo systemctl disable "$unit" 2>/dev/null || true
+    fi
+    sudo rm -f "/etc/systemd/system/$unit"
+    echo "removed /etc/systemd/system/$unit"
   fi
-  sudo rm -f /etc/systemd/system/nvdriver-devnodes.service
-  echo "removed /etc/systemd/system/nvdriver-devnodes.service"
-fi
+done
 if have_systemd; then
   sudo systemctl daemon-reload 2>/dev/null || true
 fi

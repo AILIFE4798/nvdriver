@@ -26,7 +26,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_os_capable_admin() -> bool;
-    fn nv_rs_os_tgid() -> u32;
+    pub(crate) fn nv_rs_os_tgid() -> u32;
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 
@@ -126,8 +126,19 @@ struct Chan {
     userd_pa: u64,
     userd_mem: u32,
     err_mem: u32,
+    /// Original `NV01_CONTEXT_DMA` (`0x0002`) handle and monotonic `gpu::Table` entry identity
+    /// from `hObjectError`, or `0` if none / direct memory.
+    err_ctxdma: u32,
+    err_ctxdma_id: u64,
+    /// Monotonic channel insertion sequence (`>= 1`, `0` when free) preserving stock
+    /// `kfifoChannelListAppend` TSG membership order even when freed slots are reused.
+    alloc_seq: u64,
     /// True when allocated with `NVOS04_FLAGS_PRIVILEGED_CHANNEL_TRUE` (root/kernel).
     privileged: bool,
+    /// True once the host mirror was dropped after an unconfirmed GSP-RM free: firmware-owned
+    /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
+    /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
+    host_retired: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +200,7 @@ pub(crate) struct Objects {
     unretired_vas_oom: bool,
     chids: [u64; CHIDS / 64],
     tsg_ids: [u64; TSG_IDS / 64],
+    next_chan_seq: u64,
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
     flcn_loaded: bool,
     flcn_count: usize,
@@ -235,6 +247,12 @@ impl Objects {
         self.chan
             .iter()
             .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
+    }
+
+    fn live_chan(&self, client: u32, handle: u32) -> Option<usize> {
+        self.chan.iter().position(|c| {
+            c.handle != 0 && !c.host_retired && c.client == client && c.handle == handle
+        })
     }
 
     pub(crate) fn channel_tsg(&self, client: u32, handle: u32) -> Option<u32> {
@@ -286,6 +304,19 @@ impl Objects {
 
     fn free_chid(&self, from: usize) -> Option<usize> {
         (from..CHIDS).find(|&i| !self.chid_used(i))
+    }
+
+    pub(crate) fn alloc_internal_chid(&mut self) -> Option<u32> {
+        let chid = self.free_chid(CHID_MIN)?;
+        self.chid_set(chid, true);
+        Some(chid as u32)
+    }
+
+    pub(crate) fn free_internal_chid(&mut self, chid: u32) {
+        let idx = chid as usize;
+        if idx < CHIDS {
+            self.chid_set(idx, false);
+        }
     }
 
     #[cfg(test)]
@@ -447,6 +478,39 @@ impl SysPool {
         );
     }
 
+    #[inline(never)]
+    pub fn alloc_dma_buf(&mut self, buf: &mut DmaBuf, bytes: u64) -> Result<(), i32> {
+        if !self.open || bytes == 0 {
+            return Err(EINVAL);
+        }
+        let aligned = fw::align_up(bytes, 0x1000);
+        buf.alloc_into(&mut self.dma, aligned)?;
+        let mut off = 0u64;
+        while off < aligned {
+            if let Err(e) = buf.write(&mut self.dma, off, &ZERO_PAGE) {
+                buf.free(&mut self.dma);
+                return Err(e);
+            }
+            off += 0x1000;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn free_dma_buf(&mut self, buf: &mut DmaBuf) {
+        if self.open && buf.live {
+            buf.free(&mut self.dma);
+        }
+    }
+
+    pub fn dma(&self) -> &LinuxDma {
+        &self.dma
+    }
+
+    pub fn dma_mut(&mut self) -> &mut LinuxDma {
+        &mut self.dma
+    }
+
     pub fn abandon_pci(&mut self) -> bool {
         if !self.open {
             return true;
@@ -606,6 +670,10 @@ pub(crate) fn vas_kernel_side_staged(
         .mem
         .vas_server_pdes(&mut p.get()[..0xb8])
         .map_err(|e| (e, false, 0))?;
+    if let Err(e) = g.fb_flush() {
+        free_space(g, root);
+        return Err((e, false, 0));
+    }
     let st = match g.rm_page_directory_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
         Ok(st) => st,
         Err((e, false)) => {
@@ -720,9 +788,10 @@ pub(crate) fn is_vas_space_unretired(g: &Ga10xGpu, root: u64, space_id: u64) -> 
     if g.objs.unretired_vas_oom {
         return true;
     }
-    g.objs.unretired_vas.iter().any(|&(r, sid)| {
-        r != 0 && (root == 0 || r == root) && (space_id == 0 || sid == space_id)
-    })
+    g.objs
+        .unretired_vas
+        .iter()
+        .any(|&(r, sid)| r != 0 && (root == 0 || r == root) && (space_id == 0 || sid == space_id))
 }
 
 /// Returns `true` if `g` has any live implicit device default VA space or quarantined unretired
@@ -747,7 +816,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
+    if g.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
@@ -1022,7 +1091,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+        if g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -1087,9 +1156,13 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_size = 0;
     c.notif_index = 0;
     c.userd_pa = 0;
+    c.alloc_seq = 0;
     c.privileged = false;
+    c.host_retired = false;
     c.userd_mem = 0;
     c.err_mem = 0;
+    c.err_ctxdma = 0;
+    c.err_ctxdma_id = 0;
     g.mem.free(inst, 0x1000);
 }
 #[inline(never)]
@@ -1170,7 +1243,7 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
     };
 }
 
-fn put_memdesc(
+pub(crate) fn put_memdesc(
     p: &mut [u8],
     off: usize,
     base: u64,
@@ -1391,6 +1464,8 @@ pub(crate) fn channel_alloc(
     err_size: u64,
     err_vram: bool,
     err_mem: u32,
+    err_ctxdma: u32,
+    err_ctxdma_id: u64,
     dev_space_id: u64,
 ) -> Result<u32, i32> {
     if object == 0 {
@@ -1529,6 +1604,8 @@ pub(crate) fn channel_alloc(
         } else {
             0
         };
+        g.objs.next_chan_seq += 1;
+        let alloc_seq = g.objs.next_chan_seq;
         let c = &mut g.objs.chan[slot];
         c.client = client;
         c.handle = object;
@@ -1557,7 +1634,15 @@ pub(crate) fn channel_alloc(
         c.userd_pa = userd_pa;
         c.userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
         c.err_mem = if err_pa != 0 { err_mem } else { 0 };
+        c.err_ctxdma = if err_pa != 0 { err_ctxdma } else { 0 };
+        c.err_ctxdma_id = if err_pa != 0 && err_ctxdma != 0 {
+            err_ctxdma_id
+        } else {
+            0
+        };
+        c.alloc_seq = alloc_seq;
         c.privileged = admin;
+        c.host_retired = false;
     }
     g.objs.chid_set(chid as usize, true);
     if user.len() >= l.cid + 4 {
@@ -1578,7 +1663,7 @@ pub(crate) fn channel_layout(g: &Ga10xGpu) -> nv_rs_core::gpu::gsp_gmc::rm_layou
 
 // ---- GR contexts ----
 
-const GOLD_CLIENT: u32 = 0xc1e0_f001;
+const GOLD_CLIENT: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_GOLDEN;
 const GOLD_DEVICE: u32 = 0xcaf0_0000;
 const GOLD_SUBDEV: u32 = 0xcaf0_0001;
 const GOLD_GROUP: u32 = 0xcaf0_0002;
@@ -2148,8 +2233,8 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            let _ = g.mem.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            g.fb_flush()?;
+            g.mem.tlb_invalidate(root)?;
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {
@@ -2371,7 +2456,7 @@ pub(crate) fn set_work_submit_token_notif_index(
     object: u32,
     index: u32,
 ) -> u32 {
-    let Some(c) = g.objs.chan(client, object) else {
+    let Some(c) = g.objs.live_chan(client, object) else {
         return ST_OBJECT_NOT_FOUND;
     };
     // Clobbering slot 0 (NV_CHANNELGPFIFO_NOTIFICATION_TYPE_ERROR) is illegal.
@@ -2397,7 +2482,7 @@ pub(crate) fn set_work_submit_token_notif_index(
 
 #[inline(never)]
 pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
-    let c = g.objs.chan(client, object)?;
+    let c = g.objs.live_chan(client, object)?;
     Some(g.objs.chan[c].chid)
 }
 
@@ -2407,7 +2492,23 @@ pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Opti
     Some(g.objs.chan[c].engine)
 }
 
+/// Marks channel slot(s) whose host mirror was dropped after an unconfirmed GSP-RM free as
+/// ineligible for host-side control lookup and TSG error-notifier fan-out, while retaining
+/// firmware-owned backing resources until `client_free`/`release_all`.
+#[inline(never)]
+pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option<u32>) {
+    for c in &mut g.objs.chan {
+        if c.handle != 0 && c.client == client && object.is_none_or(|h| c.handle == h) {
+            c.host_retired = true;
+        }
+    }
+}
+
 pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
+    #[cfg(test)]
+    if g.mem.regs.0.is_null() {
+        return 0;
+    }
     let r = g.mem.regs;
     loop {
         let hi = r.rd(0x9410);
@@ -2419,6 +2520,187 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
 }
 
 
+/// Builds the `NV_VIRTUAL_FUNCTION_DOORBELL` work-submit token for `(runlist, chid)` across
+/// Turing through Blackwell (`kfifoGenerateWorkSubmitTokenHal_{TU102,GA100,GB100,GB202}`).
+pub(crate) fn work_submit_token_for(g: &Ga10xGpu, runlist: u8, chid: u32) -> u32 {
+    // Same encoder as `work_submit_token`; the scrubber already knows its runlist id.
+    nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id())
+        .encode(runlist, chid)
+}
+
+fn chan_engine_nv2080(g: &mut Ga10xGpu, c: usize) -> Option<u32> {
+    let ch = g.objs.chan[c];
+    if let Some(t) = g.objs.chan_tsg(c) {
+        Some(if g.objs.tsg[t].engine != 0 {
+            g.objs.tsg[t].engine
+        } else {
+            1
+        })
+    } else if ch.tsg != 0 {
+        None
+    } else if ch.engine != 0 {
+        Some(ch.engine)
+    } else {
+        Some(1)
+    }
+}
+
+fn write_notifier_slot(
+    g: &Ga10xGpu,
+    ch: &Chan,
+    slot: u64,
+    rec: &[u8; fw::NV_NOTIFICATION_BYTES],
+) -> u32 {
+    let need = fw::NV_NOTIFICATION_BYTES as u64;
+    let Some(slot_off) = slot.checked_mul(need) else {
+        return ST_OBJECT_NOT_FOUND;
+    };
+    let Some(end) = slot_off.checked_add(need) else {
+        return ST_OBJECT_NOT_FOUND;
+    };
+    if ch.err_mem == 0 || ch.err_size < end {
+        return ST_OBJECT_NOT_FOUND;
+    }
+    if ch.err != 0
+        && let Some(base) = ch.err_off.checked_add(slot_off)
+        && base.checked_add(need).is_some()
+    {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
+        let (prefix_len, tail_len) = fw::notifier_prefix_tail(base);
+        let st =
+            unsafe { nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), prefix_len) };
+        if st != 0 {
+            return st;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        return unsafe {
+            nv_rs_rmapi_os_kernel_write(
+                gpu_id,
+                ch.err,
+                base + prefix_len as u64,
+                rec[prefix_len..].as_ptr(),
+                tail_len,
+            )
+        };
+    }
+    if ch.err_vram
+        && ch.err_pa != 0
+        && let Some(pa) = ch.err_pa.checked_add(slot_off)
+        && pa.checked_add(need).is_some()
+    {
+        return match fw::write_vram_notification_ordered(
+            |addr| g.mem.try_rd32(addr),
+            |addr, word| g.mem.try_wr32(addr, word),
+            pa,
+            rec,
+        ) {
+            Ok(()) => 0,
+            Err(_) => ST_INVALID_STATE,
+        };
+    }
+    ST_OBJECT_NOT_FOUND
+}
+
+fn write_error_notifier_slot0(
+    g: &Ga10xGpu,
+    ch: &Chan,
+    rec: &[u8; fw::NV_NOTIFICATION_BYTES],
+) -> u32 {
+    write_notifier_slot(g, ch, 0, rec)
+}
+
+fn set_error_notifier_with(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    each_in_tsg: bool,
+    mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
+    mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+) -> u32 {
+    let Some(c) = g.objs.live_chan(client, object) else {
+        return ST_OBJECT_NOT_FOUND;
+    };
+    let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    let (ch_client, ch_tsg, ch_err_ctxdma, ch_err_ctxdma_id) = (
+        g.objs.chan[c].client,
+        g.objs.chan[c].tsg,
+        g.objs.chan[c].err_ctxdma,
+        g.objs.chan[c].err_ctxdma_id,
+    );
+    if each_in_tsg && ch_tsg != 0 {
+        // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
+        // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
+        let mut prev_seq = 0u64;
+        let mut notify_err = 0u32;
+        loop {
+            let mut next: Option<(u64, usize)> = None;
+            for i in 0..MAX_CHAN {
+                let member = &g.objs.chan[i];
+                if member.handle != 0
+                    && !member.host_retired
+                    && member.client == ch_client
+                    && member.tsg == ch_tsg
+                    && member.alloc_seq > prev_seq
+                    && next.is_none_or(|(best_seq, _)| member.alloc_seq < best_seq)
+                {
+                    next = Some((member.alloc_seq, i));
+                }
+            }
+            let Some((seq, idx)) = next else {
+                break;
+            };
+            let member = &g.objs.chan[idx];
+            // Stock `krcErrorSetNotifier_IMPL` invokes the notifier writer per TSG member,
+            // sampling PTIMER independently inside each member's write (`method_notification.c`).
+            let rec = fw::error_notifier_record(sample_time(g), engine);
+            let st = write_slot(g, member, &rec);
+            if st != 0 {
+                return if notify_err != 0 { notify_err } else { st };
+            }
+            if member.err_ctxdma != 0 {
+                let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
+                if notify_st != 0 && notify_err == 0 {
+                    notify_err = notify_st;
+                }
+            }
+            prev_seq = seq;
+        }
+        notify_err
+    } else {
+        let rec = fw::error_notifier_record(sample_time(g), engine);
+        let st = write_slot(g, &g.objs.chan[c], &rec);
+        if st == 0 && ch_err_ctxdma != 0 {
+            return on_write(g, ch_err_ctxdma, ch_err_ctxdma_id);
+        }
+        st
+    }
+}
+
+/// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`): CPU-RM only on GSP-RM
+/// (`kchannelCtrlCmdSetErrorNotifier_IMPL` -> `krcErrorSetNotifier_IMPL` in 580.178.04 & 620.73.04).
+/// Writes slot 0 (`ROBUST_CHANNEL_GR_EXCEPTION`, engine type, status `0xffff`) of the channel's
+/// error notifier, or of every channel in its explicit TSG when `each_in_tsg` is set; stops on
+/// the first channel without a valid error notifier with `NV_ERR_OBJECT_NOT_FOUND`.
+#[inline(never)]
+pub(crate) fn set_error_notifier(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    each_in_tsg: bool,
+    on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+) -> u32 {
+    set_error_notifier_with(
+        g,
+        client,
+        object,
+        each_in_tsg,
+        ptimer,
+        write_error_notifier_slot0,
+        on_write,
+    )
+}
+
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the
 /// channel's error notifier, `NvNotification` slot `token_notif_idx` (default 1 =
@@ -2426,52 +2708,50 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
 /// timeStamp (PTIMER ns), info32 = token, info16 = 0, status = IN_PROGRESS | 0x7fff, the status written last. libcuda
 /// reads the token there and rings the doorbell only once it has it.
 #[inline(never)]
-pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
-    let c = g.objs.chan(client, object)?;
-    let ch = g.objs.chan[c];
-    let engine_nv2080 = if let Some(t) = g.objs.chan_tsg(c) {
-        if g.objs.tsg[t].engine != 0 {
-            g.objs.tsg[t].engine
+pub(crate) fn work_submit_token(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+) -> Result<Option<u32>, u32> {
+    let Some(c) = g.objs.live_chan(client, object) else {
+        return if g.objs.chan(client, object).is_some() {
+            Err(ST_OBJECT_NOT_FOUND)
         } else {
-            1
-        }
-    } else if ch.tsg != 0 {
-        return None;
-    } else if ch.engine != 0 {
-        ch.engine
-    } else {
-        1
+            Ok(None)
+        };
+    };
+    let ch = g.objs.chan[c];
+    let Some(engine_nv2080) = chan_engine_nv2080(g, c) else {
+        return Ok(None);
     };
     let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
-    let token = g.engine_topology().work_submit_token(policy, engine_nv2080, ch.chid)?;
-    let notif_off = u64::from(ch.notif_index.max(1)) * 16;
-    if ch.err != 0
+    let Some(token) = g
+        .engine_topology()
+        .work_submit_token(policy, engine_nv2080, ch.chid)
+    else {
+        return Ok(None);
+    };
+    let slot = u64::from(ch.notif_index.max(1));
+    let notif_off = slot * 16;
+    if ch.err_mem != 0
         && notif_off
             .checked_add(16)
             .is_some_and(|end| end <= ch.err_size)
-        && ch.err_off.checked_add(notif_off + 16).is_some()
+        && ((ch.err != 0 && ch.err_off.checked_add(notif_off + 16).is_some())
+            || (ch.err_vram && ch.err_pa != 0 && ch.err_pa.checked_add(notif_off + 16).is_some()))
     {
         // NvNotification slot `notif_index` at `err_off`: timeStamp, info32, then info16 + status (written last)
-        let base = ch.err_off + notif_off;
         let ns = ptimer(g);
-        let mut rec = [0u8; 12];
+        let mut rec = [0u8; fw::NV_NOTIFICATION_BYTES];
         let _ = fw::wr64(&mut rec, 0, ns);
         let _ = fw::wr32(&mut rec, 8, token);
-        let tail = 0xffff_0000u32.to_le_bytes();
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
-        unsafe {
-            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), rec.len());
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base + 12, tail.as_ptr(), tail.len());
+        let _ = fw::wr32(&mut rec, 12, 0xffff_0000);
+        let st = write_notifier_slot(g, &g.objs.chan[c], slot, &rec);
+        if st != 0 {
+            return Err(st);
         }
-    } else if ch.err_vram && ch.err_pa != 0 && notif_off + 16 <= ch.err_size {
-        let ns = ptimer(g);
-        g.mem.wr64(ch.err_pa + notif_off, ns);
-        g.mem.wr32(ch.err_pa + notif_off + 8, token);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        g.mem.wr32(ch.err_pa + notif_off + 12, 0xffff_0000);
     }
-    Some(token)
+    Ok(Some(token))
 }
 
 /// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->
@@ -2824,6 +3104,22 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_test_channel(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+    err_mem: u32,
+    err_ctxdma: u32,
+) {
+    g.objs.chan[0].client = client;
+    g.objs.chan[0].handle = handle;
+    g.objs.chan[0].err_mem = err_mem;
+    g.objs.chan[0].err_ctxdma = err_ctxdma;
+    g.objs.chan[0].err_size = 64;
+    g.objs.chan[0].alloc_seq = 1;
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2936,7 +3232,7 @@ mod tests {
                 let mut user = [0u8; 0x170];
                 let st = channel_alloc(
                     g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false, 0,
-                    0,
+                    0, 0, 0,
                 );
                 let count = g
                     .objs
@@ -2992,5 +3288,179 @@ mod tests {
         assert_eq!(free_res, Err(crate::ga10x_gsp::EIO));
         assert_eq!(alloc_res, Err(EBUSY));
         assert!(still_retained);
+    }
+
+    #[test]
+    fn set_error_notifier_notifies_ctxdma_per_successful_write_only() {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                let client = 0xc1d0_0001;
+                let tsg = 0xa06c_0001;
+                g.objs.tsg[0].client = client;
+                g.objs.tsg[0].handle = tsg;
+                g.objs.tsg[0].engine = 1;
+
+                // Populate channels out of slot order to verify alloc_seq traversal and ContextDma notification.
+                for (slot, handle, err_mem, err_ctxdma, alloc_seq, host_retired) in [
+                    (2usize, 0xc36f_0001u32, 0x3001u32, 0x2001u32, 10u64, false),
+                    (0, 0xc36f_0002, 0x3002, 0x2002, 20, false),
+                    // Direct memory hObjectError (no ContextDma) succeeds without a ContextDma event.
+                    (1, 0xc36f_0003, 0x3003, 0, 30, false),
+                    // Host-retired sibling is skipped in TSG fan-out.
+                    (3, 0xc36f_0004, 0x3004, 0x2004, 15, true),
+                ] {
+                    g.objs.chan[slot].client = client;
+                    g.objs.chan[slot].handle = handle;
+                    g.objs.chan[slot].parent = tsg;
+                    g.objs.chan[slot].tsg = tsg;
+                    g.objs.chan[slot].err_mem = err_mem;
+                    g.objs.chan[slot].err_ctxdma = err_ctxdma;
+                    g.objs.chan[slot].err_size = 64;
+                    g.objs.chan[slot].alloc_seq = alloc_seq;
+                    g.objs.chan[slot].host_retired = host_retired;
+                }
+
+                let mut notified = std::vec::Vec::new();
+                let mut ts_samples = 0u64;
+                let mut seen_ts = std::vec::Vec::new();
+                let st = set_error_notifier_with(
+                    g,
+                    client,
+                    0xc36f_0001,
+                    true,
+                    |_| {
+                        ts_samples += 1;
+                        0x1000_0000_0000_0000 + ts_samples
+                    },
+                    |_, _, rec| {
+                        let hi = u64::from(fw::rd32(rec, 0).unwrap());
+                        let lo = u64::from(fw::rd32(rec, 4).unwrap());
+                        seen_ts.push((hi << 32) | lo);
+                        0
+                    },
+                    |_, ctxdma, _| {
+                        notified.push(ctxdma);
+                        0
+                    },
+                );
+                assert_eq!(st, 0);
+                assert_eq!(notified, std::vec![0x2001, 0x2002]);
+                assert_eq!(
+                    seen_ts,
+                    std::vec![
+                        0x1000_0000_0000_0001,
+                        0x1000_0000_0000_0002,
+                        0x1000_0000_0000_0003,
+                    ],
+                    "each live TSG member must sample ptimer independently"
+                );
+
+                // Failed write on single channel does not notify and samples ptimer exactly once.
+                let mut single_fail = std::vec::Vec::new();
+                let mut single_samples = 0u64;
+                let st = set_error_notifier_with(
+                    g,
+                    client,
+                    0xc36f_0001,
+                    false,
+                    |_| {
+                        single_samples += 1;
+                        single_samples
+                    },
+                    |_, _, _| ST_OBJECT_NOT_FOUND,
+                    |_, ctxdma, _| {
+                        single_fail.push(ctxdma);
+                        0
+                    },
+                );
+                assert_eq!(st, ST_OBJECT_NOT_FOUND);
+                assert_eq!(single_samples, 1);
+                assert!(single_fail.is_empty());
+
+                // Mid-TSG write failure stops and skips notification for the failing channel, while
+                // keeping notification for earlier channels whose notifier write succeeded.
+                let mut partial = std::vec::Vec::new();
+                let st = set_error_notifier_with(
+                    g,
+                    client,
+                    0xc36f_0001,
+                    true,
+                    |_| 1,
+                    |_, ch, _| {
+                        if ch.handle == 0xc36f_0002 {
+                            ST_OBJECT_NOT_FOUND
+                        } else {
+                            0
+                        }
+                    },
+                    |_, ctxdma, _| {
+                        partial.push(ctxdma);
+                        0
+                    },
+                );
+                assert_eq!(st, ST_OBJECT_NOT_FOUND);
+                assert_eq!(partial, std::vec![0x2001]);
+
+                // Earlier listener-delivery failure must be preserved if a later TSG member's write
+                // fails, while still stopping traversal at the failing member.
+                let mut written_before_stop = std::vec::Vec::new();
+                let st = set_error_notifier_with(
+                    g,
+                    client,
+                    0xc36f_0001,
+                    true,
+                    |_| 1,
+                    |_, ch, _| {
+                        written_before_stop.push(ch.handle);
+                        if ch.handle == 0xc36f_0002 {
+                            ST_OBJECT_NOT_FOUND
+                        } else {
+                            0
+                        }
+                    },
+                    |_, ctxdma, _| if ctxdma == 0x2001 { 0x51 } else { 0 },
+                );
+                assert_eq!(
+                    st, 0x51,
+                    "first nonzero failure (earlier notify_err) must not be hidden by later write failure"
+                );
+                assert_eq!(written_before_stop, std::vec![0xc36f_0001, 0xc36f_0002]);
+
+                // Listener-delivery failure on an earlier TSG member must NOT halt notifier writes
+                // or notifications for subsequent valid TSG members; returns the first delivery
+                // error after completing traversal.
+                let mut written = std::vec::Vec::new();
+                let mut delivered = std::vec::Vec::new();
+                let st = set_error_notifier_with(
+                    g,
+                    client,
+                    0xc36f_0001,
+                    true,
+                    |_| 1,
+                    |_, ch, _| {
+                        written.push(ch.handle);
+                        0
+                    },
+                    |_, ctxdma, _| {
+                        delivered.push(ctxdma);
+                        if ctxdma == 0x2001 { 0x51 } else { 0 }
+                    },
+                );
+                assert_eq!(st, 0x51);
+                assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002, 0xc36f_0003]);
+                assert_eq!(delivered, std::vec![0x2001, 0x2002]);
+
+                // Host-retired channel must be rejected by token and notifier-index controls.
+                assert_eq!(
+                    set_work_submit_token_notif_index(g, client, 0xc36f_0004, 2),
+                    ST_OBJECT_NOT_FOUND
+                );
+                assert_eq!(
+                    work_submit_token(g, client, 0xc36f_0004),
+                    Err(ST_OBJECT_NOT_FOUND)
+                );
+            });
+        });
     }
 }

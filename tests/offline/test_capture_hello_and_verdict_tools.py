@@ -101,6 +101,12 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
+            # Existing permissive capture artifacts must be tightened before use.
+            (tmp_root / "captures/sub").mkdir(parents=True)
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
+                artifact.write_text("old private data\n")
+                artifact.chmod(0o644)
             ok = subprocess.run(
                 ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
                 capture_output=True,
@@ -109,6 +115,29 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
+            self.assertEqual(
+                (tmp_root / "captures/sub/ok_case.verdict").read_text(),
+                "exit=0 records=0\n")
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
+
+            # A refused rerun must preserve the previous capture diagnostics.
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
+                artifact.write_text("previous diagnostics\n")
+                artifact.chmod(0o644)
+            refused = subprocess.run(
+                ["sh", tmp_script, "run", "sub/preflight_case", "--", "true"],
+                env={**os.environ, "CAPTURE_TIMEOUT": "0"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
+                self.assertEqual(artifact.read_text(), "previous diagnostics\n")
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
@@ -117,6 +146,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertEqual(fail.returncode, 7, fail.stdout + fail.stderr)
             self.assertIn("exit=7", fail.stdout)
+            self.assertEqual(
+                (tmp_root / "captures/sub/fail_case.verdict").read_text(),
+                "exit=7 records=0\n")
 
             # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits when
             # ioctl records were captured, but keeps sudo failures, empty captures (0 records),
@@ -138,6 +170,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertEqual(
+                (tmp_root / "captures/sub/allowed_fail.verdict").read_text(),
+                "exit=7 records=1\n")
 
             empty_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/empty_fail", "--", "sh", "-c", "exit 7"],
@@ -170,8 +205,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
+            self.assertEqual(
+                (tmp_root / "captures/sub/timeout_case.verdict").read_text(),
+                "exit=124 records=0\n")
 
-            for bad_timeout in ("--help", "0", "-5", "abc"):
+            for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
                     ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
                     env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},

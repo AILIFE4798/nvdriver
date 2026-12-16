@@ -41,6 +41,7 @@ static PFN_vkCreateCommandPool pvkCreateCommandPool;
 static PFN_vkAllocateCommandBuffers pvkAllocateCommandBuffers;
 static PFN_vkBeginCommandBuffer pvkBeginCommandBuffer;
 static PFN_vkEndCommandBuffer pvkEndCommandBuffer;
+static PFN_vkResetCommandBuffer pvkResetCommandBuffer;
 static PFN_vkQueueSubmit pvkQueueSubmit;
 static PFN_vkQueueWaitIdle pvkQueueWaitIdle;
 static PFN_vkCreateFence pvkCreateFence;
@@ -110,6 +111,7 @@ static void load_device_fns(VkDevice dev) {
   pvkAllocateCommandBuffers = (PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
   pvkBeginCommandBuffer = (PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
   pvkEndCommandBuffer = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
+  pvkResetCommandBuffer = (PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
   pvkQueueSubmit = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
   pvkQueueWaitIdle = (PFN_vkQueueWaitIdle)gdpa(dev, "vkQueueWaitIdle");
   pvkCreateFence = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
@@ -129,6 +131,7 @@ static void load_device_fns(VkDevice dev) {
       {"vkAllocateDescriptorSets",(void*)pvkAllocateDescriptorSets},{"vkUpdateDescriptorSets",(void*)pvkUpdateDescriptorSets},
       {"vkCreateCommandPool",(void*)pvkCreateCommandPool},{"vkAllocateCommandBuffers",(void*)pvkAllocateCommandBuffers},
       {"vkBeginCommandBuffer",(void*)pvkBeginCommandBuffer},{"vkEndCommandBuffer",(void*)pvkEndCommandBuffer},
+      {"vkResetCommandBuffer",(void*)pvkResetCommandBuffer},
       {"vkQueueSubmit",(void*)pvkQueueSubmit},{"vkQueueWaitIdle",(void*)pvkQueueWaitIdle},
       {"vkCreateFence",(void*)pvkCreateFence},{"vkCmdBindPipeline",(void*)pvkCmdBindPipeline},
       {"vkCmdBindDescriptorSets",(void*)pvkCmdBindDescriptorSets},{"vkCmdDispatch",(void*)pvkCmdDispatch},
@@ -290,6 +293,7 @@ int main(int argc, char **argv) {
 
   VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
   cpi.queueFamilyIndex = qf;
+  cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VkCommandPool cp; VK(pvkCreateCommandPool(dev, &cpi, NULL, &cp));
 
   VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
@@ -327,6 +331,7 @@ int main(int argc, char **argv) {
     printf("--- timing %d identical submit+wait cycles ---\n", iters);
     for (int it = 0; it < iters; it++) {
       struct timespec t0, t1;
+      VK(pvkResetCommandBuffer(cb, 0));
       clock_gettime(CLOCK_MONOTONIC, &t0);
       pvkBeginCommandBuffer(cb, &cbbi);
       pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);

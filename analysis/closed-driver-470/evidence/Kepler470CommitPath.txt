@@ -1,6 +1,6 @@
 The 470's Kepler engine-context commit path
 
-module: /tmp/opencode/kepler-470/nvidia.ko
+module: analysis/closed-driver-470/nvidia.ko
   sha256: 4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac
   target: _nv020303rm @ 0x3ee070, 2714 bytes
 
@@ -215,8 +215,9 @@ module: /tmp/opencode/kepler-470/nvidia.ko
   and calls chip-HAL slot +0x5e8.  For Kepler
   that slot contains _nv020303rm, the body carrying the
   diagnostic name fifoCommitEngineContext_GK104.  This is the
-  relevant control entry and handler; the full 470 RM-control
-  catalogue remains a separate, larger recovery.
+  relevant control entry and handler.  The complete exported
+  470 RM-control catalogue is recovered separately in
+  evidence/Kepler470RmControlCatalogue.txt.
 
 === 7. what this establishes ===
   The relocation-only call graph cannot resolve the indirect

@@ -1,18 +1,18 @@
-/* Which NVIDIA driver versions expose the timeline-semaphore submit path?
+/* Which NVIDIA driver versions expose the timeline-semaphore API?
  *
  * The NVIDIA 470 driver (Kepler) exposes the device-level timeline entry
  * points and reports timelineSemaphore=true from
- * VkPhysicalDeviceTimelineSemaphoreFeatures, but a submit that
- * signals a timeline semaphore fails with VK_ERROR_DEVICE_LOST and the driver
- * then deadlocks in nvidia_close. RADV, by contrast, does not expose the
- * device-level entry points at all.
+ * VkPhysicalDeviceTimelineSemaphoreFeatures.  RADV, by contrast, does not
+ * expose the device-level entry points at all.
  *
- * A capability gate therefore cannot tell them apart: the broken driver looks
- * more capable than the working one.
+ * A capability gate therefore cannot tell them apart: the NVIDIA driver looks
+ * more capable than the other one.  The retained behavioural
+ * evidence does not isolate timeline signalling as the cause of the observed
+ * device loss, so the exclusion remains conservative.
  *
  * This probe reports the driver's own identity so the gate can be based on
  * what the driver says about itself rather than on a behavioural test that
- * would itself trigger the fault. It creates no semaphores and issues no
+ * reached the failing operation. It creates no semaphores and issues no
  * submissions.
  */
 #define VK_NO_PROTOTYPES

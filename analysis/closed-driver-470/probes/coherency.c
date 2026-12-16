@@ -104,6 +104,7 @@ int main(int argc, char **argv) {
   PFN_vkUpdateDescriptorSets uds = (PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
   PFN_vkCreateCommandPool ccp = (PFN_vkCreateCommandPool)gdpa(dev, "vkCreateCommandPool");
   PFN_vkAllocateCommandBuffers acb = (PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
+  PFN_vkResetCommandBuffer rcb = (PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
   PFN_vkBeginCommandBuffer bcb = (PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
   PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
   PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
@@ -114,6 +115,7 @@ int main(int argc, char **argv) {
   PFN_vkCmdBindPipeline cbp = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
   PFN_vkCmdBindDescriptorSets cbds = (PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
   PFN_vkCmdDispatch cdisp = (PFN_vkCmdDispatch)gdpa(dev, "vkCmdDispatch");
+  PFN_vkCmdPipelineBarrier cpb = (PFN_vkCmdPipelineBarrier)gdpa(dev, "vkCmdPipelineBarrier");
 
   const uint32_t N = 64;
   VkDeviceSize bytes = N * 4;
@@ -169,6 +171,7 @@ int main(int argc, char **argv) {
   uds(dev, 1, &w, 0, (VkCopyDescriptorSet *)0);
   VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
   cpi.queueFamilyIndex = 0;
+  cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VkCommandPool pool; ccp(dev, &cpi, (const VkAllocationCallbacks *)0, &pool);
   VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
   cbai.commandPool = pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
@@ -183,7 +186,7 @@ int main(int argc, char **argv) {
 
   printf("\n=== %d cycles: classify each failure ===\n", iters);
   int ok = 0, ambiguous = 0, host_to_dev = 0, dev_to_host = 0;
-  int submit_failed = 0, wait_failed = 0;
+  int submit_failed = 0, wait_failed = 0, reset_failed = 0;
   for (int it = 0; it < iters; it++) {
     host[0] = INPUT;
     host[1] = 0;
@@ -197,21 +200,58 @@ int main(int argc, char **argv) {
       fmmr(dev, 1, &range);
     }
 
-    /* The fence is reused across iterations, so it must be reset to the
-     * unsignaled state before every submit: Vulkan requires the fence passed
-     * to vkQueueSubmit to be unsignaled, and a wait on an already-signaled
-     * fence returns immediately, which would let the readback race the
-     * dispatch. */
+    /* The same command buffer is reused, so it must be returned to the
+     * initial state before every begin.  The pool was created with
+     * VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT for this reset. */
+    VkResult res_reset = rcb(cb, 0);
+    if (res_reset != VK_SUCCESS) {
+      printf("  iter %2d: reset=0x%x -> RESET FAILED\n", it, res_reset);
+      reset_failed++;
+      fflush(stdout);
+      break;
+    }
+
+    /* A successful wait from the preceding iteration proves that the fence
+     * is no longer pending, so it is safe to return it to the unsignaled
+     * state before the next submit. */
     crf(dev, 1, &fence);
     bcb(cb, &cbbi);
     cbp(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     cbds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, (uint32_t *)0);
     cdisp(cb, 1, 1, 1);
+    VkMemoryBarrier host_read_barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    host_read_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    host_read_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    cpb(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &host_read_barrier, 0, NULL, 0, NULL);
     ecb(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     VkResult res_qs = qs(queue, 1, &si, fence);
-    VkResult res_wait = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    VkResult res_wait = VK_SUCCESS;
+    if (res_qs == VK_SUCCESS) {
+      res_wait = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    }
+
+    if (res_qs != VK_SUCCESS) {
+      /* Do not reuse the host buffer, fence, or command buffer after a failed
+       * submit.  The submission state is not known to be quiescent. */
+      printf("  iter %2d: submit=0x%x wait=not-called -> SUBMIT FAILED (stopping)\n",
+             it, res_qs);
+      submit_failed++;
+      fflush(stdout);
+      break;
+    }
+    if (res_wait != VK_SUCCESS) {
+      /* The timed wait failed, so the submission may still be pending.  Do
+       * not reset the fence, reset the command buffer, rewrite the host
+       * buffer, or submit again. */
+      printf("  iter %2d: submit=0x%x wait=0x%x -> WAIT FAILED (stopping; "
+             "outstanding work not reused)\n", it, res_qs, res_wait);
+      wait_failed++;
+      fflush(stdout);
+      break;
+    }
 
     if (immr) {
       VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
@@ -220,15 +260,7 @@ int main(int argc, char **argv) {
     }
 
     const char *verdict;
-    if (res_qs != VK_SUCCESS) {
-      /* The submission itself failed: nothing was dispatched, and this is a
-       * different fault from the GPU silently ignoring the work. */
-      verdict = "SUBMIT FAILED";
-      submit_failed++;
-    } else if (res_wait != VK_SUCCESS) {
-      verdict = "WAIT FAILED";
-      wait_failed++;
-    } else if (host[1] == INPUT + 1 && host[2] == MARKER) {
+    if (host[1] == INPUT + 1 && host[2] == MARKER) {
       verdict = "correct";
       ok++;
     } else if (host[1] == 0 && host[2] == 0) {
@@ -257,8 +289,13 @@ int main(int argc, char **argv) {
     fflush(stdout);
   }
   printf("\ncorrect=%d ambiguous=%d host_to_dev_broken=%d dev_to_host_broken=%d"
-         " submit_failed=%d wait_failed=%d\n",
-         ok, ambiguous, host_to_dev, dev_to_host, submit_failed, wait_failed);
+         " submit_failed=%d wait_failed=%d reset_failed=%d\n",
+         ok, ambiguous, host_to_dev, dev_to_host, submit_failed, wait_failed,
+         reset_failed);
+  if (ok != iters || submit_failed || wait_failed || reset_failed) {
+    printf("PROBE FAILED\n");
+    return 1;
+  }
   printf("DONE\n");
   return 0;
 }

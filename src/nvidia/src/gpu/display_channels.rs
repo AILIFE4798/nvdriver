@@ -121,9 +121,9 @@ impl DispChannelClass {
                 Ok(Self::CursorImm)
             }
             0x917b => Ok(Self::OverlayImm),
-            0x917c | 0x927c => Ok(Self::Base),
-            0x917d | 0x927d | 0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d
-            | 0xc77d | 0xc97d | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
+            0x927c => Ok(Self::Base),
+            0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d
+            | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
             0x917e => Ok(Self::Overlay),
             0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b | 0xcb7b | 0xcc7b => Ok(Self::WindowImm),
             0xc37e | 0xc57e | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xcc7e => Ok(Self::Window),
@@ -254,7 +254,12 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+        ArchFamily::Kepler => {
+            // Kepler's class is metadata only.  No local allocation path
+            // accepts it yet, so fail closed if this helper is reached.
+            return DispUserArea { offset: 0, size: 0 };
+        }
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
             regs::NV_UDISP_EVO_SFUSER_BASE
         }
         ArchFamily::Volta
@@ -779,6 +784,18 @@ pub enum DispIrqEventKind {
     Hotplug = 1,
     Vblank = 2,
     RgLine = 3,
+}
+
+impl DispIrqEventKind {
+    /// Decodes the `kind` number the C side passes.
+    pub const fn from_u32(kind: u32) -> Option<Self> {
+        match kind {
+            1 => Some(Self::Hotplug),
+            2 => Some(Self::Vblank),
+            3 => Some(Self::RgLine),
+            _ => None,
+        }
+    }
 }
 
 /// Registered display IRQ callback slot (hotplug / vblank / RG-line).
@@ -2324,10 +2341,7 @@ impl DisplayEngineState {
             // allocates 0x927c base channels per head even on NvDisplay
             // (`_nv003145kms+0x6e` loops `dev+0x25c` heads), while the NvDisplay
             // numbering rule (`_nv025217rm`) rejects that class.
-            let is_evo_class = matches!(
-                rm_class,
-                0x917a | 0x917b | 0x917c | 0x917d | 0x917e | 0x927c | 0x927d
-            );
+            let is_evo_class = matches!(rm_class, 0x917a | 0x917b | 0x917e | 0x927c);
             if is_nvdisp && !is_evo_class {
                 let hmask = if self.active_head_mask != 0 {
                     self.active_head_mask
@@ -3733,6 +3747,22 @@ const _: () = {
 mod tests {
     use super::*;
 
+    /// The C side passes these numbers (`nv_rs_modeset_register_irq_callback`,
+    /// `nv_rs_modeset_dispatch_irq`), and the registry stores `kind as u32`.
+    #[test]
+    fn disp_irq_event_kind_values_are_pinned_and_decode_back() {
+        for (kind, value) in [
+            (DispIrqEventKind::Hotplug, 1),
+            (DispIrqEventKind::Vblank, 2),
+            (DispIrqEventKind::RgLine, 3),
+        ] {
+            assert_eq!(kind as u32, value);
+            assert_eq!(DispIrqEventKind::from_u32(kind as u32), Some(kind));
+        }
+        assert_eq!(DispIrqEventKind::from_u32(0), None);
+        assert_eq!(DispIrqEventKind::from_u32(4), None);
+    }
+
     #[test]
     fn disp_channel_class_mapping_matches_nv040104rm() {
         for c in [
@@ -3748,20 +3778,17 @@ mod tests {
             DispChannelClass::from_rm_class(0x917b),
             Ok(DispChannelClass::OverlayImm)
         );
-        for c in [0x917c, 0x927c] {
-            assert_eq!(
-                DispChannelClass::from_rm_class(c),
-                Ok(DispChannelClass::Base)
-            );
-            assert!(DispChannelClass::from_rm_class(c).unwrap().is_dma());
-        }
+        assert_eq!(
+            DispChannelClass::from_rm_class(0x927c),
+            Ok(DispChannelClass::Base)
+        );
         assert_eq!(
             DispChannelClass::from_rm_class(0x917e),
             Ok(DispChannelClass::Overlay)
         );
         for c in [
-            0x917d, 0x927d, 0x947d, 0x957d, 0x977d, 0x987d, 0xc37d, 0xc57d, 0xc67d, 0xc77d, 0xc97d,
-            0xca7d, 0xcb7d, 0xcc7d,
+            0x947d, 0x957d, 0x977d, 0x987d, 0xc37d, 0xc57d, 0xc67d, 0xc77d, 0xc97d, 0xca7d, 0xcb7d,
+            0xcc7d,
         ] {
             assert_eq!(
                 DispChannelClass::from_rm_class(c),

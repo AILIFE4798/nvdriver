@@ -3015,12 +3015,13 @@ fn run_runtime_engines(
                                     {
                                         let (vbios_vmin, vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
                                         // An explicit `CAP_SYS_ADMIN` RMAPI clock-lock floor above
-                                        // `DEFAULT_P0_GPC_NDIV` (e.g. `nvidia-smi -lgc 1530,1530`)
-                                        // acts as an explicit root opt-in (matching
-                                        // `v100_p0_gpc_ndiv=204`), while ranges with floor <=
-                                        // `DEFAULT_P0_GPC_NDIV` (e.g. `1425,1530`) preserve the
-                                        // automatic open-loop ceiling. All targets remain bounded
-                                        // below by live V/F rail voltage, thermal tier, and `-pl`.
+                                        // `AUTO_OPEN_LOOP_MAX_GPC_NDIV` (e.g. `nvidia-smi -lgc
+                                        // 1425,1425` or `1530,1530`) acts as an explicit root
+                                        // opt-in (matching `v100_p0_gpc_ndiv=190`/`204`), while
+                                        // ranges with floor <= `AUTO_OPEN_LOOP_MAX_GPC_NDIV` (e.g.
+                                        // `1290,1530`) preserve the automatic open-loop ceiling.
+                                        // All targets remain bounded below by live V/F rail
+                                        // voltage, thermal tier, and `-pl`.
                                         let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
                                             effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
                                         );
@@ -3437,10 +3438,15 @@ fn run_runtime_engines(
                                                     };
                                                 let mut ok = false;
                                                 for _ in 0..max_polls {
-                                                    if regs
-                                                        .read32(nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS)
-                                                        == Ok(0)
-                                                    {
+                                                    let Ok(st) = regs.read32(
+                                                        nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS,
+                                                    ) else {
+                                                        break;
+                                                    };
+                                                    if st == u32::MAX {
+                                                        break;
+                                                    }
+                                                    if st == 0 {
                                                         ok = true;
                                                         break;
                                                     }
@@ -5780,13 +5786,15 @@ fn effective_v100_p0_gpc_ndiv(
         mapped.unwrap_or_else(|| unsafe { nv_rs_v100_p0_gpc_ndiv() })
     };
     if raw == u32::from(nv_rs_core::gpu::gv100_p0_boost::AUTO_VBIOS_GPC_NDIV) {
-        // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `DEFAULT_P0_GPC_NDIV`
-        // (`1425 MHz` / `190` on V100-SXM2, `1380 MHz` / `184` on V100-PCIe): rigid
-        // `SW_OVERRIDE_NDIV` bypasses GV100 hardware NAFLL ADC/LUT `di/dt` voltage-droop
-        // protection, so weaker silicon bins hit SM LRF ECC errors at rigid `1470–1530 MHz`
-        // under dense SM70 Tensor Core bursts. Explicit `v100_p0_gpc_ndiv=204` still works.
-        let max_auto = nv_rs_core::gpu::gv100_p0_boost::DEFAULT_P0_GPC_NDIV;
-        vbios_vf.map_or(max_auto, |vf| vf.boost_gpc_ndiv.min(max_auto))
+        // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `AUTO_OPEN_LOOP_MAX_GPC_NDIV`
+        // (`1290 MHz` / `172`): rigid `SW_OVERRIDE_NDIV` bypasses GV100 hardware NAFLL ADC/LUT
+        // `di/dt` voltage-droop protection, so weaker silicon bins and higher-impedance
+        // SXM2-to-PCIe adapter boards trip SM LRF ECC errors at rigid `1425 MHz @ 837.5 mV`
+        // under dense SM70 Tensor Core bursts. Explicit `v100_p0_gpc_ndiv=190`/`204` or
+        // `nvidia-smi -lgc` still works.
+        nv_rs_core::gpu::gv100_p0_boost::resolve_auto_open_loop_gpc_ndiv(
+            vbios_vf.map(|vf| vf.boost_gpc_ndiv),
+        )
     } else if raw <= u32::from(nv_rs_core::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV) {
         raw as u16
     } else {
@@ -5845,57 +5853,83 @@ fn log_p0_gpc_clamp(pci: *mut c_void, requested: u16, applied: u16) {
     }
 }
 
+/// Single-lock serializer for shared PMGR I2C BAR0 windows (`0x0000_d0xx`), preventing
+/// concurrent bit-bang / HW-I2C sequences across thermal/power polling and display/probe paths.
+static PMGR_I2C_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn with_pmgr_i2c_lock<R>(f: impl FnOnce() -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while PMGR_I2C_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PMGR_I2C_LOCK.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+    f()
+}
+
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-    // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
-    // port across 0..PMGR_I2C_MAX_PORTS for V100-PCIe and SXM2-to-PCIe adapter boards).
-    const PORT_ORDER: [u32; 10] = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
-    for port in PORT_ORDER {
-        if port != 0 && port != 2 {
-            let Ok(snap) = pmgr_i2c::snapshot_port(regs, port) else {
-                continue;
-            };
-            if !snap.lines_idle_high() {
-                continue;
-            }
-        }
-        for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
-            if let Ok(r) =
-                pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
-                    nv_rs_os_busy_us(us)
-                })
-            {
-                let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
-                let loc_word = (port << 8) | u32::from(addr);
-                unsafe {
-                    nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+    with_pmgr_i2c_lock(|| {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+        // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
+        // port across 0..PMGR_I2C_MAX_PORTS for V100-PCIe and SXM2-to-PCIe adapter boards).
+        const PORT_ORDER: [u32; 10] = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
+        for port in PORT_ORDER {
+            if port != 0 && port != 2 {
+                let Ok(snap) = pmgr_i2c::snapshot_port(regs, port) else {
+                    continue;
+                };
+                if !snap.lines_idle_high() {
+                    continue;
                 }
-                if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
-                    && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
+            }
+            for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
+                if let Ok(r) =
+                    pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
+                        nv_rs_os_busy_us(us)
+                    })
                 {
-                    return Some((port, addr));
+                    let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+                    let loc_word = (port << 8) | u32::from(addr);
+                    unsafe {
+                        nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+                    }
+                    if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
+                        && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
+                    {
+                        return Some((port, addr));
+                    }
                 }
             }
         }
-    }
-    unsafe {
-        nv_rs_pmgr_power_log(gpu_id, 0, 0xdead, 0, 0);
-    }
-    None
+        unsafe {
+            nv_rs_pmgr_power_log(gpu_id, 0, 0xdead, 0, 0);
+        }
+        None
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> Option<u32> {
-    let r = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 0, 1], |us| unsafe {
-        nv_rs_os_busy_us(us)
+    with_pmgr_i2c_lock(|| {
+        let r = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 0, 1], |us| unsafe {
+            nv_rs_os_busy_us(us)
+        })
+        .ok()?;
+        if (10_000..=350_000).contains(&r.total_mw) {
+            Some(r.total_mw)
+        } else {
+            None
+        }
     })
-    .ok()?;
-    if (10_000..=350_000).contains(&r.total_mw) {
-        Some(r.total_mw)
-    } else {
-        None
-    }
 }
 
 // ---------------------------------------------------------------------------------------

@@ -19,7 +19,11 @@ pub const REG_FUSE_STATUS_OPT_DISPLAY: u32 = 0x0002_1c04;
 /// `NV_FUSE_STATUS_OPT_DISPLAY` on Ampere/Ada/Hopper/Blackwell (`_nv030373rm`, `0x820c04`).
 pub const REG_FUSE_STATUS_OPT_DISPLAY_GA100: u32 = 0x0082_0c04;
 
-/// Per-architecture display engine class IDs and topology limits in 580.178.04.
+/// Per-architecture display engine class IDs and topology limits recovered
+/// from the 580.178.04 and 470.256.02 oracles.
+///
+/// This is class metadata.  A profile value does not admit a GPU or select
+/// a local allocation path; those gates remain separate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayProfile {
     pub family: ArchFamily,
@@ -332,8 +336,12 @@ impl DisplayProfile {
     /// `0x21c04` on Maxwell–Turing (`_nv030374rm`) and `0x820c04` on Ampere+ (`_nv030373rm`).
     pub const fn opt_display_fuse_reg(family: ArchFamily) -> u32 {
         match family {
-            ArchFamily::Kepler
-            | ArchFamily::Maxwell1
+            ArchFamily::Kepler => {
+                // The 470 evidence does not establish a Kepler display-fuse
+                // register.  Zero means that no probe is authorized.
+                0
+            }
+            ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
             | ArchFamily::Pascal
             | ArchFamily::Volta
@@ -386,17 +394,17 @@ impl DisplayProfile {
         }
     }
 
-    /// Returns true if `rm_class` is a recognized display object class (`DispCommon`,
-    /// `DispSw`, `OBJDISP`, `DispSfUser`, `DispCapabilities`, or any EVO/NvDisplay channel).
+    /// Returns true if `rm_class` has a complete local display-allocation path.
+    ///
+    /// The Kepler `0x9170`/`0x9171` and `0x9270`/`0x9271` object classes are
+    /// metadata only.  They stay out of this classifier until Kepler admission,
+    /// display qualification, and the complete local allocation path exist; a
+    /// class table by itself is not runtime support.
     pub const fn is_display_rm_class(rm_class: u32) -> bool {
         if matches!(
             rm_class,
             0x0073
                 | 0xc372
-                | 0x9170
-                | 0x9171
-                | 0x9270
-                | 0x9271
                 | 0x9470
                 | 0x9471
                 | 0x9570
@@ -922,10 +930,11 @@ mod tests {
         assert_eq!(gk208.core_channel_class, 0x927d);
         assert_eq!(gk208.window_channel_class, 0x927c);
 
-        assert!(DisplayProfile::is_display_rm_class(0x9170));
-        assert!(DisplayProfile::is_display_rm_class(0x9171));
-        assert!(DisplayProfile::is_display_rm_class(0x9270));
-        assert!(DisplayProfile::is_display_rm_class(0x9271));
+        // The recovered classes are metadata, not an admitted runtime path.
+        assert!(!DisplayProfile::is_display_rm_class(0x9170));
+        assert!(!DisplayProfile::is_display_rm_class(0x9171));
+        assert!(!DisplayProfile::is_display_rm_class(0x9270));
+        assert!(!DisplayProfile::is_display_rm_class(0x9271));
     }
 
     #[test]

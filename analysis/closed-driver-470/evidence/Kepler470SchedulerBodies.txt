@@ -210,8 +210,8 @@ engine-specific value, pass subcommand 10, and call chip-HAL slot +0x5e8:
 _nv009899rm, _nv023716rm, _nv023790rm, _nv024620rm, _nv024958rm,
 _nv025107rm and _nv025133rm.  For Kepler, slot +0x5e8 contains
 _nv020303rm, the body carrying the diagnostic name
-fifoCommitEngineContext_GK104.  The full 470 RM-control catalogue remains
-separate and larger.
+fifoCommitEngineContext_GK104.  The complete exported 470 RM-control
+catalogue is recovered separately in evidence/Kepler470RmControlCatalogue.txt.
 
 The owner chain is now exact.  `_nv002882rm` makes device +0xa0 point back
 to the device.  Device-table slot +0x338 is `_nv023017rm`, installed by

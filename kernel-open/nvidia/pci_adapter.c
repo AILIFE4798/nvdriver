@@ -164,6 +164,7 @@ struct nv_rs_pci {
     struct pci_dev *pdev;
     void __iomem *bar0;
     resource_size_t length;
+    resource_size_t bar0_physical;
     void __iomem *bar2;
     resource_size_t bar2_length;
     void __iomem *bar1;
@@ -273,8 +274,11 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
 {
     if (!p || !mapped || !physical || !bytes) return -EINVAL;
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    /* Do not pair a stale CPU mapping with freshly rebased Linux metadata. */
+    if (!p->bar0 || p->bar0_physical != pci_resource_start(p->pdev, 0) ||
+        p->length != pci_resource_len(p->pdev, 0)) return -EIO;
     *mapped=(u64)(unsigned long)p->bar0;
-    *physical=pci_resource_start(p->pdev,0);
+    *physical=p->bar0_physical;
     *bytes=p->length;
     return 0;
 }
@@ -979,6 +983,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     error = pci_request_region(pdev, 0, "nvidia_rs");
     if (error) goto fail_enable;
     p->length = pci_resource_len(pdev, 0);
+    p->bar0_physical = pci_resource_start(pdev, 0);
     p->bar0 = pci_iomap(pdev, 0, 0);
     if (!p->bar0) { error = -ENOMEM; goto fail_region; }
     /* Matches original probe's conservative initial addressability. A chip/HAL
@@ -1659,6 +1664,16 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
     }
     return 0;
 }
+static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
+    writeq_relaxed(pte, dst);
+#else
+    writel_relaxed((u32)pte, dst);
+    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
+#endif
+}
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
 {
     if (!p || (rel_off & 7)) return -EINVAL;
@@ -1666,8 +1681,7 @@ int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
     if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
     {
         char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        writel_relaxed((u32)value, dst);
-        writel_relaxed((u32)(value >> 32), dst + 4);
+        nv_rs_pci_write_pte64(value, dst);
         nv_rs_pci_context_wc_flush();
     }
     return 0;
@@ -1701,16 +1715,6 @@ int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 co
         nv_rs_pci_context_wc_flush();
     }
     return 0;
-}
-static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
-{
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
-    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
-    writeq_relaxed(pte, dst);
-#else
-    writel_relaxed((u32)pte, dst);
-    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
-#endif
 }
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys_start,
                                       u64 step_bytes, u64 flags, u32 count)

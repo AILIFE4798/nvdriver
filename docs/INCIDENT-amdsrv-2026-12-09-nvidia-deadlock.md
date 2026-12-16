@@ -1,4 +1,4 @@
-# Incident 2: amdsrv NVIDIA 470 driver deadlock during the ggml patch test
+# Incident 2: amdsrv NVIDIA 470 driver deadlock; ggml patch test reported
 
 Date: 2026-12-09 (second incident on this host; see `INCIDENT-amdsrv-2026-12-09.md`
 for the first).
@@ -6,16 +6,25 @@ Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare m
 
 ## Summary
 
-The ggml timeline-semaphore patch was applied and built cleanly. Testing it on
-the GTX 770 deadlocked the **NVIDIA 470 kernel driver** in a way that cannot be
-recovered from userspace: the driver's own `nv_queue` kthread was blocked on a
-mutex, with a spinlock acquisition immediately above it in the stack. The trace
-does **not** establish that `nv_queue` still owned that spinlock while it
-blocked, and every other task that touched the driver piled up behind it in D
-state.
+The incident account reports that the ggml timeline-semaphore patch was
+applied and built cleanly, and that testing it on the GTX 770 was followed by
+an unrecoverable **NVIDIA 470 kernel-driver** deadlock.  No application-run
+log was retained, so that association is reported rather than independently
+established.  The retained `dmesg` separately shows the driver's own
+`nv_queue` kthread blocked on a mutex, with an uncertain, potentially stale
+spinlock frame immediately above it.  The trace does **not** establish that
+`nv_queue` still owned that spinlock while it blocked, or that the other
+blocked tasks waited on the same mutex; several other driver tasks
+nevertheless remained blocked in D state.
 
-This is a **driver bug, not a ggml bug**: the patch is what was being tested, and
-the deadlock is inside `nvidia.ko`, in `os_acquire_mutex` under `rm_execute_work_item`.
+The retained evidence locates the hang inside the NVIDIA driver, but it does
+not classify the application probe as valid or invalid Vulkan usage: that
+probe's source is not retained here.  What it does establish is that the
+driver's own `nv_queue` kthread became blocked in `os_acquire_mutex` inside
+`nvidia.ko` and could not be recovered from userspace.  The
+`rm_execute_work_item` frame above it is `?`-marked, so the exact work-item
+call chain is unconfirmed.  No retained record links that blocked close task
+to the reported application probe.
 
 ## Evidence
 
@@ -35,7 +44,7 @@ INFO: task nv_queue:2466 blocked for more than 245 seconds.
   _nv035359rm+0xc/0x30 [nvidia]
   ? _nv035351rm+0x15/0x20 [nvidia]
   ? _nv036195rm+0x18d/0x1c0 [nvidia]
-  ? _raw_spin_lock_irqsave+0xe/0x20      <-- spinlock held here
+  ? _raw_spin_lock_irqsave+0xe/0x20      <-- uncertain spinlock frame
   ? _nv041010rm+0x60/0x280 [nvidia]
   ? rm_execute_work_item+0x56/0x120 [nvidia]
   ? os_execute_work_item+0x4a/0x70 [nvidia]
@@ -43,10 +52,11 @@ INFO: task nv_queue:2466 blocked for more than 245 seconds.
   ? kthread+0xef/0x120
 ```
 
-**Hypothesis: a lock-order inversion.** The `nv_queue` stack shows a raw
-spinlock acquisition (`_raw_spin_lock_irqsave`) immediately above a
-semaphore/mutex wait (`os_acquire_mutex` -> `down`), while every other caller of
-the same mutex blocks behind it:
+**Possible hypothesis: a lock-order inversion.** The `nv_queue` stack contains
+an uncertain, potentially stale `_raw_spin_lock_irqsave` frame immediately
+above a semaphore/mutex wait (`os_acquire_mutex` -> `down`), while other driver
+tasks are also blocked in mutex acquisition.  The uncertain frame does not
+establish that `nv_queue` acquired the spinlock:
 
 ```
 INFO: task zonos3-server:488212 blocked for more than 122 seconds.
@@ -55,18 +65,22 @@ INFO: task zonos3-server:488212 blocked for more than 122 seconds.
   ... rm_ioctl -> nvidia_ioctl -> nvidia_frontend_unlocked_ioctl
 ```
 
-Note the second stack: it is in `nvidia_close`, i.e. **closing** the device
-triggers the deadlock. The 470 driver cannot complete a close once the work
-queue is stuck.
+Note the second stack: that task was blocked during `nvidia_close`.  The stack
+does **not** show that closing the device triggered the driver-wide deadlock,
+or that the close waited specifically on `nv_queue`.  It establishes only that
+a close-path task was blocked concurrently with the `nv_queue` wait.
 
 **What the stack does and does not establish.** It shows `nv_queue` blocked in
-`down` and shows other threads blocked behind the same mutex, and it shows a
-spinlock acquisition immediately above the block. It does **not** show that
-the blocked thread still *holds* that spinlock -- the spinlock frame is
-marked uncertain -- and it does not establish a reverse lock order from
-another thread. So the inversion is the most plausible reading of the trace,
-not a proven one: a definitive diagnosis needs evidence of lock ownership and
-of the acquisition order on both sides.
+`down` and shows other driver threads blocked in mutex acquisition.  It also
+contains an uncertain, potentially stale spinlock frame immediately above the
+block; the `?` marker means this entry does not establish that `nv_queue`
+acquired the spinlock. It does **not** identify the mutexes or establish that
+the tasks wait on the same mutex. It also does **not** show that the blocked
+thread still *holds* that spinlock, and it does not establish a reverse lock
+order from another thread. Lock inversion is therefore one possible
+explanation, but the trace does not rank it above alternative explanations. A
+definitive diagnosis needs evidence of mutex identity, lock ownership, and the
+acquisition order on both sides.
 
 State after the deadlock:
 
@@ -79,10 +93,10 @@ $ ps -eo pid,stat,comm | awk '$2 ~ /D/'
 ```
 
 All four are in **D state** (uninterruptible sleep). They cannot be killed by a
-signal. `nvidia-smi` itself hangs, and `vulkaninfo` hangs too, because the NVIDIA
-ICD's device open blocks on the same mutex. The host becomes unreachable for any
-work that touches the NVIDIA GPU, and `nvidia-smi`/NVML calls hang rather than
-fail.
+signal. `nvidia-smi` itself hangs, and `vulkaninfo` also hangs.  The captured
+traces do not show where `vulkaninfo` blocks.  The host becomes unreachable
+for any work that touches the NVIDIA GPU, and `nvidia-smi`/NVML calls hang
+rather than fail.
 
 This is the same failure class the repository's `AGENTS.md` describes for
 `geodd03` on 2026-11-18/19: "the original `nvidia` driver then failed its next
@@ -91,38 +105,60 @@ sysfs".
 
 ## Trigger
 
-The sequence that produced it:
+The incident account and retained records distinguish these facts:
 
 1. `run-remote.sh` with `ZONOS3_VK_DEVICE=0` started the server on the GTX 770.
-2. The server's **first** action on the NVIDIA device is the patched probe: create
-   a timeline semaphore, submit a command buffer signalling it, then
-   `vkWaitSemaphores`.
-3. That submit fails with `VK_ERROR_DEVICE_LOST` (already established: the
-   NVIDIA 470 Kepler Vulkan timeline-semaphore implementation is broken).
-4. The probe then calls `vkWaitSemaphores`, which blocks for ~2 s and returns
-   `-4`.
-5. The device is now in a failed state, and the driver's cleanup/close path
-   deadlocks on the mutex.
+2. The server's **first** action on the NVIDIA device was reportedly the
+   patched probe: create a timeline semaphore, submit a command buffer intended
+   to signal it, then `vkWaitSemaphores`.  The application probe source is not
+   retained in this checkout, so its exact Vulkan signal mapping cannot be
+   verified here.
+3. The incident account says that application submit returned
+   `VK_ERROR_DEVICE_LOST`, but no retained application-run log confirms that
+   result or its signal mapping.  Separately, the historical standalone sources
+   at upstream revision `0c00a7f9`
+   (`analysis/closed-driver-470/probes/semtest.c` and `tlsprobe.c`) supplied
+   `VkTimelineSemaphoreSubmitInfo` signal values but omitted
+   `VkSubmitInfo::pSignalSemaphores` and `signalSemaphoreCount`; the
+   historical `semtest.c` also reused its command buffer without resetting it.
+   Their `VK_ERROR_DEVICE_LOST` results therefore do **not** establish a
+   failure of timeline-signal handling or stand in for the missing
+   application run.  The current probe sources in this follow-up set the signal
+   count and list, reset reused resources, and stop on checked
+   semaphore-creation, command-record, reset, submit, and wait failures; they
+   are not the sources of the reported historical result.
+4. The retained standalone `tlsprobe` timeline wait blocked for 1970.60 ms and
+   returned `-4` after its malformed submit.  No retained application-run log
+   confirms that the application probe performed the same wait or returned the
+   same result, so that part of the application sequence remains unverified.
+5. Independently, a `zonos3-server` task was observed blocked in the driver's
+   cleanup/close path.  The retained sequence does not by itself prove that
+   the reported application submit caused the later wait.
 
-**The probe is still the trigger**, even though the patch was supposed to prevent
-the broken path from being used. The patch correctly detects the failure and
-falls back, but detection happens *after* the broken submit has already been
-issued, and that submit is what poisons the driver's state.
+According to the incident account, the patch reached the operation that failed
+and only then detected the failure and fell back.  Because the application
+source is absent, that exact submit/wait path and detection path cannot be
+independently verified here.  The retained `dmesg` confirms the blocked close
+task, but not its cause or a link to timeline signalling.  The conservative
+driver exclusion below does not depend on resolving those causal questions.
 
 ## Correction to the approach
 
-A runtime probe that *uses* the broken feature cannot work: the probe itself
-triggers the fault. The capability has to be established **without** performing
-the operation that fails.
+A runtime probe that *uses* the operation associated with the observed device
+loss cannot work safely: the probe itself reaches the operation that failed.
+The capability has to be established **without** performing that operation.
 
 Options, in order of preference:
 
 1. **Exclude proprietary NVIDIA 470 by driver identity before any capability
-   or entry-point check.** This exclusion is mandatory for NVIDIA 470: the
-   driver exposes `vkWaitSemaphores`, so an entry-point-only gate selects the
-   timeline path and a later submit can reproduce the device loss and
-   close-path deadlock. The identity check must therefore happen first and
-   must stop the NVIDIA 470 path before any timeline submit or wait.
+   or entry-point check.** This is a conservative safety exclusion: the driver
+   exposes `vkWaitSemaphores`, so an entry-point-only gate selects the timeline
+   path.  The retained evidence contains a standalone historical submit/device-
+   loss result and, separately, a blocked close task.  No retained record
+   orders those observations or links them causally; the application account
+   reports a similar submit but has no retained run log.  The identity check
+   must therefore happen first and must stop the NVIDIA 470 path before any
+   timeline submit or wait.
    - PCI vendor and device ID select the physical card, but do not identify
      the driver: the same GTX 770 also runs NVK. Use the driver's self-reported
      identity and version instead -- for example
@@ -142,15 +178,18 @@ Options, in order of preference:
      optional for NVIDIA 470; it must precede the capability and entry-point
      checks.
 3. **Do not issue a behavioural probe on the production host.** A scratch
-   queue does not make the broken submit safe, and a fenced timeout only
-   bounds the observer's wait; it neither cancels the submission nor unblocks
-   the queue. The submit itself is the poisoning step, and the driver
-   deadlocks on *close*, not on the wait.
+   queue does not make an observed failing submit safe, and a fenced timeout
+   only bounds the observer's wait; it neither cancels the submission nor
+   unblocks the queue.  The retained evidence contains a standalone historical
+   submit/device-loss result and, separately, a task blocked in the close path.
+   No retained record orders those observations or establishes that the submit,
+   the close wait, or their interaction caused one another.
 
 **Conclusion: options 1 and 2, in that order, are the right fix.** The NVIDIA
-470 Kepler driver must be treated as "timeline semaphores unusable" without
-ever issuing a timeline submit. The decision must therefore start with
-non-behavioural driver identity and version metadata; capability and
+470 Kepler driver must be conservatively treated as "timeline semaphores
+unusable" without ever issuing a timeline submit.  This is a safety exclusion,
+not a proven timeline-specific diagnosis.  The decision must therefore start
+with non-behavioural driver identity and version metadata; capability and
 entry-point information may be consulted only after that exclusion. On this
 driver the capability information alone is not enough -- it reports
 `timelineSemaphore=true` and exports the entry points -- so the driver must be
@@ -158,8 +197,9 @@ excluded by identity before those checks are consulted, and it must never
 reach a timeline submit or wait.
 
 Additional consideration for the NVIDIA case specifically: even with a correct
-gate, the 470 driver's `nvidia_close` path can deadlock, so any NVIDIA Vulkan
-usage on this box carries the risk of wedging the host. On this host the NVIDIA
+gate, a task in the 470 driver's `nvidia_close` path was observed blocked, so
+any NVIDIA Vulkan usage on this box carries the risk of wedging the host. On
+this host the NVIDIA
 GPU is **not needed** — the AMD Kaveri provides RADV Vulkan 1.3 and Rusticl
 OpenCL 3.0 and runs ZONOS3 faster than realtime.
 
@@ -176,9 +216,10 @@ OpenCL 3.0 and runs ZONOS3 faster than realtime.
 
 ## Recovery
 
-The driver deadlock is not recoverable from userspace: the lock owner is in D
-state and cannot be signalled. The host needs a reboot to clear it. The AMD side
-(`amdgpu`) is unaffected, because the deadlock is confined to `nvidia.ko`.
+The driver deadlock was not recoverable from userspace: `nv_queue` remained in
+D state and could not be signalled. The host needed a reboot to clear it. The
+AMD side (`amdgpu`) was unaffected, because the deadlock was confined to
+`nvidia.ko`.
 
 ## Prevention
 

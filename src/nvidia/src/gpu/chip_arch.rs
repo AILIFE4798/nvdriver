@@ -587,10 +587,14 @@ pub fn execute_ga10x_top<B: Ga10xTopBus>(bus: &mut B, cfg: &Ga10xTopConfig<'_>) 
     if rm_slots != 0 {
         bus.queue_pending(rm_slots);
     }
-    bus.wr32(GA10X_INTR_TOP_EN_CLEAR, cfg.top_mask);
-    bus.wr32(GA10X_INTR_TOP_EN_SET, cfg.top_mask);
+    // Match stock `kbifCheckAndRearmMSI_IMPL` (`kernel_bif.c:890-903`): single-MSI GPUs with
+    // `PDB_PROP_KBIF_USE_CONFIG_SPACE_TO_REARM_MSI` (Maxwell..Ada) rearm via `kbifRearmMSI`
+    // (`NV_XVE_CYA_2 = 0`) ONLY; Hopper/Blackwell and MSI-X/INTx retrigger via `TOP_EN_CLEAR/SET`.
     if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
         bus.wr32(GA10X_MSI_REARM, 0);
+    } else {
+        bus.wr32(GA10X_INTR_TOP_EN_CLEAR, cfg.top_mask);
+        bus.wr32(GA10X_INTR_TOP_EN_SET, cfg.top_mask);
     }
     if rem0 != 0 || rm_slots != 0 || vblank_wake || fault_rc == GA10X_IRQ_WAKE_THREAD {
         GA10X_IRQ_WAKE_THREAD
@@ -1627,7 +1631,8 @@ mod tests {
             };
 
             // 1. Pure leaf-0 non-stall compute IRQ: fast_post_nonstall fires BEFORE reading INTR_TOP(0),
-            //    and INTR_TOP(0)==0 skips re-reading leaf 0, while TOP_EN_CLEAR/SET + MSI_REARM still run.
+            //    and INTR_TOP(0)==0 skips re-reading leaf 0; AD102 single-MSI rearms via MSI_REARM
+            //    only (no redundant TOP_EN_CLEAR/SET, matching stock `kernel_bif.c:890-898`).
             let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 1 << 0), (GA10X_INTR_TOP0, 0)]);
             assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
             assert!(bus.reads.is_empty());
@@ -1639,8 +1644,6 @@ mod tests {
                     BusEvent::Seen(0),
                     BusEvent::FastPost(1 << 0),
                     BusEvent::Rd(GA10X_INTR_TOP0),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     BusEvent::Wr(GA10X_MSI_REARM, 0),
                 ]
             );
@@ -1678,8 +1681,6 @@ mod tests {
                     BusEvent::AckGsp,
                     BusEvent::AckDisp,
                     BusEvent::Pending((1 << 11) | (1 << 12)),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     BusEvent::Wr(GA10X_MSI_REARM, 0),
                 ]
             );
@@ -1734,8 +1735,6 @@ mod tests {
                     BusEvent::FastPost(1 << 0),
                     BusEvent::Pending(1 << 0),
                     BusEvent::Rd(GA10X_INTR_TOP0),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     BusEvent::Wr(GA10X_MSI_REARM, 0),
                 ]
             );
@@ -1754,6 +1753,77 @@ mod tests {
                         BusEvent::Rd(GA10X_INTR_TOP0),
                         BusEvent::ServiceFault,
                         BusEvent::Wr(GA10X_MSI_REARM, 0),
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn single_msi_rearm_skips_top_en_retrigger_while_non_rearm_emits_it() {
+            let vecs = ad102_vecs();
+            let leaf0 = Leaf0Masks::from_vecs(&vecs, 11, 12);
+            let leaves = [0u32, 4u32];
+
+            // Turing (TU106), Ampere (GA102), and Ada (AD102) in single-MSI mode:
+            // rearm_msi == true -> write ONLY GA10X_MSI_REARM, never TOP_EN_CLEAR/SET.
+            for boot42 in [0x1660_00a1u32, 0x1720_00a1, 0x1920_00a1] {
+                let pol = GspSingleMsiPolicy::for_boot_id(&BootId::decode(boot42, boot42))
+                    .with_single_msi(true);
+                assert!(pol.rearm_msi);
+                let cfg = Ga10xTopConfig {
+                    vecs: &vecs,
+                    leaves: &leaves,
+                    top_mask: 0x5,
+                    leaf0,
+                    msi_policy: pol,
+                    fault_attached: false,
+                    fault_top_bit: 0,
+                    slot_gsp: 11,
+                    slot_disp: 12,
+                };
+                let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 1 << 0), (GA10X_INTR_TOP0, 0)]);
+                assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
+                assert!(bus.events.contains(&BusEvent::Wr(GA10X_MSI_REARM, 0)));
+                assert!(!bus.events.iter().any(|e| matches!(
+                    e,
+                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR | GA10X_INTR_TOP_EN_SET, _)
+                )));
+            }
+
+            // Hopper (GH100), Blackwell (GB202), and AD102 MSI-X / INTx:
+            // rearm_msi == false -> write TOP_EN_CLEAR + TOP_EN_SET, never GA10X_MSI_REARM.
+            let non_rearm_policies = [
+                GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1800_00a1, 0x1800_00a1)),
+                GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1b20_00a1, 0x1b20_00a1)),
+                GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1920_00a1, 0x1920_00a1))
+                    .with_single_msi(false),
+                GspSingleMsiPolicy::default(),
+            ];
+            for pol in non_rearm_policies {
+                assert!(!pol.rearm_msi);
+                let cfg = Ga10xTopConfig {
+                    vecs: &vecs,
+                    leaves: &leaves,
+                    top_mask: 0x5,
+                    leaf0,
+                    msi_policy: pol,
+                    fault_attached: false,
+                    fault_top_bit: 0,
+                    slot_gsp: 11,
+                    slot_disp: 12,
+                };
+                let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 1 << 0), (GA10X_INTR_TOP0, 0)]);
+                assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
+                assert_eq!(
+                    bus.events,
+                    std::vec![
+                        BusEvent::Rd(GA10X_INTR_LEAF0),
+                        BusEvent::Wr(GA10X_INTR_LEAF0, 1 << 0),
+                        BusEvent::Seen(0),
+                        BusEvent::FastPost(1 << 0),
+                        BusEvent::Rd(GA10X_INTR_TOP0),
+                        BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
+                        BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     ]
                 );
             }

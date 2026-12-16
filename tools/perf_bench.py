@@ -223,26 +223,22 @@ def main(argv=None) -> int:
     if torch is None:
         print(json.dumps({"passed": False, "error": "PyTorch is not installed"}))
         return 1
-    if torch.cuda.device_count() < 1:
-        print(json.dumps({"passed": False, "error": "no CUDA GPUs detected"}))
-        return 1
-    name = torch.cuda.get_device_name(0)
-    # Force CUDA primary context creation before direct libcuda calls.
-    _init = torch.empty(1, device="cuda:0")
-    torch.cuda.synchronize()
-    del _init
-    res = {
-        "passed": True,
-        "device_name": name,
-        "torch_version": torch.__version__,
-    }
-    res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers))
+    res = {}
     try:
+        if torch.cuda.device_count() < 1:
+            raise RuntimeError("no CUDA GPUs detected")
+        name = torch.cuda.get_device_name(0)
+        _init = torch.empty(1, device="cuda:0")
+        torch.cuda.synchronize()
+        del _init
+        res.update(device_name=name, torch_version=torch.__version__)
+        res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers))
         res.update(bench_pytorch())
-    except ValueError as exc:
+        res.update(bench_llama_cpp())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({**res, "passed": False, "error": str(exc)}))
         return 1
-    res.update(bench_llama_cpp())
+    res["passed"] = True
     print(json.dumps(res))
     return 0
 
