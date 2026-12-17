@@ -2490,14 +2490,25 @@ unsafe fn pascal_sv2_tmds(
         wr32(pci, 0x614144 + hb, coeff);
         wr32(pci, 0x61414c + hb, rd32(pci, 0x61414c + hb) | 0x900);
         // SOR TMDS drive current of the ACTIVE sublink only (A: 0x61c118.., B: 0x61c198..),
-        // stock value for <= 165 MHz; stock leaves the other sublink's registers alone
-        // (P400 traces: DFP-1/A, DFP-3/B on SOR0, DFP-5/B on SOR1).
+        // stock leaves the other sublink's registers alone (P400 traces: DFP-1/A, DFP-3/B on
+        // SOR0, DFP-5/B on SOR1). Stock (static analysis, `_nv057143rm`) writes the per-lane
+        // drive bytes at `0x61c118 + (sor * 0x10 + sublink) * 0x80` and `+0x8`, a fixed TMDS
+        // drive, not the DP swing table. <= 165 MHz: the P400 stock values (BAR0 trace,
+        // 119-148.5 MHz). Above: the GTX 1060 stock values at 241.5 MHz (stock driver readback,
+        // SOR0 sublink B: drive `0x3f3f3f3f`, `0x3f`, preemphasis `0x05050505`,
+        // `0x61c144`/`0x61c1c4` top byte `0x34`). [G] The 165 MHz split: the only stock data
+        // points lie on either side of it.
+        let (lanes, lane4, pre, slew) = if pclk_khz > 165_000 {
+            (0x3f3f_3f3f, 0x3f, 0x0505_0505, 0x3400_0000)
+        } else {
+            (0x2020_2020, 0x20, 0, 0x4400_0000)
+        };
         let drv = if sublink_b { 0x61c198 } else { 0x61c118 } + sb;
-        wr32(pci, drv, 0x2020_2020);
-        wr32(pci, drv + 4, 0x20);
-        wr32(pci, drv + 8, 0);
-        wr32(pci, 0x61c144 + sb, (rd32(pci, 0x61c144 + sb) & 0x00ff_ffff) | 0x4400_0000);
-        wr32(pci, 0x61c1c4 + sb, (rd32(pci, 0x61c1c4 + sb) & 0x00ff_ffff) | 0x4400_0000);
+        wr32(pci, drv, lanes);
+        wr32(pci, drv + 4, lane4);
+        wr32(pci, drv + 8, pre);
+        wr32(pci, 0x61c144 + sb, (rd32(pci, 0x61c144 + sb) & 0x00ff_ffff) | slew);
+        wr32(pci, 0x61c1c4 + sb, (rd32(pci, 0x61c1c4 + sb) & 0x00ff_ffff) | slew);
         let pad = rd32(pci, 0x61c138 + sb);
         if pad == u32::MAX || pad >> 20 == 0xbad {
             return Err(-5);
@@ -2507,6 +2518,11 @@ unsafe fn pascal_sv2_tmds(
         wr32(pci, 0x61c010 + sb, 0x0000_0d00);
         wr32(pci, 0x61c1b8 + sb, 0x4800_0500);
         wr32(pci, 0x61c014 + sb, 0x0002_0000);
+        // TODO: bits 6:3 and 9 of 0x61c018 are per-lane board data (stock, static analysis:
+        // `_nv057210rm` builds them from per-lane booleans the HAL fills from the board's DCB
+        // pad-link data): P400 stock `0x00245af8`, GTX 1060 stock `0x00245888`, both TMDS.
+        // Derive them from the DCB once the field is mapped. Observed on GTX 1060: the P400
+        // value does not affect colour.
         wr32(pci, 0x61c018 + sb, 0x0024_5af8);
         delay_us(50);
         wr32(pci, 0x61c138 + sb, (pad & !0x2f0f) | 0x0400);
