@@ -573,18 +573,30 @@ unsafe fn quiesce_channel(
 /// `SYS_CAP 0x6101a0 <- 0x612004`, per SOR `0x6301c4 <- 0x61c000`, per PIOR-like unit
 /// `0x6101c8 = 0x100`, per head `HEAD_CAP 0x6101b4..bc <- 0x616104..0c` (no half swap, unlike
 /// GM200), `0x610684 = 0x85`, `0x616124 = 0`, `0x610038 = 0x78`, plus the cleared misc state.
-unsafe fn init_pascal_sw_caps(pci: *mut c_void) {
+///
+/// `gop_takeover`: `pascal_gop_takeover` found the Core armed by the GOP (GTX 1060 as boot
+/// display: state 5 at load). That path writes only the capability shadows (`SYS_CAP`,
+/// `0x6301c4`, `0x6101c8`, `HEAD_CAP`) and keeps every other register at the GOP's value.
+/// Stock (static analysis) clears `0x625010` bit 0 only on an output reconfiguration, which gates
+/// the live display's method engine off; `0x610020`/`0x610024` are registry-driven mode masks and
+/// `0x6194e8`/`0x6101a4`/`0x6101a8` saved head state, both already carrying the GOP's values; the
+/// display PLLs must not be re-tuned under a live head. Observed on GTX 1060 (GP106) as boot
+/// display: the full cold write set halts Core execution; the capability copies alone give a
+/// clean UPDATE and the modeset that follows works. The SORs stay as the GOP left them.
+unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) {
     unsafe {
-        wr32(pci, 0x625010, 0);
         let mut h = 0u32;
-        while h < 4 {
-            wr32(pci, 0x610020 + h * 0x800, 0);
-            h += 1;
+        if !gop_takeover {
+            wr32(pci, 0x625010, 0);
+            while h < 4 {
+                wr32(pci, 0x610020 + h * 0x800, 0);
+                h += 1;
+            }
+            wr32(pci, 0x610024, 0);
+            wr32(pci, 0x6194e8, 0);
+            wr32(pci, 0x6101a4, 0);
+            wr32(pci, 0x6101a8, 0);
         }
-        wr32(pci, 0x610024, 0);
-        wr32(pci, 0x6194e8, 0);
-        wr32(pci, 0x6101a4, 0);
-        wr32(pci, 0x6101a8, 0);
         let sys_cap = rd32(pci, 0x612004);
         if sys_cap == 0 || sys_cap == u32::MAX {
             return;
@@ -611,9 +623,14 @@ unsafe fn init_pascal_sw_caps(pci: *mut c_void) {
                 r += 1;
             }
             wr32(pci, 0x6101a0, sys_cap);
-            wr32(pci, 0x610684 + hb, 0x85);
-            wr32(pci, 0x616124 + hb, 0);
+            if !gop_takeover {
+                wr32(pci, 0x610684 + hb, 0x85);
+                wr32(pci, 0x616124 + hb, 0);
+            }
             h += 1;
+        }
+        if gop_takeover {
+            return;
         }
         h = 0;
         while h < 4 {
@@ -1045,7 +1062,7 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
         // bits `[11:8]` SORs; `0x6101b4..bc` HEAD_CAP from HW `0x616104..0c`; and `0x6301c4`
         // SOR_CAP per `_nv035466rm` / `_nv057085rm`) if cleared (e.g., after a PDISP reset).
         if rt.pascal {
-            init_pascal_sw_caps(pci);
+            init_pascal_sw_caps(pci, gop_takeover);
         }
         let cur_sys_cap = rd32(pci, 0x6101a0);
         if !rt.pascal
