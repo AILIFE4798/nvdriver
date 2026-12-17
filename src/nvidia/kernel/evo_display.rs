@@ -2555,6 +2555,19 @@ unsafe fn pascal_sv2_tmds(
             wr32(pci, 0x620034 + i * 0x800, 0);
             i += 1;
         }
+        // GOP takeover: the TMDS pad data path of a SOR the GOP never lit (`0x61c0e8 + sor *
+        // 0x800`, `0x61c0ec + sor * 0x800`; SOR1 = `0x61c8e8` / `0x61c8ec`). Stock leaves bit 0
+        // of the first clear and the second at `0x3ff` on its HDMI SOR (stock driver readback
+        // on GTX 1060: `0x8d111a20` / `0x3ff`; the idle SOR reads `0x8d111a21` / 0). Observed on
+        // GTX 1060 as boot display: with bit 0 set or the second register 0 every colour channel
+        // is inverted; both writes together give correct colour. RM neither writes nor reads
+        // these registers (static analysis), so stock reaches them through the SOR pad hardware
+        // sequencer on a cold power-up ([G]), which a takeover cannot replay safely. Written
+        // directly here, as the stock end state. The cold path (P400) is unchanged.
+        if PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) {
+            wr32(pci, 0x61c0e8 + sb, rd32(pci, 0x61c0e8 + sb) & !1);
+            wr32(pci, 0x61c0ec + sb, 0x3ff);
+        }
         let after = rd32(pci, 0x61c004 + sb);
         if after == u32::MAX || after >> 20 == 0xbad {
             return Err(-5);
