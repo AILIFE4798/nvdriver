@@ -420,7 +420,15 @@ unsafe fn setup_maxwell_bar1(
     }
 }
 
-/// Clears any pending EVO channel exception via `NV_PDISP_EXCEPT(chn)` (`0x6101f0 + chn*0xc`):
+/// `NV_PDISP_EXCEPT(chn)` of the display in `pci`: `0x6101f0 + chn*0xc` up to GM20x, moved to
+/// `0x6111f0 + chn*0xc` on GP102+ (nouveau `gp102_disp_intr_error`).
+#[inline(always)]
+unsafe fn channel_exception_reg(pci: *mut c_void, chn_num: u32) -> u32 {
+    let pascal = unsafe { family_from_boot0(rd32(pci, 0)) } == ArchFamily::Pascal;
+    (if pascal { 0x6111f0 } else { 0x6101f0 }) + chn_num * 0x0c
+}
+
+/// Clears any pending EVO channel exception via `NV_PDISP_EXCEPT(chn)`:
 /// `_nv023653rm` writes `RESTART_TRIGGER (0x8000_0000) | RESTART_MODE_SKIP (1 << 28)`.
 #[inline(never)]
 unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
@@ -428,7 +436,7 @@ unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
         if chn_num > 16 {
             return;
         }
-        let exc_reg = 0x6101f0 + chn_num * 0x0c;
+        let exc_reg = channel_exception_reg(pci, chn_num);
         let intr_bit = 1u32 << chn_num;
         wr32(pci, 0x61009c, intr_bit);
         wr32(pci, exc_reg, 0x9000_0000);
@@ -853,11 +861,38 @@ unsafe fn setup_pascal_bar1(
 }
 
 #[inline(never)]
+/// Takes the display over from the VBIOS/UEFI GOP before any channel is touched (nouveau
+/// `gf119_disp_init` "steal display away from vbios" / `gv100_disp_init` "claim ownership"):
+/// acknowledge `0x6100ac` bit 8, then clear `0x6194e8` bit 0 and wait up to 2 s for bit 1 (the
+/// firmware still owning the display) to drop. On a GPU the firmware never lit, bit 1 is clear
+/// and this only writes the 0 that the Pascal software-capability init writes anyway.
+unsafe fn claim_display_from_firmware(pci: *mut c_void) {
+    unsafe {
+        if (rd32(pci, REG_PDISP_DSI_RM_INTR_SV) & 0x100) != 0 {
+            wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x100);
+        }
+        let own = rd32(pci, 0x6194e8);
+        if own == u32::MAX || (own & 3) == 0 {
+            return;
+        }
+        wr32(pci, 0x6194e8, own & !1);
+        let mut tries = 0u32;
+        while tries < 20_000 && (rd32(pci, 0x6194e8) & 2) != 0 {
+            delay_us(100);
+            tries += 1;
+        }
+        // 0x4556_0007: ownership register before, after.
+        display_note(pci, 0x4556_0007, own);
+        display_note(pci, 0x4556_0007, rd32(pci, 0x6194e8));
+    }
+}
+
 unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes: u64) {
     unsafe {
         if vram_bytes < 0x2000_0000 {
             return;
         }
+        claim_display_from_firmware(pci);
         // Quiesce any leftover Base, Cursor, and Core channels to DEALLOC (0).
         let mut h = 0u32;
         while h < 4 {
@@ -1647,6 +1682,7 @@ pub(crate) unsafe fn alloc_channel(
             let ctl = if info.is_core { 0x0100_0013 } else { 0x0000_0013 };
             wr32(pci, info.chnctl_reg, ctl);
             let mut tries = 0u32;
+            let mut events = 0u32;
             while tries < 2000 {
                 let st = (rd32(pci, info.chnctl_reg) >> 16) & 0x1f;
                 // GP102+ Base channels settle in state 0x03 after connect (stock 580.196.07
@@ -1658,8 +1694,39 @@ pub(crate) unsafe fn alloc_channel(
                     ready = true;
                     break;
                 }
+                // A display the firmware left running can raise a supervisor request or a
+                // channel exception while the channel connects; nothing else services them
+                // here, and the channel never leaves INIT until they are handled.
+                let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
+                if sv != u32::MAX && (sv & 0x7) != 0 {
+                    wr32(pci, REG_PDISP_DSI_RM_INTR_SV, sv & 0x7);
+                    resume_supervisor(pci);
+                    events |= 1;
+                }
+                if sv != u32::MAX && (sv & 0x8000_0000) != 0 {
+                    // Unnamed GP102+ event (stock enables it in 0x6100b0 once the Core runs);
+                    // acknowledged like nouveau's gf119_disp_intr does with unknown bits.
+                    wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x8000_0000);
+                    events |= 2;
+                }
+                if (rd32(pci, 0x61009c) & (1u32 << info.chn_num)) != 0 {
+                    if (events & 4) == 0 {
+                        // 0x4556_0008: exception method/status of the connecting channel.
+                        display_note(pci, 0x4556_0008, rd32(pci, channel_exception_reg(pci, info.chn_num)));
+                    }
+                    clear_channel_exception(pci, info.chn_num);
+                    events |= 4;
+                }
                 delay_us(20);
                 tries += 1;
+            }
+            if !ready || events != 0 {
+                // 0x4556_0009: channel, state, events (1 supervisor, 2 GP102 bit 31,
+                // 4 exception), then CHNCTL, 0x6100ac and 0x6194e8 as they are now.
+                display_note(pci, 0x4556_0009, (info.chn_num << 16) | (u32::from(ready) << 8) | events);
+                display_note(pci, 0x4556_0009, rd32(pci, info.chnctl_reg));
+                display_note(pci, 0x4556_0009, rd32(pci, REG_PDISP_DSI_RM_INTR_SV));
+                display_note(pci, 0x4556_0009, rd32(pci, 0x6194e8));
             }
         } else {
             // CursorImm PIO channel (`0x917a`): ALLOC(1) | CONN(4) = 0x5;
