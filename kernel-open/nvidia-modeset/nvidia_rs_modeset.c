@@ -119,6 +119,7 @@ extern int nv_rs_modeset_evo_service_sv(u32 gpu_id, u32 head, u32 sor,
 extern u32 nv_rs_modeset_evo_rg_dpca(u32 gpu_id, u32 head);
 /* Exported by nvidia_rs.ko (rmapi_node.c, EXPORT_SYMBOL_GPL). */
 extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
+extern u32 nv_rs_modeset_evo_gop_heads(u32 gpu_id);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
 				     const void *mode, void *out_plan);
@@ -3191,6 +3192,16 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		return -EINVAL;
 
 	head_mask = (dev->num_heads >= 32) ? 0xffffffffU : ((1U << dev->num_heads) - 1U);
+	/* Pascal GOP takeover: the heads the UEFI GOP drives stay its own (the DP console keeps
+	 * running); no ordinary connector may be committed to them. Observed on GTX 1060 as boot
+	 * display: Xorg put HDMI on CRTC 0 = GOP head 0 and the Core rejected the commit
+	 * (INVALID_STATE); with head 0 removed Xorg uses head 1. */
+	{
+		u32 gop_heads = nv_rs_modeset_evo_gop_heads(dev->gpu_id);
+
+		if ((head_mask & ~gop_heads) != 0U)
+			head_mask &= ~gop_heads;
+	}
 
 	if (dev->rm_disp_ready) {
 		struct nv0073_get_supported_params sup;

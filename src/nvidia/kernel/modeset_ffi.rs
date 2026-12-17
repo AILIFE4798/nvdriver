@@ -1630,6 +1630,23 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
     }
 }
 
+/// Pascal GOP takeover: heads (bit per head) the UEFI GOP drives and this driver leaves alone;
+/// KMS removes them from every connector's possible heads. 0 without a takeover. The takeover
+/// state is per driver instance (one boot display), so `gpu_id` is not used.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_evo_gop_heads(gpu_id: u32) -> u32 {
+    let _ = gpu_id;
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::evo_display::pascal_gop_heads()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        0
+    }
+}
+
 /// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`).
 #[unsafe(no_mangle)]
 #[inline(never)]

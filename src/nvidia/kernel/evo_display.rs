@@ -437,6 +437,7 @@ unsafe fn channel_exception_reg(pci: *mut c_void, chn_num: u32) -> u32 {
 static PASCAL_GOP_TAKEOVER: AtomicBool = AtomicBool::new(false);
 /// GOP takeover: heads the GOP drives (bit per head), the OR of the armed `SOR_SET_CONTROL`
 /// owner masks (`0x640200 + sor * 0x20` bits 3:0; GTX 1060 boot display: SOR2 = `0x801`).
+/// They stay the GOP's: no connector may use them (`nv_rs_modeset_evo_gop_heads`).
 static PASCAL_GOP_HEADS: AtomicU32 = AtomicU32::new(0);
 /// GOP takeover: SORs (bit per SOR) the GOP drives; never powered or reprogrammed here.
 static PASCAL_GOP_SORS: AtomicU32 = AtomicU32::new(0);
@@ -808,6 +809,15 @@ unsafe fn pascal_record_gop_scanout(pci: *mut c_void) {
 pub(crate) fn pascal_gop_fb_reserve() -> u64 {
     if PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) {
         PASCAL_GOP_FB_END.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// GOP takeover: heads the GOP drives (bit per head); 0 without a takeover.
+pub(crate) fn pascal_gop_heads() -> u32 {
+    if PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) {
+        PASCAL_GOP_HEADS.load(Ordering::Relaxed)
     } else {
         0
     }
