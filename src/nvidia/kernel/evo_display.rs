@@ -10,7 +10,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
@@ -435,6 +435,14 @@ unsafe fn channel_exception_reg(pci: *mut c_void, chn_num: u32) -> u32 {
 /// only reads them there (static analysis, `_nv024208rm`). Every other GPU keeps the existing
 /// behaviour.
 static PASCAL_GOP_TAKEOVER: AtomicBool = AtomicBool::new(false);
+/// GOP takeover: heads the GOP drives (bit per head), the OR of the armed `SOR_SET_CONTROL`
+/// owner masks (`0x640200 + sor * 0x20` bits 3:0; GTX 1060 boot display: SOR2 = `0x801`).
+static PASCAL_GOP_HEADS: AtomicU32 = AtomicU32::new(0);
+/// GOP takeover: SORs (bit per SOR) the GOP drives; never powered or reprogrammed here.
+static PASCAL_GOP_SORS: AtomicU32 = AtomicU32::new(0);
+/// GOP takeover: end of the GOP heads' live scanout surfaces in VRAM, rounded up to 1 MiB.
+/// Display allocations start above it (`pascal_gop_fb_reserve`).
+static PASCAL_GOP_FB_END: AtomicU64 = AtomicU64::new(0);
 
 /// Clears any pending EVO channel exception via `NV_PDISP_EXCEPT(chn)`:
 /// `_nv023653rm` writes `RESTART_TRIGGER (0x8000_0000) | RESTART_MODE_SKIP (1 << 28)`.
@@ -731,9 +739,9 @@ unsafe fn pascal_pad_cycle(pci: *mut c_void) {
 ///
 /// Stock (static analysis) does not tear the GOP's Core down; it modifies `CHNCTL` in place from
 /// state 5 (`alloc_channel` does that for the Core when `gop_core_in_place` is set). Here, on an
-/// armed Core (`STATE = CHNCTL[20:16] != 0`), the pending INTR_SV / INTR_DISPATCH bits are
-/// acknowledged write-1-to-clear (`pascal_ack_disp_intr`). Returns whether the Core was
-/// GOP-armed.
+/// armed Core (`STATE = CHNCTL[20:16] != 0`), the GOP's heads, SORs and scanout are recorded
+/// (`pascal_record_gop_scanout`) and the pending INTR_SV / INTR_DISPATCH bits are acknowledged
+/// write-1-to-clear (`pascal_ack_disp_intr`). Returns whether the Core was GOP-armed.
 unsafe fn pascal_gop_takeover(pci: *mut c_void) -> bool {
     unsafe {
         let core = rd32(pci, REG_PDISP_CHNCTL_CORE);
@@ -741,8 +749,67 @@ unsafe fn pascal_gop_takeover(pci: *mut c_void) -> bool {
             return false;
         }
         PASCAL_GOP_TAKEOVER.store(true, Ordering::Relaxed);
+        pascal_record_gop_scanout(pci);
         let _ = pascal_ack_disp_intr(pci);
         true
+    }
+}
+
+/// Records what the GOP left running before anything is reprogrammed: the heads and SORs it
+/// owns (armed `SOR_SET_CONTROL` owner masks; the Core ARM state reads at `0x640000 + method`)
+/// and the end of those heads' core surfaces in VRAM. Observed on GTX 1060 (GP106) as boot
+/// display: GOP head 0 `HEAD_SET_OFFSET` 0, `SIZE` `0x0320_0500` (1280x800), `STORAGE`
+/// `0x0100_2000` (pitch layout, 0x20 * 256 = 8192 bytes per line); a framebuffer allocated at
+/// VRAM 0 overwrote the DP console and one placed above this end did not, so display
+/// allocations stay clear of the GOP heads' active scanout. Fields per `cl987d.h`:
+/// `HEAD_SET_OFFSET` in 256-byte units, `HEAD_SET_SIZE_HEIGHT` 31:16, `HEAD_SET_STORAGE_PITCH`
+/// 20:8 (bytes / 256 for pitch layout, 64-byte GOB columns for block-linear), `BLOCK_HEIGHT` 3:0
+/// (8-row GOBs), `MEMORY_LAYOUT` 24.
+unsafe fn pascal_record_gop_scanout(pci: *mut c_void) {
+    unsafe {
+        let mut heads = 0u32;
+        let mut sors = 0u32;
+        let mut s = 0u32;
+        while s < 4 {
+            let ctl = rd32(pci, 0x640200 + s * 0x20);
+            if ctl != u32::MAX && ctl & 0xf != 0 {
+                heads |= ctl & 0xf;
+                sors |= 1 << s;
+            }
+            s += 1;
+        }
+        let mut end = 0u64;
+        let mut h = 0u32;
+        while h < 4 {
+            if heads & (1 << h) != 0 {
+                let hb = h * 0x300;
+                let offset = u64::from(rd32(pci, 0x640460 + hb)) << 8;
+                let height = u64::from(rd32(pci, 0x640468 + hb) >> 16);
+                let storage = rd32(pci, 0x64046c + hb);
+                let pitch_field = u64::from((storage >> 8) & 0x1fff);
+                let bytes = if storage & 0x0100_0000 != 0 {
+                    pitch_field * 256 * height
+                } else {
+                    let rows = 8u64 << (storage & 0xf).min(5);
+                    pitch_field * 64 * height.div_ceil(rows) * rows
+                };
+                end = end.max(offset + bytes);
+            }
+            h += 1;
+        }
+        let end = (end + 0xf_ffff) & !0xf_ffff;
+        PASCAL_GOP_HEADS.store(heads, Ordering::Relaxed);
+        PASCAL_GOP_SORS.store(sors, Ordering::Relaxed);
+        PASCAL_GOP_FB_END.store(end, Ordering::Relaxed);
+    }
+}
+
+/// GOP takeover: the lowest VRAM address display allocations may use (0 without a takeover).
+pub(crate) fn pascal_gop_fb_reserve() -> u64 {
+    if PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) {
+        PASCAL_GOP_FB_END.load(Ordering::Relaxed)
+    } else {
+        0
     }
 }
 
