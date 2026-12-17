@@ -6751,6 +6751,17 @@ static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
 	return 0;
 }
 
+/* NV957D/NV987D_HEAD_SET_CONTROL_OUTPUT_RESOURCE: BPP_24_444 = 0x140 (_nv000207kms) plus the
+ * sync polarities from the mode (cl987d.h: HSYNC_POLARITY 3:3, VSYNC_POLARITY 4:4,
+ * 1 = NEGATIVE_TRUE). Stock driver on GTX 1060 (readback): 0x150 for a +hsync -vsync CVT-RB
+ * mode where this sent 0x140. DRM flags: NHSYNC bit 1, NVSYNC bit 3. */
+static u32 evo9x7d_output_resource(const struct nv_rs_kms_mode_timings *m)
+{
+	return 0x00000140U |
+	       ((m->flags & (1U << 1)) ? (1U << 3) : 0U) |
+	       ((m->flags & (1U << 3)) ? (1U << 4) : 0U);
+}
+
 static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 				  const struct nv_rs_kms_head_commit *commit)
 {
@@ -6877,7 +6888,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			P987(hbase + 0x408U, 0x31086000U | ((head & 0x7U) << 25));
 			P987(hbase + 0x428U, 0U);
 			P987(hbase + 0x4a0U, 0x23U);
-			P987(hbase + 0x404U, 0x00000140U);
+			P987(hbase + 0x404U, evo9x7d_output_resource(m));
 			P987(hbase + 0x498U, 0U);
 			P987(0x200U + sor * 0x20U, ((sor_proto & 0xfU) << 8) | (1U << head));
 			P987(hbase + 0x52cU, commit->dpy_id ? commit->dpy_id : 1U);
@@ -6917,8 +6928,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				0x200U + sor * 0x20U,
 				((sor_proto & 0xfU) << 8) | (1U << head));
-		/* NV957D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head) (_nv000207kms: BPP_24_444 = 0x140) */
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x404U, 0x00000140U);
+		/* NV957D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head) */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x404U,
+				evo9x7d_output_resource(m));
 		/* NV957D_HEAD_SET_CONTROL(head): unlocked standalone head (_nv000317kms:
 		 * MASTER/SLAVE/FLIP lock pins = NONE (0x10), stereo pin = INTERNAL_0 + head). */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x408U,
