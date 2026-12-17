@@ -178,7 +178,12 @@ struct nv_rs_kms_gpu_caps {
     bool display_present;
 };
 
+#define NV_RS_KMS_MAX_HEADS 4
+struct nv_rs_drm_crtc { int recovery_cancels; };
+static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { c->recovery_cancels++; }
+
 struct nv_rs_drm_device {
+    struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
     struct list_head link;
     struct drm_device *dev;
     struct pci_dev *pdev;

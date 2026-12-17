@@ -105,6 +105,10 @@ typedef struct drm_atomic_state {
     struct drm_crtc_state *cs;
 } nv_rs_drm_atomic_state_t;
 
+/* nvdriver's physical-EVO primary check: no EVO display in this test. */
+static int nv_rs_evo_primary_atomic_check(struct drm_plane *p, struct drm_plane_state *s) {
+    (void)p; (void)s; return 0;
+}
 static struct drm_plane_state *drm_atomic_get_new_plane_state(
     nv_rs_drm_atomic_state_t *s, struct drm_plane *p) {
     (void)p;

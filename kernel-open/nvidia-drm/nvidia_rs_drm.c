@@ -3378,19 +3378,13 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 #endif
 #endif
 
-static int nv_rs_plane_atomic_check(struct drm_plane *plane,
-				    nv_rs_drm_atomic_state_t *state)
+/* Physical EVO (pre-C370) primary plane: what the 987D base channel can scan out. */
+static int nv_rs_evo_primary_atomic_check(struct drm_plane *plane,
+					  struct drm_plane_state *new_state)
 {
-	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
-	struct drm_crtc_state *crtc_state;
 
-	if (!new_state->crtc || !new_state->fb)
-		return 0;
-	if (to_nv_fb(new_state->fb)->has_unscannable_import)
-		return -EINVAL;
-	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
-	    nv_dev->has_physical_connectors &&
+	if (nv_dev->has_physical_connectors &&
 	    nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U) {
 		struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
 		u64 mod = nv_fb->has_modifier ?
@@ -3421,6 +3415,25 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 			if (pitch < 256U || (pitch & 0xffU) != 0U || (pitch >> 8) > 0x1fffU)
 				return -EINVAL;
 		}
+	}
+	return 0;
+}
+
+static int nv_rs_plane_atomic_check(struct drm_plane *plane,
+				    nv_rs_drm_atomic_state_t *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+	if (!new_state->crtc || !new_state->fb)
+		return 0;
+	if (to_nv_fb(new_state->fb)->has_unscannable_import)
+		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		int rc = nv_rs_evo_primary_atomic_check(plane, new_state);
+
+		if (rc)
+			return rc;
 	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))

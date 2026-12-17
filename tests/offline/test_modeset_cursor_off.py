@@ -116,6 +116,8 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_head_state heads[4];
 };
 
+static inline bool kms_is_evo(const struct nv_rs_kms_device *d) { (void)d; return false; }
+
 static struct nv_rs_kms_device g_dev;
 static int g_cursor_push_calls = 0;
 static u32 g_last_hbase = 0;
