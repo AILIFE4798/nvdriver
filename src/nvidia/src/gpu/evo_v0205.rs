@@ -1227,6 +1227,9 @@ pub struct EvoRuntimeState {
     /// Pascal GP102+ (`0x9870` / `NV987D`): DMA pushbuffer registers at `0x611494` and
     /// `SUBDEV = 0x0001_0000` (stock 580.196.07 Quadro P400 BAR0 trace).
     pub pascal: bool,
+    /// Pascal GOP takeover: the Core the VBIOS/UEFI GOP left armed (state 5 at load) stays
+    /// allocated and is connected in place instead of being torn down first.
+    pub gop_core_in_place: bool,
     pub mems: [EvoMemEntry; EVO_MAX_MEM_HANDLES],
     pub ctxdmas: [EvoCtxDmaEntry; EVO_MAX_CTXDMA_HANDLES],
     pub channels: [EvoChannelEntry; EVO_MAX_CHANNELS],
@@ -1244,6 +1247,7 @@ impl EvoRuntimeState {
             bar1_pdb_phys: 0,
             instmem_phys: 0,
             pascal: false,
+            gop_core_in_place: false,
             mems: [EvoMemEntry::empty(); EVO_MAX_MEM_HANDLES],
             ctxdmas: [EvoCtxDmaEntry::empty(); EVO_MAX_CTXDMA_HANDLES],
             channels: [EvoChannelEntry::empty(); EVO_MAX_CHANNELS],
@@ -1259,6 +1263,7 @@ impl EvoRuntimeState {
         self.bar1_pdb_phys = 0;
         self.instmem_phys = 0;
         self.pascal = false;
+        self.gop_core_in_place = false;
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
             self.mems[i].in_use = false;

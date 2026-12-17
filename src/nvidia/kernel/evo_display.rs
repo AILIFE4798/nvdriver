@@ -10,6 +10,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
@@ -22,7 +23,8 @@ use nv_rs_core::gpu::evo_v0205::{
     REG_PBUS_BAR1_BLOCK, REG_PBUS_BIND_STATUS, REG_PDISP_CHNCTL_BASE0, REG_PDISP_CHNCTL_CORE,
     REG_PDISP_CHNCTL_CURS0, REG_PDISP_CLIENT_ID_CORE, REG_PDISP_CLK_REM_SOR0,
     REG_PDISP_CLK_REM_VPLL0, REG_PDISP_DSI_INST_MEM0, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN,
-    REG_PDISP_DSI_RM_INTR_EN0_SV, REG_PDISP_DSI_RM_INTR_SV, REG_PDISP_DSI_SUPERVISOR_HEAD0,
+    REG_PDISP_DSI_RM_INTR_DISPATCH, REG_PDISP_DSI_RM_INTR_EN0_SV, REG_PDISP_DSI_RM_INTR_SV,
+    REG_PDISP_DSI_SUPERVISOR_HEAD0,
     REG_PDISP_DSI_SUPERVISOR_MAIN,
     REG_PDISP_PBBASE_CORE, REG_PDISP_PBBASE_CORE_GP102, REG_PDISP_RG0_DPCA, REG_PDISP_SOR0_LANE_SEQ_CTL, REG_PDISP_SOR0_PLL0,
     REG_PDISP_SOR0_PLL1, REG_PDISP_SOR0_PLL2, REG_PDISP_SOR0_PLL3, REG_PDISP_SOR0_PWR,
@@ -428,6 +430,12 @@ unsafe fn channel_exception_reg(pci: *mut c_void, chn_num: u32) -> u32 {
     (if pascal { 0x6111f0 } else { 0x6101f0 }) + chn_num * 0x0c
 }
 
+/// Set when `pascal_gop_takeover` found a Core the VBIOS/UEFI GOP left armed. On that path the
+/// channel quiesce does not write SUPERVISOR_MAIN `0x6101d0` / `0x6101d4 + head*0x800`: stock
+/// only reads them there (static analysis, `_nv024208rm`). Every other GPU keeps the existing
+/// behaviour.
+static PASCAL_GOP_TAKEOVER: AtomicBool = AtomicBool::new(false);
+
 /// Clears any pending EVO channel exception via `NV_PDISP_EXCEPT(chn)`:
 /// `_nv023653rm` writes `RESTART_TRIGGER (0x8000_0000) | RESTART_MODE_SKIP (1 << 28)`.
 #[inline(never)]
@@ -481,9 +489,13 @@ unsafe fn quiesce_channel(
             }
             return false;
         }
+        // Stock never writes SUPERVISOR_MAIN/HEAD on the GP10x GOP-takeover path.
+        let sv_poke = !PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed);
         // Clear any stuck exception or halted supervisor first so hardware can advance into shutdown.
         clear_channel_exception(pci, chn_num);
-        resume_supervisor(pci);
+        if sv_poke {
+            resume_supervisor(pci);
+        }
         // `_nv022668rm`: Core uses 0x4b00 (TRASH_AND_ABORT | IGNORE_PI | IGNORE_FLIPLOCK | IGNORE_INTERLOCK),
         // Base/Overlay uses 0x4f00. Apply TRASH_AND_ABORT first while keeping ALLOC/CONNECT so an active
         // or halted channel drains to IDLE/EMPTY, then clear ALLOC/CONNECT to reach DEALLOC (0).
@@ -495,7 +507,9 @@ unsafe fn quiesce_channel(
                 let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
                 if (sv & 0x7) != 0 {
                     wr32(pci, REG_PDISP_DSI_RM_INTR_SV, sv & 0x7);
-                    resume_supervisor(pci);
+                    if sv_poke {
+                        resume_supervisor(pci);
+                    }
                 }
                 if (rd32(pci, 0x61009c) & (1u32 << chn_num)) != 0 {
                     clear_channel_exception(pci, chn_num);
@@ -519,8 +533,10 @@ unsafe fn quiesce_channel(
             let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
             if (sv & 0x7) != 0 {
                 wr32(pci, REG_PDISP_DSI_RM_INTR_SV, sv & 0x7);
-                resume_supervisor(pci);
-            } else if tries == 20 || tries == 100 || tries == 400 {
+                if sv_poke {
+                    resume_supervisor(pci);
+                }
+            } else if sv_poke && (tries == 20 || tries == 100 || tries == 400) {
                 // Unstick a supervisor halt whose status bit in 0x6100ac was already cleared.
                 let mut h = 0u32;
                 while h < 4 {
@@ -688,6 +704,45 @@ unsafe fn pascal_pad_cycle(pci: *mut c_void) {
         for r in [0xe610u32, 0xe61c] {
             wr32(pci, r, rd32(pci, r) | 0xf);
         }
+    }
+}
+
+/// Takeover of a display the VBIOS/UEFI GOP left running. Observed on GTX 1060 (GP106) as boot
+/// display: `CHNCTL_CORE` reads `0x0d0500a9` (state 5, allocated and connected) before load, and
+/// tearing that Core down first (TRASH_AND_ABORT, DEALLOC) leaves the following Core alloc stuck
+/// in state `0x09`.
+///
+/// Stock (static analysis) does not tear the GOP's Core down; it modifies `CHNCTL` in place from
+/// state 5 (`alloc_channel` does that for the Core when `gop_core_in_place` is set). Here, on an
+/// armed Core (`STATE = CHNCTL[20:16] != 0`), the pending INTR_SV / INTR_DISPATCH bits are
+/// acknowledged write-1-to-clear (`pascal_ack_disp_intr`). Returns whether the Core was
+/// GOP-armed.
+unsafe fn pascal_gop_takeover(pci: *mut c_void) -> bool {
+    unsafe {
+        let core = rd32(pci, REG_PDISP_CHNCTL_CORE);
+        if core == u32::MAX || (core >> 16) & 0x1f == 0 {
+            return false;
+        }
+        PASCAL_GOP_TAKEOVER.store(true, Ordering::Relaxed);
+        let _ = pascal_ack_disp_intr(pci);
+        true
+    }
+}
+
+/// Stock (static analysis, `_nv024675rm`): the pending INTR_DISPATCH (`0x610088`) and INTR_SV
+/// (`0x6100ac`) bits are acknowledged write-1-to-clear with the value read. Returns the values
+/// acked.
+unsafe fn pascal_ack_disp_intr(pci: *mut c_void) -> (u32, u32) {
+    unsafe {
+        let disp = rd32(pci, REG_PDISP_DSI_RM_INTR_DISPATCH);
+        let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
+        if sv != 0 && sv != u32::MAX {
+            wr32(pci, REG_PDISP_DSI_RM_INTR_SV, sv);
+        }
+        if disp != 0 && disp != u32::MAX {
+            wr32(pci, REG_PDISP_DSI_RM_INTR_DISPATCH, disp);
+        }
+        (sv, disp)
     }
 }
 
@@ -893,16 +948,21 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
             return;
         }
         claim_display_from_firmware(pci);
-        // Quiesce any leftover Base, Cursor, and Core channels to DEALLOC (0).
+        let gop_takeover = rt.pascal && pascal_gop_takeover(pci);
+        rt.gop_core_in_place = gop_takeover;
+        // Quiesce any leftover Base, Cursor, and Core channels to DEALLOC (0); a GOP-armed Core
+        // is left as it is and connected in place (see `pascal_gop_takeover`).
         let mut h = 0u32;
         while h < 4 {
             quiesce_channel(pci, REG_PDISP_CHNCTL_BASE0 + h * 0x10, 1 + h, false, true);
             quiesce_channel(pci, REG_PDISP_CHNCTL_CURS0 + h * 0x10, 0x11 + h, false, false);
             h += 1;
         }
-        quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true);
+        if !gop_takeover {
+            quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true);
+        }
         let core_after = rd32(pci, REG_PDISP_CHNCTL_CORE);
-        if ((core_after >> 16) & 0x1f) != 0 {
+        if !gop_takeover && ((core_after >> 16) & 0x1f) != 0 {
             // Core remained wedged (e.g., from a prior aborted modeset): preserve VBIOS SOR0
             // sequencer microcode & VPLL/SOR pad config, pulse NV_PMC_ENABLE.PDISP (bit 30),
             // and restore the preserved sequencer/pad registers.
@@ -1653,8 +1713,10 @@ pub(crate) unsafe fn alloc_channel(
             Err(e) => return Some(e),
         };
 
+        // A GOP-armed Core (Pascal takeover) is connected in place, not torn down first.
+        let in_place = info.is_core && slot.rt.gop_core_in_place;
         // First disable channel cleanly using TRASH_AND_ABORT if not already DEALLOC (0).
-        if ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) != 0 {
+        if !in_place && ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) != 0 {
             quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma);
         }
 
@@ -1676,14 +1738,32 @@ pub(crate) unsafe fn alloc_channel(
             wr32(pci, pb_reg + 8 + stride, EVO_HW_CLIENT_ID);
             // `_nv023124rm` enables PUTPTR_WRITE (0x10) before resetting PUT = 0 so hardware
             // latches the initial PUT register before ALLOC/CONN transition.
-            wr32(pci, info.chnctl_reg, 0x0000_0010);
-            wr32(pci, REG_PDISP_USER_BASE + info.chn_num * 0x1000, 0);
-            // Enable ALLOC(0x1) | CONN(0x2) | PUTPTR_WRITE(0x10) (+ FCODEINIT 0x0100_0000 on Core).
-            let ctl = if info.is_core { 0x0100_0013 } else { 0x0000_0013 };
-            wr32(pci, info.chnctl_reg, ctl);
+            if slot.rt.pascal && info.is_core {
+                // Stock (static analysis): no Core alloc while a supervisor interrupt is latched.
+                let _ = pascal_ack_disp_intr(pci);
+            }
+            if in_place {
+                // Stock's in-place connect of the live GOP Core (static analysis): `_nv023124rm`
+                // RMW `CHNCTL |= 0x10` (PUT enable; not the literal `0x10`), then
+                // `_nv023116rm` `rd | 0x87` and `_nv023118rm` `rd | 0x200`. No PUT = 0 and no
+                // literal `0x0100_0013` on the live Core, and stock does not poll the channel
+                // state after the chain. Observed on GTX 1060 as boot display: `0x0d0500b9` ->
+                // `0x2d0b00bb` -> `0x2d0b02bb`, and the Core executes the following modesets.
+                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x10);
+                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x87);
+                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x200);
+                ready = true;
+            } else {
+                wr32(pci, info.chnctl_reg, 0x0000_0010);
+                wr32(pci, REG_PDISP_USER_BASE + info.chn_num * 0x1000, 0);
+                // Enable ALLOC(0x1) | CONN(0x2) | PUTPTR_WRITE(0x10) (+ FCODEINIT 0x0100_0000 on Core).
+                let ctl = if info.is_core { 0x0100_0013 } else { 0x0000_0013 };
+                wr32(pci, info.chnctl_reg, ctl);
+            }
+            let max_tries = if in_place { 0 } else { 2000 };
             let mut tries = 0u32;
             let mut events = 0u32;
-            while tries < 2000 {
+            while tries < max_tries {
                 let st = (rd32(pci, info.chnctl_reg) >> 16) & 0x1f;
                 // GP102+ Base channels settle in state 0x03 after connect (stock 580.196.07
                 // on a Quadro P400 reads CHNCTL_BASE 0x4003009b and continues), GM200 in 0x05.
