@@ -466,6 +466,28 @@ unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
     }
 }
 
+/// Last (channel << 16 | CHNCTL state) reported by `note_quiesce_failure`, so the client-free
+/// retries in `kms_close_device` log each distinct stuck state once.
+static mut LAST_QUIESCE_FAILURE: u32 = u32::MAX;
+
+/// 0x4556_000a: a DMA channel that did not reach DEALLOC. Values: channel << 16 | state, then
+/// CHNCTL, the supervisor status (0x6100ac) and the channel's exception register.
+unsafe fn note_quiesce_failure(pci: *mut c_void, chnctl_reg: u32, chn_num: u32) {
+    unsafe {
+        let ctl = rd32(pci, chnctl_reg);
+        let key = (chn_num << 16) | ((ctl >> 16) & 0x1f);
+        let last = ptr::addr_of_mut!(LAST_QUIESCE_FAILURE);
+        if ptr::read_volatile(last) == key {
+            return;
+        }
+        ptr::write_volatile(last, key);
+        display_note(pci, 0x4556_000a, key);
+        display_note(pci, 0x4556_000a, ctl);
+        display_note(pci, 0x4556_000a, rd32(pci, REG_PDISP_DSI_RM_INTR_SV));
+        display_note(pci, 0x4556_000a, rd32(pci, channel_exception_reg(pci, chn_num)));
+    }
+}
+
 /// Quiesces an EVO display channel to `DEALLOC (0)` using `_nv022668rm` TRASH_AND_ABORT bits
 /// while clearing any stalled Supervisor (`0x6101d0`) or Exception (`0x6101f0`) halts.
 /// Quiesces an EVO channel to `DEALLOC` (0) using `TRASH_AND_ABORT` and returns `true` only
@@ -574,6 +596,8 @@ unsafe fn quiesce_channel(
         }
         if dealloc_ok {
             let _ = wr32_checked(pci, chnctl_reg, 0);
+        } else {
+            note_quiesce_failure(pci, chnctl_reg, chn_num);
         }
         dealloc_ok
     }
