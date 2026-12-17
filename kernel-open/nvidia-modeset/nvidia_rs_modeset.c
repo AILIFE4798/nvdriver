@@ -6810,7 +6810,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		u32 sor = 4U, sor_proto = 0, or_index = 4U, assign_st;
 		u32 flip_wh = 0U, flip_storage = 0U;
 		bool base_interlock = false;
-		int proto_rc, sv_rc;
+		int proto_rc, sv_rc, base_rc;
 
 		if (m->pixel_clock_khz < 20000U || m->pixel_clock_khz > 600000U)
 			return -EINVAL;
@@ -6836,8 +6836,15 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			return -EBUSY;
 		}
 
-		if (dev->caps.core_channel_class == 0x987dU && will_flip)
-			base_interlock = evo987_base_flip(dev, head, commit, true) == 0;
+		if (dev->caps.core_channel_class == 0x987dU && will_flip) {
+			/* The base channel carries the primary surface on NV987D: without it the
+			 * modeset would light the head with the old (or no) surface. It fails
+			 * before pushing anything, so nothing is queued on the Core yet. */
+			base_rc = evo987_base_flip(dev, head, commit, true);
+			if (base_rc != 0)
+				return base_rc;
+			base_interlock = true;
+		}
 		if (dev->caps.core_channel_class == 0x987dU) {
 #define P987(m, v) nvdisp_pb_push1(&dev->core_pb, &dev->core_put, (m), (v))
 			/* NV987D (GP102+): the head-method stream stock 580.196.07 sends for a
@@ -6979,9 +6986,14 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			return sv_rc;
 		}
 
+		base_rc = 0;
 		if (base_interlock &&
-		    !nvdisp_pb_wait_idle(dev->disp_bar0 + 0x1000U * (1U + head), dev->win_put[head]))
+		    !nvdisp_pb_wait_idle(dev->disp_bar0 + 0x1000U * (1U + head), dev->win_put[head])) {
 			pr_warn("nvidia_rs_modeset: 987D base %u not idle after modeset\n", head);
+			/* The head is lit (supervisor done), so record it; the primary surface
+			 * may not be on screen, so report the commit as failed. */
+			base_rc = -ETIMEDOUT;
+		}
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
@@ -6992,7 +7004,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = flip_wh;
 		hs->hw_evo_storage = flip_storage;
-		return 0;
+		return base_rc;
 	}
 
 	if (will_flip) {
