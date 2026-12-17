@@ -3802,6 +3802,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	 * back to an unscannable page-backed buffer for scanout requests (keep fallback
 	 * for non-scanout allocations and virtual outputs). */
 	if (kms_is_evo(dev) && dev->has_physical_connectors && !(flags & 1U)) {
+		/* An in-kernel client (fbdev) asks for sysmem because VRAM gets no kernel
+		 * mapping (#1525), and EVO sysmem scanout is not implemented. */
+		if (flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM)
+			pr_info_once("nvidia_rs_modeset: no fbdev console on a physical EVO display yet (needs sysmem scanout)\n");
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 		return NULL;
