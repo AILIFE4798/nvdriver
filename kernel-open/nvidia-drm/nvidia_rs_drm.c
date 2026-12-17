@@ -4248,6 +4248,30 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 	u8 *edid_buf;
 	u32 edid_len = 0;
 	int count = 0;
+	struct nv_rs_kms_mode_timings fixed;
+
+	/* A DP output a Pascal GOP lit: only the GOP's own mode (kms_gop_fixed_mode). */
+	if (nv_dev->kms_dev && nv_kms.get_fixed_mode &&
+	    nv_kms.get_fixed_mode(nv_dev->kms_dev, nv_conn->info.dpy_id, &fixed) == 0) {
+		struct drm_display_mode *mode = drm_mode_create(connector->dev);
+
+		if (!mode)
+			return 0;
+		mode->clock = fixed.pixel_clock_khz;
+		mode->hdisplay = fixed.hdisplay;
+		mode->hsync_start = fixed.hsync_start;
+		mode->hsync_end = fixed.hsync_end;
+		mode->htotal = fixed.htotal;
+		mode->vdisplay = fixed.vdisplay;
+		mode->vsync_start = fixed.vsync_start;
+		mode->vsync_end = fixed.vsync_end;
+		mode->vtotal = fixed.vtotal;
+		mode->flags = fixed.flags;
+		mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		return 1;
+	}
 
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
 	if (edid_buf && nv_dev->kms_dev &&

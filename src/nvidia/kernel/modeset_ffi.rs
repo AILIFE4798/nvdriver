@@ -1647,6 +1647,23 @@ pub extern "C" fn nv_rs_modeset_evo_gop_heads(gpu_id: u32) -> u32 {
     }
 }
 
+/// Pascal GOP takeover: dpy bits of the DP outputs the GOP lit, driven in place on the GOP's
+/// head (KMS offers them only the GOP's fixed mode). 0 without a takeover; `gpu_id` unused as
+/// for `nv_rs_modeset_evo_gop_heads`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_evo_gop_dpys(gpu_id: u32) -> u32 {
+    let _ = gpu_id;
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::evo_display::pascal_gop_dpys()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        0
+    }
+}
+
 /// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`).
 #[unsafe(no_mangle)]
 #[inline(never)]

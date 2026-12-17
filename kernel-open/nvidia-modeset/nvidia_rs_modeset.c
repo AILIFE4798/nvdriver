@@ -120,6 +120,7 @@ extern u32 nv_rs_modeset_evo_rg_dpca(u32 gpu_id, u32 head);
 /* Exported by nvidia_rs.ko (rmapi_node.c, EXPORT_SYMBOL_GPL). */
 extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
 extern u32 nv_rs_modeset_evo_gop_heads(u32 gpu_id);
+extern u32 nv_rs_modeset_evo_gop_dpys(u32 gpu_id);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
 				     const void *mode, void *out_plan);
@@ -848,6 +849,9 @@ struct nv_rs_kms_head_state {
 	u32  hw_fb_format;
 	u32  hw_evo_wh;
 	u32  hw_evo_storage;
+	/* Pascal GOP head: the GOP's armed Core surface (0x460..0x474), restored on disable. */
+	u32  gop_surface[5];
+	bool gop_surface_saved;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -3177,6 +3181,88 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev)
 	return dev->gpu_id == 0 ? dev->num_heads : 1;
 }
 
+/* Pascal GOP takeover, DP in place: a DP output the UEFI GOP lit keeps the GOP's head, SOR,
+ * protocol, raster and pixel clock; only the head's surface is retargeted, so the supervisor
+ * does no link work (stock, static analysis: an offset + ctxdma change is a plain flip). The
+ * one mode offered is the GOP's scanout size (HEAD_SET_VIEWPORT_SIZE_IN, the scaler input) on
+ * the GOP's raster: hdisplay/vdisplay = viewport-in, every other timing from the armed
+ * RASTER_* / PIXEL_CLOCK state (Core ARM state at disp_bar0 + method, cl987d.h fields).
+ * Observed on GTX 1060 (GP106) as boot display: 1280x800 in, 3840x2160 raster, 533.25 MHz,
+ * OUTPUT_RESOURCE 0x150. Returns the head, its SOR and that mode. */
+static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *head_out,
+			       u32 *sor_out, struct nv_rs_kms_mode_timings *tm)
+{
+	u32 gop_heads, head, s, sor = 4U;
+	u32 or_res, rs, se, be, bs, pclk_hz, vp;
+	void __iomem *arm;
+
+	if (!dev || !dev->disp_bar0 || dev->caps.core_channel_class != 0x987dU ||
+	    !(nv_rs_modeset_evo_gop_dpys(dev->gpu_id) & dpy_id))
+		return false;
+	gop_heads = nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU;
+	if (!gop_heads)
+		return false;
+	head = __ffs(gop_heads);
+	for (s = 0; s < 4U; s++) {
+		if (readl(dev->disp_bar0 + 0x200U + s * 0x20U) & (1U << head)) {
+			sor = s;
+			break;
+		}
+	}
+	if (sor >= 4U)
+		return false;
+	arm = dev->disp_bar0 + head * 0x300U;
+	or_res = readl(arm + 0x404U);
+	rs = readl(arm + 0x414U);
+	se = readl(arm + 0x418U);
+	be = readl(arm + 0x41cU);
+	bs = readl(arm + 0x420U);
+	pclk_hz = readl(arm + 0x450U);
+	vp = readl(arm + 0x4b8U);
+	memset(tm, 0, sizeof(*tm));
+	tm->htotal = rs & 0x7fffU;
+	tm->vtotal = (rs >> 16) & 0x7fffU;
+	tm->hsync_start = tm->htotal - ((be & 0x7fffU) + 1U);
+	tm->hsync_end = tm->hsync_start + (se & 0x7fffU) + 1U;
+	tm->vsync_start = tm->vtotal - (((be >> 16) & 0x7fffU) + 1U);
+	tm->vsync_end = tm->vsync_start + ((se >> 16) & 0x7fffU) + 1U;
+	tm->hdisplay = vp & 0x7fffU;
+	tm->vdisplay = (vp >> 16) & 0x7fffU;
+	tm->pixel_clock_khz = pclk_hz / 1000U;
+	/* DRM_MODE_FLAG_PHSYNC/NHSYNC (bits 0/1), PVSYNC/NVSYNC (bits 2/3). */
+	tm->flags = ((or_res & (1U << 3)) ? (1U << 1) : (1U << 0)) |
+		    ((or_res & (1U << 4)) ? (1U << 3) : (1U << 2));
+	if (tm->htotal == 0U || tm->vtotal == 0U || tm->hdisplay == 0U || tm->vdisplay == 0U ||
+	    tm->hsync_end > tm->htotal || tm->vsync_end > tm->vtotal ||
+	    tm->hdisplay > tm->hsync_start || tm->vdisplay > tm->vsync_start ||
+	    tm->pixel_clock_khz == 0U ||
+	    ((bs & 0x7fffU) + 1U) - ((be & 0x7fffU) + 1U) < tm->hdisplay)
+		return false;
+	if (head_out)
+		*head_out = head;
+	if (sor_out)
+		*sor_out = sor;
+	return true;
+}
+
+static bool kms_timings_equal(const struct nv_rs_kms_mode_timings *a,
+			      const struct nv_rs_kms_mode_timings *b)
+{
+	return a->hdisplay == b->hdisplay && a->vdisplay == b->vdisplay &&
+	       a->htotal == b->htotal && a->vtotal == b->vtotal &&
+	       a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end &&
+	       a->vsync_start == b->vsync_start && a->vsync_end == b->vsync_end &&
+	       a->pixel_clock_khz == b->pixel_clock_khz;
+}
+
+static int kms_get_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
+			      struct nv_rs_kms_mode_timings *out)
+{
+	if (!out)
+		return -EINVAL;
+	return kms_gop_fixed_mode(dev, dpy_id, NULL, NULL, out) ? 0 : -ENOENT;
+}
+
 static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_connector_info *out_conns,
 				u32 max_conns, u32 *out_count)
@@ -3305,6 +3391,9 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->physical_index = U32_MAX; /* GET_CONNECTOR may not supply an index. */
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
 		c->possible_heads = head_mask;
+		/* A DP output the GOP lit is driven only on the GOP's head (kms_gop_fixed_mode). */
+		if (nv_rs_modeset_evo_gop_dpys(dev->gpu_id) & dpy_id)
+			c->possible_heads = nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU;
 		c->connected = (connected_mask & dpy_id) ? 1 : 0;
 
 		memset(&tp, 0, sizeof(tp));
@@ -6379,6 +6468,11 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u8 rx_caps[2];
 	int rx_st;
 	bool have_sink_caps, legacy_fallback;
+	struct nv_rs_kms_mode_timings gop_tm;
+
+	/* GOP-lit DP output: only the GOP's own mode (no link work). */
+	if (mode && kms_gop_fixed_mode(dev, dpy_id, NULL, NULL, &gop_tm))
+		return kms_timings_equal(mode, &gop_tm) ? 0 : -EINVAL;
 	bool uhbr_read_done = false, dsc_aux_done = false, dsc_aux_ok = false;
 	u32 sink_uhbr = 0U;
 	int uhbr_rc = -EIO;
@@ -6762,6 +6856,121 @@ static u32 evo9x7d_output_resource(const struct nv_rs_kms_mode_timings *m)
 	       ((m->flags & (1U << 3)) ? (1U << 4) : 0U);
 }
 
+/* Pascal GOP head flip: one Core UPDATE that changes only HEAD_SET_OFFSET (0x460) and
+ * HEAD_SET_CONTEXT_DMAS_ISO (0x474) (cl987d.h). SIZE 0x468, STORAGE 0x46c and PARAMS 0x470 stay
+ * as the GOP armed them (GTX 1060 boot display: 0x03200500 / 0x01002000 / 0xcf00) and are not
+ * re-sent: stock (static analysis), an offset + ctxdma change is a plain flip with no IMP
+ * realloc and no supervisor link work; a geometry change would need the IMP recompute path
+ * (not done). The base channel is not used on this head: the GOP left its usage bounds at
+ * USABLE 0 (0x4d0 = 0x00110300; observed: a base surface raised INVALID_STATE). Completion as
+ * the Core flip path below: the supervisor is serviced without programming only if the ring
+ * stalls. */
+static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor, u32 offset,
+				u32 ctxdma)
+{
+	void __iomem *core_ctrl = dev->disp_bar0;
+	u32 hbase = head * 0x300U;
+	int sv_rc;
+
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
+		return -EBUSY;
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, offset);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, ctxdma);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+	if (nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
+		return 0;
+	sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 0U);
+	if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: GOP head %u flip SV/stall rc=%d put=0x%x get=0x%x\n",
+				    head, sv_rc, dev->core_put, readl(core_ctrl + 4U));
+		return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* Pascal GOP takeover, a DP output the GOP lit (kms_gop_fixed_mode): no SOR_SET_CONTROL, no
+ * HEAD_SET_CONTROL / OUTPUT_RESOURCE / RASTER_* / PIXEL_CLOCK, no VPLL or SOR programming.
+ * Every commit is a Core flip (evo987_gop_core_flip) of the GOP's surface to the framebuffer,
+ * which must match the GOP's armed size, storage (pitch) and format exactly. The GOP's offset
+ * and ctxdma are saved on the first commit and restored on disable. TODO: the restore UPDATE
+ * goes idle, but the Core then reports exception reason 7 on 0x474 with the GOP's "core"
+ * handle (not in this channel's ctxdma table); how stock hands a GOP head back on unload is
+ * not known yet. */
+static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
+				  const struct nv_rs_kms_head_commit *commit)
+{
+	u32 head = commit->head, gop_head = 4U, sor = 4U, hw_fmt = 0U, i;
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	struct nv_rs_kms_mode_timings tm;
+	u32 surf[5];
+	int sv_rc;
+
+	if (!commit->enable) {
+		if (hs->hw_active && hs->gop_surface_saved) {
+			sv_rc = evo987_gop_core_flip(dev, head, hs->hw_sor, hs->gop_surface[0],
+						     hs->gop_surface[4]);
+			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
+				head, sv_rc);
+		}
+		hs->hw_active = false;
+		hs->hw_detach_pending = false;
+		hs->hw_disable_cleanup_pending = false;
+		hs->hw_dpy_id = 0;
+		hs->hw_fb_format = 0;
+		hs->hw_evo_wh = 0;
+		hs->hw_evo_storage = 0;
+		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+		return 0;
+	}
+	if (!kms_gop_fixed_mode(dev, commit->dpy_id, &gop_head, &sor, &tm) || gop_head != head ||
+	    !kms_timings_equal(&commit->mode, &tm))
+		return -EINVAL;
+	if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0 ||
+	    commit->fb_width < tm.hdisplay || commit->fb_height < tm.vdisplay ||
+	    (commit->fb_offset & 0xffULL) != 0ULL ||
+	    !evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt))
+		return -EINVAL;
+
+	if (!hs->gop_surface_saved) {
+		/* ARM OFFSET 0x460, SIZE 0x468, STORAGE 0x46c, PARAMS 0x470, CONTEXT_DMAS_ISO 0x474
+		 * (0x464 is not part of the record: it holds an unrelated value on GTX 1060). */
+		static const u16 gop_surf_reg[5] = {0x460U, 0x468U, 0x46cU, 0x470U, 0x474U};
+
+		for (i = 0; i < 5U; i++)
+			hs->gop_surface[i] = readl(dev->disp_bar0 + head * 0x300U + gop_surf_reg[i]);
+		hs->gop_surface_saved = true;
+	}
+	surf[0] = (u32)(commit->fb_offset >> 8);
+	surf[1] = ((tm.vdisplay & 0x7fffU) << 16) | (tm.hdisplay & 0x7fffU);
+	surf[2] = evo_head_storage(commit);
+	surf[3] = hw_fmt;
+	surf[4] = commit->primary_mem->rm_ctxdma_handle;
+	if (surf[1] != hs->gop_surface[1] || surf[2] != hs->gop_surface[2] ||
+	    surf[3] != hs->gop_surface[3]) {
+		pr_info_ratelimited("nvidia_rs_modeset: GOP head %u: fb size/storage/format 0x%x/0x%x/0x%x != GOP 0x%x/0x%x/0x%x\n",
+				    head, surf[1], surf[2], surf[3], hs->gop_surface[1],
+				    hs->gop_surface[2], hs->gop_surface[3]);
+		return -EINVAL;
+	}
+	sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4]);
+	if (!hs->hw_active)
+		pr_info("nvidia_rs_modeset: GOP head %u in place: sor %u %ux%u core surface 0x%x/0x%x/0x%x/0x%x/0x%x (GOP 0x%x/0x%x/0x%x/0x%x/0x%x) sv_rc=%d\n",
+			head, sor, tm.hdisplay, tm.vdisplay, surf[0], surf[1], surf[2], surf[3],
+			surf[4], hs->gop_surface[0], hs->gop_surface[1], hs->gop_surface[2],
+			hs->gop_surface[3], hs->gop_surface[4], sv_rc);
+	if (sv_rc != 0)
+		return sv_rc;
+	hs->hw_active = true;
+	hs->hw_detach_pending = false;
+	hs->hw_disable_cleanup_pending = false;
+	hs->hw_dpy_id = commit->dpy_id;
+	hs->hw_sor = sor;
+	hs->hw_mode = commit->mode;
+	hs->hw_fb_format = commit->fb_format;
+	return 0;
+}
+
 static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 				  const struct nv_rs_kms_head_commit *commit)
 {
@@ -6778,6 +6987,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		return -EIO;
 
 	hs = &dev->heads[head];
+	if (dev->caps.core_channel_class == 0x987dU &&
+	    (nv_rs_modeset_evo_gop_heads(dev->gpu_id) & (1U << head)))
+		return kms_hw_commit_gop_head(dev, commit);
 	if (!commit->enable) {
 		if (hs->hw_active || hs->hw_detach_pending) {
 			if (!kms_hw_detach_head_core(dev, head)) {
@@ -8308,6 +8520,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->move_cursor             = kms_move_cursor;
 	out_ops->validate_mode           = kms_validate_mode;
+	out_ops->get_fixed_mode          = kms_get_fixed_mode;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
 	out_ops->get_crc32               = kms_get_crc32;

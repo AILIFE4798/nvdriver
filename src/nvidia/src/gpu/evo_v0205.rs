@@ -92,6 +92,10 @@ pub struct PreGspDisplayTopology {
     pub pending_detach_mask: u32,
     pub hdmi_enabled_mask: u32,
     pub sor_assign: [u32; 4],
+    /// Pascal GOP takeover: native DP outputs (bit per output) the UEFI GOP left lit. They are
+    /// advertised and reported connected without an AUX probe; the kernel drives them in place
+    /// on the GOP's head, link and mode.
+    pub gop_dp_mask: u32,
     edids: [CachedEdidSlot; MAX_BOARD_OUTPUTS],
     probe_buf: [u8; MAX_CACHED_EDID_BYTES],
 }
@@ -112,6 +116,7 @@ impl PreGspDisplayTopology {
             pending_detach_mask: 0,
             hdmi_enabled_mask: 0,
             sor_assign: [0; 4],
+            gop_dp_mask: 0,
             edids: [CachedEdidSlot::empty(); MAX_BOARD_OUTPUTS],
             probe_buf: [0; MAX_CACHED_EDID_BYTES],
         }
@@ -136,6 +141,7 @@ impl PreGspDisplayTopology {
         self.active_mask = 0;
         self.pending_detach_mask = 0;
         self.hdmi_enabled_mask = 0;
+        self.gop_dp_mask = 0;
         let mut s = 0usize;
         while s < self.sor_assign.len() {
             self.sor_assign[s] = 0;
@@ -254,12 +260,15 @@ impl PreGspDisplayTopology {
     /// Returns the bitmask of physical outputs supported by the pre-GSP PMGR I2C/TMDS path.
     /// Only TMDS outputs (DVI/HDMI and TMDS siblings of DP++) are advertised so KMS never
     /// exposes native DP, analog CRT/DAC, LVDS, or WFD outputs that EVO TMDS modeset rejects.
+    /// On Pascal, the native DP outputs a GOP takeover found lit (`gop_dp_mask`) are added.
     pub fn supported_display_mask(&self) -> u32 {
+        let pascal = matches!(self.family, ArchFamily::Pascal);
         let mut mask = 0u32;
         let mut i = 0usize;
         while i < self.board.outputs.output_count() && i < 32 {
             if let Some(out) = self.board.outputs.get(i) {
-                if out.is_tmds() {
+                let gop = pascal && (self.gop_dp_mask >> i) & 1 != 0;
+                if out.is_tmds() || (gop && out.is_dp()) {
                     mask |= 1u32 << i;
                 }
             }
@@ -401,6 +410,23 @@ impl PreGspDisplayTopology {
                 }
             }
             port += 1;
+        }
+
+        // Pascal native DP outputs the GOP lit: connected, with no AUX traffic on their live
+        // link and no EDID (the kernel offers only the GOP's mode on them).
+        if matches!(self.family, ArchFamily::Pascal) {
+            let mut out_idx = 0usize;
+            while out_idx < self.board.outputs.output_count() && out_idx < 32 {
+                let bit = 1u32 << out_idx;
+                if let Some(out) = self.board.outputs.get(out_idx) {
+                    if (target_mask & bit) != 0 && out.is_dp() && (self.gop_dp_mask & bit) != 0 {
+                        updated_mask |= bit;
+                        self.edids[out_idx].len = 0;
+                        connected_all |= bit;
+                    }
+                }
+                out_idx += 1;
+            }
         }
 
         // Update all probed bits (including shared-port siblings) in cached `connected_mask`.
@@ -1739,6 +1765,10 @@ pub const fn gp10x_tmds_link_route(pad_macro: u32, sor: u32, sublink_b: bool) ->
 pub const fn gp10x_sv3_or_route(sor: u32, sublink_b: bool) -> u32 {
     1u32 << (4 * (sor & 3) + if sublink_b { 1 } else { 3 })
 }
+
+#[cfg(test)]
+#[path = "evo_v0205_gop_tests.rs"]
+mod gop_tests;
 
 #[cfg(test)]
 mod tests {

@@ -444,6 +444,10 @@ static PASCAL_GOP_SORS: AtomicU32 = AtomicU32::new(0);
 /// GOP takeover: end of the GOP heads' live scanout surfaces in VRAM, rounded up to 1 MiB.
 /// Display allocations start above it (`pascal_gop_fb_reserve`).
 static PASCAL_GOP_FB_END: AtomicU64 = AtomicU64::new(0);
+/// GOP takeover: DCB DP outputs (dpy bit per output) on a GOP SOR (`pascal_gop_dp_outputs`).
+static PASCAL_GOP_DPYS: AtomicU32 = AtomicU32::new(0);
+/// GOP takeover: pad macro (`0..4`, +1; 0 = none) whose `CLK_REM_LINK_CTRL` routes to a GOP SOR.
+static PASCAL_GOP_PAD: AtomicU32 = AtomicU32::new(0);
 
 /// Clears any pending EVO channel exception via `NV_PDISP_EXCEPT(chn)`:
 /// `_nv023653rm` writes `RESTART_TRIGGER (0x8000_0000) | RESTART_MODE_SKIP (1 << 28)`.
@@ -800,6 +804,23 @@ unsafe fn pascal_record_gop_scanout(pci: *mut c_void) {
             h += 1;
         }
         let end = (end + 0xf_ffff) & !0xf_ffff;
+        // The pad macro the GOP routed to its SOR: `CLK_REM_LINK_CTRL` `0x612308 + macro *
+        // 0x100` (+0x80 link B), route byte = SOR + 1 (`gp10x_tmds_link_route`; observed on
+        // GTX 1060 as boot display: `0x612508 = 0x703` = macro 2, link A, SOR2).
+        let mut pad = 0u32;
+        let mut m = 0u32;
+        while m < 4 && pad == 0 {
+            let mut l = 0u32;
+            while l < 2 {
+                let route = rd32(pci, 0x612308 + m * 0x100 + l * 0x80) & 0xf;
+                if route != 0 && route <= 4 && sors & (1 << (route - 1)) != 0 {
+                    pad = m + 1;
+                }
+                l += 1;
+            }
+            m += 1;
+        }
+        PASCAL_GOP_PAD.store(pad, Ordering::Relaxed);
         PASCAL_GOP_HEADS.store(heads, Ordering::Relaxed);
         PASCAL_GOP_SORS.store(sors, Ordering::Relaxed);
         PASCAL_GOP_FB_END.store(end, Ordering::Relaxed);
@@ -819,6 +840,47 @@ pub(crate) fn pascal_gop_fb_reserve() -> u64 {
 pub(crate) fn pascal_gop_heads() -> u32 {
     if PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) {
         PASCAL_GOP_HEADS.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// GOP takeover: the native DP output (dpy bit = DCB output index) the GOP lit: DCB OR mask
+/// names a GOP SOR and its CCB AUX pad is the pad macro the GOP routed to that SOR
+/// (`PASCAL_GOP_PAD`). Observed on GTX 1060 (GP106) as boot display: SOR2 `0x801` = DP on
+/// head 0, pad macro 2, DCB output 3 (AUX 2); the OR mask alone also matches DCB output 1
+/// (mask `0xa`). The output is driven in place on the GOP's head (stock, static analysis: an
+/// offset + ctxdma change on that head is a plain flip). 0 without a takeover or without
+/// exactly one match.
+fn pascal_gop_dp_outputs(topo: &PreGspDisplayTopology) -> u32 {
+    if !PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let sors = PASCAL_GOP_SORS.load(Ordering::Relaxed);
+    let pad = PASCAL_GOP_PAD.load(Ordering::Relaxed);
+    if pad == 0 {
+        return 0;
+    }
+    let mut mask = 0u32;
+    let mut i = 0usize;
+    while i < topo.board.outputs.output_count() && i < 32 {
+        if let Some(out) = topo.board.outputs.get(i) {
+            if out.is_dp()
+                && u32::from(out.entry.or_mask) & sors != 0
+                && topo.board.aux_port_for_output(i).map(u32::from) == Some(pad - 1)
+            {
+                mask |= 1 << i;
+            }
+        }
+        i += 1;
+    }
+    if mask.count_ones() == 1 { mask } else { 0 }
+}
+
+/// GOP takeover: dpy bits of the DP outputs the GOP lit (`pascal_gop_dp_outputs`).
+pub(crate) fn pascal_gop_dpys() -> u32 {
+    if PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) {
+        PASCAL_GOP_DPYS.load(Ordering::Relaxed)
     } else {
         0
     }
@@ -1513,6 +1575,9 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 );
                 display_note(pci, 0x4556_0005, (slot.bar1_identity_bytes >> 20) as u32);
                 init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                let gop_dpys = pascal_gop_dp_outputs(&slot.topo);
+                slot.topo.gop_dp_mask = gop_dpys;
+                PASCAL_GOP_DPYS.store(gop_dpys, Ordering::Relaxed);
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;
                     slot.rt.gpu_id = gpu_id;
