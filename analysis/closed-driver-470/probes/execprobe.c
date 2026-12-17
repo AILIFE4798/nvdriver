@@ -82,6 +82,7 @@ int main(int argc, char **argv) {
   PFN_vkUpdateDescriptorSets uds = (PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
   PFN_vkCreateCommandPool ccp = (PFN_vkCreateCommandPool)gdpa(dev, "vkCreateCommandPool");
   PFN_vkAllocateCommandBuffers acb = (PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
+  PFN_vkResetCommandBuffer rcb = (PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
   PFN_vkBeginCommandBuffer bcb = (PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
   PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
   PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
@@ -92,6 +93,7 @@ int main(int argc, char **argv) {
   PFN_vkCmdBindPipeline cbp = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
   PFN_vkCmdBindDescriptorSets cbds = (PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
   PFN_vkCmdDispatch cdisp = (PFN_vkCmdDispatch)gdpa(dev, "vkCmdDispatch");
+  PFN_vkCmdPipelineBarrier cpb = (PFN_vkCmdPipelineBarrier)gdpa(dev, "vkCmdPipelineBarrier");
 
   VkPhysicalDeviceMemoryProperties mp; gmpm(target, &mp);
   uint32_t mt = UINT32_MAX;
@@ -157,6 +159,7 @@ int main(int argc, char **argv) {
   uds(dev, 1, &w, 0, (VkCopyDescriptorSet *)0);
   VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
   cpi.queueFamilyIndex = 0;
+  cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VkCommandPool pool; ccp(dev, &cpi, (const VkAllocationCallbacks *)0, &pool);
   VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
   cbai.commandPool = pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
@@ -173,32 +176,66 @@ int main(int argc, char **argv) {
     host[0] = N;
     for (uint32_t i = 0; i < N; i++) host[i + 1] = 0xdeadbeef;
 
-    /* The fence is reused, so it must be reset to the unsignaled state before
-     * every submit: Vulkan requires the fence passed to vkQueueSubmit to be
-     * unsignaled, and a wait on an already-signaled fence returns
-     * immediately, which would let the readback race the dispatch. */
+    /* Return the reused command buffer to its initial state before each
+     * begin.  The pool was created with the reset-command-buffer flag. */
+    VkResult res_reset = rcb(cb, 0);
+    if (res_reset != VK_SUCCESS) {
+      printf("  iter %2d: reset=0x%x  result=WRONG (command-buffer reset failed)\n",
+             it, res_reset);
+      fflush(stdout);
+      bad++;
+      break;
+    }
+
+    /* A successful preceding wait proves that the fence is no longer
+     * pending, so it is safe to reset it before the next submit. */
     crf(dev, 1, &fence);
     bcb(cb, &cbbi);
     cbp(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     cbds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, (uint32_t *)0);
     cdisp(cb, (N + 63) / 64, 1, 1);
+    VkMemoryBarrier host_read_barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    host_read_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    host_read_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    cpb(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &host_read_barrier, 0, NULL, 0, NULL);
     ecb(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     VkResult res_qs = qs(queue, 1, &si, fence);
-    VkResult r = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    VkResult r = VK_SUCCESS;
+    if (res_qs == VK_SUCCESS) {
+      r = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    }
     double t1 = now_ms();
+
+    if (res_qs != VK_SUCCESS) {
+      printf("  iter %2d: %8.2f ms submit=0x%x fence=not-called  "
+             "result=WRONG (submit failed; stopping)\n", it, t1 - t0, res_qs);
+      fflush(stdout);
+      bad++;
+      break;
+    }
+    if (r != VK_SUCCESS) {
+      /* The submission may still be pending.  Do not reset the fence, reset
+       * the command buffer, rewrite the host buffer, or submit again. */
+      printf("  iter %2d: %8.2f ms submit=0x%x fence=%d  "
+             "result=WRONG (wait failed; stopping; outstanding work not reused)\n",
+             it, t1 - t0, res_qs, r);
+      fflush(stdout);
+      bad++;
+      break;
+    }
 
     int wrong = 0;
     for (uint32_t i = 0; i < N; i++) {
       uint32_t want = i * 3u + 7u;
       if (host[i + 1] != want) { wrong = 1; break; }
     }
-    int failed = wrong || res_qs != VK_SUCCESS || r != VK_SUCCESS;
     printf("  iter %2d: %8.2f ms submit=0x%x fence=%d  result=%s\n", it, t1 - t0, res_qs, r,
-           failed ? "WRONG (submit, wait, or output failed)" : "correct");
+           wrong ? "WRONG (output failed)" : "correct");
     fflush(stdout);
-    if (failed) bad++;
+    if (wrong) bad++;
   }
   printf("\n%s\n", bad ? "GPU COMPUTE IS BROKEN on this device" : "GPU compute correct on this device");
   printf("DONE\n");

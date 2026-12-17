@@ -167,6 +167,26 @@ fn forward_escape_refuses_a_pointer_control() {
     }
 }
 
+/// The CPU-RM-only controls (`gsp_host_side_control`) never go to GSP-RM from the session forwarder either, on
+/// both GSP RPC ABIs (615 API clients: `server_tests`): ioctl and modeset dispatch both reach it only through `escape_forwards_flat`.
+#[test]
+fn host_side_controls_are_never_forwarded_by_the_session_forwarder() {
+    for abi in ABIS {
+        for cmd in crate::rmapi::server::GSP_HOST_SIDE_CONTROLS {
+            assert!(
+                !escape_forwards_flat(abi, escape::RM_CONTROL, &control_top(cmd)),
+                "{abi:?} {cmd:#x}"
+            );
+            // other escapes carry no command at +8
+            assert!(escape_forwards_flat(
+                abi,
+                escape::RM_ALLOC,
+                &control_top(cmd)
+            ));
+        }
+    }
+}
+
 /// Every control the RM API node copies a nested buffer for keeps the user's pointer in its flat
 /// block, so none of them goes to GSP-RM flat on either ABI. Probed over the control table and
 /// stock's deprecated converter table (rmapi_deprecated_control.c:78-88), which is not exported.

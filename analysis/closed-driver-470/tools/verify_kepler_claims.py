@@ -410,6 +410,115 @@ def main(argv=None):
     if not failures:
         print("ok  commit path     owners and exact GRAPHICS binding recorded")
 
+    # 9f. The complete exported RM-control catalogue.  This is binary
+    #     metadata: it does not admit a Kepler class or establish hardware
+    #     support.
+    catalogue_path = EVIDENCE / "Kepler470RmControlCatalogue.json"
+    catalogue_text = read("Kepler470RmControlCatalogue.txt")
+    if not catalogue_path.is_file():
+        failures.append("the 470 RM-control catalogue JSON is missing")
+    else:
+        catalogue = json.loads(catalogue_path.read_text())
+        expected_counts = {
+            "resource_records": 216,
+            "internal_class_definitions": 108,
+            "exporting_class_definitions": 49,
+            "exported_methods": 1633,
+            "distinct_method_ids": 1633,
+        }
+        if catalogue.get("counts") != expected_counts:
+            failures.append(
+                f"the 470 RM-control catalogue counts are {catalogue.get('counts')}, "
+                f"expected {expected_counts}")
+        source = catalogue.get("source", {})
+        if source.get("sha256") != (
+                "4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac"):
+            failures.append("the 470 RM-control catalogue has the wrong source digest")
+        resource_list = catalogue.get("resource_list", {})
+        if (resource_list.get("section"), resource_list.get("offset"),
+                resource_list.get("count")) != (".data", 0x2AEA0, 216):
+            failures.append("the 470 RM-control catalogue has the wrong resource-list geometry")
+        classes = catalogue.get("classes", [])
+        if len(classes) != 108:
+            failures.append(
+                f"the 470 RM-control catalogue has {len(classes)} classes, expected 108")
+        methods = [
+            method
+            for item in classes
+            for method in item.get("exported_methods", [])
+        ]
+        if len(methods) != 1633:
+            failures.append(
+                f"the 470 RM-control catalogue has {len(methods)} methods, expected 1,633")
+        method_ids = [method.get("id") for method in methods]
+        if len(set(method_ids)) != 1633 or 0 in method_ids:
+            failures.append("the 470 RM-control method IDs are not 1,633 distinct nonzero IDs")
+        if any(not method.get("handler") for method in methods):
+            failures.append("an exported 470 RM-control method has no handler")
+        by_internal_id = {item["internal_class_id"]: item for item in classes}
+        ancestor_only = {
+            0x4789F2: 7,
+            0x999839: 33,
+            0x4976FC: 18,
+        }
+        for class_id, method_count in ancestor_only.items():
+            item = by_internal_id.get(class_id)
+            if item is None:
+                failures.append(f"ancestor-only 470 class {class_id:#x} is missing")
+            elif item.get("external_class_ids"):
+                failures.append(
+                    f"ancestor-only 470 class {class_id:#x} unexpectedly has external aliases")
+            elif len(item.get("exported_methods", [])) != method_count:
+                failures.append(
+                    f"ancestor-only 470 class {class_id:#x} has the wrong method count")
+        expected_aliases = {
+            0x097648: (0xA0C0, 0xA097),
+            0x5D8D70: (0xA06F, 0xA16F),
+            0x56CA55: (0xA0B5, 0xB0B5),
+            0x6DE38F: (0x9170, 0x9270, 0x9470),
+            0x4B01B3: (0x2080,),
+        }
+        for class_id, aliases in expected_aliases.items():
+            item = by_internal_id.get(class_id, {})
+            found = set(item.get("external_class_ids", ()))
+            if not set(aliases).issubset(found):
+                failures.append(
+                    f"470 class {class_id:#x} is missing external aliases "
+                    f"{[value for value in aliases if value not in found]}")
+    for expected in (
+            "resource-list rows:            216",
+            "internal class definitions:     108",
+            "classes with exported methods: 49",
+            "exported methods:               1633",
+            "distinct method IDs:            1633"):
+        if expected not in catalogue_text:
+            failures.append(f"the RM-control catalogue text is missing: {expected}")
+    if not failures:
+        print("ok  RM catalogue    216 resources, 108 classes, 49 exporters, "
+              "1,633 exported methods")
+
+    # 9g. The bounded OR-form dispatch inventory and all five exact GK104
+    #     chip-HAL body selections.
+    dispatch = read("Kepler470RmControlDispatch.txt")
+    for expected in (
+            "exact dispatch call sites:           29",
+            "generic class sites:                 25",
+            "non-generic sites:                  4",
+            "distinct dispatch functions:        17",
+            "descriptor bases:                   2",
+            "distinct chip-HAL slots:             5",
+            "0x268      _nv020512rm",
+            "0x5e8      _nv020303rm",
+            "0x618      _nv020866rm",
+            "0xa48      _nv020367rm",
+            "0xd48      _nv020305rm",
+            "=> field10 = 0x000f",
+            "field12=0x0002 control: slot 0xd48 selects _nv020306rm"):
+        if expected not in dispatch:
+            failures.append(f"the RM-control dispatch evidence is missing: {expected}")
+    if not failures:
+        print("ok  RM dispatch    29 exact sites; all five GK104 HAL bodies resolved")
+
     # 10. The shared MMU V1 conclusion.  The committed evidence must state
     #     the source-backed geometry and must not retain the old false
     #     "one level vs two / 16-byte Maxwell entries" synthesis.

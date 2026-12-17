@@ -12,7 +12,10 @@ DISPATCH = ROOT / "src/nvidia/src/uvm/interface_dispatch.rs"
 RMAPI_C = ROOT / "kernel-open/nvidia/rmapi_node.c"
 PIN = "nv_rs_rmapi_os_lock_user_pages"
 PIN_CALL = re.compile(rf"\b{PIN}\s*\(")
-NODE_MUTEX = re.compile(r"\bmutex_lock_interruptible\s*\(\s*&nv_rs_rmapi_lock\s*\)")
+NODE_MUTEX = re.compile(
+    r"\b(?:mutex_lock_interruptible\s*\(\s*&nv_rs_rmapi_lock\s*\)"
+    r"|nv_rs_rmapi_lock_acquire_interruptible\s*\(\s*\))"
+)
 NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)")
 CALLER_HOLDS_NODE = ("uvm_bind_channel_resources", "uvm_hw_set_page_directory")
 NATIVE_CALL = re.compile(
@@ -403,10 +406,16 @@ class TestNodeLockOrder(unittest.TestCase):
 
     def test_release_holds_node_mutex(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_release")
-        events = re.findall(r"\b(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
-                            r"|\bnv_rs_rmapi_(close|gpu_release)\s*\(", body)
-        self.assertEqual([lock or call for lock, call in events],
-                         ["mutex_lock", "close", "gpu_release", "mutex_unlock"])
+        events = re.findall(
+            r"\b(?:(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
+            r"|nv_rs_rmapi_lock_(acquire)\s*\(\s*\))"
+            r"|\bnv_rs_rmapi_(close|gpu_release)\s*\(",
+            body,
+        )
+        self.assertEqual(
+            [("mutex_lock" if acq else lock) or call for lock, acq, call in events],
+            ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
+        )
 
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)

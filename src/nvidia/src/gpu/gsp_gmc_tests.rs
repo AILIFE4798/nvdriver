@@ -855,6 +855,26 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     assert!(static_info_for_ga10x(&s).unwrap().is_mobile);
     s.branding[6] = false;
     assert!(!static_info_for_ga10x(&s).unwrap().is_mobile);
+    // GC6 / GC-OFF: the 580 bytes 0x675 / 0x677 / 0x678 and POWER_FEATURES bits 0 / 2 / 3 (bit 1 and 0x676 are GC8)
+    let gcx = |b: &[u8]| parse_static_info(b).unwrap().gcx;
+    assert_eq!(gcx(&b), Default::default());
+    wr8(&mut b, 0x676, 1).unwrap();
+    assert!(!gcx(&b).gc6() && !gcx(&b).gcoff());
+    wr8(&mut b, GC6_RTD3, 1).unwrap();
+    assert!(gcx(&b).gc6() && !gcx(&b).gcoff());
+    wr8(&mut b, GCOFF_LEGACY, 1).unwrap();
+    assert!(gcx(&b).gcoff() && !gcx(&b).gcoff_rtd3);
+    wr8(&mut b, GCOFF_LEGACY, 0).unwrap();
+    wr8(&mut b, GCOFF_RTD3, 1).unwrap();
+    assert!(gcx(&b).gcoff() && !gcx(&b).gcoff_legacy);
+    s.power = [false, true, false, false];
+    assert_eq!(static_info_for_ga10x(&s).unwrap().gcx, Default::default());
+    s.power = [true, false, false, true];
+    let g = static_info_for_ga10x(&s).unwrap().gcx;
+    assert!(g.gc6() && g.gcoff() && g.gcoff_legacy && !g.gcoff_rtd3);
+    s.power = [false, false, true, false];
+    let g = static_info_for_ga10x(&s).unwrap().gcx;
+    assert!(!g.gc6() && g.gcoff() && g.gcoff_rtd3);
     // all-zero GID: no UUID; no usable region: refused, as the 580 parser does
     s.gid.fill(0);
     assert_eq!(static_info_for_ga10x(&s).unwrap().uuid, None);

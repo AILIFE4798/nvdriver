@@ -693,11 +693,35 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 /// `kbusGetDeviceCaps` in 580 and 615 alike: the host bridge and the chipset's IO coherence,
 /// which GSP-RM does not see (615 GSP-RM set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9);
 /// `providers::kernel_bus` answers it, as the v1 form.
+/// 0x0080180d DMA_GET_CAPS (`_nv022162rm`, flags 0x10109, no ROUTE_TO_PHYSICAL) reads the CPU-RM's own
+/// OBJDMA flags, set per chip by the HAL init `_nv005860rm` (ChipHal idx masks, same numbering as `GB10x` 0x3d/0x3e):
+/// every Turing, Ampere, Ada, Hopper and Blackwell chip of 580.178.04 (idx 37..47, 52..56, 60..63, 65..66, 69..75)
+/// gets +0x12d (0x01), +0x12b (0x08) and +0x12f (0x10), never +0x12a (0x04): 0x19 [A]. GSP-RM's copy answers 0x18
+/// (no 0x01) where stock answers 0x19 [O, AD106M capture]. Volta also yields 0x19 [O mock_gv100_diff.py, A].
+/// 615.71.09 builds the same 0x0080180d answer: the same `deviceCtrlCmdDmaGetCaps_IMPL` body, flags 0x10109, and the
+/// same Turing+ ChipHal set for `bDmaEnforce32BitPointer` / `bDmaIsSupportedSparseVirtual` [S, open RM 615.71.09
+/// `dma.c`, `g_device_nvoc.c`, `g_virt_mem_allocator_nvoc.c`].
 pub fn gsp_host_side_control(cmd: u32) -> bool {
-    matches!(
-        cmd,
-        0x0080_1401 | 0x0080_1402 | 0x2080_8165 | 0x2080_183c | 0x2080_0195 | 0x2080_01a3
-    )
+    GSP_HOST_SIDE_CONTROLS.contains(&cmd)
+}
+
+/// The members of [`gsp_host_side_control`], in one place so every route and test iterates the same list.
+pub const GSP_HOST_SIDE_CONTROLS: [u32; 7] = [
+    0x0080_1401,
+    0x0080_1402,
+    0x0080_180d,
+    0x2080_8165,
+    0x2080_183c,
+    0x2080_0195,
+    0x2080_01a3,
+];
+
+/// Whether a legacy GSP-RM session's escape forwarder keeps `cmd` on nvdriver's own server: a
+/// [`gsp_host_side_control`], except a GSS-legacy command under 615 (`abi::gss_legacy`, e.g. 0x20808165), which
+/// GSP-RM owns there. Shared by both forwarder checks (`ControlNode::gsp_forward_allowed` and
+/// `gsp_pointer_controls::escape_forwards_flat`) so the ioctl and kernel-modeset sites agree.
+pub fn gsp_forwarder_keeps_host_side(cmd: u32) -> bool {
+    gsp_host_side_control(cmd) && !abi::gss_legacy(abi::current(), cmd)
 }
 
 fn find_method(t: &abi::Tables, class: u32, cmd: u32) -> Option<&'static ControlMethod> {

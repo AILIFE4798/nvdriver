@@ -16,6 +16,12 @@
 //! (_nv033738rm) and +1480 (_nv033764rm), and the GPU-object functions at
 //! +750 (_nv030519rm), +758 (_nv030891rm), +760 (_nv030902rm) and +768
 //! (_nv030894rm).
+//!
+//! GM200's HAL 0x1a table data is retained only in the `#[cfg(test)]`
+//! `clock_gating_gm200_tables` module and checked against the stock-loader
+//! vectors. It is intentionally not connected to these production loaders;
+//! a later change must wire a chip-gated selector through every load and
+//! teardown path before GM200 table execution is enabled.
 use super::clock_gating_tables::{BLCG, ENGINE_DESCRIPTORS, SLCG};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;

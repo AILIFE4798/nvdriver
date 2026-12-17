@@ -1,7 +1,8 @@
 # Kepler bring-up: derived facts from the 470 oracle
 
 Date: 2026-12-10 (class-ID table extended 2026-12-11; GRAPHICS context
-binding recovered 2026-12-13)
+binding recovered 2026-12-13; full exported RM-control catalogue recovered
+2026-12-14)
 Oracle: NVIDIA 470.256.02 `nvidia.ko` (kernel) and `nvidia-uvm.ko` (UVM), both
 from the target host, both unstripped.
 Card: GeForce GTX 770, GK104 (`10de:1184`), 2 GiB.
@@ -694,8 +695,9 @@ and the binding:
    identifier by ORing `0xd334df00` into an engine-specific value, pass
    subcommand `10`, and call chip-HAL slot `0x5e8`.  For Kepler that slot
    contains `_nv020303rm`, the body carrying the diagnostic name
-   `fifoCommitEngineContext_GK104`.  The full 470 RM-control catalogue is
-   still a separate, larger recovery.
+   `fifoCommitEngineContext_GK104`.  The complete exported 470 control table
+   is recovered separately in section 3.2; this entry is one path into that
+   table, not a substitute for it.
 
 So Kepler's GRAPHICS context-pointer pair is written to **mapped
 channel-instance memory**, not to BAR2/RAMIN/RAMFC registers.  Nouveau
@@ -708,6 +710,98 @@ that pair of words and the final `0xd40` hook; it does not claim that the
 complete commit body or all binding setup is free of MMIO.  The exact
 evidence and owner chain are in `evidence/Kepler470CommitPath.txt` and
 `evidence/Kepler470SchedulerBodies.txt`.
+
+### 3.2 The complete exported RM-control catalogue
+
+The 470 module's NVOC tables are now decoded independently of the GRAPHICS
+commit path.  The recovered catalogue has:
+
+* **216 resource-list rows**, a 56-byte table at `.data+0x2aea0`;
+* **108 internal class definitions**: 105 resource-backed definitions and
+  three ancestor-only definitions whose exported methods are reachable
+  through a resource class's cast chain;
+* **49 classes with exported methods**; and
+* **1,633 exported methods**, with 1,633 distinct method IDs.
+
+The three relevant layouts are exact:
+
+```
+resource record (56 bytes)
+  +0x00 external class ID (u32)
+  +0x08 pointer to internal NVOC_CLASS_DEF
+  +0x18 zero-terminated list of allowed parent class IDs
+  +0x24 resource flags
+
+NVOC_CLASS_DEF (0x28 bytes)
+  +0x00 object size (u32)
+  +0x04 internal class ID (u32)
+  +0x08 provider pointer
+  +0x10 object constructor
+  +0x18 cast information
+  +0x20 exported-method information
+
+NVOC_EXPORTED_METHOD_DEF (32 bytes)
+  +0x00 handler pointer
+  +0x08 flags (u32)
+  +0x0c access right (u32)
+  +0x10 method ID (u32)
+  +0x14 parameter size (u32)
+```
+
+The principal classes relevant to Kepler are therefore exact, without
+inventing a new admission path:
+
+| External class ID(s) | Internal class ID | Exported methods |
+|---|---:|---:|
+| `0xa0c0`, `0xa097` and the other compute/graphics generation aliases | `0x097648` | 0 |
+| `0xa06f`, `0xa16f` and the other channel generation aliases | `0x5d8d70` | 42 |
+| `0xa0b5`, `0xb0b5` and the other copy generation aliases | `0x56ca55` | 0 |
+| `0xa06c` | `0x625588` | 9 |
+| `0x9170`, `0x9270`, `0x9470`, `0x9570`, `0x9770`, `0x9870` | `0x6de38f` | 30 |
+| `0x73` | `0x41f4f2` | 217 |
+| `0x80` | `0xe0ac20` | 88 |
+| `0x2080` | `0x4b01b3` | 749 |
+
+The class table does not by itself admit a class or prove physical support.
+The committed evidence is `evidence/Kepler470RmControlCatalogue.txt` and its
+machine-readable `evidence/Kepler470RmControlCatalogue.json`; the decoder is
+`tools/decode_rmapi_tables.py`.
+
+### 3.3 The proprietary OR-form dispatch inventory
+
+The 470 also forms internal control identifiers with the exact convention
+
+```
+control_id = descriptor | selector
+subcommand = immediate in R8D
+body       = chip_hal[slot], with chip_hal loaded from engine+0x170
+```
+
+The bounded extraction of that form finds **29 exact call sites** in **17
+functions**: 25 generic class sites and four non-generic sites.  They use two
+descriptor bases (`0xd334df00` and `0x793ceb00`) and five chip-HAL slots
+(`0x268`, `0x5e8`, `0x618`, `0xa48`, and `0xd48`).  All five GK104 bodies
+are now exact:
+
+| Chip-HAL slot | GK104 body |
+|---:|---|
+| `0x268` | `_nv020512rm` |
+| `0x5e8` | `_nv020303rm` |
+| `0x618` | `_nv020866rm` |
+| `0xa48` | `_nv020367rm` |
+| `0xd48` | `_nv020305rm` (the exact `repz ret` body) |
+
+The last two are selected by the GK104 chip-info fields `+0x10 = 0x000f`
+and `+0x12 = 0x0000`; a bounded CFG evaluation selects `_nv020367rm` and
+`_nv020305rm`, while the `+0x12 = 2` control selects the alternate
+`_nv020306rm` body.  `evidence/Kepler470RmControlDispatch.txt` records every
+selector source, descriptor, subcommand, slot, load/call address, thunk
+relocation, and branch proof.  Its generator is
+`tools/inventory_rm_control_dispatch.py`.
+
+This inventory is exact for the stated OR-form convention.  It is not an
+absence claim for identifiers formed through other instructions or for
+dispatch paths that do not use the chip-HAL function-pointer table.
 
 **The 580's HAL slot numbering does not carry over.**  The repository's
 580-derived legacy HAL names two slots: `0x160` is `_nv040639rm`, which
@@ -1116,10 +1210,12 @@ per-chip directories come from `linux-firmware`, not from the installer.
     implementation)` pair onto its per-chip HAL entry point is still to be
     established: section 1.1 shows the table has 142 populated chip slots,
     and which chip code each slot stands for has not been pinned.
-- The **full RM control catalogue** for the 470 line. The relevant
-  GRAPHICS descriptor-to-instance-offset table is now recovered above, but
-  the project's `tools/build_parity_ledger.py` reports 2,107 controls for
-  580; 470 will differ, and the 470 module's control names are the source.
+- The **full exported RM-control catalogue** for the 470 line is no longer
+  open: section 3.2 recovers all 1,633 exported methods, their parameter
+  sizes and flags, their handlers, and their class ownership.  Semantic
+  control names remain a presentation concern where the binary does not
+  carry them; the catalogue itself is complete and does not depend on the
+  580 table.
 - The **page-table interface** is no longer open: section 4.1a settles it.
   Kepler and Maxwell1 use the same two-level, 8-byte-entry, 40-bit V1
   page-table format and the same PDE/PTE construction.  The 470 UVM's

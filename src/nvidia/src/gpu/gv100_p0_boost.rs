@@ -55,9 +55,17 @@ pub const MIN_IDLE_GPC_NDIV: u16 = 18;
 /// Default GV100 P8 idle GPC NAFLL NDIV when dynamic V/F is active (`40 * 7.5 MHz = 300.0 MHz`).
 pub const DEFAULT_IDLE_P8_GPC_NDIV: u16 = 40;
 /// Sentinel value for `v100_p0_gpc_ndiv` selecting the card's own VBIOS `VPSTATE` boost clock
-/// capped at `DEFAULT_P0_GPC_NDIV` (`1425 MHz / 190` on SXM2, `1380 MHz / 184` on PCIe)
-/// while NAFLL runs in rigid open-loop `SW_OVERRIDE_NDIV` mode.
+/// capped at [`AUTO_OPEN_LOOP_MAX_GPC_NDIV`] (`1290 MHz / 172`) while NAFLL runs in rigid
+/// open-loop `SW_OVERRIDE_NDIV` mode.
 pub const AUTO_VBIOS_GPC_NDIV: u16 = 511;
+/// Maximum GPC NDIV selected automatically by [`AUTO_VBIOS_GPC_NDIV`] (`511`) while NAFLL runs
+/// in rigid open-loop `SW_OVERRIDE_NDIV` mode (without hardware NAFLL ADC/LUT `di/dt` droop
+/// scaling). Tesla V100-SXM2 cards on weaker silicon bins or higher-impedance SXM2-to-PCIe
+/// adapter boards trip SM LRF ECC errors under dense SM70 Tensor Core bursts at rigid
+/// `1425 MHz @ 837.5 mV`, whereas `1290 MHz` (stock V100 base clock, supported on the nominal
+/// boot rail without startup PMU VOLT scaling) is stable across all bins while explicit
+/// `v100_p0_gpc_ndiv=190`/`204` or `nvidia-smi -lgc` opt-in remains available.
+pub const AUTO_OPEN_LOOP_MAX_GPC_NDIV: u16 = BOOT_VOLT_MAX_GPC_NDIV; // 1290.0 MHz
 pub const MAX_SAFE_GPC_NDIV: u16 = 204; // 1530.0 MHz (V100-SXM2 factory max boost)
 /// Highest GPC NDIV applied while the LOGIC rail is still at its VBIOS boot voltage
 /// on Tesla V100 (`VID0_PWM_0 = 0xa0`, `VID0_PWM_1 >= 0x43` / `718.75 mV` raw PWM scale).
@@ -88,6 +96,17 @@ const VID_POLL_LIMIT: u32 = 1_000;
 #[inline]
 pub const fn ndiv_to_khz(ndiv: u16) -> u32 {
     (ndiv as u32) * 7_500
+}
+
+/// Resolves the automatic (`v100_p0_gpc_ndiv=511`) open-loop P0 GPC NDIV target from the
+/// card's optional VBIOS `VPSTATE` boost NDIV, capped at [`AUTO_OPEN_LOOP_MAX_GPC_NDIV`]
+/// (`172` = `1290.0 MHz`).
+#[inline]
+pub const fn resolve_auto_open_loop_gpc_ndiv(vbios_boost_ndiv: Option<u16>) -> u16 {
+    match vbios_boost_ndiv {
+        Some(ndiv) if ndiv < AUTO_OPEN_LOOP_MAX_GPC_NDIV => ndiv,
+        _ => AUTO_OPEN_LOOP_MAX_GPC_NDIV,
+    }
 }
 
 /// Clamps a raw NDIV value into `[MIN_IDLE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`135.0..=1530.0 MHz`).
@@ -3298,5 +3317,17 @@ mod tests {
         let res = thermal_tick_gv100_p0(&mut regs, &mut saved, |_| {});
         assert!(res.is_some());
         assert_eq!(saved.tier, ThermalTier::Full);
+    }
+
+    #[test]
+    fn auto_open_loop_gpc_ndiv_caps_at_1290mhz_while_preserving_lower_vbios_boost() {
+        assert_eq!(AUTO_OPEN_LOOP_MAX_GPC_NDIV, 172);
+        assert_eq!(ndiv_to_khz(AUTO_OPEN_LOOP_MAX_GPC_NDIV), 1_290_000);
+        // SXM2 (204 = 1530 MHz), PCIe (184 = 1380 MHz), and missing VBIOS profile all cap at 172.
+        assert_eq!(resolve_auto_open_loop_gpc_ndiv(Some(204)), 172);
+        assert_eq!(resolve_auto_open_loop_gpc_ndiv(Some(184)), 172);
+        assert_eq!(resolve_auto_open_loop_gpc_ndiv(None), 172);
+        // A lower VBIOS boost clock is preserved unchanged.
+        assert_eq!(resolve_auto_open_loop_gpc_ndiv(Some(160)), 160);
     }
 }

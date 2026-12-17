@@ -18,6 +18,8 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
+#define NV_RS_KMS_ELD_MAX_BYTES    96U
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
@@ -203,11 +205,19 @@ struct nv_rs_kms_head_commit {
 	u32 fb_format;        /* DRM_FORMAT_* fourcc */
 	u64 fb_modifier;      /* DRM_FORMAT_MOD_* */
 	u32 fb_offset;
+	u32 src_x;            /* Primary plane source crop origin X in pixels */
+	u32 src_y;            /* Primary plane source crop origin Y in pixels */
+	u32 src_w;            /* Primary plane source crop width in pixels (0 = fb_width) */
+	u32 src_h;            /* Primary plane source crop height in pixels (0 = fb_height) */
 	struct nv_rs_kms_memory *cursor_mem;
 	s32 cursor_x;
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
+	u8  audio_eld_len;
+	u8  audio_max_freq;
+	u8  audio_pad[2];
 };
 
 struct nv_rs_kms_device;
@@ -266,6 +276,7 @@ struct nv_rs_kms_ops {
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
+	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
 			     const struct nv_rs_kms_mode_timings *mode,
@@ -296,8 +307,14 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
+	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+#define NV_RS_KMS_ABI_VERSION      2U
+
+int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
+			 size_t ops_size, size_t head_commit_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

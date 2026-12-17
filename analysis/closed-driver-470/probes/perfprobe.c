@@ -34,9 +34,11 @@ static PFN_vkCreateCommandPool ccp;
 static PFN_vkAllocateCommandBuffers acb;
 static PFN_vkBeginCommandBuffer bcb;
 static PFN_vkEndCommandBuffer ecb;
+static PFN_vkResetCommandBuffer rcb;
 static PFN_vkQueueSubmit qs;
 static PFN_vkQueueWaitIdle qwi;
 static PFN_vkCreateFence ccf;
+static PFN_vkResetFences crf;
 static PFN_vkWaitForFences wwf;
 static PFN_vkCreateBuffer cbuf;
 static PFN_vkGetBufferMemoryRequirements gbrmr;
@@ -59,6 +61,24 @@ static PFN_vkCmdCopyBuffer ccb;
 static double now_ms(void) {
   struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static int reset_iteration(VkDevice dev, PFN_vkResetCommandBuffer rcb,
+                           VkCommandBuffer cb, PFN_vkResetFences crf,
+                           VkFence fence) {
+  VkResult r = crf(dev, 1, &fence);
+  if (r != VK_SUCCESS) {
+    printf("FAIL vkResetFences -> %d\n", r);
+    fflush(stdout);
+    return 0;
+  }
+  r = rcb(cb, 0);
+  if (r != VK_SUCCESS) {
+    printf("FAIL vkResetCommandBuffer -> %d\n", r);
+    fflush(stdout);
+    return 0;
+  }
+  return 1;
 }
 
 #define VKX(x) do { VkResult _r = (x); if (_r != VK_SUCCESS) { \
@@ -110,9 +130,11 @@ int main(int argc, char **argv) {
   acb = (PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
   bcb = (PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
   ecb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
+  rcb = (PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
   qs = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
   qwi = (PFN_vkQueueWaitIdle)gdpa(dev, "vkQueueWaitIdle");
   ccf = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+  crf = (PFN_vkResetFences)gdpa(dev, "vkResetFences");
   wwf = (PFN_vkWaitForFences)gdpa(dev, "vkWaitForFences");
   cbuf = (PFN_vkCreateBuffer)gdpa(dev, "vkCreateBuffer");
   gbrmr = (PFN_vkGetBufferMemoryRequirements)gdpa(dev, "vkGetBufferMemoryRequirements");
@@ -131,10 +153,15 @@ int main(int argc, char **argv) {
   cbds = (PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
   cdisp = (PFN_vkCmdDispatch)gdpa(dev, "vkCmdDispatch");
   ccb = (PFN_vkCmdCopyBuffer)gdpa(dev, "vkCmdCopyBuffer");
+  if (!rcb || !crf) {
+    printf("FAIL unresolved vkResetCommandBuffer/vkResetFences\n");
+    return 1;
+  }
 
   VkQueue queue; gdq(dev, 0, 0, &queue);
   VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
   cpi.queueFamilyIndex = 0;
+  cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VkCommandPool pool; VKX(ccp(dev, &cpi, (const VkAllocationCallbacks *)0, &pool));
 
   /* One buffer, host visible, used as storage. */
@@ -223,16 +250,19 @@ int main(int argc, char **argv) {
 
   printf("\n=== 1: one dispatch per submit, %d iterations (fenced, 10s timeout) ===\n", iters);
   for (int it = 0; it < iters; it++) {
+    if (!reset_iteration(dev, rcb, cb, crf, fence)) return 1;
     double t0 = now_ms();
-    bcb(cb, &cbbi);
+    VKX(bcb(cb, &cbbi));
     cbp(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     cbds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, (uint32_t *)0);
     cdisp(cb, (N + 63) / 64, 1, 1);
-    ecb(cb);
+    VKX(ecb(cb));
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    qs(queue, 1, &si, fence);
+    VkResult submit_result = qs(queue, 1, &si, fence);
+    VKX(submit_result);
     VkResult r = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    VKX(r);
     double t1 = now_ms();
     printf("  iter %2d: submit+dispatch+fence %8.2f ms (r=%d)\n", it, t1 - t0, r);
     fflush(stdout);
@@ -240,16 +270,19 @@ int main(int argc, char **argv) {
 
   printf("\n=== 2: 16 dispatches in ONE submit, %d iterations ===\n", iters);
   for (int it = 0; it < iters; it++) {
+    if (!reset_iteration(dev, rcb, cb, crf, fence)) return 1;
     double t0 = now_ms();
-    bcb(cb, &cbbi);
+    VKX(bcb(cb, &cbbi));
     cbp(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     cbds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, (uint32_t *)0);
     for (int d = 0; d < 16; d++) cdisp(cb, (N + 63) / 64, 1, 1);
-    ecb(cb);
+    VKX(ecb(cb));
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    qs(queue, 1, &si, fence);
+    VkResult submit_result = qs(queue, 1, &si, fence);
+    VKX(submit_result);
     VkResult r = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    VKX(r);
     double t1 = now_ms();
     printf("  iter %2d: 16 dispatches + fence %8.2f ms (r=%d)\n", it, t1 - t0, r);
     fflush(stdout);
@@ -257,15 +290,18 @@ int main(int argc, char **argv) {
 
   printf("\n=== 3: buffer copy only (no compute), %d iterations ===\n", iters);
   for (int it = 0; it < iters; it++) {
+    if (!reset_iteration(dev, rcb, cb, crf, fence)) return 1;
     double t0 = now_ms();
-    bcb(cb, &cbbi);
+    VKX(bcb(cb, &cbbi));
     VkBufferCopy region = { 0, 0, bytes };
     ccb(cb, buf, buf, 1, &region);
-    ecb(cb);
+    VKX(ecb(cb));
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    qs(queue, 1, &si, fence);
+    VkResult submit_result = qs(queue, 1, &si, fence);
+    VKX(submit_result);
     VkResult r = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    VKX(r);
     double t1 = now_ms();
     printf("  iter %2d: copy + fence %8.2f ms (r=%d)\n", it, t1 - t0, r);
     fflush(stdout);

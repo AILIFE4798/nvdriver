@@ -94,6 +94,13 @@ class ProvenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "out-of-order"):
                 parse("\n".join(altered))
 
+    def test_unrelated_log_lines_preserve_results_and_error_locations(self):
+        noise = ["boot: initializing", PREFIX + "firmware loaded", "unrelated provenance v2"]
+        for records in (lines(), lines_v2()):
+            self.assertEqual(parse("\n".join(noise + records)), parse("\n".join(records)))
+        with self.assertRaisesRegex(ValueError, "line 4: malformed provenance"):
+            parse("\n".join(noise + ["nvidia_rs broken: provenance v2 begin"]))
+
     def test_truncated_record_is_not_silently_ignored(self):
         for tail in (PREFIX + "provenance v1 ", PREFIX + "provenance v1", "nvidia_rs broken: provenance v1 begin"):
             with self.assertRaisesRegex(ValueError, "malformed provenance"):

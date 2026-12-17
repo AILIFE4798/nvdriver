@@ -1,52 +1,54 @@
 # The NVIDIA 470 Kepler Vulkan path: what was measured, and what was wrong
 
-Date: 2026-12-10; **corrected 2026-12-11**
+Date: 2026-12-10; **corrected 2026-12-11 and 2026-12-14**
 Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare metal.
 Card: GeForce GTX 770, GK104, compute capability 3.0 (sm_30), driver 470.256.02.
 Control: AMD Radeon R7 Graphics (Kaveri, gfx7), RADV, Mesa 25.2.8.
 
-## Correction (2026-12-11): the "dropped dispatch" finding was a probe artifact
+## Correction (2026-12-14): the earlier simple-compute measurement was not valid Vulkan usage
 
 **The earlier claim in this document — that the NVIDIA 470 Vulkan driver
-silently drops compute dispatches on Kepler — was wrong, and is withdrawn.**
+silently drops compute dispatches on Kepler — remains withdrawn.  The later
+claim that the corrected probes established the driver's simple compute path
+as correct is also withdrawn, because the probes still reused a command buffer
+without returning it to the initial state.**
 
-The cause was in the probes, not the driver. Both `coherency.c` and
-`execprobe.c` created **one fence**, reused it for every iteration, and never
-reset it. Vulkan requires the fence passed to `vkQueueSubmit` to be
-*unsignaled*; after the first iteration the fence was permanently signaled, so
-`vkWaitForFences` returned immediately and the host readback raced the
-dispatch. `coherency.c` also never checked the `vkQueueSubmit` or
-`vkWaitForFences` results, and never incremented its `dev_to_host` counter,
-so a readback that happened too early was indistinguishable from a dropped
-dispatch.
+The 2026-12-11 correction identified one invalid-usage defect: both probes
+reused one fence without resetting it, so the wait could return before the
+dispatch.  That makes the original result invalid as a valid-usage
+measurement, although no retained run record establishes that this defect
+caused the reported 4/10 split.  It did not make the later measurement valid,
+however.  Both probes also allocated one
+primary command buffer, recorded it, submitted it, and then began the same
+buffer again on the next iteration without resetting it.  Except when the
+command pool was created with
+`VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT` — in which case
+`vkBeginCommandBuffer` implicitly resets an executable command buffer —
+Vulkan requires a command buffer to be in the initial state before it is begun
+again.  The command pool did not have that flag, and no
+`vkResetCommandBuffer` call was made.  Those runs also lacked an explicit
+compute-shader-write to host-read memory barrier before readback.  Consequently,
+the reported 10/10 runs do not establish correctness under valid Vulkan usage
+and are not
+retained as evidence that the proprietary driver's compute path works.
 
-Both probes now reset the fence before every submit
-(`vkResetFences`) and check the submit and wait results. `execprobe` counts a
-failed submit or wait as a failed iteration. `coherency` distinguishes an
-ambiguous case -- successful submit and wait, but neither GPU-written value
-visible -- from a device-to-host visibility failure. The probe has no
-independent execution signal, so it cannot prove whether that ambiguous
-dispatch ran. Re-measured on the same host, same card, same driver:
+The probes now:
 
-```
-NVIDIA 470 / GTX 770, coherency (10 cycles):
-  iter  0: submit=0x0 wait=0x0 v[0]=12345678 v[1]=12345679 v[2]=a5a5a5a5 -> correct
-  ...
-  iter  9: submit=0x0 wait=0x0 v[0]=12345678 v[1]=12345679 v[2]=a5a5a5a5 -> correct
+* create the command pool with
+  `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`;
+* call `vkResetCommandBuffer` before every `vkBeginCommandBuffer`;
+* reset the newly created, never-submitted fence before the first submit, and
+  reset it again only after a preceding successful wait has established that
+  it is no longer pending;
+* record a compute-shader-write to host-read memory barrier before readback;
+* stop immediately after a failed submit or fence wait, without resetting or
+  reusing the fence, command buffer, or host buffer; and
+* read back the host buffer only after a successful fence wait.
 
-correct=10 ambiguous=0 host_to_dev_broken=0 dev_to_host_broken=0
-         submit_failed=0 wait_failed=0
-
-NVIDIA 470 / GTX 770, execprobe (10 dispatch+readback cycles):
-  iter  0:     2.98 ms submit=0x0 fence=0  result=correct
-  iter  1:     0.31 ms submit=0x0 fence=0  result=correct
-  ...
-  GPU compute correct on this device
-```
-
-**The 470 driver's simple Vulkan compute path is correct and fast on this
-card** — 10/10 in both probes, 0.03-0.30 ms per dispatch after warm-up, with
-no submit or wait failures.
+The corrected probes have been compiled, but no corrected proprietary-driver
+rerun is recorded.  Until such an isolated-host rerun happens, the proprietary
+driver's simple-compute correctness and timing remain **unestablished**, rather
+than proven either correct or broken.
 
 ## What is still observed
 
@@ -55,8 +57,9 @@ investigation. These stand, and they are separate from the probe:
 
 | Observation | Status |
 |---|---|
+| Simple storage-buffer compute path | **Not established by the prior 10/10 runs.** Those runs reused a command buffer without resetting it and lacked the compute-to-host readback dependency, so they are invalid Vulkan usage. No corrected proprietary-driver rerun is recorded. |
 | ZONOS3's ZAC decode **segfaults** on the 470 driver, with `dmesg` showing a segfault in `libc` / `libGLX_nvidia` during the decode | **Still observed** (app-level, with kernel log evidence). It is a crash in a different code path from the simple storage-buffer dispatch the probes exercise, so the corrected probes neither confirm nor refute it. |
-| Timeline-semaphore submit fails with `VK_ERROR_DEVICE_LOST`, and the driver's cleanup path can deadlock the host | **Still observed**, with the host wedge recorded in `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`. |
+| Historical standalone semaphore-probe submit returned `VK_ERROR_DEVICE_LOST`; separately, a cleanup/close-path task was observed blocked | **Observed separately**, with the host wedge recorded in `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`. No retained record orders the standalone result and the close observation or links them causally. The standalone submit omitted the base semaphore-signal list and `semtest.c` also reused its command buffer. The application account reports a similar submit, but its source and run log are absent; neither sequence establishes a timeline-specific failure. |
 | PTX JIT ceiling: ISA <= 7.4 accepted, >= 7.5 rejected | **Still observed.** `ptxas` can target sm_30 only up to the CUDA 10.2 toolkit, so sm_30 SASS generation is capped at 10.2 regardless of driver. |
 | CUDA sm_30 (cubin and PTX JIT) and OpenCL 3.0 on the same card | **Correct**, bit-exact. |
 | ZONOS3 decode time on the 770 **under NVK/nouveau**: flat 31.7 s | **Still observed** — this figure is *NVK's*, not the proprietary driver's. |
@@ -66,30 +69,36 @@ investigation. These stand, and they are separate from the probe:
 
 The **proprietary** driver's ZONOS3 behaviour is still unexplained. The
 earlier account — "the driver drops dispatches, so the decode produces wrong
-results and the process eventually segfaults" — extrapolated from the
-now-invalid simple-path evidence and is no longer supported. The segfault
-remains real, but its mechanism remains unknown. The corrected simple probes
-do not exercise the separate ZONOS3 decode path, so a dropped dispatch there
-is neither proven nor ruled out.
+results and the process eventually segfaults" — extrapolated from invalid
+simple-path evidence and is not supported. The segfault remains real, but its
+mechanism remains unknown. The corrected simple probes do not exercise the
+separate ZONOS3 decode path, so a dropped dispatch there is neither proven nor
+ruled out.
 
 The open question is what the ZAC decode path does differently from the
 probes' path: more Vulkan features, a different synchronisation pattern,
 larger allocations, or a driver bug in a path the probes do not exercise.
 Re-measuring ZONOS3 against the proprietary driver would need the same care
-as the probes, because **the 470 driver's close path is known to deadlock the
-host** and that path is exercised when the process exits (see
-`INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`). Every run must be
-time-bounded and must avoid the timeline-semaphore path.
+as the probes and must happen only on an isolated, disposable host, because a
+task in **the 470 driver's close path was observed blocked** and the host
+became unusable (see `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`). A time
+bound does not cancel the outstanding work or prevent a later close-path
+block.  Every run must conservatively exclude NVIDIA 470 before any timeline
+submit or wait; this is a safety exclusion, not a claim that the retained
+evidence identifies the exact failing signal mapping.
 
 ## Recommendation
 
 **Do not use the NVIDIA proprietary Vulkan path on this card** — still the
-right advice, but for a narrower reason: it segfaults the ZONOS3 server, and
-its timeline-semaphore path can wedge the host.
+right advice, but for a narrower reason: it segfaults the ZONOS3 server.
+Separately, there is an incident account of a timeline-API probe and a retained
+`dmesg` record of a blocked close task on a host that became unusable.  No
+retained record places the probe during the host wedge or orders or causally
+links those observations.
 
 | | Kaveri / RADV | GTX 770 / NVIDIA 470 |
 |---|---|---|
-| Vulkan | 1.3, conformant, results correct | simple compute correct; the ZAC decode path segfaults |
+| Vulkan | 1.3, conformant; simple-compute probe correctness not established | simple compute not established by the corrected probe; the ZAC decode path segfaults |
 | ZONOS3 decode | 2.06 s, flat, stable | segfaults (unexplained) |
 | OpenCL | 3.0 via Rusticl, bit-exact | 3.0 via NVIDIA, bit-exact |
 | CUDA | n/a | sm_30 works, bit-exact |
@@ -104,7 +113,8 @@ That is a configuration change, not new driver code.
 
 For the clean-room driver project, the case is now narrower and more precise.
 The earlier argument — "the proprietary driver's Vulkan compute is wrong" —
-**does not hold**. What remains is:
+is **not established**: the original runs were invalid, and no corrected
+proprietary-driver rerun is recorded. What remains is:
 
 - the PTX ISA 7.4 ceiling, which a driver owning its own JIT lifts;
 - the **function-pointer 470 HAL**, whose per-chip bodies are REA-able from the
@@ -120,9 +130,16 @@ The earlier argument — "the proprietary driver's Vulkan compute is wrong" —
   own encrypted netlists.
 
 Those are concrete, bounded targets. "The proprietary driver drops work" is
-not one of them.
+not an established conclusion.
 
 ## Reproduction
+
+**Run the proprietary-driver probes only on an isolated, disposable host where
+a host wedge and reboot are acceptable.  Do not run them on `amdsrv` or any
+other production host.**  A fenced timeout bounds only the observer's wait; it
+does not cancel the submission or unblock the proprietary driver's queue, and
+a close-path task can still remain blocked.  Arrange out-of-band recovery
+before starting the run.
 
 Probes in `analysis/closed-driver-470/probes/`:
 
@@ -138,9 +155,9 @@ gcc -O2 -o /tmp/execprobe probes/execprobe.c -lvulkan -ldl
 
 # NVIDIA 470 / GTX 770
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
-  /tmp/coherency 0x10de 0x1184 10      # expect 10/10 correct
+  /tmp/coherency 0x10de 0x1184 10      # record the corrected-probe result
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
-  /tmp/execprobe 0x10de 0x1184 10       # expect "GPU compute correct on this device"
+  /tmp/execprobe 0x10de 0x1184 10       # record the corrected-probe result
 
 # Control: AMD Kaveri / RADV
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
@@ -148,7 +165,14 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
 ```
 
 `coherency.c` and `marker.comp` are the pair that classifies a failure;
-`execprobe.c` is the simpler correctness check. Both reset the fence and
-check the submit and wait results. A successful submit and wait with no
-GPU-written value visible is reported as **ambiguous**, not as proof that the
-dispatch was dropped.
+`execprobe.c` is the simpler correctness check. Both reset the command buffer
+before every recording, reset the newly created unsignaled fence before the
+first submit, reset it again only after a successful wait, record a
+compute-shader-write to host-read memory barrier before readback, and stop
+without reusing resources after a failed submit or wait. In `coherency`, a
+successful submit and wait with no GPU-written value visible is reported as
+**ambiguous**, not as proof that the dispatch was dropped. `execprobe` has no
+independent dispatch marker: it reports mismatching output as `WRONG` and the
+run as `GPU COMPUTE IS BROKEN`, without distinguishing a dropped dispatch from
+a visibility failure. `coherency` exits nonzero unless every requested
+iteration was correct. No corrected proprietary-driver rerun is recorded.

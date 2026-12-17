@@ -1616,7 +1616,14 @@ fn video_userd_bounds_check_the_unaligned_offset() {
 }
 
 #[test]
-fn channel_retains_every_installed_system_root_until_retirement() {
+fn channel_retains_every_installed_root_until_retirement() {
+    for sysmem in [true, false] {
+        channel_retains_installed_roots(sysmem);
+    }
+}
+
+/// A channel holds the root of each space it was built with, in that root's aperture, until it is retired.
+fn channel_retains_installed_roots(sysmem: bool) {
     const SPACE_B: u32 = 0x5c00_0060;
     const SHARE_B: u32 = 0x5c00_0061;
     let mut world = World::new();
@@ -1631,7 +1638,7 @@ fn channel_retains_every_installed_system_root_until_retirement() {
     );
     let root_a = PageDir {
         address: 0x1_0000_0000,
-        sysmem: true,
+        sysmem,
         ..DIRECTORY
     };
     let root_b = PageDir {
@@ -1694,21 +1701,25 @@ fn channel_retains_every_installed_system_root_until_retirement() {
             world.node.classes.set_page_directory(client, space, None),
             status::OK
         );
-        assert!(world.node.classes.system_root_in_use(
-            world.node.classes.space_id_of(client, space),
-            GPU,
-            root.address
-        ));
+        let space_id = world.node.classes.space_id_of(client, space);
+        assert!(world
+            .node
+            .classes
+            .root_in_use(space_id, GPU, root.address, sysmem));
+        assert!(!world
+            .node
+            .classes
+            .root_in_use(space_id, GPU, root.address, !sysmem));
     }
     assert_eq!(world.free(SHARE_B), 0);
     assert!(world
         .node
         .classes
-        .system_root_in_use(0, GPU, root_b.address));
+        .root_in_use(0, GPU, root_b.address, sysmem));
     world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
     for root in [root_a, root_b] {
-        assert!(world.node.classes.system_root_in_use(0, GPU, root.address));
+        assert!(world.node.classes.root_in_use(0, GPU, root.address, sysmem));
     }
 
     world.engine.fail = None;
@@ -1718,7 +1729,7 @@ fn channel_retains_every_installed_system_root_until_retirement() {
         .channels
         .recover_retired_channels(&mut world.engine, GPU);
     for root in [root_a, root_b] {
-        assert!(!world.node.classes.system_root_in_use(0, GPU, root.address));
+        assert!(!world.node.classes.root_in_use(0, GPU, root.address, sysmem));
     }
 }
 
@@ -3548,9 +3559,8 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
 fn modeset_video_uses_pre_turing_allocation_settings() {
     let node = include_str!("../../kernel/rmapi_node.rs");
     let alloc = fn_body(node, "modeset_vram_alloc");
-    let (_, call) = alloc.split_once("alloc_scrubbed_video(").unwrap();
-    let (args, _) = call.split_once(") {").unwrap();
-    assert!(args.contains("(&region, false)"));
+    assert!(alloc.contains("gpu::grant_client_video("));
+    assert!(alloc.contains("zero_granted_video("));
 }
 
 /// Text check of the kernel call sites (kernel/* has no host test runner): the GA10x DMA map
@@ -4092,6 +4102,48 @@ fn without_an_engine_the_classes_are_unavailable() {
         0
     );
     assert_eq!(word(&top, 40), status::NOT_SUPPORTED.0);
+}
+
+#[test]
+fn channel_root_record_out_of_memory_leaves_no_object() {
+    use crate::rmapi::slab::fail;
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    // The channel's root list, then its entry in the roots slab.
+    for pattern in ["Vec<(u64, bool)>", "slab::DynVec<(u64, bool)"] {
+        fail::set(Some(pattern));
+        let st = world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0;
+        let hits = fail::hits();
+        fail::set(None);
+        assert_eq!(st, status::NO_MEMORY.0, "{pattern}");
+        assert!(hits > 0, "{pattern}");
+        assert!(
+            world
+                .node
+                .classes
+                .channels
+                .channel(world.client, CH0)
+                .is_none(),
+            "{pattern}"
+        );
+        assert!(
+            world
+                .engine
+                .log
+                .last()
+                .unwrap()
+                .starts_with("instance-free"),
+            "{pattern}"
+        );
+    }
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
 }
 
 #[test]
@@ -7192,6 +7244,39 @@ fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
 }
 
 #[test]
+fn mps_compute_alloc_and_get_pids_match_stock() {
+    use super::pid_info as pi;
+    const MPS_H1: u32 = 0x5c00_9001;
+    const MPS_H2: u32 = 0x5c00_9002;
+
+    let mut world = World::bare();
+    world.who.pid = 4242;
+    let client = world.root(0x3000);
+    world.client = client;
+    world.who.owner = 0x3000;
+    world.populate(client);
+
+    // Stock MpsApi (0x900e): non-privileged root-client child with zero-byte params.
+    assert_eq!(world.alloc(client, MPS_H1, 0x900e, &[]).0, 0);
+    // Multi-instance is false: a second 0x900e under the same client fails.
+    assert_ne!(world.alloc(client, MPS_H2, 0x900e, &[]).0, 0);
+
+    // GET_PIDS with id == MPS_COMPUTE (0x900e) returns clients holding 0x900e on this GPU.
+    let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
+    put(&mut pids, 4, 0x900e);
+    let (st, reply) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+    assert_eq!(st, 0);
+    assert_eq!((word(&reply, 8), word(&reply, 12)), (1, 4242));
+
+    // Freeing 0x900e removes the client from GET_PIDS(0x900e) and allows re-allocation.
+    assert_eq!(world.free(MPS_H1), 0);
+    let (st, reply) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+    assert_eq!(st, 0);
+    assert_eq!(word(&reply, 8), 0);
+    assert_eq!(world.alloc(client, MPS_H1, 0x900e, &[]).0, 0);
+}
+
+#[test]
 fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
     const COMPUTE: u32 = 0x5c00_0050;
     const COPY: u32 = 0x5c00_0051;
@@ -7252,10 +7337,15 @@ fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
         .node
         .compute_mmio_object(world.client, 0x5c00_0099, 0x5c00_0099, Some(1))
         .is_none());
+    assert!(!channel::is_compute_mmio_class(0xb0c0));
+    assert!(!channel::is_compute_mmio_class(0xb1c0));
+    assert!(channel::is_compute_mmio_class(0xc0c0));
+    assert!(channel::is_compute_mmio_class(0xc1c0));
     assert!(channel::is_compute_mmio_class(0xc3c0));
     assert!(channel::is_compute_mmio_class(0xc9c0));
     assert!(!channel::is_compute_mmio_class(0xc997));
-    assert!(!channel::is_compute_mmio_class(0xc0c0));
+    assert!(!channel::is_compute_mmio_class(0xc197));
+    assert!(!channel::is_compute_mmio_class(0xa0c0));
 }
 
 #[test]

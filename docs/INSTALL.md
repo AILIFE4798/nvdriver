@@ -394,6 +394,39 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver rust
 
 ---
 
+## Upgrading nvdriver
+
+You do **not** need to run `./uninstall.sh` or reboot just to upgrade to a newer commit or release tag. `./install.sh` compiles the new modules first (so a build failure leaves your running driver untouched), unloads the old `nvidia_rs*` modules, installs the new ones, and reloads them in place.
+
+If `./install.sh` stops during the unload step with `Module nvidia_rs is in use` (or `ABORT: nvidia_rs is still loaded`), a running process still has a GPU device node open:
+
+1. **Pull the new source:**
+   ```sh
+   # If HEAD is detached (for example after a release tag checkout), return to your branch first:
+   # git checkout master
+   git pull --ff-only
+   # Or check out a specific release tag, e.g. git checkout v0.3.2
+   ```
+2. **Stop GPU users:**
+   - Check which processes hold the GPU:
+     ```sh
+     sudo fuser -v /dev/nvidia* /dev/dri/card* /dev/dri/renderD* 2>/dev/null
+     ```
+   - Stop any CUDA/LLM workloads, Docker/Podman GPU containers, or `nvtop`/`nvidia-smi` monitors.
+   - If `nvidia_rs_drm` is driving your active desktop session, switch to a virtual console (`Ctrl+Alt+F3`) and stop your display manager (for example `sudo systemctl stop gdm`, `sddm`, or `lightdm`).
+3. **Rebuild and reload in place** using the same options you originally installed with (for example, keep `AUTOLOAD=1` and any custom `MODPROBE_ARGS` if you use boot-time autoloading):
+   ```sh
+   ./install.sh
+   # Or, if you use boot-time autoloading:
+   # AUTOLOAD=1 ./install.sh
+   ```
+   Then restart your display manager or GPU services (`sudo systemctl start gdm` / `sddm` / `lightdm`). If you use `AUTOLOAD=1` and your initramfs embeds GPU modules, rebuild the initramfs for the running kernel before you reboot (for example `sudo update-initramfs -u -k "$(uname -r)"` on Ubuntu/Debian, or the matching command in Step 5 above) so the next boot does not load the older module from the initramfs.
+4. **If you upgraded the Linux kernel at the same time** (or cannot stop the active desktop session):
+   - **Kernel upgrade:** boot into the target kernel first (since `./install.sh` requires `KREL` to match `uname -r`), or stage modules into a staging directory with `make modules_install KERNEL_UNAME=<target-krel> INSTALL_MOD_PATH=<staging-dir>`. When `AUTOLOAD=1` is enabled and your initramfs embeds GPU modules, rebuild the initramfs after installing (see Step 5 above).
+   - **Desktop session cannot be stopped live:** boot into multi-user (non-graphical) target once (for example `sudo systemctl set-default multi-user.target` or add `systemd.unit=multi-user.target` on the kernel command line), run `./install.sh` from the console while no display manager holds `nvidia_rs_drm`, then restore `graphical.target` and reboot.
+
+---
+
 ## Rolling Back / Uninstalling
 
 To remove `nvdriver` and return to your distribution's stock `nvidia` or `nouveau` driver:

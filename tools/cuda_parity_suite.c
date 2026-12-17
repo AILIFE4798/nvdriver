@@ -3,6 +3,7 @@
  *
  * Build: cc -O2 -Wall -Wextra tools/cuda_parity_suite.c -ldl -o target/hardware-hello/cuda-parity-suite
  * Run:   target/hardware-hello/cuda-parity-suite <cubin> <pci_bdf>
+ * NV_RS_PARITY_PROGRESS=1 logs checked calls and child waits to stderr.
  */
 #include <dlfcn.h>
 #include <stdint.h>
@@ -276,13 +277,24 @@ static const char PTX_GLOBAL_AND_TEX[] =
     "    ret;\n"
     "}\n";
 
+static void parity_progress(int line, const char *phase, const char *operation) {
+    const char *enabled = getenv("NV_RS_PARITY_PROGRESS");
+    if (enabled && strcmp(enabled, "1") == 0) {
+        fprintf(stderr, "parity pid=%ld line=%d %s %s\n", (long)getpid(), line, phase, operation);
+        fflush(stderr);
+    }
+}
+
 #define CHECK(expr) do { \
+    parity_progress(__LINE__, "begin", #expr); \
     CUresult _r = (expr); \
     if (_r != 0) { \
+        parity_progress(__LINE__, "failed", #expr); \
         fprintf(stderr, "FAIL %s: status=%d\n", #expr, _r); \
         printf("{\"passed\":false,\"failed_call\":\"%s\",\"status\":%d}\n", #expr, _r); \
         return 1; \
     } \
+    parity_progress(__LINE__, "done", #expr); \
 } while (0)
 
 static void *must_sym(void *h, const char *name) {
@@ -368,7 +380,9 @@ int main(int argc, char **argv) {
             typedef struct { unsigned char reserved[64]; } CUipcMemHandle_local;
             typedef struct { unsigned char reserved[64]; } CUipcEventHandle_local;
             uint8_t status = 1;
+            parity_progress(__LINE__, "wait", "IPC handles");
             if (read(p2c[0], hbytes, 128) == 128) {
+                parity_progress(__LINE__, "begin", "IPC child CUDA");
                 CUipcMemHandle_local ih;
                 CUipcEventHandle_local eh;
                 memcpy(ih.reserved, hbytes, 64);
@@ -391,7 +405,11 @@ int main(int argc, char **argv) {
                     CUresult r_dev = (r_init == 0) ? select_cuda_device(clib, &d, bdf) : -1;
                     CUresult r_cc = (r_dev == 0 && c_cc) ? c_cc(&c, 0, d) : -1;
                     CUresult r_ev = (r_cc == 0 && c_eopen) ? c_eopen(&ie, eh) : -1;
-                    if (r_ev == 0 && c_esync) r_ev = c_esync(ie);
+                    if (r_ev == 0 && c_esync) {
+                        parity_progress(__LINE__, "begin", "cuEventSynchronize");
+                        r_ev = c_esync(ie);
+                        parity_progress(__LINE__, "returned", "cuEventSynchronize");
+                    }
                     CUresult r_open = (r_cc == 0 && c_open) ? c_open(&p, ih, 1) : -1;
                     if (r_open == 0) {
                         CUresult r_dh = c_dh(&v, p, 4);
@@ -403,7 +421,9 @@ int main(int argc, char **argv) {
                         c_cd(c);
                     }
                 }
+                parity_progress(__LINE__, "returned", "IPC child CUDA");
             }
+            parity_progress(__LINE__, "send", "IPC status");
             if (write(c2p[1], &status, 1) != 1) {}
             _exit(status);
         }
@@ -432,9 +452,11 @@ int main(int argc, char **argv) {
             _exit(v == 0x13579BDFu ? 0 : 17);
         } else if (pid > 0) {
             int st = 0;
+            parity_progress(__LINE__, "wait", "independent CUDA child");
             if (waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
                 mp_ok = 1;
             }
+            parity_progress(__LINE__, "returned", "independent CUDA child");
         }
     }
 
@@ -1736,6 +1758,7 @@ int main(int argc, char **argv) {
         if (ir == 0 && er == 0) {
             if (write(p2c[1], hbytes, 128) == 128) {
                 uint8_t child_st = 1;
+                parity_progress(__LINE__, "wait", "IPC status");
                 if (read(c2p[0], &child_st, 1) == 1 && (child_st == 0 || child_st == 2)) {
                     uint32_t v = 0;
                     CHECK(cuMemcpyDtoH(&v, d_ipc, sizeof(v)));
@@ -1751,7 +1774,9 @@ int main(int argc, char **argv) {
         }
         close(p2c[1]); close(c2p[0]);
         int st = 0;
+        parity_progress(__LINE__, "wait", "IPC child exit");
         waitpid(ipc_pid, &st, 0);
+        parity_progress(__LINE__, "returned", "IPC child exit");
         CHECK(cuEventDestroy(ipc_ev));
         CHECK(cuMemFree(d_ipc));
     }
@@ -1870,7 +1895,9 @@ int main(int argc, char **argv) {
         do {
             int nr = nvrtcCreateProgram(&prog, src, "saxpy.cu", 0, NULL, NULL);
             if (nr != 0) { fprintf(stderr, "FAIL nvrtcCreateProgram: status=%d\n", nr); break; }
+            parity_progress(__LINE__, "begin", "nvrtcCompileProgram");
             nr = nvrtcCompileProgram(prog, 1, opts);
+            parity_progress(__LINE__, "returned", "nvrtcCompileProgram");
             if (nr != 0) { fprintf(stderr, "FAIL nvrtcCompileProgram: status=%d\n", nr); break; }
             size_t ptx_sz = 0;
             nr = nvrtcGetPTXSize(prog, &ptx_sz);

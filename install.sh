@@ -49,6 +49,7 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+AUTO_TUNE=${AUTO_TUNE:-1}
 # Autoloading at boot and the stock blacklist come as one package, and it is opt-in.
 # AUTOLOAD=0 (default) writes module options only: the stock driver keeps loading at
 # boot, so a reboot after a failed bring-up comes back with a working desktop instead
@@ -189,6 +190,14 @@ if [ "$BUILD_BRIDGES" = "1" ]; then
     kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko
   )
 fi
+HAS_NVDRIVER_TUNE_BIN=0
+if [ "$AUTO_TUNE" = "1" ] && [ -f src/tools/nvdriver-tune/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+  echo "== build nvdriver-tune =="
+  cargo build --release --manifest-path src/tools/nvdriver-tune/Cargo.toml
+  if [ -x target/release/nvdriver-tune ]; then
+    HAS_NVDRIVER_TUNE_BIN=1
+  fi
+fi
 
 if sb_enabled; then
   echo "== Secure Boot is enabled: signing =="
@@ -207,6 +216,11 @@ if sb_enabled; then
     sudo "$SIGN_FILE" sha256 "$MOK_PRIV" "$MOK_DER" "$ko"
     modinfo -F signer "$ko" | grep -q . || { echo "ABORT: signing $ko failed" >&2; exit 1; }
   done
+fi
+
+if [ "$EXTRACT_FIRMWARE" = "1" ]; then
+  source tools/stage_ad102_firmware.sh
+  stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "$MODPROBE_ARGS"
 fi
 
 # Two installs that select opposite AUTOLOAD modes must not interleave their
@@ -243,7 +257,8 @@ acquire_policy_lock() {
   trap release_policy_lock EXIT
 }
 if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
-   [ -e /etc/systemd/system/nvdriver-devnodes.service ]; then
+   [ "$AUTO_TUNE" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
+   [ -e /etc/systemd/system/nvdriver-tune.service ]; then
   # The binder reconcile below writes systemd state even when every configuration
   # switch is off, so an existing unit puts that run in the same lock domain as an
   # install that enables it: without the lock an all-off rerun could disable the
@@ -256,6 +271,7 @@ PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
   PERSISTENCED_WAS_ACTIVE=1
 fi
+sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
@@ -589,6 +605,41 @@ if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-dev
   fi
 fi
 
+if [ "$HAS_NVDRIVER_TUNE_BIN" = "1" ] && command -v systemctl >/dev/null 2>&1; then
+  echo "== install automatic per-GPU calibrator & fault ratchet (nvdriver-tune.service) =="
+  sudo install -m 0755 target/release/nvdriver-tune /usr/local/sbin/nvdriver-tune
+  sudo tee /etc/systemd/system/nvdriver-tune.service >/dev/null <<'EOF'
+[Unit]
+Description=Per-GPU silicon calibrator, profile applier, and fault ratchet for nvidia_rs
+ConditionPathIsDirectory=/sys/module/nvidia_rs/parameters
+After=systemd-modules-load.service systemd-udev-trigger.service nvdriver-devnodes.service
+
+[Service]
+Type=simple
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/nvdriver-tune watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sudo systemctl daemon-reload 2>/dev/null || true
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+  if [ "$AUTO_TUNE" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; }; then
+    sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
+  else
+    sudo systemctl disable nvdriver-tune.service 2>/dev/null || true
+    if [ "$AUTO_TUNE" != "1" ]; then
+      echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
+    else
+      echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
+    fi
+  fi
+fi
+
 release_policy_lock
 
 echo "== reload =="
@@ -636,6 +687,9 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
 echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+fi
+if [ "$AUTO_TUNE" = "1" ] && [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/dev/null 2>&1; then
+  sudo systemctl start nvdriver-tune.service 2>/dev/null || true
 fi
 
 install_volta_forever

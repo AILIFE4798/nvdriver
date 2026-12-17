@@ -1,24 +1,20 @@
-/* Why does the NVIDIA 470 Kepler driver fail a timeline-semaphore submit
- * while RADV succeeds?
+/* Non-behavioural timeline-semaphore properties on NVIDIA 470 and RADV.
  *
  * The NVIDIA driver reports timelineSemaphore=true from
  * VkPhysicalDeviceTimelineSemaphoreFeatures and exposes the device-level
  * entry points; RADV exposes neither. ggml therefore uses the timeline path
  * on NVIDIA and the binary-semaphore path on RADV.
  *
- * This probe compares the two on the properties that distinguish a broken
- * timeline implementation from a working one, using only operations that do
- * NOT submit a timeline-signalling command buffer (that operation is what
- * wedges the NVIDIA driver):
+ * This probe compares only operations that do not submit a command buffer:
  *
  *   A. host-side vkSignalSemaphore + counter read   (no submit at all)
  *   B. timeline semaphore creation
  *   C. binary semaphore creation
  *   D. the driver's reported driverVersion / apiVersion
  *
- * A driver whose timeline implementation is broken may still support A and B
- * while failing the submit, which is why the earlier behavioural probe was
- * the wrong tool.
+ * Host-side timeline signalling was observed to work.  That does not establish
+ * how a correctly formed queue submit will behave; the retained historical
+ * submit was malformed and no corrected submit run is recorded.
  */
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>

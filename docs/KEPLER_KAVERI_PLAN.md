@@ -4,6 +4,9 @@ Target host: `192.168.4.5` (`amdsrv`), Ubuntu 24.04.2, kernel `6.8.0-58-generic`
 Reference project: `nvdriver` (`nvidia_rs.ko`) at `/mnt/build/src/github/nvdriver`.
 
 All facts below were measured on the target host on 2026-12-09, not inferred.
+Upstream status was rechecked on 2026-12-17 against `master` at `9dae9383`.
+Merged #1238/#1608 recover Kepler metadata only; upstream still has no Kepler
+admission, HAL port, or runtime path.
 
 ---
 
@@ -148,8 +151,11 @@ For the **AMD** half this is the wrong tool, and the reasoning matters:
 For the **NVIDIA** half, REA is exactly right, but the target must be the **470** driver, not
 a Windows build:
 
-- `580` contains **zero** Kepler support, so "porting 470 to 580" is impossible by
-  construction. There is nothing in 580 to port Kepler behavior from.
+- The closed `580` oracle contains **no Kepler runtime or HAL** to port, so
+  "porting 470 to 580" is impossible by construction.  Upstream nvdriver now
+  contains Kepler metadata and fail-closed helpers from #1238/#1608, but no
+  Kepler behavior or admission; there is still nothing in the 580 oracle from
+  which to derive that behavior.
 - The 470 Linux module is the correct oracle and it is fully analyzable: copied to
   `/tmp/opencode/kepler-470/nvidia.ko`, ELF64 relocatable, **not stripped**,
   **38,640** `_nv*rm` symbols, REA `inspect_kernel_module` parses it cleanly.
@@ -158,7 +164,9 @@ a Windows build:
 
 ### "If we REA it and understand it, can't we port it to the 580 driver, or improve nouveau?"
 
-- **Port to 580**: impossible, as above — 580 has no Kepler code.
+- **Port to 580**: impossible, as above — the closed 580 oracle has no Kepler
+  runtime behavior to port.  The merged metadata recovery does not change that
+  boundary.
 - **Improve nouveau**: this is the *real* open-source path and it is already working
   upstream. NVK supports Kepler and is Vulkan 1.2 conformant as of Mesa 25.2; the nouveau
   ICD is present on the target host. NVK is capped at Vulkan 1.2 for Kepler because the
@@ -190,23 +198,42 @@ instead of 580.178.04. Evidence that this is tractable:
   GSP-RM path, and it cannot reuse the 580 GSP-RM profile machinery
   (`src/nvidia/src/profile/v615_71_09`, `v620_85_02`, `v621_73_03`).
 
-Suggested first slice, in the project's own style:
+Remaining work after the recovered RM-control catalogue, in the project's own
+style:
 
-1. Extract the 470 module into `analysis/closed-driver-470/` and build the REA project.
-2. Generate the 470 RM control table + per-chip class DB, alongside the existing
-   `tools/build_parity_ledger.py` flow.
+1. **Recovered evidence committed; operator prerequisite remains.**  The
+   recovered evidence is committed in `analysis/closed-driver-470/`.  The 470
+   module itself is an untracked proprietary artifact absent from a fresh
+   checkout, so an operator must obtain it separately and create the local REA
+   project before reproducing the analysis.
+2. **RM-control catalogue complete; per-chip media mapping remains.**  The
+   470 RM-control table and primary-role per-chip class DB are generated
+   alongside the existing `tools/build_parity_ledger.py` flow.  The 470 oracle
+   yields 216 resource rows, 108 internal class definitions, 49 exporting
+   classes, and 1,633 exported methods in
+   `analysis/closed-driver-470/evidence/Kepler470RmControlCatalogue.txt`.
+   The per-chip compute, graphics, channel, and copy sets are recovered for
+   tuple-table chips, but media-class per-chip mapping remains unfinished;
+   complete that mapping before relying on the per-chip class DB.  None of this
+   admits Kepler or authorizes live hardware work.
 3. Add a `v470_256_02` driver profile with an `Abi::R470` legacy-RM variant.
-4. Port the complete Kepler HAL required by that profile from the recovered 470
-   per-chip bodies; do not substitute the Maxwell HAL or a partial subset.
+4. Port the complete Kepler HAL required by that profile after REA of the 470
+   module's per-chip HAL bodies; do not substitute the Maxwell HAL or a partial
+   subset.
 5. Add the exact 470 Kepler admission path using the recovered supported-chip
    tuples. It must remain closed until the complete HAL from step 4 is present:
-   there is no partial-admission bring-up path.
+   there is no partial-admission bring-up path.  The recovered tuples explicitly
+   cover GK104/GK106/GK107, GK110/GK110B/GK110-family, and GK208B/GK208.  A
+   Tesla K80/GK210 target requires separate tuple, class-set, and HAL recovery;
+   it is not covered merely because it is Kepler.
 6. Run `tools/validate_all.sh --offline` first on a quiet tree. Do not run the
    full/live gate or touch the GPU if any offline check fails.
 7. Only after the offline checks pass, run
    `NV_RS_SKIP_LIVE=0 tools/validate_all.sh`. The explicit value prevents an
-   inherited skip setting from bypassing the live check. The full gate,
-   including the kernel-module gate (36/36) and a live `PASS`, must succeed.
+   inherited skip setting from bypassing the live check, and the script now
+   stops before the live test if any repeated check in the full invocation
+   fails. The full gate, including the kernel-module gate (36/36) and a live
+   `PASS`, must succeed.
 8. Only after steps 4 and 5 are complete and that full gate passes, perform
    initial GK104 bring-up with the diagnostic checks in
    `docs/GPU_BRINGUP_GUIDE.md` (GPU information page, device minor, session

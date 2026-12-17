@@ -57,7 +57,7 @@ static int mock_ioctl(int fd, unsigned long request, ...)
 
 int main(int argc, char **argv)
 {
-    struct smoke_result result = { .dev_info = 1, .first_crtc_id = CRTC_ID };
+    struct smoke_result result = { .dev_info = 1, .gpu_id_known = 1, .first_crtc_id = CRTC_ID };
     if (argc != 6)
         return 2;
     result.gpu_id = atoi(argv[1]);
@@ -94,6 +94,70 @@ class DesktopCrcTests(unittest.TestCase):
                     args = (gpu, *valid_errors, *missing_errors)
                     result = subprocess.run([binary, *map(str, args)])
                     self.assertEqual(result.returncode, expected)
+
+    def test_c_contract_fixtures(self):
+        """Compile and run tests/desktop_drm_crc_contract.c and tests/vm/desktop_drm_flip_event.c."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in ("tests/desktop_drm_crc_contract.c", "tests/vm/desktop_drm_flip_event.c"):
+                with self.subTest(fixture=rel):
+                    exe = Path(tmp) / Path(rel).stem
+                    subprocess.run(
+                        ["cc", "-Wall", "-Wextra", "-Werror", str(ROOT / rel), "-o", str(exe)],
+                        cwd=ROOT, check=True,
+                    )
+                    subprocess.run([str(exe)], check=True)
+
+    def test_non_drm_device_refused_and_smoke_evaluate(self):
+        """Non-DRM char/regular files are refused before open() with JSON output, and smoke_evaluate() handles all outcomes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            smoke_exe = Path(tmp) / "desktop-drm-smoke"
+            subprocess.run(
+                ["cc", "-O0", "-Wall", "-Wextra", "-Werror",
+                 str(ROOT / "tools/desktop_drm_smoke.c"), "-o", str(smoke_exe)],
+                cwd=ROOT, check=True,
+            )
+            # /dev/null is char major 1, not DRM major 226 -> refused before open() with JSON
+            cp = subprocess.run([str(smoke_exe), "--card", "/dev/null"], capture_output=True, text=True)
+            self.assertEqual(cp.returncode, 1)
+            self.assertIn("not a DRM character device", cp.stderr)
+            self.assertIn('"nvkms_skipped": false', cp.stdout)
+            self.assertIn('"driver_name": "unknown"', cp.stdout)
+
+            # Evaluate all combinations via smoke_evaluate()
+            eval_src = r"""
+#define main desktop_smoke_main
+#include "tools/desktop_drm_smoke.c"
+#undef main
+#include <assert.h>
+int main(void) {
+    struct smoke_result r;
+    int passed = -1, drm_passed = -1;
+    memset(&r, 0, sizeof(r));
+    r.open_drm = r.version = r.client_caps = r.resources = r.connector = 1;
+    r.dumb_fb = r.dev_info = r.dmabuf_fence_supported = r.gem_nvkms = 1;
+    r.prime_dmabuf = r.gem_usermem = r.semsurf_sync = r.dpy_conn_roundtrip = 1;
+    r.crtc_crc32 = r.unique_id = r.gem_export_dmabuf = r.atomic_modeset_vblank = 1;
+    /* All DRM passed + NVKMS skipped -> exit 3 */
+    r.nvkms_skipped = 1;
+    assert(smoke_evaluate(&r, &passed, &drm_passed) == SMOKE_EXIT_DRM_ONLY);
+    assert(drm_passed == 1 && passed == 0);
+    /* All DRM + NVKMS passed -> exit 0 */
+    r.nvkms_skipped = 0;
+    r.drm_permissions = 1;
+    r.modeset_ioctl = 1;
+    assert(smoke_evaluate(&r, &passed, &drm_passed) == 0);
+    assert(drm_passed == 1 && passed == 1);
+    /* Any DRM failure -> exit 1 even when nvkms_skipped == 1 */
+    r.nvkms_skipped = 1;
+    r.crtc_crc32 = 0;
+    assert(smoke_evaluate(&r, &passed, &drm_passed) == 1);
+    assert(drm_passed == 0 && passed == 0);
+    return 0;
+}
+"""
+            eval_exe = Path(tmp) / "eval-test"
+            subprocess.run(["cc", "-x", "c", "-", "-o", str(eval_exe)], cwd=ROOT, input=eval_src, text=True, check=True)
+            subprocess.run([str(eval_exe)], check=True)
 
 
 if __name__ == "__main__":

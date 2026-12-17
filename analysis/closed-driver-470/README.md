@@ -66,8 +66,8 @@ compile-clean.
 | `overlap.txt` | The 2,180 class names common to both |
 | `chip-tuples.json` | The 470's own chip-tuple table (82 rows), with `provenance.json` |
 | `scripts/` | Ghidra scripts that produce every value in `KEPLER_FACTS.md` |
-| `tools/` | Host-side scripts: class-table scanning, evidence extraction, the HAL-body, HAL-layout, commit-path and firmware-source recoverers |
-| `evidence/` | The raw output of each script, committed |
+| `tools/` | Host-side scripts: class-table scanning, evidence extraction, the HAL-body, HAL-layout, commit-path, RM-control-table and firmware-source recoverers |
+| `evidence/` | The raw output of each script, committed, including `Kepler470RmControlCatalogue.txt` (the complete exported-control table), its machine-readable JSON form, and `Kepler470RmControlDispatch.txt` (the exact OR-form dispatch inventory) |
 
 `nvidia.ko` (42 MB) and `nvidia-uvm.ko` (2.6 MB) are **not committed** — they are
 proprietary NVIDIA artifacts. Fetch them with the command above and verify the digests.
@@ -114,6 +114,38 @@ different targets, one for each chip's own copy of the layout.)
 > that happened to look like architecture values.  The architecture ladder
 > itself is unaffected -- it comes from NVIDIA's own `ctrl2080mc.h` and
 > `uvm_hal.c`.
+
+### The complete exported RM-control table
+
+`tools/decode_rmapi_tables.py` resolves the 470 module's relocations and
+reconstructs both sides of the NVOC control interface:
+
+* the 216-row resource list and its 108 internal class definitions; and
+* every exported `NVOC_EXPORTED_METHOD_DEF`: 49 exporting classes and 1,633
+  methods with their handler, flags, access right, method ID, and parameter
+  size.
+
+Three exporting classes are ancestors rather than resource-list rows; they
+are included because their methods are reachable through a resource class's
+cast chain.  The committed text and compact JSON forms are
+`evidence/Kepler470RmControlCatalogue.txt` and
+`evidence/Kepler470RmControlCatalogue.json`.  These are metadata recovered
+from the closed oracle, not an admission or hardware-support claim.
+
+### The internal OR-form dispatch surface
+
+The exported table above is the userspace RM-control interface.  The 470
+module also forms proprietary internal control identifiers by ORing a
+descriptor into an engine-specific selector.  The bounded extraction of that
+exact form finds 29 call sites in 17 functions, across two descriptor bases
+and five chip-HAL slots.  It also resolves all five exact GK104 slot bodies,
+including the previously conditional `0xa48` and `0xd48` selections.
+
+`tools/inventory_rm_control_dispatch.py` reproduces the inventory and the
+closed CFG evaluation; the result is
+`evidence/Kepler470RmControlDispatch.txt`.  This is an implementation-path
+inventory, not a claim that identifiers formed in other ways have been
+exhausted.
 
 ### The UVM module is the better source for class IDs
 

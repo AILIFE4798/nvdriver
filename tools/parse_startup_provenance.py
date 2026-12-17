@@ -31,6 +31,9 @@ def parse(raw):
     seen_attempt_ids = set()  # module-wide atomic counter
     versions = set()
     for lineno, line in enumerate(raw.splitlines(), 1):
+        # Both the record and malformed-prefix patterns require this literal.
+        if "provenance v" not in line:
+            continue
         match = PREFIX.search(line)
         if not match:
             if re.search(r"\bnvidia_rs\b.*\bprovenance v[12]\b", line):

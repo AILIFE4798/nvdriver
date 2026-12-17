@@ -2238,9 +2238,12 @@ const NVENC_UCODE_DESC: u32 = 0x114_acd0;
 #[cfg(not(nv_rs_edu_guest))]
 const NVENC_SEGMENTS_DESC: u32 = 0x114_ae08;
 
+/// Staging address for GV100 NVENC ucode at the top of the internal allocator window
+/// (`cursor = top - 48 MiB`, inside the 48 MiB top guard above `[vram_floor, cursor)`).
+/// Uses `gv100_vram_window_live` so all runtime kernel callers share one window source.
 #[cfg(not(nv_rs_edu_guest))]
-const fn nvenc_ucode_vram(vram_usable: u64) -> u64 {
-    let (cursor, _, _) = crate::rmapi_engine::gv100_vram_window(vram_usable);
+fn nvenc_ucode_vram(vram_usable: u64) -> u64 {
+    let (cursor, _, _) = crate::rmapi_engine::gv100_vram_window_live(vram_usable);
     cursor
 }
 
@@ -3015,12 +3018,13 @@ fn run_runtime_engines(
                                     {
                                         let (vbios_vmin, vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
                                         // An explicit `CAP_SYS_ADMIN` RMAPI clock-lock floor above
-                                        // `DEFAULT_P0_GPC_NDIV` (e.g. `nvidia-smi -lgc 1530,1530`)
-                                        // acts as an explicit root opt-in (matching
-                                        // `v100_p0_gpc_ndiv=204`), while ranges with floor <=
-                                        // `DEFAULT_P0_GPC_NDIV` (e.g. `1425,1530`) preserve the
-                                        // automatic open-loop ceiling. All targets remain bounded
-                                        // below by live V/F rail voltage, thermal tier, and `-pl`.
+                                        // `AUTO_OPEN_LOOP_MAX_GPC_NDIV` (e.g. `nvidia-smi -lgc
+                                        // 1425,1425` or `1530,1530`) acts as an explicit root
+                                        // opt-in (matching `v100_p0_gpc_ndiv=190`/`204`), while
+                                        // ranges with floor <= `AUTO_OPEN_LOOP_MAX_GPC_NDIV` (e.g.
+                                        // `1290,1530`) preserve the automatic open-loop ceiling.
+                                        // All targets remain bounded below by live V/F rail
+                                        // voltage, thermal tier, and `-pl`.
                                         let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
                                             effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
                                         );
@@ -3437,10 +3441,15 @@ fn run_runtime_engines(
                                                     };
                                                 let mut ok = false;
                                                 for _ in 0..max_polls {
-                                                    if regs
-                                                        .read32(nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS)
-                                                        == Ok(0)
-                                                    {
+                                                    let Ok(st) = regs.read32(
+                                                        nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS,
+                                                    ) else {
+                                                        break;
+                                                    };
+                                                    if st == u32::MAX {
+                                                        break;
+                                                    }
+                                                    if st == 0 {
                                                         ok = true;
                                                         break;
                                                     }
@@ -5780,13 +5789,15 @@ fn effective_v100_p0_gpc_ndiv(
         mapped.unwrap_or_else(|| unsafe { nv_rs_v100_p0_gpc_ndiv() })
     };
     if raw == u32::from(nv_rs_core::gpu::gv100_p0_boost::AUTO_VBIOS_GPC_NDIV) {
-        // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `DEFAULT_P0_GPC_NDIV`
-        // (`1425 MHz` / `190` on V100-SXM2, `1380 MHz` / `184` on V100-PCIe): rigid
-        // `SW_OVERRIDE_NDIV` bypasses GV100 hardware NAFLL ADC/LUT `di/dt` voltage-droop
-        // protection, so weaker silicon bins hit SM LRF ECC errors at rigid `1470–1530 MHz`
-        // under dense SM70 Tensor Core bursts. Explicit `v100_p0_gpc_ndiv=204` still works.
-        let max_auto = nv_rs_core::gpu::gv100_p0_boost::DEFAULT_P0_GPC_NDIV;
-        vbios_vf.map_or(max_auto, |vf| vf.boost_gpc_ndiv.min(max_auto))
+        // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `AUTO_OPEN_LOOP_MAX_GPC_NDIV`
+        // (`1290 MHz` / `172`): rigid `SW_OVERRIDE_NDIV` bypasses GV100 hardware NAFLL ADC/LUT
+        // `di/dt` voltage-droop protection, so weaker silicon bins and higher-impedance
+        // SXM2-to-PCIe adapter boards trip SM LRF ECC errors at rigid `1425 MHz @ 837.5 mV`
+        // under dense SM70 Tensor Core bursts. Explicit `v100_p0_gpc_ndiv=190`/`204` or
+        // `nvidia-smi -lgc` still works.
+        nv_rs_core::gpu::gv100_p0_boost::resolve_auto_open_loop_gpc_ndiv(
+            vbios_vf.map(|vf| vf.boost_gpc_ndiv),
+        )
     } else if raw <= u32::from(nv_rs_core::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV) {
         raw as u16
     } else {

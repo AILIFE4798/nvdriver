@@ -203,11 +203,18 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
 /// `NV_ESC_RM_CONTROL` with a full `NVOS54_PARAMETERS` block (0x20 bytes, the command at +8) is
 /// looked at; for it, [`forwards_flat`] decides. Every other escape, and a shorter block, is
 /// left to the forwarder as before.
+///
+/// A control in `server::gsp_host_side_control` (CPU-RM-only in stock, no ROUTE_TO_PHYSICAL) is not
+/// forwarded: both dispatch sites (ioctl and kernel modeset escape) reach GSP-RM only through
+/// `gsp_bringup::forward_escape`, which asks this first, so nvdriver's own server answers it. The rule is
+/// `server::gsp_forwarder_keeps_host_side`, the same as `ControlNode::gsp_forward_allowed`'s (a GSS-legacy
+/// command under 615 still forwards).
 pub fn escape_forwards_flat(abi: GspAbiVersion, escape: u32, top: &[u8]) -> bool {
     if escape != escape::RM_CONTROL || top.len() < 0x20 {
         return true;
     }
-    forwards_flat(abi, u32::from_le_bytes([top[8], top[9], top[10], top[11]]))
+    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+    !crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) && forwards_flat(abi, cmd)
 }
 
 /// The check the GA10x route (`gsp_route::pre`, `ga10x_gsp=1`) makes before it forwards the

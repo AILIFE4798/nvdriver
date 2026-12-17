@@ -127,6 +127,18 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.assertNotIn("(ignored)", proc.stderr)
         self.assertEqual(self.library.read_bytes(), original)
 
+    def test_arm64_scs_uses_fixed_x18_without_unsupported_sanitizer(self):
+        (self.root / "headers/.config").write_text(
+            "CONFIG_ARM64_PTR_AUTH_KERNEL=y\nCONFIG_SHADOW_CALL_STACK=y\n"
+        )
+        self.make(self.library, "NV_RS_ARCH=arm64")
+        flags = self.library.read_text().splitlines()
+        self.assertIn("branch-protection=pac-ret", flags)
+        self.assertIn("fixed-x18", flags)
+        self.assertIn("unsafe-allow-abi-mismatch=branch-protection,fixed-x18", flags)
+        self.assertNotIn("sanitizer=shadow-call-stack", flags)
+        self.assertNotIn("target-feature=+reserve-x18", flags)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
+#include "clock_store_adapter.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -73,6 +74,10 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+static bool preserve_tu106_bar1;
+module_param(preserve_tu106_bar1, bool, 0444);
+MODULE_PARM_DESC(preserve_tu106_bar1, "Opt in to the exact verified TU106 boot-ROM BAR1 plan (default: 0)");
+bool nv_rs_preserve_tu106_bar1(void) { return preserve_tu106_bar1; }
 /* Diagnostic capture only: do not change firmware admission or startup on
  * missing crypto support, allocation failure, or digest failure. */
 static bool firmware_provenance;
@@ -119,6 +124,23 @@ static int provenance_hash(const u8 *data, size_t size, u8 *digest)
     }
 #endif
     return error;
+}
+
+/* The caller owns immutable CPU bytes through return; this does not read a
+ * device or acquire firmware. Never publish a partial digest on failure. */
+int nv_rs_boot_input_sha256(const void *buffer, size_t bytes, u8 out[32])
+{
+    u8 digest[32];
+    int error;
+    if (!buffer || !out || !bytes || bytes > 64 * 1024 * 1024)
+        return -EINVAL;
+    if (!nv_rs_clock_store_process_context())
+        return -EWOULDBLOCK;
+    error = provenance_hash(buffer, bytes, digest);
+    if (error)
+        return error;
+    memcpy(out, digest, sizeof(digest));
+    return 0;
 }
 
 /* The caller holds the original loader handle and invokes this only after
@@ -458,7 +480,7 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
 }
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 190=1425MHz on SXM2 / 184=1380MHz on PCIe w/ PMU VOLT V/F scaling, or 172=1290MHz if VOLT HS scaling unavailable; explicit override e.g. 204=1530MHz; 0=boot 555MHz)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling; 0=boot 555MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
 module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
@@ -603,6 +625,10 @@ static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
+static unsigned int v100_internal_vram_mb = 512;
+module_param(v100_internal_vram_mb, uint, 0444);
+MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 192..1024, rounded up to an even MiB, 0=default; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
+u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
 MODULE_PARM_DESC(vram_limit_mb_map, "Optional per-PCI-BDF downward VRAM ceiling in MiB, e.g. '0000:41:00.0=40960,42:00.0=0' (0=full detected hardware VRAM, #174)");

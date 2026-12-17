@@ -15,7 +15,7 @@ mean every model of the series reached it. Evidence column links the report or P
 | RTX 5060 | GB206 (`10de:2d05`) | bare metal on master (ed464737), the only GPU and the desktop's display GPU: GSP-RM 580 boot with `gsp_passthru` left at auto (`primary=1`), BAR1 check with an 8 GiB window, golden context, `nvidia-smi` under 580.178.04 userspace, `ga10x_cuda_smoke` pass (vector add, atomics, pinned async, UVM, graphs, VMM, two processes), clean unload after unbinding the GPU from `nvidia_rs`, and the stock driver took the card back without a reboot ([#1540](https://github.com/nvdriver/nvdriver/issues/1540)); with PR [#857](https://github.com/nvdriver/nvdriver/pull/857) merged into master, fbcon visible on both monitors (HDMI + DP) with no GSP-RM errors, `ga10x_cuda_smoke` 7/7 with the display active, clean unload ([#857 comment](https://github.com/nvdriver/nvdriver/pull/857#issuecomment-7694493416)) | Vulkan, display on master without #857, desktop compositor, PyTorch/NCCL, P2P | [#1540](https://github.com/nvdriver/nvdriver/issues/1540), [#857](https://github.com/nvdriver/nvdriver/pull/857) |
 | RTX 5050 | GB207 | level-0 first open only (`bringup=0`, `hardware_inventory=1`) | CUDA, Vulkan, display and connector bring-up ([#189](https://github.com/nvdriver/nvdriver/issues/189) is the open request for connector enumeration) | [#379](https://github.com/nvdriver/nvdriver/issues/379) |
 | Laptop (5090–5050 Laptop) | GB20x mobile | — | everything | same GSP path; mobile power and display untested |
-| GB10 (DGX Spark) | GB10B | — | everything | offline wiring only |
+| GB10 (DGX Spark) | GB20B (`10de:2e12`, `PMC_BOOT_0 = 0x1bb000a1`) | — | everything | offline wiring only |
 
 Notes:
 

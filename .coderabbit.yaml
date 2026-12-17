@@ -1,6 +1,8 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 reviews:
   profile: chill
+  auto_approvals:
+    enabled: true
   abort_on_close: true
   collapse_walkthrough: true
   auto_review:

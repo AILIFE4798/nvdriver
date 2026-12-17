@@ -5,8 +5,9 @@
  *   2. does the counter actually advance?
  *   3. does vkWaitSemaphores return?
  *
- * The NVIDIA 470 Kepler driver is expected to expose the entry points but to
- * mis-handle the wait. Each stage is timed independently and reported.
+ * The historical submit omitted VkSubmitInfo::pSignalSemaphores even though
+ * it supplied timeline signal values.  The source below now names the
+ * timeline semaphore in both places; no corrected run is recorded.
  */
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -108,7 +109,14 @@ int main(int argc, char **argv) {
   stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE; stci.initialValue = 0;
   VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
   sci.pNext = &stci;
-  VkSemaphore sem; cs(dev, &sci, (const VkAllocationCallbacks *)0, &sem);
+  VkSemaphore sem;
+  VkResult r;
+  r = cs(dev, &sci, (const VkAllocationCallbacks *)0, &sem);
+  if (r != VK_SUCCESS) {
+    printf("vkCreateSemaphore -> %d\n", r);
+    fflush(stdout);
+    return 1;
+  }
   printf("timeline semaphore created\n"); fflush(stdout);
 
   /* Stage 1: host-side signal (no submit). */
@@ -116,9 +124,10 @@ int main(int argc, char **argv) {
   double t0 = now_ms();
   VkSemaphoreSignalInfo ssi = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
   ssi.semaphore = sem; ssi.value = want;
-  VkResult r = ss(dev, &ssi);
+  r = ss(dev, &ssi);
   double t1 = now_ms();
   printf("1) vkSignalSemaphore(host) -> %d in %.2f ms\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
 
   uint64_t cv = 0;
   t0 = now_ms();
@@ -126,43 +135,51 @@ int main(int argc, char **argv) {
   t1 = now_ms();
   printf("2) vkGetSemaphoreCounterValue -> %d value=%llu in %.2f ms\n",
          r, (unsigned long long)cv, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS || cv != want) return 1;
 
   /* Stage 3: submit signalling the timeline semaphore. */
   VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-  bcb(cb, &cbbi);
-  ecb(cb);
+  r = bcb(cb, &cbbi);
+  if (r != VK_SUCCESS) { printf("3) vkBeginCommandBuffer -> %d\n", r); return 1; }
+  r = ecb(cb);
+  if (r != VK_SUCCESS) { printf("3) vkEndCommandBuffer -> %d\n", r); return 1; }
   uint64_t sig = 2;
   VkTimelineSemaphoreSubmitInfo tl = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
   tl.signalSemaphoreValueCount = 1; tl.pSignalSemaphoreValues = &sig;
   VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
   si.pNext = &tl; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+  si.signalSemaphoreCount = 1; si.pSignalSemaphores = &sem;
   t0 = now_ms();
   r = qs(queue, 1, &si, VK_NULL_HANDLE);
   t1 = now_ms();
   printf("3) vkQueueSubmit(timeline signal=%llu) -> %d in %.2f ms\n",
          (unsigned long long)sig, r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
 
   t0 = now_ms();
   r = qwi(queue);
   t1 = now_ms();
   printf("4) vkQueueWaitIdle -> %d in %.2f ms\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
 
   t0 = now_ms();
   r = gscv(dev, sem, &cv);
   t1 = now_ms();
   printf("5) vkGetSemaphoreCounterValue -> %d value=%llu (want>=2) in %.2f ms\n",
          r, (unsigned long long)cv, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS || cv < sig) return 1;
 
-  /* Stage 6: the wait. A driver with a broken timeline implementation
-   * typically returns immediately with the wrong value, or blocks. */
+  /* Stage 6: the wait. Its result is reported independently; no expected
+   * timeline-specific failure is assumed. */
   uint64_t wait_for = 2;
   VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
   wi.semaphoreCount = 1; wi.pSemaphores = &sem; wi.pValues = &wait_for;
   t0 = now_ms();
   printf("6) vkWaitSemaphores(value=2) calling...\n"); fflush(stdout);
-  r = ws(dev, &wi, UINT64_MAX);
+  r = ws(dev, &wi, 5ull * 1000ull * 1000ull * 1000ull);
   t1 = now_ms();
   printf("6) vkWaitSemaphores -> %d in %.2f ms\n", r, t1 - t0); fflush(stdout);
+  if (r != VK_SUCCESS) return 1;
   printf("ALL OK\n");
   return 0;
 }

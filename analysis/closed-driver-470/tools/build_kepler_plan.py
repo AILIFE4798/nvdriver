@@ -267,7 +267,13 @@ DOMAIN_EVIDENCE = {
         "control identifier by ORing 0xd334df00 into an engine-specific "
         "value, pass subcommand 10, and call chip-HAL slot +0x5e8, whose "
         "Kepler body is _nv020303rm (fifoCommitEngineContext_GK104). "
-        "Nouveau independently "
+        "The complete exported 470 control table is recovered separately: "
+        "216 resource rows, 108 internal class definitions, 49 exporting "
+        "classes, and 1,633 exported methods. The exact proprietary OR-form "
+        "dispatch surface adds 29 sites in 17 functions, two descriptor bases, "
+        "and five chip-HAL slots; all five GK104 slot bodies are resolved. "
+        "These catalogues are metadata and implementation-path evidence, not "
+        "an admission or hardware-support claim. Nouveau independently "
         "corroborates the same channel-instance offsets and address|4 tag. "
         "The port must "
         "therefore write mapped instance memory rather than reuse "
@@ -280,6 +286,8 @@ DOMAIN_EVIDENCE = {
             "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
             "analysis/closed-driver-470/evidence/Kepler470SchedulerBodies.txt",
             "analysis/closed-driver-470/evidence/Kepler470CommitPath.txt",
+            "analysis/closed-driver-470/evidence/Kepler470RmControlCatalogue.txt",
+            "analysis/closed-driver-470/evidence/Kepler470RmControlDispatch.txt",
         ],
     ),
     "power_thermal": (

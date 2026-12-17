@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the pre-Volta PTX retargeting in tools/cuda_parity_suite.c.
+"""Offline tests for PTX retargeting and progress output in tools/cuda_parity_suite.c.
 
 The suite's inline PTX is written for sm_70. These tests build a small harness that includes
 the suite source and check that ptx_for_device():
@@ -44,7 +44,14 @@ static int check(const char *name, const char *src, int major, int minor, const 
     return ok;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        int calls = 0;
+        CHECK(calls++);
+        CHECK(calls++);
+        return 2;
+    }
+    (void)argv;
     const struct { const char *name; const char *src; } ptx[] = {
         {"shmem_atomic", PTX_SHMEM_ATOMIC},
         {"fp64_3d_dynshmem", PTX_FP64_3D_DYNSHMEM},
@@ -72,7 +79,7 @@ int main(void) {
 
 @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
 class CudaParitySuiteArchTests(unittest.TestCase):
-    def _build_and_run(self) -> subprocess.CompletedProcess[str]:
+    def _build_and_run(self, *args: str, progress: str = "0") -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "harness.c"
             exe = Path(tmp) / "harness"
@@ -84,7 +91,21 @@ class CudaParitySuiteArchTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(build.returncode, 0, build.stderr)
-            return subprocess.run([str(exe)], capture_output=True, text=True, check=False, env=dict(os.environ))
+            return subprocess.run([str(exe), *args], capture_output=True, text=True, check=False,
+                                  env=dict(os.environ, NV_RS_PARITY_PROGRESS=progress))
+
+    def test_progress_preserves_failure_json(self) -> None:
+        quiet = self._build_and_run("check")
+        traced = self._build_and_run("check", progress="1")
+        self.assertEqual(quiet.returncode, 1)
+        self.assertEqual(traced.returncode, 1)
+        self.assertEqual(quiet.stdout, '{"passed":false,"failed_call":"calls++","status":1}\n')
+        self.assertEqual(traced.stdout, quiet.stdout)
+        self.assertEqual(quiet.stderr, "FAIL calls++: status=1\n")
+        lines = traced.stderr.splitlines()
+        self.assertEqual([line.split(maxsplit=3)[3] for line in lines[:-1]],
+                         ["begin calls++", "done calls++", "begin calls++", "failed calls++"])
+        self.assertEqual(lines[-1], quiet.stderr.rstrip("\n"))
 
     def test_ptx_retargeting(self) -> None:
         run = self._build_and_run()

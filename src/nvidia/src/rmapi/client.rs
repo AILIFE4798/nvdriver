@@ -592,7 +592,7 @@ pub fn default_auto_driver_version(
     }
     match gsp_abi {
         crate::gpu::gsp_rpc::GspAbiVersion::R580 => PRE_GSP_AUTO_DRIVER_VERSION,
-        crate::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
+        crate::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.85.02",
     }
 }
 
@@ -2271,6 +2271,52 @@ pub(crate) mod tests {
         assert_eq!(read(&store), b"620.73.04");
     }
 
+    /// The 620.85.02 userspace version negotiates in permissive and strict modes.
+    #[test]
+    fn latest_620_85_02_release_negotiates() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+        assert!(
+            is_valid_version_bytes(b"620.85.02"),
+            "620.85.02 must be accepted"
+        );
+        for valid in [&b"620.85.02"[..], b"620.85", b"620.100.07"] {
+            assert!(is_valid_version_bytes(valid), "expected valid: {:?}", valid);
+        }
+        let store = VersionStore::new();
+        store.set_strict_check(false);
+        store.set_auto_mode(true);
+        store.set_override(b"620.85.02");
+        for ver in [&b"620.85.02"[..], b"570.124.06"] {
+            for cmd in [0u32, u32::from(b'1')] {
+                let mut buf = make_version_ioctl(cmd, ver);
+                let rc = store.perform_version_check(&mut buf, None, |_| true);
+                assert_eq!(rc, 0);
+                let dec = RmApiVersion::decode(&buf).unwrap();
+                assert_eq!(dec.reply, 1);
+                assert_eq!(read_cstr(&dec.version_string), ver);
+                let mut v2 = [0u8; 1032];
+                assert_eq!(
+                    build_version_v2_with_version(&mut v2, &store, Some(ver)),
+                    status::OK
+                );
+                assert_eq!(read_cstr(&v2[..256]), ver);
+            }
+        }
+        // A driver pinned to 620.85.02 must refuse a strict client from another line and
+        // accept the same release in strict mode.
+        let strict = VersionStore::new();
+        strict.set_strict_check(true);
+        strict.set_auto_mode(false);
+        strict.set_override(b"620.85.02");
+        let mut mismatch = make_version_ioctl(0, b"620.73.04");
+        assert_eq!(
+            strict.perform_version_check(&mut mismatch, None, |_| true),
+            -22
+        );
+        let mut exact = make_version_ioctl(0, b"620.85.02");
+        assert_eq!(strict.perform_version_check(&mut exact, None, |_| true), 0);
+    }
+
     #[test]
     fn permissive_auto_negotiation_and_strict_mode_behave_correctly() {
         use nv_rs_abi::{RmApiVersion, Wire};
@@ -2549,7 +2595,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             default_auto_driver_version(false, GspAbiVersion::R620),
-            b"620.73.04"
+            b"620.85.02"
         );
         assert_eq!(
             default_auto_driver_version(false, GspAbiVersion::R580),

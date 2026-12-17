@@ -544,6 +544,153 @@ fn read_firmware() -> Vec<u8> {
     std::fs::read(std::env::var_os("NV_RS_GV100_FIRMWARE").expect("extract the container")).unwrap()
 }
 
+#[test]
+fn gp104_release_retries_only_pending_grants() {
+    let mut heap = placement::InternalHeap::<1>::new(0, 0x5000).unwrap();
+    let page = placement::Request {
+        size: 0x1000,
+        alignment: 0x1000,
+        small_pages: true,
+    };
+    let primary = heap.allocate(page).unwrap();
+    let separator = heap.allocate(page).unwrap();
+    let shadow = heap.allocate(page).unwrap();
+    let lower = heap.allocate(page).unwrap();
+    let mut regions = Gp104Regions::new(&mut heap, primary, shadow);
+
+    // The only free range is below both images, separated by a live page.
+    assert_eq!(regions.release(), Err(placement::Error::Capacity));
+    regions.heap_mut().release(lower).unwrap();
+    // Shadow now joins the free range; primary still needs a second slot.
+    assert_eq!(regions.release(), Err(placement::Error::Capacity));
+    let reused_shadow = regions.heap_mut().allocate(page).unwrap();
+    assert_eq!(reused_shadow, shadow);
+    let below = regions
+        .heap_mut()
+        .allocate(placement::Request {
+            size: 0x2000,
+            ..page
+        })
+        .unwrap();
+    regions.release().unwrap();
+    assert_eq!(regions.heap_mut().allocate(page).unwrap(), primary);
+    regions.release().unwrap();
+    assert!(heap.free_ranges().is_empty());
+    heap.release(reused_shadow).unwrap();
+    heap.release(separator).unwrap();
+    heap.release(below).unwrap();
+}
+
+#[test]
+fn nvdec_absence_and_alternate_selection_are_distinct() {
+    use super::Firmware::{Gp104, Gv100};
+    for chip in [Gp104, Gv100] {
+        assert!(chip.records(None).unwrap().nvdec.is_none());
+        assert!(chip.records(Some(1)).unwrap().nvdec.is_some());
+    }
+    assert!(matches!(
+        Gv100.records(Some(0xffff_fffe)),
+        Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+    ));
+    let video = |word| {
+        Gp104
+            .records(Some(word))
+            .unwrap()
+            .nvdec
+            .as_ref()
+            .unwrap()
+            .image
+    };
+    assert_eq!(video(0xffff_fffe), 0x1147148);
+    assert_eq!(video(0xffff_ffff), 0x1147160);
+}
+
+#[test]
+#[ignore = "set NV_RS_GP104_WPR_FIRMWARE to gp104-runtime.fw from extract_gv100_firmware.py --family gp104-runtime"]
+fn gp104_images_match_the_original_with_and_without_nvdec() {
+    let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_FIRMWARE").unwrap()).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let firmware = super::Firmware::Gp104;
+    let mut workspace = Box::new(Workspace::new());
+    // tools/check_gpu_wpr_blob_binary.py --gp104 at the modeled primary address.
+    for (select, region_bytes, digest) in [
+        (
+            None,
+            0xa0000,
+            "43ef0c285dcf0a7111906240c2ec75d29eadf8c4891ebdd734fa52529dde1c36",
+        ),
+        (
+            Some(0),
+            0xe0000,
+            "d8ca8a15087a1d4f578e07fb50fcd43553cf9d9152df2cf09a707b28aa6bedac",
+        ),
+        (
+            Some(1),
+            0xe0000,
+            "1b45fc93d3a68d5dccd9729af0a2cef7b13d626e9a2e2bf3b880c6e72532b327",
+        ),
+    ] {
+        let inputs = Inputs {
+            region_base: 0,
+            pmu_debug_word: 0,
+            nvdec_select_word: select,
+            pmu_hwcfg: 0x400e_0100,
+            sec2_hwcfg: 0x2042_0100,
+        };
+        let mut scratch = vec![0; firmware.scratch_bytes(&pack, select).unwrap()];
+        let mut image = vec![0xa5; 0xe0000];
+        let mut composed = Composed::EMPTY;
+        let primary = 0x1_defe_0000;
+        let end = primary + region_bytes;
+        let mut heap = crate::mmu::placement::InternalHeap::<4>::new(primary, end).unwrap();
+        let before = heap;
+        assert_eq!(
+            super::stage_gp104(
+                &mut heap,
+                &pack,
+                &inputs,
+                &mut workspace,
+                &mut scratch,
+                &mut image,
+                &mut composed,
+            ),
+            Err(Error::Placement(crate::mmu::placement::Error::NoSpace))
+        );
+        assert_eq!(heap, before);
+        heap.initialize(primary - region_bytes, end).unwrap();
+        let mut regions = super::stage_gp104(
+            &mut heap,
+            &pack,
+            &inputs,
+            &mut workspace,
+            &mut scratch,
+            &mut image,
+            &mut composed,
+        )
+        .unwrap();
+        assert_eq!(regions.primary_address(), primary);
+        assert_eq!(regions.shadow_address(), primary - region_bytes);
+        assert_eq!(regions.primary.bytes, region_bytes);
+        assert_eq!(regions.shadow.bytes, region_bytes);
+        assert!(regions.heap_mut().free_ranges().is_empty());
+        regions.release().unwrap();
+        assert_eq!(heap.free_ranges(), &[(primary - region_bytes, end)]);
+        let expected = if select.is_some() {
+            &TRACED_CLIENTS[..]
+        } else {
+            &TRACED_CLIENTS[1..]
+        };
+        assert_eq!(composed.count, expected.len());
+        for (index, client) in expected.iter().enumerate() {
+            assert_eq!(word(&image, index * WPR_HEADER_BYTES), client.0);
+        }
+        assert_eq!(word(&image, composed.count * WPR_HEADER_BYTES), u32::MAX);
+        let (used, tail) = image.split_at(composed.total_bytes as usize);
+        assert_eq!(sha256(used), digest);
+        assert!(tail.iter().all(|&byte| byte == 0xa5));
+    }
+}
+
 /// The image built from the real container for the traced V100: equal to the
 /// image the original instructions compose, and equal to the trace of the
 /// original driver in every offset, length and recorded payload.

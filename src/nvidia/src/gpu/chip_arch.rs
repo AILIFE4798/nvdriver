@@ -68,6 +68,17 @@ impl BootId {
     pub fn profile(&self) -> Option<ChipProfile> {
         profile_for(self.boot42_arch(), self.implementation)
     }
+
+    /// Returns `false` for Blackwell 2 integrated SoC dies (`GB20B` / `GB20C`,
+    /// `arch = 0x1b`, `impl = 0xb | 0xc`) where PCIe Function-Level Reset resets
+    /// the entire SoC and `open-gpu-kernel-modules` (`g_gpu_nvoc.c`) clears
+    /// `PDB_PROP_GPU_TRIGGER_PCIE_FLR`.
+    pub const fn allows_pcie_flr(&self) -> bool {
+        !matches!(
+            (self.arch_family(), self.implementation),
+            (Some(ArchFamily::Blackwell2), 0xb | 0xc)
+        )
+    }
 }
 
 /// GPU architecture families supported by `nvdriver` (Kepler–Blackwell + 620.70.06 Rubin).
@@ -1826,6 +1837,23 @@ mod tests {
                         BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     ]
                 );
+            }
+        }
+
+        #[test]
+        fn allows_pcie_flr_blocks_gb20b_and_gb20c_only() {
+            // DGX Spark GB10 (GB20B: PMC_BOOT_0=0x1bb000a1, PMC_BOOT_42=0x1bba1000) and GB20C.
+            assert!(!BootId::decode(0x1bb0_00a1, 0x1bba_1000).allows_pcie_flr());
+            assert!(!BootId::decode(0x1bc0_00a1, 0x1bca_1000).allows_pcie_flr());
+            // Discrete Blackwell 2, Blackwell 1 (including GB10B), Ada, and Ampere allow FLR.
+            for (boot0, boot42) in [
+                (0x1ab0_00a1u32, 0x1aba_1000u32), // GB10B
+                (0x1b20_00a1, 0x1b20_00a1),       // GB202
+                (0x1b30_00a1, 0x1b30_00a1),       // GB203
+                (0x1970_00a1, 0x1970_00a1),       // AD107
+                (0x1720_00a1, 0x1720_00a1),       // GA102
+            ] {
+                assert!(BootId::decode(boot0, boot42).allows_pcie_flr());
             }
         }
     }

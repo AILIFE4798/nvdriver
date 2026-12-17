@@ -38,24 +38,37 @@ RUST_KERNEL_TARGET := aarch64-unknown-none
 # ARM64 kernel target (RK3588 / Ampere Altra / Apple Silicon Linux): no NEON/FP in kernel mode.
 RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
-    -C code-model=small -C target-feature=-neon,-fp-armv8,+strict-align -C force-frame-pointers=yes \
+    -C code-model=small -C target-feature=-neon -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
+NV_RS_ARM64_ABI_MISMATCH :=
 NV_RS_KERNEL_ARM64_BTI ?= $(if $(shell grep -q '^CONFIG_ARM64_BTI_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 NV_RS_KERNEL_ARM64_PAC ?= $(if $(shell grep -q '^CONFIG_ARM64_PTR_AUTH_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_ARM64_BTI)-$(NV_RS_KERNEL_ARM64_PAC),1-1)
-RUST_KERNEL_FLAGS += -Z branch-protection=bti,pac-ret -C unsafe-allow-abi-mismatch=branch-protection
+RUST_KERNEL_FLAGS += -Z branch-protection=bti,pac-ret
+NV_RS_ARM64_ABI_MISMATCH += branch-protection
 export RUSTC_BOOTSTRAP := 1
 else ifeq ($(NV_RS_KERNEL_ARM64_BTI),1)
-RUST_KERNEL_FLAGS += -Z branch-protection=bti -C unsafe-allow-abi-mismatch=branch-protection
+RUST_KERNEL_FLAGS += -Z branch-protection=bti
+NV_RS_ARM64_ABI_MISMATCH += branch-protection
 export RUSTC_BOOTSTRAP := 1
 else ifeq ($(NV_RS_KERNEL_ARM64_PAC),1)
-RUST_KERNEL_FLAGS += -Z branch-protection=pac-ret -C unsafe-allow-abi-mismatch=branch-protection
+RUST_KERNEL_FLAGS += -Z branch-protection=pac-ret
+NV_RS_ARM64_ABI_MISMATCH += branch-protection
 export RUSTC_BOOTSTRAP := 1
 endif
 NV_RS_KERNEL_SCS ?= $(if $(shell grep -q '^CONFIG_SHADOW_CALL_STACK=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_SCS),1)
-RUST_KERNEL_FLAGS += -Z sanitizer=shadow-call-stack -C target-feature=+reserve-x18
+# Match Linux arch/arm64/Makefile (KBUILD_RUSTFLAGS += -Zfixed-x18): aarch64-unknown-none
+# does not support -Z sanitizer=shadow-call-stack (and mixing -Z sanitizer against prebuilt
+# core/compiler_builtins fails with a sanitizer ABI mismatch on rustc 1.100.0).
+RUST_KERNEL_FLAGS += -Z fixed-x18
+NV_RS_ARM64_ABI_MISMATCH += fixed-x18
 export RUSTC_BOOTSTRAP := 1
+endif
+ifneq ($(strip $(NV_RS_ARM64_ABI_MISMATCH)),)
+NV_RS_COMMA := ,
+NV_RS_SPACE := $(empty) $(empty)
+RUST_KERNEL_FLAGS += -C unsafe-allow-abi-mismatch=$(subst $(NV_RS_SPACE),$(NV_RS_COMMA),$(strip $(NV_RS_ARM64_ABI_MISMATCH)))
 endif
 NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_KCFI),1)

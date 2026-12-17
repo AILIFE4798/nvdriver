@@ -12,10 +12,61 @@ import tempfile
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
 # machine that has it instead of silently skipping; OPEN_GPU_ROOT still overrides.
 _REPO_REFERENCE_ROOT = Path(__file__).resolve().parent.parent / "target" / "ref" / "ogkm"
-# Both 620 patch releases the driver is defined for: 620.70.06 (the original 620 workstation drop)
-# and 620.73.04 (later installs, and the only one some cards have on disk). The R620 framing this
-# oracle checks is the same in both, matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
-EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04")
+# All three 620 patch releases the driver is defined for: 620.70.06 (the original 620 workstation
+# drop), 620.73.04 (later installs, and the only one some cards have on disk), and 620.85.02
+# (the newest open-kernel-module release, 2026-12-02). The R620 framing this oracle checks is the
+# same in all three: between 620.73.04 and 620.85.02 the files this probe compiles
+# (mctp_format.h, nvdm_format.h, gsp_fw_wpr_meta.h, rpc_global_enums.h, gmcapi_*.h) and the whole
+# nvidia-drm / NVKMS UAPI surface are byte-identical, and 620.70.06 == 620.73.04 was already
+# verified by this oracle. The release this driver reports to userspace is the newest one
+# (`auto_default_version_for_abi`). Each passing run overwrites
+# `reports/gsp-620-release-conformance.json` with the tag it validated, so that file is the
+# record of the most recent passing run rather than a history of every accepted release.
+# This is header and userspace parity only (not physical qualification): the GSP firmware
+# containers this driver can load have to carry a `.fwversion` in
+# `gsp_image::accepted_fw_versions(GspAbiVersion::R620)` (620.70.06, 620.73.04, or 620.85.02),
+# so an installation must keep one of those images in place.
+# Matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
+EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04", "620.85.02")
+# Where a passing run records the release it verified. Overridable per call so tests (and
+# ad-hoc runs) can keep synthetic results out of the repository record.
+CONFORMANCE_REPORT = (
+    Path(__file__).resolve().parent.parent / "reports" / "gsp-620-release-conformance.json"
+)
+
+
+def _record_mode(destination: Path) -> int | None:
+    try:
+        return destination.stat().st_mode & 0o777
+    except OSError:
+        return None
+
+
+def _publish_conformance_record(destination: Path, payload: str) -> None:
+    """Publish `payload` at `destination` without ever exposing a truncated record.
+
+    The complete payload is written to a temporary file in the destination directory and
+    then renamed into place, so a failure leaves any existing record untouched and a
+    concurrent reader sees either the old record or the new one, never a partial write.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(destination.parent), prefix=f".{destination.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        # mkstemp creates the temporary file 0600. Rename it into place with the mode the
+        # record already has (or the usual 0644 for a new one), so publishing does not take
+        # read access away from other accounts on a shared checkout. Compare against None
+        # rather than testing the value: a deliberately locked 000 record must stay locked
+        # instead of being published world-readable.
+        mode = _record_mode(destination)
+        os.chmod(tmp, 0o644 if mode is None else mode)
+        os.replace(tmp, destination)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _read_source_version(tree: str) -> str | None:
@@ -304,7 +355,7 @@ EXPECTED_RUST = {
 }
 
 
-def main() -> int:
+def main(report_path: str | os.PathLike[str] | None = None) -> int:
     root = Path(OPEN_GPU_ROOT).resolve()
     includes = (
         root / "src/nvidia/arch/nvalloc/common/inc",
@@ -392,6 +443,39 @@ def main() -> int:
         "checked_fields": len(EXPECTED_RUST),
         "diffs": diffs,
     }
+    # Record which NVIDIA release the 620 constants were last verified against. The record is
+    # written before success is reported: a check whose result cannot be persisted is not a
+    # clean pass, so the write failure is reported and the exit status stays nonzero.
+    if not diffs:
+        destination = Path(report_path) if report_path is not None else CONFORMANCE_REPORT
+        payload = (
+            json.dumps(
+                {
+                    "verified_against": result["source_version"],
+                    "source_tree": result["source_tree"],
+                    "checked_fields": result["checked_fields"],
+                    "status": "passed",
+                },
+                indent=1,
+            )
+            + "\n"
+        )
+        try:
+            _publish_conformance_record(destination, payload)
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        **result,
+                        "status": "failed",
+                        "passed": False,
+                        "error": f"cannot record conformance result: {exc}",
+                    },
+                    indent=2,
+                )
+            )
+            return 1
+
     print(json.dumps(result, indent=2))
     return 0 if not diffs else 1
 

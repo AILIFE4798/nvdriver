@@ -2,6 +2,13 @@
 //! Provenance: abi/hardware; original580.178.04 ELF and packaged product matrix.
 #[rustfmt::skip]
 mod generated;
+#[rustfmt::skip]
+mod device_names;
+#[cfg(test)]
+#[rustfmt::skip]
+mod device_name_vectors;
+#[cfg(test)]
+mod device_name_tests;
 pub use generated::{CHIPS, LEGACY, PRODUCTS};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -156,6 +163,36 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         route: Route::Proprietary,
     },
 ];
+
+/// The board name stock prints as `Model:` in `/proc/driver/nvidia/gpus/<bdf>/information`:
+/// `rm_get_device_name` of 580.178.04 (`0x06ed6330`) [D].
+///
+/// It walks its own `.rodata` table (`device_names.rs`, 6,793 rows, extracted and checked by
+/// `tools/generate_device_names.py`) in table order. A row of `device` with both subsystem
+/// IDs 0 sets the candidate and the walk goes on; a row whose subsystem vendor and device
+/// both match returns its name at once; otherwise the last candidate, or `"Unknown"`.
+///
+/// This is not [`product`]: that one searches the packaged product matrix
+/// (`abi/hardware/product-matrix.json`), whose rows and names differ from the RM table for
+/// many boards (vGPU profiles, OEM Quadro variants, Tesla M10), and keeps the CMP unlock rows.
+/// Stock uses this table for the procfs name, so the two lookups stay separate.
+pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str {
+    let mut name = None;
+    for &(row_device, row_subvendor, row_subdevice, row_name) in &device_names::DEVICE_NAMES {
+        if row_device != device {
+            continue;
+        }
+        if row_subvendor == 0 && row_subdevice == 0 {
+            name = Some(row_name);
+        } else if row_subvendor == subvendor && row_subdevice == subdevice {
+            name = Some(row_name);
+            break;
+        }
+    }
+    name.and_then(|index| device_names::NAMES.get(usize::from(index)))
+        .copied()
+        .unwrap_or("Unknown")
+}
 
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
 pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {

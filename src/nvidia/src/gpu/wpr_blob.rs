@@ -10,7 +10,7 @@
 //! reaches through `_nv016931rm`, with the boot descriptor of `_nv028607rm`
 //! and the image copy of `_nv028571rm`. Header fields, placement and the boot
 //! descriptor are in `lsf_entry`; this module orders the clients, writes the
-//! caller's buffer and selects the GV100 records.
+//! caller's buffer and selects the GV100 or GP104 firmware records.
 //!
 //! Compared with the original instructions over client subsets, owner and
 //! lazy-bootstrap settings, signature states, region addresses, DMEM sizes,
@@ -19,8 +19,7 @@
 //! firmware container equals the one the original driver wrote on a Tesla
 //! V100 wherever the trace recorded data.
 //!
-//! Nothing here authenticates an image, allocates the region, or writes
-//! hardware. The caller owns the output buffer and copies it to the region.
+//! The caller owns the output buffer and uploads it after composition.
 use super::firmware_pack::{Pack, Record};
 use super::firmware_unpack::{self, Limits, Workspace};
 use super::gr_images::{self, Architecture, Images};
@@ -29,6 +28,7 @@ use super::lsf_entry::{
     self, AllocationRequest, BootstrapOwner, Entry, Loader, Placement, Policy, Segments,
 };
 use super::lsf_image::{self, Assets, Kind, Plan, Signature};
+use crate::mmu::placement;
 
 /// Most clients one image holds; the selected chip has five.
 pub const MAX_CLIENTS: usize = 8;
@@ -45,6 +45,7 @@ pub const FALCON_SEC2: u32 = 7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Entry(lsf_entry::Error),
+    Placement(placement::Error),
     Image(lsf_image::Error),
     Images(gr_images::Error),
     Netlist(gr_netlist::Error),
@@ -219,6 +220,25 @@ pub fn compose_into<'c, C: core::borrow::BorrowMut<Client<'c>>>(
     output: &mut [u8],
     composed: &mut Composed,
 ) -> Result<(), Error> {
+    compose_with_region(
+        clients,
+        |_| Ok(region_base),
+        debug_mode,
+        workspace,
+        output,
+        composed,
+    )
+}
+
+#[inline(never)]
+fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
+    clients: &mut [C],
+    region: impl FnOnce(AllocationRequest) -> Result<u64, Error>,
+    debug_mode: bool,
+    workspace: &mut Workspace,
+    output: &mut (impl ImageBuffer + ?Sized),
+    composed: &mut Composed,
+) -> Result<(), Error> {
     if clients.len() > MAX_CLIENTS {
         return Err(Error::Clients);
     }
@@ -252,9 +272,12 @@ pub fn compose_into<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         .map(|end| end & !4095)
         .ok_or(Error::Entry(lsf_entry::Error::Overflow))?;
     let request = AllocationRequest::for_lsf(total_bytes, false, false, false)?;
+    let bytes = total_bytes as usize;
     let output = output
-        .get_mut(..total_bytes as usize)
+        .storage(bytes)
+        .and_then(|storage| storage.get_mut(..bytes))
         .ok_or(Error::Output)?;
+    let region_base = region(request)?;
     for byte in output.iter_mut() {
         *byte = core::hint::black_box(0);
     }
@@ -365,14 +388,14 @@ pub mod gv100 {
     pub const NETLIST_SLOT: u32 = 3;
 }
 
-/// Values the build takes from the device and its environment on a GV100.
+/// Device register values and framebuffer placement for the registered WPR clients.
 ///
 /// The SEC2 record getter `_nv055780rm` also asks the GPU+0x20c8 object's
 /// function at +0x270, but acts on the answer only when OBJSEC2+0x518 is
 /// set, which the GV100 constructor leaves clear: the original composes the
 /// same image for either answer, so it is not an input here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Gv100Inputs {
+pub struct Inputs {
     /// Address of the region in framebuffer memory.
     pub region_base: u64,
     /// Register 0x10ac08; bit 20 is the debug mode.
@@ -382,6 +405,136 @@ pub struct Gv100Inputs {
     /// Registers 0x10a108 and 0x87108, the PMU and SEC2 configuration words.
     pub pmu_hwcfg: u32,
     pub sec2_hwcfg: u32,
+}
+
+pub type Gv100Inputs = Inputs;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Firmware {
+    Gv100,
+    Gp104,
+}
+
+struct FalconRecords {
+    image: u32,
+    layout: u32,
+    signature: u32,
+}
+
+struct Records {
+    netlist: u32,
+    fecs: FalconRecords,
+    gpccs: FalconRecords,
+    nvdec: Option<FalconRecords>,
+    pmu: FalconRecords,
+    sec2: FalconRecords,
+}
+
+const GV100_RECORDS: Records = Records {
+    netlist: gv100::NETLIST,
+    fecs: FalconRecords {
+        image: gv100::FECS_BOOTLOADER,
+        layout: gv100::FECS_METADATA,
+        signature: gv100::FECS_SIGNATURE,
+    },
+    gpccs: FalconRecords {
+        image: gv100::GPCCS_BOOTLOADER,
+        layout: gv100::GPCCS_METADATA,
+        signature: gv100::GPCCS_SIGNATURE,
+    },
+    nvdec: Some(FalconRecords {
+        image: gv100::NVDEC_IMAGE,
+        layout: gv100::NVDEC_SEGMENTS,
+        signature: gv100::NVDEC_SIGNATURE,
+    }),
+    pmu: FalconRecords {
+        image: gv100::PMU_IMAGE,
+        layout: gv100::PMU_LOADER,
+        signature: gv100::PMU_SIGNATURE,
+    },
+    sec2: FalconRecords {
+        image: gv100::SEC2_IMAGE,
+        layout: gv100::SEC2_LOADER,
+        signature: gv100::SEC2_SIGNATURE,
+    },
+};
+
+// GP104 (HAL 0x1f), verified by check_gpu_wpr_blob_binary.py --gp104.
+// _nv052061rm sets the PMU engine and _nv028412rm calls _nv030167rm to
+// register it. After SEC2, _nv043236rm passes GPU+0x2120 -> +0x200 -> +0x18
+// to _nv043182rm directly. The signature comes from _nv052142rm via PMU+0x378
+// (_nv052124rm, descriptor 0x114b120), separately from the _nv052098rm bundle.
+const GP104_RECORDS: Records = Records {
+    netlist: 0x11484f8,
+    fecs: FalconRecords {
+        image: 0x11492f0,
+        layout: 0x11493f8,
+        signature: 0x1148cc0,
+    },
+    gpccs: FalconRecords {
+        image: 0x114a478,
+        layout: 0x114a568,
+        signature: 0x1149e60,
+    },
+    nvdec: Some(FalconRecords {
+        image: 0x1147160,
+        layout: 0x1147130,
+        signature: 0x11475e0,
+    }),
+    pmu: FalconRecords {
+        image: super::gp106_wpr::PMU_IMAGE,
+        layout: super::gp106_wpr::PMU_LOADER,
+        signature: super::gp106_wpr::PMU_SIGNATURE,
+    },
+    sec2: FalconRecords {
+        image: super::gp106_wpr::SEC2_IMAGE,
+        layout: super::gp106_wpr::SEC2_LOADER,
+        signature: super::gp106_wpr::SEC2_SIGNATURE,
+    },
+};
+
+const GP104_ALTERNATE: Records = Records {
+    nvdec: Some(FalconRecords {
+        image: 0x1147148,
+        layout: 0x1147118,
+        ..GP104_RECORDS.nvdec.unwrap()
+    }),
+    ..GP104_RECORDS
+};
+
+impl Firmware {
+    fn records(self, nvdec_select_word: Option<u32>) -> Result<&'static Records, Error> {
+        match (self, nvdec_select_word.map(|word| word & 1 != 0)) {
+            (Self::Gp104, None) => Ok(&Records {
+                nvdec: None,
+                ..GP104_RECORDS
+            }),
+            (Self::Gv100, None) => Ok(&Records {
+                nvdec: None,
+                ..GV100_RECORDS
+            }),
+            (Self::Gp104, Some(true)) => Ok(&GP104_RECORDS),
+            (Self::Gp104, Some(false)) => Ok(&GP104_ALTERNATE),
+            (Self::Gv100, Some(true)) => Ok(&GV100_RECORDS),
+            (Self::Gv100, Some(false)) => {
+                Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+            }
+        }
+    }
+
+    pub fn scratch_bytes(
+        self,
+        pack: &Pack<'_>,
+        nvdec_select_word: Option<u32>,
+    ) -> Result<usize, Error> {
+        scratch_bytes(pack, self.records(nvdec_select_word)?)
+    }
+}
+
+struct Build<'a, R> {
+    region: R,
+    inputs: &'a Inputs,
+    records: &'static Records,
 }
 
 fn record<'a>(pack: &Pack<'a>, descriptor: u32) -> Result<Record<'a>, Error> {
@@ -421,32 +574,38 @@ fn small<'s>(
 /// Scratch bytes `compose_gv100` needs for this container: the decoded
 /// netlist, the two 512-byte bootloaders and the largest descriptor.
 pub fn gv100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
+    scratch_bytes(pack, &GV100_RECORDS)
+}
+
+fn scratch_bytes(pack: &Pack<'_>, records: &Records) -> Result<usize, Error> {
     let mut total = 0usize;
-    for descriptor in [
-        gv100::NETLIST,
-        gv100::FECS_BOOTLOADER,
-        gv100::GPCCS_BOOTLOADER,
-    ] {
+    for descriptor in [records.netlist, records.fecs.image, records.gpccs.image] {
         total += record(pack, descriptor)?.header.decoded_size as usize;
     }
     let mut small = 0;
-    for descriptor in [gv100::NVDEC_SEGMENTS, gv100::PMU_LOADER, gv100::SEC2_LOADER] {
+    for descriptor in records
+        .nvdec
+        .iter()
+        .map(|video| video.layout)
+        .chain([records.pmu.layout, records.sec2.layout])
+    {
         small = small.max(record(pack, descriptor)?.header.decoded_size as usize);
     }
     Ok(total + small)
 }
 
 #[inline(never)]
-fn gv100_decode_and_plan<'a>(
+fn decode_and_plan<'a>(
     pack: &Pack<'a>,
+    records: &Records,
     scratch: &'a mut [u8],
     workspace: &mut Workspace,
     fecs_out: &mut Option<Plan<'a>>,
     gpccs_out: &mut Option<Plan<'a>>,
 ) -> Result<(), Error> {
-    let netlist_record = record(pack, gv100::NETLIST)?;
-    let fecs_record = record(pack, gv100::FECS_BOOTLOADER)?;
-    let gpccs_record = record(pack, gv100::GPCCS_BOOTLOADER)?;
+    let netlist_record = record(pack, records.netlist)?;
+    let fecs_record = record(pack, records.fecs.image)?;
+    let gpccs_record = record(pack, records.gpccs.image)?;
     let (netlist_bytes, rest) = scratch.split_at_mut(netlist_record.header.decoded_size as usize);
     let (fecs_bootloader, rest) = rest.split_at_mut(fecs_record.header.decoded_size as usize);
     let gpccs_bootloader = rest
@@ -471,8 +630,8 @@ fn gv100_decode_and_plan<'a>(
             Kind::Fecs,
             Assets {
                 bootloader: fecs_bootloader,
-                metadata: stored(pack, gv100::FECS_METADATA, 24)?,
-                signature: stored(pack, gv100::FECS_SIGNATURE, 192)?,
+                metadata: stored(pack, records.fecs.layout, 24)?,
+                signature: stored(pack, records.fecs.signature, 192)?,
             },
             1,
             false,
@@ -485,8 +644,8 @@ fn gv100_decode_and_plan<'a>(
             Kind::Gpccs,
             Assets {
                 bootloader: gpccs_bootloader,
-                metadata: stored(pack, gv100::GPCCS_METADATA, 24)?,
-                signature: stored(pack, gv100::GPCCS_SIGNATURE, 192)?,
+                metadata: stored(pack, records.gpccs.layout, 24)?,
+                signature: stored(pack, records.gpccs.signature, 192)?,
             },
             1,
             false,
@@ -527,38 +686,182 @@ pub fn compose_gv100_into(
     output: &mut [u8],
     composed: &mut Composed,
 ) -> Result<(), Error> {
-    if inputs.nvdec_select_word.is_some_and(|word| word & 1 == 0) {
-        return Err(Error::Unsupported(Unsupported::NvdecAlternateRecords));
+    Firmware::Gv100.compose_into(pack, inputs, workspace, scratch, output, composed)
+}
+
+impl Firmware {
+    /// Build the WPR image with this chip's signed firmware records.
+    pub fn compose_into(
+        self,
+        pack: &Pack<'_>,
+        inputs: &Inputs,
+        workspace: &mut Workspace,
+        scratch: &mut [u8],
+        output: &mut [u8],
+        composed: &mut Composed,
+    ) -> Result<(), Error> {
+        let mut build = Build {
+            region: |_| Ok(inputs.region_base),
+            inputs,
+            records: self.records(inputs.nvdec_select_word)?,
+        };
+        compose_selected(pack, &mut build, workspace, scratch, output, composed)
     }
-    if scratch.len() < gv100_scratch_bytes(pack)? {
+}
+
+/// Writable CPU storage for a complete WPR image. The writer determines the
+/// byte count after placing the signed clients and before reserving framebuffer.
+pub trait ImageBuffer {
+    fn storage(&mut self, bytes: usize) -> Option<&mut [u8]>;
+}
+
+impl<T: AsMut<[u8]> + ?Sized> ImageBuffer for T {
+    fn storage(&mut self, bytes: usize) -> Option<&mut [u8]> {
+        self.as_mut().get_mut(..bytes)
+    }
+}
+
+/// Contiguous framebuffer allocations held until the P4 has retired both images.
+#[must_use = "keep the reservations with their heap until retirement completes"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gp104Regions<'heap, const N: usize> {
+    heap: &'heap mut placement::InternalHeap<N>,
+    primary: placement::Allocation,
+    shadow: placement::Allocation,
+    pending: u8,
+}
+
+impl<'heap, const N: usize> Gp104Regions<'heap, N> {
+    fn new(
+        heap: &'heap mut placement::InternalHeap<N>,
+        primary: placement::Allocation,
+        shadow: placement::Allocation,
+    ) -> Self {
+        Self {
+            heap,
+            primary,
+            shadow,
+            pending: 2,
+        }
+    }
+
+    /// Address used by the primary boot descriptors during staging.
+    pub fn primary_address(&self) -> u64 {
+        self.primary.address
+    }
+
+    /// Address of the shadow image during staging.
+    pub fn shadow_address(&self) -> u64 {
+        self.shadow.address
+    }
+
+    /// Reborrow the allocating heap for PMU or FIFO allocations during staging.
+    /// Keep its existing grants intact until retirement. Replacing or resetting
+    /// this heap would invalidate all outstanding allocations.
+    pub fn heap_mut(&mut self) -> &mut placement::InternalHeap<N> {
+        self.heap
+    }
+
+    /// After cancellation or hardware retirement, return the grants to their
+    /// originating heap. On Capacity the owner must retain this object and
+    /// retry when free-list space becomes available. A successful release is
+    /// recorded before attempting the next grant, even across retries.
+    pub fn release(&mut self) -> Result<(), placement::Error> {
+        if self.pending == 2 {
+            self.heap.release(self.shadow)?;
+            self.pending = 1;
+        }
+        if self.pending == 1 {
+            self.heap.release(self.primary)?;
+            self.pending = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Reserve both regions from the internal framebuffer heap for the selected
+/// signed clients. Boot descriptors use the granted primary address. Publish
+/// the allocations only after the image is complete.
+pub fn stage_gp104<'heap, const N: usize>(
+    heap: &'heap mut placement::InternalHeap<N>,
+    pack: &Pack<'_>,
+    inputs: &Inputs,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
+    composed: &mut Composed,
+) -> Result<Gp104Regions<'heap, N>, Error> {
+    let mut regions = None;
+    let mut build = Build {
+        inputs,
+        records: Firmware::Gp104.records(inputs.nvdec_select_word)?,
+        region: |request: AllocationRequest| {
+            let request = placement::Request {
+                size: u64::from(request.allocation_bytes),
+                alignment: u64::from(request.alignment),
+                small_pages: false,
+            };
+            let primary = heap.allocate(request).map_err(Error::Placement)?;
+            let shadow = match heap.allocate(request) {
+                Ok(shadow) => shadow,
+                Err(error) => {
+                    heap.release(primary).map_err(Error::Placement)?;
+                    return Err(Error::Placement(error));
+                }
+            };
+            regions = Some((primary, shadow));
+            Ok(primary.address)
+        },
+    };
+    if let Err(error) = compose_selected(pack, &mut build, workspace, scratch, output, composed) {
+        if let Some((primary, shadow)) = regions {
+            // No other allocator can use the borrowed heap during composition.
+            // Reverse the grants to restore its original free ranges.
+            Gp104Regions::new(heap, primary, shadow)
+                .release()
+                .map_err(Error::Placement)?;
+        }
+        return Err(error);
+    }
+    let (primary, shadow) = regions.ok_or(Error::Clients)?;
+    Ok(Gp104Regions::new(heap, primary, shadow))
+}
+
+#[inline(never)]
+fn compose_selected(
+    pack: &Pack<'_>,
+    build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    let records = build.records;
+    if scratch.len() < scratch_bytes(pack, records)? {
         return Err(Error::Scratch);
     }
     // Small descriptors first: their fields are copied out of the scratch.
-    let nvdec_segments = if inputs.nvdec_select_word.is_some() {
-        Some(Segments::parse(small(
-            pack,
-            gv100::NVDEC_SEGMENTS,
-            scratch,
-            workspace,
-        )?)?)
+    let nvdec = if let Some(video) = &records.nvdec {
+        let segments = Segments::parse(small(pack, video.layout, scratch, workspace)?)?;
+        Some((video, segments))
     } else {
         None
     };
-    let pmu_loader = Loader::parse(small(pack, gv100::PMU_LOADER, scratch, workspace)?)?;
-    let sec2_loader = Loader::parse(small(pack, gv100::SEC2_LOADER, scratch, workspace)?)?;
+    let pmu_loader = Loader::parse(small(pack, records.pmu.layout, scratch, workspace)?)?;
+    let sec2_loader = Loader::parse(small(pack, records.sec2.layout, scratch, workspace)?)?;
 
     let mut fecs = None;
     let mut gpccs = None;
-    gv100_decode_and_plan(pack, scratch, workspace, &mut fecs, &mut gpccs)?;
+    decode_and_plan(pack, records, scratch, workspace, &mut fecs, &mut gpccs)?;
     let (Some(fecs), Some(gpccs)) = (fecs.as_ref(), gpccs.as_ref()) else {
         return Err(Error::Clients);
     };
 
-    gv100_clients(
+    compose_clients(
         pack,
-        inputs,
-        Gv100Parts {
-            nvdec_segments,
+        build,
+        ClientParts {
+            nvdec,
             pmu_loader,
             sec2_loader,
             fecs,
@@ -570,35 +873,35 @@ pub fn compose_gv100_into(
     )
 }
 
-/// What the client stage of `compose_gv100_into` takes from the stage
+/// What the client stage of `compose_selected` takes from the stage
 /// before it.
-struct Gv100Parts<'a> {
-    nvdec_segments: Option<Segments>,
+struct ClientParts<'a> {
+    nvdec: Option<(&'static FalconRecords, Segments)>,
     pmu_loader: Loader,
     sec2_loader: Loader,
     fecs: &'a Plan<'a>,
     gpccs: &'a Plan<'a>,
 }
 
-/// The first three clients, then `gv100_last`: the five clients do not fit
+/// The first three clients, then `compose_last`: the five clients do not fit
 /// one kernel stack frame.
 #[inline(never)]
-fn gv100_clients(
+fn compose_clients(
     pack: &Pack<'_>,
-    inputs: &Gv100Inputs,
-    parts: Gv100Parts<'_>,
+    build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
+    parts: ClientParts<'_>,
     workspace: &mut Workspace,
-    output: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
 ) -> Result<(), Error> {
-    let mut nvdec = if let Some(segments) = parts.nvdec_segments {
-        let image = record(pack, gv100::NVDEC_IMAGE)?;
+    let mut nvdec = if let Some((video, segments)) = parts.nvdec {
+        let image = record(pack, video.image)?;
         Some(Client {
             entry: Entry::from_segments(
-                signature(pack, gv100::NVDEC_SIGNATURE, FALCON_NVDEC)?,
+                signature(pack, video.signature, FALCON_NVDEC)?,
                 segments,
                 image.header.decoded_size,
-                GV100_LAZY,
+                LAZY_BOOTSTRAP,
             ),
             image: Image::Packed(image),
             dma_context: 0,
@@ -609,22 +912,22 @@ fn gv100_clients(
         None
     };
     let mut gpccs = Client {
-        entry: Entry::from_plan(parts.gpccs, GV100_LAZY),
+        entry: Entry::from_plan(parts.gpccs, LAZY_BOOTSTRAP),
         image: Image::Assembled(parts.gpccs),
         dma_context: 0,
         arguments: None,
         required: false,
     };
     let mut fecs = Client {
-        entry: Entry::from_plan(parts.fecs, GV100_LAZY),
+        entry: Entry::from_plan(parts.fecs, LAZY_BOOTSTRAP),
         image: Image::Assembled(parts.fecs),
         dma_context: 0,
         arguments: None,
         required: false,
     };
-    gv100_last(
+    compose_last(
         pack,
-        inputs,
+        build,
         (parts.pmu_loader, parts.sec2_loader),
         (nvdec.as_mut(), [&mut gpccs, &mut fecs]),
         workspace,
@@ -634,7 +937,7 @@ fn gv100_clients(
 }
 
 /// Every client but the PMU is marked for lazy bootstrap.
-const GV100_LAZY: Policy = Policy {
+const LAZY_BOOTSTRAP: Policy = Policy {
     bootstrap_owner: BootstrapOwner::Seven,
     falcon_3a2: true,
     owner_513: false,
@@ -642,25 +945,30 @@ const GV100_LAZY: Policy = Policy {
 
 /// Add PMU and SEC2 and write the registered clients in order.
 #[inline(never)]
-fn gv100_last<'a>(
+fn compose_last<'a>(
     pack: &Pack<'a>,
-    inputs: &Gv100Inputs,
+    build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
     loaders: (Loader, Loader),
     first: (Option<&mut Client<'a>>, [&mut Client<'a>; 2]),
     workspace: &mut Workspace,
-    output: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
 ) -> Result<(), Error> {
-    let pmu_image = record(pack, gv100::PMU_IMAGE)?;
-    let sec2_image = record(pack, gv100::SEC2_IMAGE)?;
+    let Build {
+        inputs,
+        records,
+        region,
+    } = build;
+    let pmu_image = record(pack, records.pmu.image)?;
+    let sec2_image = record(pack, records.sec2.image)?;
     let mut pmu = Client {
         entry: Entry::from_loader(
-            signature(pack, gv100::PMU_SIGNATURE, FALCON_PMU)?,
+            signature(pack, records.pmu.signature, FALCON_PMU)?,
             loaders.0,
             pmu_image.header.decoded_size,
             Policy {
                 falcon_3a2: false,
-                ..GV100_LAZY
+                ..LAZY_BOOTSTRAP
             },
         ),
         image: Image::Packed(pmu_image),
@@ -670,10 +978,10 @@ fn gv100_last<'a>(
     };
     let mut sec2 = Client {
         entry: Entry::from_loader(
-            signature(pack, gv100::SEC2_SIGNATURE, FALCON_SEC2)?,
+            signature(pack, records.sec2.signature, FALCON_SEC2)?,
             loaders.1,
             sec2_image.header.decoded_size,
-            GV100_LAZY,
+            LAZY_BOOTSTRAP,
         ),
         image: Image::Packed(sec2_image),
         dma_context: gv100::SEC2_DMA_CONTEXT,
@@ -690,9 +998,9 @@ fn gv100_last<'a>(
         compute_clients = [gpccs, fecs, &mut pmu, &mut sec2];
         &mut compute_clients
     };
-    compose_into(
+    compose_with_region(
         clients,
-        inputs.region_base,
+        region,
         inputs.pmu_debug_word & 0x10_0000 != 0,
         workspace,
         output,

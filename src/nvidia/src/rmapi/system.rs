@@ -61,6 +61,11 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
+    /// releases (e.g. modeset VRAM tokens) cannot act on a reprobed GPU instance that
+    /// reused the same `gpu_id`.
+    instance_gens: [u32; MAX_GPUS],
+    next_instance_gen: u32,
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -83,6 +88,8 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            instance_gens: [0; MAX_GPUS],
+            next_instance_gen: 1,
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -106,6 +113,14 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        let instance_gen = if self.next_instance_gen == 0 {
+            1
+        } else {
+            self.next_instance_gen
+        };
+        let next = instance_gen.wrapping_add(1);
+        self.next_instance_gen = if next == 0 { 1 } else { next };
+        self.instance_gens[slot] = instance_gen;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -128,6 +143,7 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.instance_gens[slot] = 0;
         let position = self
             .order
             .iter()
@@ -163,6 +179,39 @@ impl GpuTable {
         {
             self.translating_iommu[slot] = flag;
         }
+    }
+    /// Returns the non-zero instance generation of the live GPU `gpu_id`, if present.
+    pub fn instance_gen(&self, gpu_id: u32) -> Option<u32> {
+        let slot = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))?;
+        let instance_gen = self.instance_gens[slot];
+        (instance_gen != 0).then_some(instance_gen)
+    }
+    /// Encodes a modeset VRAM allocation token bound to a specific GPU instance generation.
+    pub const fn encode_modeset_vram_token(gpu_gen: u32, handle: u32) -> u64 {
+        ((gpu_gen as u64) << 32) | (handle as u64)
+    }
+    /// Decodes a modeset VRAM allocation token into `(gpu_gen, handle)`.
+    pub const fn decode_modeset_vram_token(token: u64) -> (u32, u32) {
+        ((token >> 32) as u32, token as u32)
+    }
+    /// Checks whether a deferred modeset VRAM free `(gpu_id, token)` matches the live GPU
+    /// instance owning `obj_gpu`. Returns `Some(handle)` iff the live GPU's instance
+    /// generation matches the token's generation.
+    pub fn modeset_vram_token_matches(&self, gpu_id: u32, obj_gpu: u32, token: u64) -> Option<u32> {
+        let (token_gen, handle) = Self::decode_modeset_vram_token(token);
+        if token_gen == 0 || handle == 0 {
+            return None;
+        }
+        if gpu_id != 0 && obj_gpu != gpu_id {
+            return None;
+        }
+        if self.instance_gen(obj_gpu) != Some(token_gen) {
+            return None;
+        }
+        Some(handle)
     }
     pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
         self.gpus
@@ -928,5 +977,128 @@ mod tests {
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
         assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
+    }
+
+    /// Deferred modeset VRAM frees from a removed GPU instance must never match or free
+    /// an allocation belonging to a reprobed GPU instance that reused the same `gpu_id`,
+    /// even if the 32-bit handle value is reused (#1525).
+    #[test]
+    fn modeset_vram_token_rejects_deferred_free_after_reprobe() {
+        let mut table = GpuTable::new();
+        let make_gpu = |bus: u8, minor: u32| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        let gpu_id = 0x0400u32;
+        assert_eq!(table.add(make_gpu(0x04, 0)), Ok(0));
+        let gen1 = table.instance_gen(gpu_id).expect("gen1 assigned");
+        assert_ne!(gen1, 0);
+
+        let handle = 42u32;
+        let token1 = GpuTable::encode_modeset_vram_token(gen1, handle);
+        assert_eq!(
+            table.modeset_vram_token_matches(gpu_id, gpu_id, token1),
+            Some(handle)
+        );
+        // Wildcard gpu_id=0 still matches while instance 1 is live.
+        assert_eq!(
+            table.modeset_vram_token_matches(0, gpu_id, token1),
+            Some(handle)
+        );
+
+        // Remove GPU: retire MODESET_VRAM_CLIENT objects, clear instance_gen, and verify
+        // VRAM occupancy returns to 0 while deferred frees are rejected.
+        let mut mem: super::super::memory::Table = super::super::memory::Table::new();
+        let modeset_client = 0xc1d0_f000u32;
+        mem.insert(super::super::memory::Object {
+            client: modeset_client,
+            handle,
+            gpu: gpu_id,
+            size: 0x10_0000,
+            backing: super::super::memory::Backing::Video {
+                offset: 0x10_0000,
+                bytes: 0x10_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .expect("insert gen1 modeset vram");
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0x10_0000));
+        mem.remove_client_gpu(&mut super::super::memory::NoOs, modeset_client, gpu_id);
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0));
+        assert!(mem.find(modeset_client, handle).is_none());
+
+        assert_eq!(table.remove(gpu_id), Ok(()));
+        assert_eq!(table.instance_gen(gpu_id), None);
+        assert_eq!(
+            table.modeset_vram_token_matches(gpu_id, gpu_id, token1),
+            None
+        );
+
+        // Reprobe GPU at the exact same gpu_id (BDF) and minor.
+        assert_eq!(table.add(make_gpu(0x04, 0)), Ok(0));
+        let gen2 = table.instance_gen(gpu_id).expect("gen2 assigned");
+        assert_ne!(gen2, gen1);
+
+        // Reprobed GPU allocates a new modeset VRAM object reusing the same 32-bit handle.
+        mem.insert(super::super::memory::Object {
+            client: modeset_client,
+            handle,
+            gpu: gpu_id,
+            size: 0x20_0000,
+            backing: super::super::memory::Backing::Video {
+                offset: 0x20_0000,
+                bytes: 0x20_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .expect("insert gen2 modeset vram");
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0x20_0000));
+
+        // Even with the same handle, the stale token from gen1 must NOT match (neither with
+        // explicit gpu_id nor with wildcard gpu_id=0), leaving gen2's allocation intact.
+        assert_eq!(
+            table.modeset_vram_token_matches(gpu_id, gpu_id, token1),
+            None
+        );
+        assert_eq!(table.modeset_vram_token_matches(0, gpu_id, token1), None);
+        assert!(mem.find(modeset_client, handle).is_some());
+
+        // A token issued for gen2 matches normally.
+        let token2 = GpuTable::encode_modeset_vram_token(gen2, handle);
+        assert_eq!(
+            table.modeset_vram_token_matches(gpu_id, gpu_id, token2),
+            Some(handle)
+        );
+        // Zero generation or zero handle tokens are always rejected.
+        assert_eq!(
+            table.modeset_vram_token_matches(
+                gpu_id,
+                gpu_id,
+                GpuTable::encode_modeset_vram_token(0, handle)
+            ),
+            None
+        );
+        assert_eq!(
+            table.modeset_vram_token_matches(
+                gpu_id,
+                gpu_id,
+                GpuTable::encode_modeset_vram_token(gen2, 0)
+            ),
+            None
+        );
     }
 }

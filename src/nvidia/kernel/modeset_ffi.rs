@@ -961,13 +961,53 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_op(
-    _sp: *mut core::ffi::c_void,
+    sp: *mut core::ffi::c_void,
     ops_cmd: *mut core::ffi::c_void,
 ) {
     unsafe {
         if ops_cmd.is_null() {
             return;
         }
+        // Lock-decoupled `0x00da` SemaphoreSurface fast path (stock OGKM 620.73.04
+        // `RMCTRL_FLAGS_NO_API_LOCK | RMCTRL_FLAGS_NO_GPUS_LOCK`): handle
+        // `REGISTER_WAITER` (`0x00da0003`), `SET_VALUE` (`0x00da0004`), and
+        // `UNREGISTER_WAITER` (`0x00da0005`) BEFORE acquiring `nv_rs_rm_api_lock`
+        // or `nv_rs_rmapi_lock` so compositor explicit-sync never blocks behind
+        // multi-process RM lock convoys.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let fast_op = *(ops_cmd as *const u32);
+            if fast_op == RmKernelOp::Control as u32 {
+                let nvos54 = (ops_cmd as *mut u8).add(8);
+                let cmd = ptr::read_unaligned(nvos54.add(0x08) as *const u32);
+                if matches!(cmd, 0x00da_0003 | 0x00da_0004 | 0x00da_0005) {
+                    let params_size = ptr::read_unaligned(nvos54.add(0x18) as *const u32) as usize;
+                    if params_size <= 4096 {
+                        let h_client = ptr::read_unaligned(nvos54 as *const u32);
+                        let h_object = ptr::read_unaligned(nvos54.add(0x04) as *const u32);
+                        let params_ptr =
+                            ptr::read_unaligned(nvos54.add(0x10) as *const u64) as *mut u8;
+                        let params = if !params_ptr.is_null() && params_size != 0 {
+                            slice::from_raw_parts_mut(params_ptr, params_size)
+                        } else {
+                            &mut []
+                        };
+                        if let Some(status) = crate::gsp_route::fast_semsurf_control(
+                            h_client,
+                            h_object,
+                            cmd,
+                            params,
+                            sp.is_null(),
+                        ) {
+                            ptr::write_unaligned(nvos54.add(0x1c) as *mut u32, status);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = sp;
         let guard = LockGuard::acquire();
         let op_raw = *(ops_cmd as *const u32);
         // `NVOS61_PARAMETERS` (`0x3d` = `Nv04AddVblankCallbackKernel`): handle directly
@@ -1085,6 +1125,21 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         }
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();
+        // Unpublish any lock-decoupled `0x00da` fast entry and drain its in-flight
+        // pins BEFORE RM frees the handle or its client root (both GA10x and GV100).
+        #[cfg(not(nv_rs_edu_guest))]
+        if op_raw == RmKernelOp::Free as u32 {
+            let nvos00 = (ops_cmd as *const u8).add(8);
+            let h_client = ptr::read_unaligned(nvos00 as *const u32);
+            let h_object_old = ptr::read_unaligned(nvos00.add(0x08) as *const u32);
+            if h_client != 0 {
+                if h_object_old == h_client {
+                    crate::gsp_route::unpublish_fast_semsurf_client(h_client);
+                } else if h_object_old != 0 {
+                    crate::gsp_route::unpublish_fast_semsurf(h_client, h_object_old);
+                }
+            }
+        }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
         drop(_node_guard);
         if retire_client != 0
@@ -1349,6 +1404,37 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
             *out_page_count = 0;
             *out_size = 0;
             *out_pin_token = 0;
+            -19
+        }
+    }
+}
+
+/// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
+/// `h_client` directly from its retained RM backing.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
+    h_client: u32,
+    h_semsurf: u32,
+    index: u64,
+    out_value: *mut u64,
+) -> i32 {
+    unsafe {
+        if out_value.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, h_semsurf, index);
+            *out_value = 0;
             -19
         }
     }
@@ -1804,17 +1890,9 @@ pub extern "C" fn nv_rs_nvkms_validate_idle_base_channel(
     address: u64,
     size: u32,
     device_handle: u32,
-    disp_handle: u32,
-    head_mask: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_idle_base_channel(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        head_mask,
-    )
-    .map_or_else(|e| e, |()| 0)
+    nv_rs_core::nvkms::validate_idle_base_channel(address, size, device_handle)
+        .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]

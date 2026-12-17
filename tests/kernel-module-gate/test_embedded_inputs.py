@@ -26,7 +26,11 @@ class EmbeddedInputTests(unittest.TestCase):
             objects = tree / "kernel-open/nvidia"
             objects.mkdir(parents=True)
             compiler = tree / "rustc-fixture"
-            compiler.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\ntouch "$2"\n')
+            compiler.write_text(
+                '#!/bin/sh\n'
+                'while [ "$#" -gt 0 ] && [ "$1" != -o ]; do shift; done\n'
+                'if [ "${1:-}" = -o ]; then touch "$2"; fi\n'
+            )
             compiler.chmod(0o755)
             target = str(objects / "libnv_rs_core.rlib")
             make = ["make", "--no-print-directory", "-C", str(driver), f"RUSTC={compiler}", target]
