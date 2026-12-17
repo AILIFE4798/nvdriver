@@ -414,6 +414,11 @@ module_param(detach_pushbuf, bool, 0644);
 MODULE_PARM_DESC(detach_pushbuf,
 		 "Detach display channels from their push buffer at teardown (default 1)");
 
+static bool gop_restore_on_disable;
+module_param(gop_restore_on_disable, bool, 0644);
+MODULE_PARM_DESC(gop_restore_on_disable,
+		 "Point a GOP head back at the GOP's surface on disable (raises a Core exception; default 0)");
+
 static bool modeset_sysfs_compat = true;
 module_param(modeset_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(modeset_sysfs_compat,
@@ -852,6 +857,11 @@ struct nv_rs_kms_head_state {
 	/* Pascal GOP head: the GOP's armed Core surface (0x460..0x474), restored on disable. */
 	u32  gop_surface[5];
 	bool gop_surface_saved;
+	/* Pascal GOP head: the framebuffer it scans out (no reference while the head is
+	 * enabled: DRM holds it), and the one a disable left it on, held by a reference
+	 * until the head is flipped to another one. */
+	struct nv_rs_kms_memory *gop_scanout_mem;
+	struct nv_rs_kms_memory *gop_held_mem;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -2943,6 +2953,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			/* Release framebuffer backing only after EVO scanout detach / channel
 			 * teardown; retain ContextDMA-backed buffers while detach is unconfirmed. */
 			mutex_lock(&nv_rs_kms_lock);
+			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
 			list_splice_init(&dev->mem_list, &to_free);
 			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
 			mutex_unlock(&nv_rs_kms_lock);
@@ -3010,6 +3022,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				dev->disp_bar0 = NULL;
 			}
 			mutex_lock(&nv_rs_kms_lock);
+			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
 			list_splice_init(&dev->mem_list, &to_free);
 			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
 			mutex_unlock(&nv_rs_kms_lock);
@@ -6893,10 +6907,11 @@ static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor,
  * HEAD_SET_CONTROL / OUTPUT_RESOURCE / RASTER_* / PIXEL_CLOCK, no VPLL or SOR programming.
  * Every commit is a Core flip (evo987_gop_core_flip) of the GOP's surface to the framebuffer,
  * which must match the GOP's armed size, storage (pitch) and format exactly. The GOP's offset
- * and ctxdma are saved on the first commit and restored on disable. TODO: the restore UPDATE
- * goes idle, but the Core then reports exception reason 7 on 0x474 with the GOP's "core"
- * handle (not in this channel's ctxdma table); how stock hands a GOP head back on unload is
- * not known yet. */
+ * and ctxdma are saved on the first commit. A disable leaves the head on the last framebuffer,
+ * which stays allocated until the head is flipped to another one: pointing 0x474 back at the
+ * GOP's "core" handle (not in this channel's ctxdma table) raises Core exception reason 7 and
+ * wedges later UPDATEs (gop_restore_on_disable=1 still does it). How stock hands a GOP head
+ * back on unload is not known yet. */
 static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 				  const struct nv_rs_kms_head_commit *commit)
 {
@@ -6907,11 +6922,23 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	int sv_rc;
 
 	if (!commit->enable) {
-		if (hs->hw_active && hs->gop_surface_saved) {
+		/* The GOP's ctxdma handle is not in this Core's table: pointing 0x474 back at it
+		 * raises a Core exception (reason 7) that wedges every later UPDATE. Unless asked
+		 * for, leave the head on the last framebuffer. */
+		if (hs->hw_active && hs->gop_surface_saved && READ_ONCE(gop_restore_on_disable)) {
 			sv_rc = evo987_gop_core_flip(dev, head, hs->hw_sor, hs->gop_surface[0],
 						     hs->gop_surface[4]);
 			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
 				head, sv_rc);
+		} else if (hs->hw_active) {
+			/* DRM frees the framebuffer after this commit: keep it while scanned out. */
+			if (hs->gop_scanout_mem && !hs->gop_held_mem) {
+				mutex_lock(&nv_rs_kms_lock);
+				hs->gop_scanout_mem->refcount++;
+				mutex_unlock(&nv_rs_kms_lock);
+				hs->gop_held_mem = hs->gop_scanout_mem;
+			}
+			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
 		}
 		hs->hw_active = false;
 		hs->hw_detach_pending = false;
@@ -6961,6 +6988,13 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 			hs->gop_surface[3], hs->gop_surface[4], sv_rc);
 	if (sv_rc != 0)
 		return sv_rc;
+	hs->gop_scanout_mem = commit->primary_mem;
+	if (hs->gop_held_mem) {
+		struct nv_rs_kms_memory *old = hs->gop_held_mem;
+
+		hs->gop_held_mem = NULL;
+		kms_free_memory(dev, old);
+	}
 	hs->hw_active = true;
 	hs->hw_detach_pending = false;
 	hs->hw_disable_cleanup_pending = false;
