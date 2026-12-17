@@ -459,6 +459,15 @@ unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
         }
         let exc_reg = channel_exception_reg(pci, chn_num);
         let intr_bit = 1u32 << chn_num;
+        // GP10x: stock writes the restart only from the exception handler, once the channel's
+        // exception has fired (0x61009c bit chn). Written with nothing pending, the strobe stays
+        // latched while exception reporting is off (GTX 1060 boot display: 0x6111fc reads
+        // 0x9000_013c after the init quiesce of Base 0).
+        if family_from_boot0(rd32(pci, 0)) == ArchFamily::Pascal
+            && rd32(pci, 0x61009c) & intr_bit == 0
+        {
+            return;
+        }
         wr32(pci, 0x61009c, intr_bit);
         wr32(pci, exc_reg, 0x9000_0000);
         let mut tries = 0u32;
