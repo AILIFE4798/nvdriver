@@ -591,7 +591,8 @@ unsafe fn quiesce_channel(
 /// `0x6194e8`/`0x6101a4`/`0x6101a8` saved head state, both already carrying the GOP's values; the
 /// display PLLs must not be re-tuned under a live head. Observed on GTX 1060 (GP106) as boot
 /// display: the full cold write set halts Core execution; the capability copies alone give a
-/// clean UPDATE and the modeset that follows works. The SORs stay as the GOP left them.
+/// clean UPDATE and the modeset that follows works. SOR power-up moves to the supervisor-2 step
+/// on that path (`pascal_sor_power_up`).
 unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) {
     unsafe {
         let mut h = 0u32;
@@ -820,6 +821,40 @@ pub(crate) fn pascal_gop_heads() -> u32 {
         PASCAL_GOP_HEADS.load(Ordering::Relaxed)
     } else {
         0
+    }
+}
+
+/// GOP takeover: powers up `sor` before the modeset that attaches it. The cold path does this for
+/// every SOR in `init_pascal_sw_caps`; the takeover skips that block, and a SOR the GOP left off
+/// (`0x61c004` = `0x1000_0000`) stays dark (observed on GTX 1060 as boot display: HDMI dark
+/// without it, lit with it). Stock's SOR pad power-up (static analysis), `soff = sor * 0x800`:
+/// `0x61c040 = 0x8000`, `0x61c060 = 0x28000`, RMW `0x61c030 = (cur & 0xbfff_000f) | 0x8800`,
+/// RMW `0x61c004 = (cur & !0x1_0000) | 0x8000_0001`, then poll `0x61c004` bit 31 clear (stock
+/// budget `0x5bb`; here 100 ms). A SOR the GOP drives is never touched (`PASCAL_GOP_SORS`).
+/// Returns `false` when the trigger bit did not clear in time.
+unsafe fn pascal_sor_power_up(pci: *mut c_void, sor: u32) -> bool {
+    unsafe {
+        if !PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed)
+            || sor >= 4
+            || PASCAL_GOP_SORS.load(Ordering::Relaxed) & (1 << sor) != 0
+        {
+            return true;
+        }
+        let sb = sor * 0x800;
+        wr32(pci, 0x61c040 + sb, 0x8000);
+        wr32(pci, 0x61c060 + sb, 0x28000);
+        wr32(pci, 0x61c030 + sb, (rd32(pci, 0x61c030 + sb) & 0xbfff_000f) | 0x8800);
+        wr32(pci, 0x61c004 + sb, (rd32(pci, 0x61c004 + sb) & !0x1_0000) | 0x8000_0001);
+        let mut t = 0u32;
+        while t < 20_000 {
+            let v = rd32(pci, 0x61c004 + sb);
+            if v == u32::MAX || v & 0x8000_0000 == 0 {
+                return v != u32::MAX;
+            }
+            delay_us(5);
+            t += 1;
+        }
+        false
     }
 }
 
@@ -2722,6 +2757,10 @@ pub(crate) unsafe fn service_supervisor(
         if slot.rt.pascal {
             // DCB link field 2 = sublink B (SOR protocol SINGLE_TMDS_B = 2).
             let sublink_b = sor_proto == 2;
+            if enable_mode == 1 && !pascal_sor_power_up(pci, sor) {
+                // Trigger bit 31 still set after the poll: note `0x4556_0064 + sor` = `0x61c004`.
+                display_note(pci, 0x4556_0064 + sor, rd32(pci, 0x61c004 + sor * 0x800));
+            }
             let rc = service_supervisor_pascal(pci, head, sor, pad_macro, sublink_b, enable_mode, pclk_khz);
             if rc == 0 {
                 if enable_mode == 1 {
