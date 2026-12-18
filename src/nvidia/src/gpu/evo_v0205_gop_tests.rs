@@ -1,0 +1,130 @@
+//! Pascal GOP takeover: a native DP output the VBIOS/UEFI GOP left lit is advertised and
+//! reported connected without AUX traffic.
+
+use super::*;
+
+/// Zotac GTX 1070 (GP104) VBIOS display tables: the same DP++ layout as the GTX 1060,
+/// output 3 = DP on CCB I2C 8 / AUX 2 with TMDS sibling output 4.
+fn zotac_1070_pascal_topology() -> PreGspDisplayTopology {
+    extern crate std;
+    const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gp104-zotac-1070-dcb.bin");
+    const SLICE_OFFSET: usize = 0x4c46;
+    const DCB_OFFSET: usize = 0x5446;
+    let mut rom = std::vec![0u8; SLICE_OFFSET + SLICE.len()];
+    rom[0] = 0x55;
+    rom[1] = 0xaa;
+    rom[0x36..0x38].copy_from_slice(&(DCB_OFFSET as u16).to_le_bytes());
+    rom[SLICE_OFFSET..].copy_from_slice(SLICE);
+    let info = crate::gpu::display_outputs::read_prom_dcb_board_info(|addr| {
+        let off = (addr - u64::from(crate::gpu::rom::PROM_BASE)) as usize;
+        if off + 4 <= rom.len() {
+            u32::from_le_bytes([rom[off], rom[off + 1], rom[off + 2], rom[off + 3]])
+        } else {
+            0
+        }
+    })
+    .expect("GP104 DCB");
+    let mut topo = PreGspDisplayTopology::empty();
+    topo.board = info;
+    topo.finalize_init(0x100, ArchFamily::Pascal, 4);
+    assert!(topo.board.outputs.get(3).unwrap().is_dp());
+    assert_eq!(topo.board.aux_port_for_output(3), Some(2));
+    topo
+}
+
+const DP_DPY: u32 = 1 << 3;
+
+#[test]
+fn pascal_gop_dp_output_is_advertised_and_connected_without_probe() {
+    let mut topo = zotac_1070_pascal_topology();
+    let mut tmds_bits = 0u32;
+    for i in 0..topo.board.outputs.output_count() {
+        if topo.board.outputs.get(i).unwrap().is_tmds() {
+            tmds_bits |= 1 << i;
+        }
+    }
+    topo.gop_dp_mask = DP_DPY;
+    assert_eq!(topo.supported_display_mask(), tmds_bits | DP_DPY);
+    // A TMDS bit in the mask adds nothing; it is advertised anyway.
+    topo.gop_dp_mask = DP_DPY | tmds_bits;
+    assert_eq!(topo.supported_display_mask(), tmds_bits | DP_DPY);
+    topo.gop_dp_mask = DP_DPY;
+    // No register access at all for the GOP output: every access is a test failure.
+    struct NoIo;
+    impl RegisterIo for NoIo {
+        fn read32(&mut self, addr: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            panic!("unexpected read {addr:#x}")
+        }
+        fn write32(&mut self, addr: u32, _v: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            panic!("unexpected write {addr:#x}")
+        }
+    }
+    let mut delay = |_us: u32| {};
+    assert_eq!(
+        topo.probe_connect_state(&mut NoIo, &mut delay, DP_DPY),
+        DP_DPY
+    );
+    assert_eq!(topo.connected_mask & DP_DPY, DP_DPY);
+    topo.family = ArchFamily::Maxwell2;
+    assert_eq!(topo.supported_display_mask(), tmds_bits);
+}
+
+/// GTX 1060 (GP106) as boot display: GOP on head 0 / SOR2, pad macro 2, DP output 3, scanout
+/// up to 4 MiB.
+const ARMED: GopTakeover = GopTakeover {
+    heads: 0x1,
+    sors: 0x4,
+    fb_end: 0x40_0000,
+    dpys: DP_DPY,
+    pad: 3,
+};
+
+#[test]
+fn gop_takeover_is_per_gpu_runtime_state() {
+    // One driver instance, two GPUs: a GOP-armed boot display and a cold card.
+    let mut boot = EvoRuntimeState::empty();
+    let mut cold = EvoRuntimeState::empty();
+    boot.set_gop_takeover(Some(ARMED));
+    cold.set_gop_takeover(None);
+
+    assert!(boot.gop_core_in_place);
+    assert_eq!(boot.gop_takeover(), Some(&ARMED));
+    assert_eq!(boot.gop_heads(), 0x1);
+    assert_eq!(boot.gop_dpys(), DP_DPY);
+    assert_eq!(boot.gop_fb_reserve(), 0x40_0000);
+    assert!(boot.gop_owns_sor(2));
+    assert!(!boot.gop_owns_sor(0));
+    assert!(!boot.gop_owns_sor(40));
+
+    assert!(!cold.gop_core_in_place);
+    assert_eq!(cold.gop_takeover(), None);
+    assert_eq!(cold.gop_heads(), 0);
+    assert_eq!(cold.gop_dpys(), 0);
+    assert_eq!(cold.gop_fb_reserve(), 0);
+    assert!(!cold.gop_owns_sor(2));
+}
+
+#[test]
+fn gop_takeover_ends_on_cold_reinit_and_reset() {
+    let mut rt = EvoRuntimeState::empty();
+    rt.set_gop_takeover(Some(ARMED));
+    // A later init of the same GPU that finds its Core cold ends the takeover.
+    rt.set_gop_takeover(None);
+    assert!(!rt.gop_core_in_place);
+    assert_eq!(rt.gop, GopTakeover::empty());
+    assert_eq!(rt.gop_heads() | rt.gop_dpys(), 0);
+    assert_eq!(rt.gop_fb_reserve(), 0);
+
+    // Teardown (`reset`) drops it too.
+    rt.set_gop_takeover(Some(ARMED));
+    rt.reset();
+    assert!(!rt.gop_core_in_place);
+    assert_eq!(rt.gop, GopTakeover::empty());
+    assert_eq!(rt.gop_fb_reserve(), 0);
+
+    // A record left behind without the flag is never reported.
+    rt.gop = ARMED;
+    assert_eq!(rt.gop_takeover(), None);
+    assert_eq!(rt.gop_heads() | rt.gop_dpys(), 0);
+    assert_eq!(rt.gop_fb_reserve(), 0);
+}

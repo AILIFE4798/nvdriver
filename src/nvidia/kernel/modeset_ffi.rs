@@ -1630,6 +1630,41 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
     }
 }
 
+/// Pascal GOP takeover: heads (bit per head) the UEFI GOP drives and this driver leaves alone;
+/// KMS removes them from every connector's possible heads. 0 without a takeover on `gpu_id`:
+/// the takeover state is per GPU (`EvoRuntimeState::gop`), set at that GPU's display init.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_evo_gop_heads(gpu_id: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        crate::evo_display::pascal_gop_heads(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// Pascal GOP takeover: dpy bits of the DP outputs the GOP lit, driven in place on the GOP's
+/// head (KMS offers them only the GOP's fixed mode). 0 without a takeover on `gpu_id`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_evo_gop_dpys(gpu_id: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        crate::evo_display::pascal_gop_dpys(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
 /// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`).
 #[unsafe(no_mangle)]
 #[inline(never)]

@@ -303,6 +303,7 @@ static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state
     (void)d; (void)s; (void)nb; return 0;
 }
 static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }
+static void nv_rs_drm_stop_polling(struct drm_device *d) { (void)d; }
 static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; return 0; }
 static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }

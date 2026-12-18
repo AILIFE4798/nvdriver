@@ -529,6 +529,17 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
 	return (struct nv_rs_drm_device *)dev->dev_private;
 }
 
+/* Stops the connector poll worker and waits for a running pass to finish, so no
+ * output_poll_execute() -> .detect() runs once teardown has started.  Needed before
+ * drm_dev_unplug()/drm_atomic_helper_shutdown() and before dev_private is cleared:
+ * on a guest reboot the poll worker hit nv_rs_conn_detect() with dev_private already
+ * NULL (NULL dereference at nv_rs_conn_detect+0x29 from output_poll_execute). */
+static void nv_rs_drm_stop_polling(struct drm_device *dev)
+{
+	if (dev && dev->mode_config.poll_enabled)
+		drm_kms_helper_poll_disable(dev);
+}
+
 static inline struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *obj)
 {
 	return container_of(obj, struct nv_rs_gem_object, base);
@@ -4237,6 +4248,30 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 	u8 *edid_buf;
 	u32 edid_len = 0;
 	int count = 0;
+	struct nv_rs_kms_mode_timings fixed;
+
+	/* A DP output a Pascal GOP lit: only the GOP's own mode (kms_gop_fixed_mode). */
+	if (nv_dev->kms_dev && nv_kms.get_fixed_mode &&
+	    nv_kms.get_fixed_mode(nv_dev->kms_dev, nv_conn->info.dpy_id, &fixed) == 0) {
+		struct drm_display_mode *mode = drm_mode_create(connector->dev);
+
+		if (!mode)
+			return 0;
+		mode->clock = fixed.pixel_clock_khz;
+		mode->hdisplay = fixed.hdisplay;
+		mode->hsync_start = fixed.hsync_start;
+		mode->hsync_end = fixed.hsync_end;
+		mode->htotal = fixed.htotal;
+		mode->vdisplay = fixed.vdisplay;
+		mode->vsync_start = fixed.vsync_start;
+		mode->vsync_end = fixed.vsync_end;
+		mode->vtotal = fixed.vtotal;
+		mode->flags = fixed.flags;
+		mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		return 1;
+	}
 
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
 	if (edid_buf && nv_dev->kms_dev &&
@@ -4292,7 +4327,14 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
-	bool is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
+	bool is_evo;
+
+	/* Torn-down device (release cleared dev_private) or unplugged: report the
+	 * last known state without touching KMS. */
+	if (!nv_dev || drm_dev_is_unplugged(connector->dev))
+		return nv_conn->info.connected ? connector_status_connected
+					       : connector_status_disconnected;
+	is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
 
 	if ((force || is_evo) && nv_dev->kms_dev) {
 		struct nv_rs_kms_connector_info *conns;
@@ -4676,13 +4718,17 @@ static void nv_rs_drm_release(struct drm_device *dev)
 	if (!nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
-	dev->dev_private = NULL;
+	/* Stop the poll worker and the recovery work while dev_private is still valid;
+	 * only then clear it. */
 	if (nv_dev->mode_config_inited) {
 		u32 i;
 
 		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
 			nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
 		drm_kms_helper_poll_fini(dev);
+	}
+	dev->dev_private = NULL;
+	if (nv_dev->mode_config_inited) {
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}
@@ -4759,6 +4805,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
 	if (dev) {
+		nv_rs_drm_stop_polling(dev);
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
@@ -4924,6 +4971,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
 	if (nv_dev->dev) {
+		nv_rs_drm_stop_polling(nv_dev->dev);
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
@@ -5149,6 +5197,7 @@ static void __exit nv_rs_drm_exit(void)
 		}
 		mutex_unlock(&nv_rs_drm_list_lock);
 		for (i = 0; i < n; i++) {
+			nv_rs_drm_stop_polling(devs[i]);
 			drm_atomic_helper_shutdown(devs[i]);
 			drm_dev_put(devs[i]);
 		}
