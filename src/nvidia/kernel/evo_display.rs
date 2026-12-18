@@ -912,23 +912,39 @@ pub(crate) unsafe fn pascal_gop_dpys(gpu_id: u32) -> u32 {
 /// `0x61c040 = 0x8000`, `0x61c060 = 0x28000`, RMW `0x61c030 = (cur & 0xbfff_000f) | 0x8800`,
 /// RMW `0x61c004 = (cur & !0x1_0000) | 0x8000_0001`, then poll `0x61c004` bit 31 clear (stock
 /// budget `0x5bb`; here 100 ms). Only on a GPU with a takeover (`rt`); a SOR the GOP drives
-/// is never touched (`GopTakeover::sors`). Returns `false` when the trigger bit did not clear in
-/// time.
+/// is never touched (`GopTakeover::sors`). Returns `false` when an access failed (a failed or
+/// all-ones read is never taken as the cleared trigger, and nothing is written from it) or the
+/// trigger bit did not clear in time.
 unsafe fn pascal_sor_power_up(pci: *mut c_void, rt: &EvoRuntimeState, sor: u32) -> bool {
     unsafe {
         if rt.gop_takeover().is_none() || sor >= 4 || rt.gop_owns_sor(sor) {
             return true;
         }
         let sb = sor * 0x800;
-        wr32(pci, 0x61c040 + sb, 0x8000);
-        wr32(pci, 0x61c060 + sb, 0x28000);
-        wr32(pci, 0x61c030 + sb, (rd32(pci, 0x61c030 + sb) & 0xbfff_000f) | 0x8800);
-        wr32(pci, 0x61c004 + sb, (rd32(pci, 0x61c004 + sb) & !0x1_0000) | 0x8000_0001);
+        let rd = |off: u32| rd32_checked(pci, off).ok().filter(|&v| v != u32::MAX);
+        if wr32_checked(pci, 0x61c040 + sb, 0x8000).is_err()
+            || wr32_checked(pci, 0x61c060 + sb, 0x28000).is_err()
+        {
+            return false;
+        }
+        let Some(v) = rd(0x61c030 + sb) else {
+            return false;
+        };
+        if wr32_checked(pci, 0x61c030 + sb, (v & 0xbfff_000f) | 0x8800).is_err() {
+            return false;
+        }
+        let Some(v) = rd(0x61c004 + sb) else {
+            return false;
+        };
+        if wr32_checked(pci, 0x61c004 + sb, (v & !0x1_0000) | 0x8000_0001).is_err() {
+            return false;
+        }
         let mut t = 0u32;
         while t < 20_000 {
-            let v = rd32(pci, 0x61c004 + sb);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                return v != u32::MAX;
+            match rd(0x61c004 + sb) {
+                None => return false,
+                Some(v) if v & 0x8000_0000 == 0 => return true,
+                Some(_) => {}
             }
             delay_us(5);
             t += 1;
@@ -2904,11 +2920,15 @@ pub(crate) unsafe fn service_supervisor(
         if slot.rt.pascal {
             // DCB link field 2 = sublink B (SOR protocol SINGLE_TMDS_B = 2).
             let sublink_b = sor_proto == 2;
-            if enable_mode == 1 && !pascal_sor_power_up(pci, &slot.rt, sor) {
-                // Trigger bit 31 still set after the poll: note `0x4556_0064 + sor` = `0x61c004`.
+            let power_failed = enable_mode == 1 && !pascal_sor_power_up(pci, &slot.rt, sor);
+            if power_failed {
+                // Power-up not confirmed: note `0x4556_0064 + sor` = `0x61c004`.
                 display_note(pci, 0x4556_0064 + sor, rd32(pci, 0x61c004 + sor * 0x800));
             }
             let gop = slot.rt.gop_core_in_place;
+            // The update is already submitted: it is serviced through SV3 either way, and a
+            // SOR whose power-up was not confirmed then fails the enable (`-EIO`) instead of
+            // reporting the head active.
             let rc = service_supervisor_pascal(
                 pci,
                 head,
@@ -2919,6 +2939,7 @@ pub(crate) unsafe fn service_supervisor(
                 pclk_khz,
                 gop,
             );
+            let rc = if rc == 0 && power_failed { -5 } else { rc };
             if rc == 0 {
                 if enable_mode == 1 {
                     slot.topo.set_head_active(
