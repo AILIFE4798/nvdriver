@@ -1142,14 +1142,16 @@ unsafe fn setup_pascal_bar1(
 /// acknowledge `0x6100ac` bit 8, then clear `0x6194e8` bit 0 and wait up to 2 s for bit 1 (the
 /// firmware still owning the display) to drop. On a GPU the firmware never lit, bit 1 is clear
 /// and this only writes the 0 that the Pascal software-capability init writes anyway.
-unsafe fn claim_display_from_firmware(pci: *mut c_void) {
+/// Returns false when the firmware has not released the display after the wait: the caller then
+/// leaves every channel alone.
+unsafe fn claim_display_from_firmware(pci: *mut c_void) -> bool {
     unsafe {
         if (rd32(pci, REG_PDISP_DSI_RM_INTR_SV) & 0x100) != 0 {
             wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x100);
         }
         let own = rd32(pci, 0x6194e8);
         if own == u32::MAX || (own & 3) == 0 {
-            return;
+            return true;
         }
         wr32(pci, 0x6194e8, own & !1);
         let mut tries = 0u32;
@@ -1157,9 +1159,11 @@ unsafe fn claim_display_from_firmware(pci: *mut c_void) {
             delay_us(100);
             tries += 1;
         }
+        let after = rd32(pci, 0x6194e8);
         // 0x4556_0007: ownership register before, after.
         display_note(pci, 0x4556_0007, own);
-        display_note(pci, 0x4556_0007, rd32(pci, 0x6194e8));
+        display_note(pci, 0x4556_0007, after);
+        after != u32::MAX && (after & 2) == 0
     }
 }
 
@@ -1168,7 +1172,12 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
         if vram_bytes < 0x2000_0000 {
             return;
         }
-        claim_display_from_firmware(pci);
+        if !claim_display_from_firmware(pci) {
+            // The firmware still owns the display (0x6194e8 bit 1 set after the wait, see the
+            // 0x4556_0007 notes): touch none of its channels. `instmem_phys` stays 0, so this GPU's
+            // EVO slot never becomes active and display allocations fail cleanly.
+            return;
+        }
         // Set at every init of this GPU: a cold Core ends a takeover an earlier init recorded.
         rt.set_gop_takeover(if rt.pascal { pascal_gop_takeover(pci) } else { None });
         let gop_takeover = rt.gop_core_in_place;
