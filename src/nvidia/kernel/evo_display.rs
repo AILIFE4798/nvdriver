@@ -13,6 +13,7 @@ use core::ptr;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
+use nv_rs_core::gpu::display::nvdisp_pushbuf::{SOR_PROTOCOL_DP_A, SOR_PROTOCOL_DP_B};
 use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_into;
 use nv_rs_core::gpu::evo_v0205::{
     bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_inst_mem0_reg,
@@ -778,11 +779,11 @@ unsafe fn pascal_pad_cycle(pci: *mut c_void) {
 /// armed Core (`STATE = CHNCTL[20:16] != 0`), the GOP's heads, SORs and scanout are recorded
 /// (`pascal_record_gop_scanout`) and the pending INTR_SV / INTR_DISPATCH bits are acknowledged
 /// write-1-to-clear (`pascal_ack_disp_intr`). Returns this GPU's takeover record when its Core
-/// was GOP-armed, `None` otherwise; the caller keeps it in this GPU's slot only.
+/// was GOP-armed (`core_left_for_takeover`), `None` otherwise; the caller keeps it in this GPU's
+/// slot only.
 unsafe fn pascal_gop_takeover(pci: *mut c_void) -> Option<GopTakeover> {
     unsafe {
-        let core = rd32(pci, REG_PDISP_CHNCTL_CORE);
-        if core == u32::MAX || (core >> 16) & 0x1f == 0 {
+        if !core_left_for_takeover(rd32(pci, REG_PDISP_CHNCTL_CORE)) {
             return None;
         }
         let rec = pascal_record_gop_scanout(pci);
@@ -791,9 +792,30 @@ unsafe fn pascal_gop_takeover(pci: *mut c_void) -> Option<GopTakeover> {
     }
 }
 
+/// `CHNCTL_CORE[20:16]` of a Core the GOP left running: state 5 (`0x0d0500a9` on GTX 1060 before
+/// any driver load).
+const CORE_STATE_GOP: u32 = 0x05;
+/// `CHNCTL_CORE[20:16]` of a Core an earlier load handed back in place (nvdriver/nvdriver#1852,
+/// `0x2d0b02bb` on GTX 1060); the next load takes it over like the GOP's.
+const CORE_STATE_HANDED_BACK: u32 = 0x0b;
+
+/// The Core reads a state a takeover can start from: the GOP's or an in-place hand-back. Any
+/// other nonzero state is left over from an earlier load and goes through the cold quiesce: on
+/// GTX 1060, a Core stuck in state 9 (`0xc8094b88`, after an unload that followed a cold reload)
+/// was taken for the GOP's, the four base channel allocations then stalled in state 2
+/// (`0xc0024f88`), and the next modeset disable hit supervisor timeouts.
+fn core_left_for_takeover(core: u32) -> bool {
+    if core == u32::MAX {
+        return false;
+    }
+    let state = (core >> 16) & 0x1f;
+    state == CORE_STATE_GOP || state == CORE_STATE_HANDED_BACK
+}
+
 /// Records what the GOP left running before anything is reprogrammed: the heads and SORs it
-/// owns (armed `SOR_SET_CONTROL` owner masks; the Core ARM state reads at `0x640000 + method`)
-/// and the end of those heads' core surfaces in VRAM. Observed on GTX 1060 (GP106) as boot
+/// owns (armed `SOR_SET_CONTROL` owner masks 3:0; the Core ARM state reads at `0x640000 +
+/// method`), the SORs among them armed for DP (protocol 11:8 `DP_A` / `DP_B`, the layout the
+/// NV987D modeset writes) and the end of those heads' core surfaces in VRAM. Observed on GTX 1060 (GP106) as boot
 /// display: GOP head 0 `HEAD_SET_OFFSET` 0, `SIZE` `0x0320_0500` (1280x800), `STORAGE`
 /// `0x0100_2000` (pitch layout, 0x20 * 256 = 8192 bytes per line); a framebuffer allocated at
 /// VRAM 0 overwrote the DP console and one placed above this end did not, so display
@@ -805,12 +827,17 @@ unsafe fn pascal_record_gop_scanout(pci: *mut c_void) -> GopTakeover {
     unsafe {
         let mut heads = 0u32;
         let mut sors = 0u32;
+        let mut dp_sors = 0u32;
         let mut s = 0u32;
         while s < 4 {
             let ctl = rd32(pci, 0x640200 + s * 0x20);
             if ctl != u32::MAX && ctl & 0xf != 0 {
                 heads |= ctl & 0xf;
                 sors |= 1 << s;
+                let proto = (ctl >> 8) & 0xf;
+                if proto == SOR_PROTOCOL_DP_A || proto == SOR_PROTOCOL_DP_B {
+                    dp_sors |= 1 << s;
+                }
             }
             s += 1;
         }
@@ -853,6 +880,7 @@ unsafe fn pascal_record_gop_scanout(pci: *mut c_void) -> GopTakeover {
         GopTakeover {
             heads,
             sors,
+            dp_sors,
             fb_end: end,
             dpys: 0,
             pad,
@@ -877,36 +905,15 @@ pub(crate) unsafe fn pascal_gop_heads(gpu_id: u32) -> u32 {
     unsafe { slot_for_gpu_mut(gpu_id).map_or(0, |s| s.rt.gop_heads()) }
 }
 
-/// GOP takeover: the native DP output (dpy bit = DCB output index) the GOP lit: DCB OR mask
-/// names a GOP SOR and its CCB AUX pad is the pad macro the GOP routed to that SOR
-/// (`GopTakeover::pad`). Observed on GTX 1060 (GP106) as boot display: SOR2 `0x801` = DP on
-/// head 0, pad macro 2, DCB output 3 (AUX 2); the OR mask alone also matches DCB output 1
-/// (mask `0xa`). The output is driven in place on the GOP's head (stock, static analysis: an
-/// offset + ctxdma change on that head is a plain flip). 0 without a takeover or without
-/// exactly one match.
+/// GOP takeover: the native DP output (dpy bit = DCB output index) the GOP lit
+/// (`PreGspDisplayTopology::gop_dp_outputs`: DCB OR mask names a GOP SOR armed for DP, CCB AUX
+/// pad is the pad macro the GOP routed to its SOR). Observed on GTX 1060 (GP106) as boot
+/// display: SOR2 `0x801` = DP on head 0, pad macro 2, DCB output 3 (AUX 2); the OR mask alone
+/// also matches DCB output 1 (mask `0xa`). The output is driven in place on the GOP's head
+/// (stock, static analysis: an offset + ctxdma change on that head is a plain flip). 0 without a
+/// takeover or without exactly one match.
 fn pascal_gop_dp_outputs(rt: &EvoRuntimeState, topo: &PreGspDisplayTopology) -> u32 {
-    let Some(gop) = rt.gop_takeover() else {
-        return 0;
-    };
-    let sors = gop.sors;
-    let pad = gop.pad;
-    if pad == 0 {
-        return 0;
-    }
-    let mut mask = 0u32;
-    let mut i = 0usize;
-    while i < topo.board.outputs.output_count() && i < 32 {
-        if let Some(out) = topo.board.outputs.get(i) {
-            if out.is_dp()
-                && u32::from(out.entry.or_mask) & sors != 0
-                && topo.board.aux_port_for_output(i).map(u32::from) == Some(pad - 1)
-            {
-                mask |= 1 << i;
-            }
-        }
-        i += 1;
-    }
-    if mask.count_ones() == 1 { mask } else { 0 }
+    rt.gop_takeover().map_or(0, |gop| topo.gop_dp_outputs(gop))
 }
 
 /// GOP takeover: dpy bits of the DP outputs the GOP lit on `gpu_id` (`pascal_gop_dp_outputs`);
@@ -925,23 +932,39 @@ pub(crate) unsafe fn pascal_gop_dpys(gpu_id: u32) -> u32 {
 /// `0x61c040 = 0x8000`, `0x61c060 = 0x28000`, RMW `0x61c030 = (cur & 0xbfff_000f) | 0x8800`,
 /// RMW `0x61c004 = (cur & !0x1_0000) | 0x8000_0001`, then poll `0x61c004` bit 31 clear (stock
 /// budget `0x5bb`; here 100 ms). Only on a GPU with a takeover (`rt`); a SOR the GOP drives
-/// is never touched (`GopTakeover::sors`). Returns `false` when the trigger bit did not clear in
-/// time.
+/// is never touched (`GopTakeover::sors`). Returns `false` when an access failed (a failed or
+/// all-ones read is never taken as the cleared trigger, and nothing is written from it) or the
+/// trigger bit did not clear in time.
 unsafe fn pascal_sor_power_up(pci: *mut c_void, rt: &EvoRuntimeState, sor: u32) -> bool {
     unsafe {
         if rt.gop_takeover().is_none() || sor >= 4 || rt.gop_owns_sor(sor) {
             return true;
         }
         let sb = sor * 0x800;
-        wr32(pci, 0x61c040 + sb, 0x8000);
-        wr32(pci, 0x61c060 + sb, 0x28000);
-        wr32(pci, 0x61c030 + sb, (rd32(pci, 0x61c030 + sb) & 0xbfff_000f) | 0x8800);
-        wr32(pci, 0x61c004 + sb, (rd32(pci, 0x61c004 + sb) & !0x1_0000) | 0x8000_0001);
+        let rd = |off: u32| rd32_checked(pci, off).ok().filter(|&v| v != u32::MAX);
+        if wr32_checked(pci, 0x61c040 + sb, 0x8000).is_err()
+            || wr32_checked(pci, 0x61c060 + sb, 0x28000).is_err()
+        {
+            return false;
+        }
+        let Some(v) = rd(0x61c030 + sb) else {
+            return false;
+        };
+        if wr32_checked(pci, 0x61c030 + sb, (v & 0xbfff_000f) | 0x8800).is_err() {
+            return false;
+        }
+        let Some(v) = rd(0x61c004 + sb) else {
+            return false;
+        };
+        if wr32_checked(pci, 0x61c004 + sb, (v & !0x1_0000) | 0x8000_0001).is_err() {
+            return false;
+        }
         let mut t = 0u32;
         while t < 20_000 {
-            let v = rd32(pci, 0x61c004 + sb);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                return v != u32::MAX;
+            match rd(0x61c004 + sb) {
+                None => return false,
+                Some(v) if v & 0x8000_0000 == 0 => return true,
+                Some(_) => {}
             }
             delay_us(5);
             t += 1;
@@ -1629,6 +1652,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
                 let gop_dpys = pascal_gop_dp_outputs(&slot.rt, &slot.topo);
                 slot.topo.gop_dp_mask = gop_dpys;
+                slot.topo.gop_sor_mask = slot.rt.gop_takeover().map_or(0, |g| g.sors);
                 slot.rt.gop.dpys = gop_dpys;
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;
@@ -2916,11 +2940,15 @@ pub(crate) unsafe fn service_supervisor(
         if slot.rt.pascal {
             // DCB link field 2 = sublink B (SOR protocol SINGLE_TMDS_B = 2).
             let sublink_b = sor_proto == 2;
-            if enable_mode == 1 && !pascal_sor_power_up(pci, &slot.rt, sor) {
-                // Trigger bit 31 still set after the poll: note `0x4556_0064 + sor` = `0x61c004`.
+            let power_failed = enable_mode == 1 && !pascal_sor_power_up(pci, &slot.rt, sor);
+            if power_failed {
+                // Power-up not confirmed: note `0x4556_0064 + sor` = `0x61c004`.
                 display_note(pci, 0x4556_0064 + sor, rd32(pci, 0x61c004 + sor * 0x800));
             }
             let gop = slot.rt.gop_core_in_place;
+            // The update is already submitted: it is serviced through SV3 either way, and a
+            // SOR whose power-up was not confirmed then fails the enable (`-EIO`) instead of
+            // reporting the head active.
             let rc = service_supervisor_pascal(
                 pci,
                 head,
@@ -2931,6 +2959,7 @@ pub(crate) unsafe fn service_supervisor(
                 pclk_khz,
                 gop,
             );
+            let rc = if rc == 0 && power_failed { -5 } else { rc };
             if rc == 0 {
                 if enable_mode == 1 {
                     slot.topo.set_head_active(
@@ -3143,6 +3172,19 @@ pub(crate) unsafe fn try_handle_nv0073_ctrl(
 mod gop_takeover_tests {
     use super::*;
 
+    #[test]
+    fn only_a_gop_or_handed_back_core_is_taken_over() {
+        // Observed on GTX 1060: GOP before any load, in-place hand-back, after a cold unload,
+        // stuck after an unload that followed a cold reload.
+        assert!(core_left_for_takeover(0x0d05_00a9));
+        assert!(core_left_for_takeover(0x2d0b_02bb));
+        assert!(!core_left_for_takeover(0x4800_0088));
+        assert!(!core_left_for_takeover(0xc809_4b88));
+        assert!(!core_left_for_takeover(0xc809_4b9b));
+        assert!(!core_left_for_takeover(u32::MAX));
+        assert!(!core_left_for_takeover(0));
+    }
+
     const BOOT_GPU: u32 = 0x601;
     const COLD_GPU: u32 = 0x602;
 
@@ -3150,6 +3192,7 @@ mod gop_takeover_tests {
         GopTakeover {
             heads: 0x1,
             sors: 0x4,
+            dp_sors: 0x4,
             fb_end: 0x40_0000,
             dpys: 1 << 3,
             pad: 3,

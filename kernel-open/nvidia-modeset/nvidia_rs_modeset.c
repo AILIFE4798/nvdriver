@@ -3204,11 +3204,14 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev)
  * the GOP's raster: hdisplay/vdisplay = viewport-in, every other timing from the armed
  * RASTER_* / PIXEL_CLOCK state (Core ARM state at disp_bar0 + method, cl987d.h fields).
  * Observed on GTX 1060 (GP106) as boot display: 1280x800 in, 3840x2160 raster, 533.25 MHz,
- * OUTPUT_RESOURCE 0x150. Returns the head, its SOR and that mode. */
+ * OUTPUT_RESOURCE 0x150. The head is the lowest GOP head; its SOR must be armed for DP
+ * (SOR_SET_CONTROL protocol 11:8 DP_A or DP_B), so a GOP that also drives a TMDS output on a
+ * lower head gives the DP output no mode rather than that head's timing. Returns the head, its
+ * SOR and that mode. */
 static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *head_out,
 			       u32 *sor_out, struct nv_rs_kms_mode_timings *tm)
 {
-	u32 gop_heads, head, s, sor = 4U;
+	u32 gop_heads, head, s, sor = 4U, proto = 0U;
 	u32 or_res, rs, se, be, bs, pclk_hz, vp;
 	void __iomem *arm;
 
@@ -3220,12 +3223,15 @@ static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *he
 		return false;
 	head = __ffs(gop_heads);
 	for (s = 0; s < 4U; s++) {
-		if (readl(dev->disp_bar0 + 0x200U + s * 0x20U) & (1U << head)) {
+		u32 ctl = readl(dev->disp_bar0 + 0x200U + s * 0x20U);
+
+		if (ctl & (1U << head)) {
 			sor = s;
+			proto = (ctl >> 8) & 0xfU;
 			break;
 		}
 	}
-	if (sor >= 4U)
+	if (sor >= 4U || (proto != NVDISP_SOR_PROTO_DP_A && proto != NVDISP_SOR_PROTO_DP_B))
 		return false;
 	arm = dev->disp_bar0 + head * 0x300U;
 	or_res = readl(arm + 0x404U);
@@ -3238,6 +3244,11 @@ static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *he
 	memset(tm, 0, sizeof(*tm));
 	tm->htotal = rs & 0x7fffU;
 	tm->vtotal = (rs >> 16) & 0x7fffU;
+	/* An armed raster whose blank end is not inside the total, or whose blank start is before
+	 * its blank end, gives no mode (the unsigned arithmetic below would wrap). */
+	if ((be & 0x7fffU) >= tm->htotal || ((be >> 16) & 0x7fffU) >= tm->vtotal ||
+	    (bs & 0x7fffU) < (be & 0x7fffU) || ((bs >> 16) & 0x7fffU) < ((be >> 16) & 0x7fffU))
+		return false;
 	tm->hsync_start = tm->htotal - ((be & 0x7fffU) + 1U);
 	tm->hsync_end = tm->hsync_start + (se & 0x7fffU) + 1U;
 	tm->vsync_start = tm->vtotal - (((be >> 16) & 0x7fffU) + 1U);
@@ -7097,6 +7108,16 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		}
 		if (sor >= 4U)
 			return -EOPNOTSUPP;
+		/* Pascal GOP takeover: a SOR whose armed SOR_SET_CONTROL owner bits name a GOP head
+		 * keeps driving what the GOP lit. DFP_ASSIGN_SOR gives it to no other display; this
+		 * covers the OR_GET_INFO index of a board without SOR crossbar. Refused before
+		 * anything is pushed. */
+		if (dev->caps.core_channel_class == 0x987dU &&
+		    (readl(dev->disp_bar0 + 0x200U + sor * 0x20U) &
+		     nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU)) {
+			pr_info_ratelimited("nvidia_rs_modeset: head %u: SOR %u is the GOP's\n", head, sor);
+			return -EBUSY;
+		}
 
 		/* Up to 35 nvdisp_pb_push1 calls (280 bytes) when will_flip is true. */
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 640U)) {
