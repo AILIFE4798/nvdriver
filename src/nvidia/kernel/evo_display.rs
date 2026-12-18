@@ -2960,18 +2960,17 @@ pub(crate) unsafe fn service_supervisor(
                 gop,
             );
             let rc = if rc == 0 && power_failed { -5 } else { rc };
+            let enable_dpy = if target_dpy != 0 { target_dpy } else { 1u32 << head };
             if rc == 0 {
                 if enable_mode == 1 {
-                    slot.topo.set_head_active(
-                        head,
-                        if target_dpy != 0 { target_dpy } else { 1u32 << head },
-                        true,
-                    );
+                    slot.topo.set_head_active(head, enable_dpy, true);
                 } else if enable_mode == 2 {
                     slot.topo.set_head_active(head, 0, false);
                 }
             } else if enable_mode == 1 {
-                slot.topo.clear_head_active_keep_sor(head);
+                // The update (with SOR_SET_CONTROL) was submitted: keep the attempted display
+                // pending detach so its SOR stays reserved until a confirmed detach.
+                slot.topo.clear_head_active_keep_attempted_sor(head, enable_dpy);
             }
             return rc;
         }

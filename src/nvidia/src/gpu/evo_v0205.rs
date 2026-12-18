@@ -240,12 +240,24 @@ impl PreGspDisplayTopology {
     /// agrees with KMS, `DFP_ASSIGN_SOR` keeps the head's SOR reserved against reuse, and
     /// a subsequent confirmed detach releases that SOR cleanly.
     pub fn clear_head_active_keep_sor(&mut self, head: u32) {
+        self.clear_head_active_keep_attempted_sor(head, 0);
+    }
+
+    /// `clear_head_active_keep_sor` for an enable that failed after its update was submitted: a
+    /// head with no active display yet keeps `attempted_dpy` pending detach, so the SOR the
+    /// failed first enable armed stays reserved until a confirmed detach (0: nothing to keep).
+    pub fn clear_head_active_keep_attempted_sor(&mut self, head: u32, attempted_dpy: u32) {
         let h = head as usize;
         if h >= self.head_dpy.len() {
             return;
         }
-        if self.head_dpy[h] != 0 {
-            self.head_pending_detach_dpy[h] = self.head_dpy[h];
+        let dpy = if self.head_dpy[h] != 0 {
+            self.head_dpy[h]
+        } else {
+            attempted_dpy
+        };
+        if dpy != 0 {
+            self.head_pending_detach_dpy[h] = dpy;
             self.head_dpy[h] = 0;
         }
         self.recompute_head_masks();
@@ -2344,6 +2356,27 @@ mod tests {
             .enumerate()
             .any(|(s, &d)| s != 2 && d == (1 << 5)));
         // Confirmed detach of head 0 releases SOR 2 so DFP_ASSIGN_SOR(displayId == 0) clears it.
+        topo.set_head_active(0, 0, false);
+        assert_eq!(topo.pending_detach_mask, 0);
+        assert_eq!(topo.sor_assign[2], 0);
+
+        // A first enable that fails after its update was submitted (Pascal SOR power-up not
+        // confirmed) never had an active display: the attempted one is kept pending detach, so
+        // its SOR stays reserved, and a confirmed detach releases it.
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_out3_retry,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(topo.sor_assign[2], 1 << 3);
+        topo.clear_head_active_keep_attempted_sor(0, 1 << 3);
+        assert_eq!(topo.active_mask, 0);
+        assert_eq!(topo.pending_detach_mask, 1 << 3);
+        assert_eq!(topo.sor_assign[2], 1 << 3);
         topo.set_head_active(0, 0, false);
         assert_eq!(topo.pending_detach_mask, 0);
         assert_eq!(topo.sor_assign[2], 0);
