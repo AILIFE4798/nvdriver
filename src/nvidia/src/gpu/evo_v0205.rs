@@ -203,14 +203,15 @@ impl PreGspDisplayTopology {
         self.pending_detach_mask = pending_mask;
     }
 
-    fn release_unowned_sor(&mut self, dpy_id: u32) {
+    /// Frees each SOR whose owner display is in `dpy_mask` and no head actively or
+    /// pending-detach owns any more (`dpy_mask` may hold several displays, see
+    /// `clear_head_active_keep_attempted_sor`).
+    fn release_unowned_sor(&mut self, dpy_mask: u32) {
         let owned_mask = self.active_mask | self.pending_detach_mask;
-        if dpy_id == 0 || (owned_mask & dpy_id) != 0 {
-            return;
-        }
         let mut s = 0usize;
         while s < self.sor_assign.len() {
-            if self.sor_assign[s] == dpy_id {
+            let owner = self.sor_assign[s];
+            if owner != 0 && (dpy_mask & owner) == owner && (owned_mask & owner) == 0 {
                 self.sor_assign[s] = 0;
             }
             s += 1;
@@ -243,23 +244,17 @@ impl PreGspDisplayTopology {
         self.clear_head_active_keep_attempted_sor(head, 0);
     }
 
-    /// `clear_head_active_keep_sor` for an enable that failed after its update was submitted: a
-    /// head with no active display yet keeps `attempted_dpy` pending detach, so the SOR the
-    /// failed first enable armed stays reserved until a confirmed detach (0: nothing to keep).
+    /// `clear_head_active_keep_sor` for an enable that failed after its update was submitted:
+    /// the head's active display, the attempted one and any display already pending detach on it
+    /// all stay pending detach (OR-ed), so every SOR the head may still have armed stays reserved
+    /// until a confirmed detach releases them together (`attempted_dpy` 0: nothing to add).
     pub fn clear_head_active_keep_attempted_sor(&mut self, head: u32, attempted_dpy: u32) {
         let h = head as usize;
         if h >= self.head_dpy.len() {
             return;
         }
-        let dpy = if self.head_dpy[h] != 0 {
-            self.head_dpy[h]
-        } else {
-            attempted_dpy
-        };
-        if dpy != 0 {
-            self.head_pending_detach_dpy[h] = dpy;
-            self.head_dpy[h] = 0;
-        }
+        self.head_pending_detach_dpy[h] |= self.head_dpy[h] | attempted_dpy;
+        self.head_dpy[h] = 0;
         self.recompute_head_masks();
     }
 
@@ -2377,9 +2372,36 @@ mod tests {
         assert_eq!(topo.active_mask, 0);
         assert_eq!(topo.pending_detach_mask, 1 << 3);
         assert_eq!(topo.sor_assign[2], 1 << 3);
+        // A second failed attempt on the same head for another display adds to the pending
+        // record instead of replacing it: both SORs stay reserved.
+        let mut assign_out5_again = [0u8; 80];
+        idx::put_u32(&mut assign_out5_again, 4, 1 << 5);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_out5_again,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        let sor5 = topo.sor_assign.iter().position(|&d| d == 1 << 5).unwrap();
+        assert_ne!(sor5, 2);
+        topo.clear_head_active_keep_attempted_sor(0, 1 << 5);
+        assert_eq!(topo.pending_detach_mask, (1 << 3) | (1 << 5));
+        assert_eq!(topo.sor_assign[2], 1 << 3);
+        assert_eq!(topo.sor_assign[sor5], 1 << 5);
+        // A failed attempt on a head with an active display keeps both displays.
+        topo.set_head_active(1, 1 << 7, true);
+        topo.clear_head_active_keep_attempted_sor(1, 1 << 6);
+        assert_eq!(topo.head_pending_detach_dpy[1], (1 << 7) | (1 << 6));
+        assert_eq!(topo.active_mask, 0);
+        topo.set_head_active(1, 0, false);
+        // The confirmed detach of head 0 releases both of its SORs.
         topo.set_head_active(0, 0, false);
         assert_eq!(topo.pending_detach_mask, 0);
         assert_eq!(topo.sor_assign[2], 0);
+        assert_eq!(topo.sor_assign[sor5], 0);
         let mut query_sors = [0u8; 80];
         assert_eq!(
             topo.handle_nv0073_ctrl(
