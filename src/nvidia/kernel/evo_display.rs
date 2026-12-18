@@ -1159,7 +1159,10 @@ unsafe fn claim_display_from_firmware(pci: *mut c_void) -> bool {
         }
         wr32(pci, 0x6194e8, own & !1);
         let mut tries = 0u32;
-        while tries < 20_000 && (rd32(pci, 0x6194e8) & 2) != 0 {
+        // Only a valid readback with bit 1 clear ends the wait early; a failed read keeps polling.
+        while tries < 20_000
+            && !rd32_checked(pci, 0x6194e8).is_ok_and(|v| v != u32::MAX && (v & 2) == 0)
+        {
             delay_us(100);
             tries += 1;
         }
