@@ -470,7 +470,7 @@ unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
 /// retries in `kms_close_device` log each distinct stuck state once.
 static mut LAST_QUIESCE_FAILURE: u32 = u32::MAX;
 
-/// 0x4556_000a: a DMA channel that did not reach DEALLOC. Values: channel << 16 | state, then
+/// 0x4556_000a: a channel that did not reach DEALLOC. Values: channel << 16 | state, then
 /// CHNCTL, the supervisor status (0x6100ac) and the channel's exception register.
 unsafe fn note_quiesce_failure(pci: *mut c_void, chnctl_reg: u32, chn_num: u32) {
     unsafe {
@@ -511,16 +511,23 @@ unsafe fn quiesce_channel(
             if wr32_checked(pci, chnctl_reg, 0).is_err() {
                 return false;
             }
+            // GP10x keeps CHNCTL bit 7 set on a deallocated PIO channel (CursorImm reads
+            // 0x0000_0084 after the free on a Quadro P400), so only the status field [17:16]
+            // means busy there, as in nouveau's gf119_disp_pioc_fini (used for GP102+).
+            let busy = if is_pascal(pci) {
+                0x0003_0000
+            } else {
+                0x0003_0080
+            };
             let mut tries = 0u32;
             while tries < 200 {
-                if rd32_checked(pci, chnctl_reg)
-                    .is_ok_and(|v| (v & 0x0003_0080) == 0)
-                {
+                if rd32_checked(pci, chnctl_reg).is_ok_and(|v| (v & busy) == 0) {
                     return true;
                 }
                 delay_us(10);
                 tries += 1;
             }
+            note_quiesce_failure(pci, chnctl_reg, chn_num);
             return false;
         }
         // Stock never writes SUPERVISOR_MAIN/HEAD on the GP10x GOP-takeover path.
