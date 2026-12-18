@@ -50,7 +50,34 @@ static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
     buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
     return read_error;
 }
-static struct { int (*get_edid)(void *, u32, u8 *, u32, u32 *); } nv_kms = { get_edid };
+struct nv_rs_kms_mode_timings {
+    u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
+    u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
+};
+static bool fixed_mode; /* A Pascal GOP DP output: only the GOP's own mode. */
+static int get_fixed_mode(void *dev, u32 id, struct nv_rs_kms_mode_timings *t)
+{
+    if (!fixed_mode)
+        return -ENOENT;
+    *t = (struct nv_rs_kms_mode_timings){ .pixel_clock_khz = 533250, .hdisplay = 3840,
+                                          .vdisplay = 2160 };
+    return 0;
+}
+static struct {
+    int (*get_edid)(void *, u32, u8 *, u32, u32 *);
+    int (*get_fixed_mode)(void *, u32, struct nv_rs_kms_mode_timings *);
+} nv_kms = { get_edid, get_fixed_mode };
+
+struct drm_display_mode {
+    u32 clock, hdisplay, hsync_start, hsync_end, htotal;
+    u32 vdisplay, vsync_start, vsync_end, vtotal, flags, type;
+};
+#define DRM_MODE_TYPE_DRIVER 1
+#define DRM_MODE_TYPE_PREFERRED 2
+static int probed_fixed;
+#define drm_mode_create(d) ((struct drm_display_mode *)calloc(1, sizeof(struct drm_display_mode)))
+#define drm_mode_set_name(m) ((void)(m))
+#define drm_mode_probed_add(c, m) (probed_fixed += (m)->hdisplay == 3840, free(m))
 
 struct edid { u8 bytes[EDID_BLOCK_BYTES]; };
 static bool drm_detect_monitor_audio(const struct edid *edid)
@@ -116,6 +143,12 @@ int main(void)
     alloc_fails = 0;
     mode_count = 3;
     check(c, 3, 43, 0, true);
+    /* Fixed mode: only the GOP's mode is listed; the EDID is not read. */
+    fixed_mode = true;
+    marker = 44;
+    check(c, 1, 43, 0, true);
+    assert(probed_fixed == 1);
+    fixed_mode = false;
     dev.kms_dev = NULL;
     check(c, 2, 0, 1, false);
     return 0;
