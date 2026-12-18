@@ -288,6 +288,35 @@ impl PreGspDisplayTopology {
         }
     }
 
+    /// Pascal GOP takeover: the native DP output (dpy bit = DCB output index) the GOP lit. The
+    /// DCB OR mask names a GOP SOR the GOP armed for DP (`GopTakeover::dp_sors`), and the
+    /// output's CCB AUX pad is the pad macro the GOP routed to its SOR (`GopTakeover::pad`).
+    /// A DP output whose TMDS sibling (same SOR and AUX pad) is what the GOP armed does not
+    /// match. 0 without exactly one match.
+    pub fn gop_dp_outputs(&self, gop: &GopTakeover) -> u32 {
+        if gop.pad == 0 || gop.dp_sors == 0 {
+            return 0;
+        }
+        let mut mask = 0u32;
+        let mut i = 0usize;
+        while i < self.board.outputs.output_count() && i < 32 {
+            if let Some(out) = self.board.outputs.get(i) {
+                if out.is_dp()
+                    && u32::from(out.entry.or_mask) & gop.dp_sors != 0
+                    && self.board.aux_port_for_output(i).map(u32::from) == Some(gop.pad - 1)
+                {
+                    mask |= 1 << i;
+                }
+            }
+            i += 1;
+        }
+        if mask.count_ones() == 1 {
+            mask
+        } else {
+            0
+        }
+    }
+
     /// Hybrid (DP AUX / I2C) pad index for PMGR I2C `port`: the CCB entry driving `port`
     /// with AUX access (`access_type == 6`) and a valid AUX channel.
     fn hybrid_pad_for_i2c_port(&self, port: u32) -> Option<u32> {
@@ -1249,6 +1278,9 @@ pub struct GopTakeover {
     pub heads: u32,
     /// SORs the GOP drives (bit per SOR); never powered or reprogrammed by the takeover.
     pub sors: u32,
+    /// The GOP SORs whose armed `SOR_SET_CONTROL` protocol (bits 11:8) is `DP_A` or `DP_B`
+    /// (bit per SOR). A GOP SOR armed for TMDS is not in it.
+    pub dp_sors: u32,
     /// End of the GOP heads' live scanout surfaces in VRAM, rounded up to 1 MiB. Display
     /// allocations on this GPU start above it.
     pub fb_end: u64,
@@ -1263,6 +1295,7 @@ impl GopTakeover {
         Self {
             heads: 0,
             sors: 0,
+            dp_sors: 0,
             fb_end: 0,
             dpys: 0,
             pad: 0,

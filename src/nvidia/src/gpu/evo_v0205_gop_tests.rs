@@ -74,6 +74,7 @@ fn pascal_gop_dp_output_is_advertised_and_connected_without_probe() {
 const ARMED: GopTakeover = GopTakeover {
     heads: 0x1,
     sors: 0x4,
+    dp_sors: 0x4,
     fb_end: 0x40_0000,
     dpys: DP_DPY,
     pad: 3,
@@ -102,6 +103,39 @@ fn gop_takeover_is_per_gpu_runtime_state() {
     assert_eq!(cold.gop_dpys(), 0);
     assert_eq!(cold.gop_fb_reserve(), 0);
     assert!(!cold.gop_owns_sor(2));
+}
+
+#[test]
+fn gop_dp_output_needs_a_sor_armed_for_dp() {
+    let topo = zotac_1070_pascal_topology();
+    let dp = topo.board.outputs.get(3).unwrap();
+    let tmds = topo.board.outputs.get(4).unwrap();
+    // Output 4 is the TMDS sibling of DP output 3: same SOR.
+    assert!(tmds.is_tmds());
+    assert_eq!(tmds.entry.or_mask, dp.entry.or_mask);
+    let sor_mask = u32::from(dp.entry.or_mask);
+    let pad = u32::from(topo.board.aux_port_for_output(3).unwrap()) + 1;
+    let dp_armed = GopTakeover {
+        sors: sor_mask,
+        dp_sors: sor_mask,
+        pad,
+        ..ARMED
+    };
+    assert_eq!(topo.gop_dp_outputs(&dp_armed), DP_DPY);
+    // The GOP armed that SOR for TMDS (the sibling): no DP output is GOP-lit.
+    let tmds_armed = GopTakeover {
+        dp_sors: 0,
+        ..dp_armed
+    };
+    assert_eq!(topo.gop_dp_outputs(&tmds_armed), 0);
+    // DP on another SOR, or no pad routed: no match either.
+    let other_sor = GopTakeover {
+        dp_sors: !sor_mask & 0xf,
+        ..dp_armed
+    };
+    assert_eq!(topo.gop_dp_outputs(&other_sor), 0);
+    let no_pad = GopTakeover { pad: 0, ..dp_armed };
+    assert_eq!(topo.gop_dp_outputs(&no_pad), 0);
 }
 
 #[test]

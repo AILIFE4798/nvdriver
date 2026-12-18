@@ -13,6 +13,7 @@ use core::ptr;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
+use nv_rs_core::gpu::display::nvdisp_pushbuf::{SOR_PROTOCOL_DP_A, SOR_PROTOCOL_DP_B};
 use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_into;
 use nv_rs_core::gpu::evo_v0205::{
     bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_inst_mem0_reg,
@@ -792,8 +793,9 @@ unsafe fn pascal_gop_takeover(pci: *mut c_void) -> Option<GopTakeover> {
 }
 
 /// Records what the GOP left running before anything is reprogrammed: the heads and SORs it
-/// owns (armed `SOR_SET_CONTROL` owner masks; the Core ARM state reads at `0x640000 + method`)
-/// and the end of those heads' core surfaces in VRAM. Observed on GTX 1060 (GP106) as boot
+/// owns (armed `SOR_SET_CONTROL` owner masks 3:0; the Core ARM state reads at `0x640000 +
+/// method`), the SORs among them armed for DP (protocol 11:8 `DP_A` / `DP_B`, the layout the
+/// NV987D modeset writes) and the end of those heads' core surfaces in VRAM. Observed on GTX 1060 (GP106) as boot
 /// display: GOP head 0 `HEAD_SET_OFFSET` 0, `SIZE` `0x0320_0500` (1280x800), `STORAGE`
 /// `0x0100_2000` (pitch layout, 0x20 * 256 = 8192 bytes per line); a framebuffer allocated at
 /// VRAM 0 overwrote the DP console and one placed above this end did not, so display
@@ -805,12 +807,17 @@ unsafe fn pascal_record_gop_scanout(pci: *mut c_void) -> GopTakeover {
     unsafe {
         let mut heads = 0u32;
         let mut sors = 0u32;
+        let mut dp_sors = 0u32;
         let mut s = 0u32;
         while s < 4 {
             let ctl = rd32(pci, 0x640200 + s * 0x20);
             if ctl != u32::MAX && ctl & 0xf != 0 {
                 heads |= ctl & 0xf;
                 sors |= 1 << s;
+                let proto = (ctl >> 8) & 0xf;
+                if proto == SOR_PROTOCOL_DP_A || proto == SOR_PROTOCOL_DP_B {
+                    dp_sors |= 1 << s;
+                }
             }
             s += 1;
         }
@@ -853,6 +860,7 @@ unsafe fn pascal_record_gop_scanout(pci: *mut c_void) -> GopTakeover {
         GopTakeover {
             heads,
             sors,
+            dp_sors,
             fb_end: end,
             dpys: 0,
             pad,
@@ -877,36 +885,15 @@ pub(crate) unsafe fn pascal_gop_heads(gpu_id: u32) -> u32 {
     unsafe { slot_for_gpu_mut(gpu_id).map_or(0, |s| s.rt.gop_heads()) }
 }
 
-/// GOP takeover: the native DP output (dpy bit = DCB output index) the GOP lit: DCB OR mask
-/// names a GOP SOR and its CCB AUX pad is the pad macro the GOP routed to that SOR
-/// (`GopTakeover::pad`). Observed on GTX 1060 (GP106) as boot display: SOR2 `0x801` = DP on
-/// head 0, pad macro 2, DCB output 3 (AUX 2); the OR mask alone also matches DCB output 1
-/// (mask `0xa`). The output is driven in place on the GOP's head (stock, static analysis: an
-/// offset + ctxdma change on that head is a plain flip). 0 without a takeover or without
-/// exactly one match.
+/// GOP takeover: the native DP output (dpy bit = DCB output index) the GOP lit
+/// (`PreGspDisplayTopology::gop_dp_outputs`: DCB OR mask names a GOP SOR armed for DP, CCB AUX
+/// pad is the pad macro the GOP routed to its SOR). Observed on GTX 1060 (GP106) as boot
+/// display: SOR2 `0x801` = DP on head 0, pad macro 2, DCB output 3 (AUX 2); the OR mask alone
+/// also matches DCB output 1 (mask `0xa`). The output is driven in place on the GOP's head
+/// (stock, static analysis: an offset + ctxdma change on that head is a plain flip). 0 without a
+/// takeover or without exactly one match.
 fn pascal_gop_dp_outputs(rt: &EvoRuntimeState, topo: &PreGspDisplayTopology) -> u32 {
-    let Some(gop) = rt.gop_takeover() else {
-        return 0;
-    };
-    let sors = gop.sors;
-    let pad = gop.pad;
-    if pad == 0 {
-        return 0;
-    }
-    let mut mask = 0u32;
-    let mut i = 0usize;
-    while i < topo.board.outputs.output_count() && i < 32 {
-        if let Some(out) = topo.board.outputs.get(i) {
-            if out.is_dp()
-                && u32::from(out.entry.or_mask) & sors != 0
-                && topo.board.aux_port_for_output(i).map(u32::from) == Some(pad - 1)
-            {
-                mask |= 1 << i;
-            }
-        }
-        i += 1;
-    }
-    if mask.count_ones() == 1 { mask } else { 0 }
+    rt.gop_takeover().map_or(0, |gop| topo.gop_dp_outputs(gop))
 }
 
 /// GOP takeover: dpy bits of the DP outputs the GOP lit on `gpu_id` (`pascal_gop_dp_outputs`);
@@ -3150,6 +3137,7 @@ mod gop_takeover_tests {
         GopTakeover {
             heads: 0x1,
             sors: 0x4,
+            dp_sors: 0x4,
             fb_end: 0x40_0000,
             dpys: 1 << 3,
             pad: 3,
