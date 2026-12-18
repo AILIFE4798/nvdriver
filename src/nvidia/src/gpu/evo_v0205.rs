@@ -415,11 +415,16 @@ impl PreGspDisplayTopology {
 
                 // Update every physical output sharing this DDC port so sibling outputs
                 // (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state when a sink
-                // changes, while only marking outputs in `sup_mask` connected.
+                // changes, while only marking outputs in `sup_mask` connected. A native DP
+                // output the GOP lit is not one of them: its state is fixed (below), whatever
+                // its TMDS sibling's DDC read returned.
                 let mut out_idx = 0usize;
                 while out_idx < self.board.outputs.output_count() && out_idx < 32 {
                     let bit = 1u32 << out_idx;
-                    if self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8) {
+                    let gop_dp = matches!(self.family, ArchFamily::Pascal)
+                        && (self.gop_dp_mask & bit) != 0
+                        && self.board.outputs.get(out_idx).is_some_and(|o| o.is_dp());
+                    if !gop_dp && self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8) {
                         updated_mask |= bit;
                         if (sup_mask & bit) != 0 {
                             if let Some(out) = self.board.outputs.get(out_idx) {

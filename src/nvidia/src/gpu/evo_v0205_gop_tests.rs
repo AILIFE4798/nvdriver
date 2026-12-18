@@ -181,6 +181,41 @@ fn dfp_assign_sor_keeps_the_gop_sors() {
 }
 
 #[test]
+fn gop_dp_output_keeps_its_state_through_a_sibling_ddc_probe() {
+    // Every access fails: the shared port's DDC read of the TMDS sibling finds no sink.
+    struct DeadIo;
+    impl RegisterIo for DeadIo {
+        fn read32(&mut self, _addr: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            Err(nv_rs_abi::NvStatus(0xffff))
+        }
+        fn write32(&mut self, _addr: u32, _v: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Err(nv_rs_abi::NvStatus(0xffff))
+        }
+    }
+    let mut delay = |_us: u32| {};
+    let mut topo = zotac_1070_pascal_topology();
+    let port = topo.board.pmgr_i2c_port_for_output(3);
+    assert!(port.is_some());
+    assert_eq!(topo.board.pmgr_i2c_port_for_output(4), port);
+    topo.gop_dp_mask = DP_DPY;
+    assert_eq!(
+        topo.probe_connect_state(&mut DeadIo, &mut delay, DP_DPY),
+        DP_DPY
+    );
+    // Only the TMDS sibling is probed: it reads disconnected, the GOP DP output stays
+    // connected with no EDID.
+    assert_eq!(topo.probe_connect_state(&mut DeadIo, &mut delay, 1 << 4), 0);
+    assert_eq!(topo.connected_mask & (DP_DPY | 1 << 4), DP_DPY);
+    assert!(topo.cached_edid(3).is_none());
+    // Both at once: the same.
+    assert_eq!(
+        topo.probe_connect_state(&mut DeadIo, &mut delay, DP_DPY | 1 << 4),
+        DP_DPY
+    );
+    assert_eq!(topo.connected_mask & (DP_DPY | 1 << 4), DP_DPY);
+}
+
+#[test]
 fn gop_takeover_ends_on_cold_reinit_and_reset() {
     let mut rt = EvoRuntimeState::empty();
     rt.set_gop_takeover(Some(ARMED));
