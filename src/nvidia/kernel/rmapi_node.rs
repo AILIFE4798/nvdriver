@@ -6702,8 +6702,8 @@ pub(crate) unsafe fn modeset_vram_alloc(
             client_last
         };
         // Pascal GOP takeover: keep display buffers above the GOP's live scanout surface, which
-        // stays on the GOP's console (`pascal_gop_fb_reserve`).
-        let heap_base = heap_base.max(crate::evo_display::pascal_gop_fb_reserve());
+        // stays on the GOP's console (`pascal_gop_fb_reserve`). Only on the GPU the GOP lit.
+        let heap_base = heap_base.max(crate::evo_display::pascal_gop_fb_reserve(gpu_id));
         if heap_base > region_last {
             return -12; // -ENOMEM
         }

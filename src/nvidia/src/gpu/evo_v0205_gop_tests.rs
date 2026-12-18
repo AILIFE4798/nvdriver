@@ -68,3 +68,63 @@ fn pascal_gop_dp_output_is_advertised_and_connected_without_probe() {
     topo.family = ArchFamily::Maxwell2;
     assert_eq!(topo.supported_display_mask(), tmds_bits);
 }
+
+/// GTX 1060 (GP106) as boot display: GOP on head 0 / SOR2, pad macro 2, DP output 3, scanout
+/// up to 4 MiB.
+const ARMED: GopTakeover = GopTakeover {
+    heads: 0x1,
+    sors: 0x4,
+    fb_end: 0x40_0000,
+    dpys: DP_DPY,
+    pad: 3,
+};
+
+#[test]
+fn gop_takeover_is_per_gpu_runtime_state() {
+    // One driver instance, two GPUs: a GOP-armed boot display and a cold card.
+    let mut boot = EvoRuntimeState::empty();
+    let mut cold = EvoRuntimeState::empty();
+    boot.set_gop_takeover(Some(ARMED));
+    cold.set_gop_takeover(None);
+
+    assert!(boot.gop_core_in_place);
+    assert_eq!(boot.gop_takeover(), Some(&ARMED));
+    assert_eq!(boot.gop_heads(), 0x1);
+    assert_eq!(boot.gop_dpys(), DP_DPY);
+    assert_eq!(boot.gop_fb_reserve(), 0x40_0000);
+    assert!(boot.gop_owns_sor(2));
+    assert!(!boot.gop_owns_sor(0));
+    assert!(!boot.gop_owns_sor(40));
+
+    assert!(!cold.gop_core_in_place);
+    assert_eq!(cold.gop_takeover(), None);
+    assert_eq!(cold.gop_heads(), 0);
+    assert_eq!(cold.gop_dpys(), 0);
+    assert_eq!(cold.gop_fb_reserve(), 0);
+    assert!(!cold.gop_owns_sor(2));
+}
+
+#[test]
+fn gop_takeover_ends_on_cold_reinit_and_reset() {
+    let mut rt = EvoRuntimeState::empty();
+    rt.set_gop_takeover(Some(ARMED));
+    // A later init of the same GPU that finds its Core cold ends the takeover.
+    rt.set_gop_takeover(None);
+    assert!(!rt.gop_core_in_place);
+    assert_eq!(rt.gop, GopTakeover::empty());
+    assert_eq!(rt.gop_heads() | rt.gop_dpys(), 0);
+    assert_eq!(rt.gop_fb_reserve(), 0);
+
+    // Teardown (`reset`) drops it too.
+    rt.set_gop_takeover(Some(ARMED));
+    rt.reset();
+    assert!(!rt.gop_core_in_place);
+    assert_eq!(rt.gop, GopTakeover::empty());
+    assert_eq!(rt.gop_fb_reserve(), 0);
+
+    // A record left behind without the flag is never reported.
+    rt.gop = ARMED;
+    assert_eq!(rt.gop_takeover(), None);
+    assert_eq!(rt.gop_heads() | rt.gop_dpys(), 0);
+    assert_eq!(rt.gop_fb_reserve(), 0);
+}
