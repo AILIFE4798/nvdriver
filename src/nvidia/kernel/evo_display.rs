@@ -1149,8 +1149,12 @@ unsafe fn claim_display_from_firmware(pci: *mut c_void) -> bool {
         if (rd32(pci, REG_PDISP_DSI_RM_INTR_SV) & 0x100) != 0 {
             wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x100);
         }
-        let own = rd32(pci, 0x6194e8);
-        if own == u32::MAX || (own & 3) == 0 {
+        // A failed or all-ones read is not a release: leave the display to the firmware.
+        let own = match rd32_checked(pci, 0x6194e8) {
+            Ok(v) if v != u32::MAX => v,
+            _ => return false,
+        };
+        if (own & 3) == 0 {
             return true;
         }
         wr32(pci, 0x6194e8, own & !1);
@@ -1159,8 +1163,8 @@ unsafe fn claim_display_from_firmware(pci: *mut c_void) -> bool {
             delay_us(100);
             tries += 1;
         }
-        let after = rd32(pci, 0x6194e8);
-        // 0x4556_0007: ownership register before, after.
+        let after = rd32_checked(pci, 0x6194e8).unwrap_or(u32::MAX);
+        // 0x4556_0007: ownership register before, after (all ones: the read failed).
         display_note(pci, 0x4556_0007, own);
         display_note(pci, 0x4556_0007, after);
         after != u32::MAX && (after & 2) == 0
