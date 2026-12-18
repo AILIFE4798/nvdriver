@@ -779,17 +779,37 @@ unsafe fn pascal_pad_cycle(pci: *mut c_void) {
 /// armed Core (`STATE = CHNCTL[20:16] != 0`), the GOP's heads, SORs and scanout are recorded
 /// (`pascal_record_gop_scanout`) and the pending INTR_SV / INTR_DISPATCH bits are acknowledged
 /// write-1-to-clear (`pascal_ack_disp_intr`). Returns this GPU's takeover record when its Core
-/// was GOP-armed, `None` otherwise; the caller keeps it in this GPU's slot only.
+/// was GOP-armed (`core_left_for_takeover`), `None` otherwise; the caller keeps it in this GPU's
+/// slot only.
 unsafe fn pascal_gop_takeover(pci: *mut c_void) -> Option<GopTakeover> {
     unsafe {
-        let core = rd32(pci, REG_PDISP_CHNCTL_CORE);
-        if core == u32::MAX || (core >> 16) & 0x1f == 0 {
+        if !core_left_for_takeover(rd32(pci, REG_PDISP_CHNCTL_CORE)) {
             return None;
         }
         let rec = pascal_record_gop_scanout(pci);
         let _ = pascal_ack_disp_intr(pci);
         Some(rec)
     }
+}
+
+/// `CHNCTL_CORE[20:16]` of a Core the GOP left running: state 5 (`0x0d0500a9` on GTX 1060 before
+/// any driver load).
+const CORE_STATE_GOP: u32 = 0x05;
+/// `CHNCTL_CORE[20:16]` of a Core an earlier load handed back in place (nvdriver/nvdriver#1852,
+/// `0x2d0b02bb` on GTX 1060); the next load takes it over like the GOP's.
+const CORE_STATE_HANDED_BACK: u32 = 0x0b;
+
+/// The Core reads a state a takeover can start from: the GOP's or an in-place hand-back. Any
+/// other nonzero state is left over from an earlier load and goes through the cold quiesce: on
+/// GTX 1060, a Core stuck in state 9 (`0xc8094b88`, after an unload that followed a cold reload)
+/// was taken for the GOP's, the four base channel allocations then stalled in state 2
+/// (`0xc0024f88`), and the next modeset disable hit supervisor timeouts.
+fn core_left_for_takeover(core: u32) -> bool {
+    if core == u32::MAX {
+        return false;
+    }
+    let state = (core >> 16) & 0x1f;
+    state == CORE_STATE_GOP || state == CORE_STATE_HANDED_BACK
 }
 
 /// Records what the GOP left running before anything is reprogrammed: the heads and SORs it
@@ -3151,6 +3171,19 @@ pub(crate) unsafe fn try_handle_nv0073_ctrl(
 #[cfg(test)]
 mod gop_takeover_tests {
     use super::*;
+
+    #[test]
+    fn only_a_gop_or_handed_back_core_is_taken_over() {
+        // Observed on GTX 1060: GOP before any load, in-place hand-back, after a cold unload,
+        // stuck after an unload that followed a cold reload.
+        assert!(core_left_for_takeover(0x0d05_00a9));
+        assert!(core_left_for_takeover(0x2d0b_02bb));
+        assert!(!core_left_for_takeover(0x4800_0088));
+        assert!(!core_left_for_takeover(0xc809_4b88));
+        assert!(!core_left_for_takeover(0xc809_4b9b));
+        assert!(!core_left_for_takeover(u32::MAX));
+        assert!(!core_left_for_takeover(0));
+    }
 
     const BOOT_GPU: u32 = 0x601;
     const COLD_GPU: u32 = 0x602;
