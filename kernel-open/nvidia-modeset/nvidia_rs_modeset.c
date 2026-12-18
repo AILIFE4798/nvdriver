@@ -3204,11 +3204,14 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev)
  * the GOP's raster: hdisplay/vdisplay = viewport-in, every other timing from the armed
  * RASTER_* / PIXEL_CLOCK state (Core ARM state at disp_bar0 + method, cl987d.h fields).
  * Observed on GTX 1060 (GP106) as boot display: 1280x800 in, 3840x2160 raster, 533.25 MHz,
- * OUTPUT_RESOURCE 0x150. Returns the head, its SOR and that mode. */
+ * OUTPUT_RESOURCE 0x150. The head is the lowest GOP head; its SOR must be armed for DP
+ * (SOR_SET_CONTROL protocol 11:8 DP_A or DP_B), so a GOP that also drives a TMDS output on a
+ * lower head gives the DP output no mode rather than that head's timing. Returns the head, its
+ * SOR and that mode. */
 static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *head_out,
 			       u32 *sor_out, struct nv_rs_kms_mode_timings *tm)
 {
-	u32 gop_heads, head, s, sor = 4U;
+	u32 gop_heads, head, s, sor = 4U, proto = 0U;
 	u32 or_res, rs, se, be, bs, pclk_hz, vp;
 	void __iomem *arm;
 
@@ -3220,12 +3223,15 @@ static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *he
 		return false;
 	head = __ffs(gop_heads);
 	for (s = 0; s < 4U; s++) {
-		if (readl(dev->disp_bar0 + 0x200U + s * 0x20U) & (1U << head)) {
+		u32 ctl = readl(dev->disp_bar0 + 0x200U + s * 0x20U);
+
+		if (ctl & (1U << head)) {
 			sor = s;
+			proto = (ctl >> 8) & 0xfU;
 			break;
 		}
 	}
-	if (sor >= 4U)
+	if (sor >= 4U || (proto != NVDISP_SOR_PROTO_DP_A && proto != NVDISP_SOR_PROTO_DP_B))
 		return false;
 	arm = dev->disp_bar0 + head * 0x300U;
 	or_res = readl(arm + 0x404U);
