@@ -3244,6 +3244,11 @@ static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *he
 	memset(tm, 0, sizeof(*tm));
 	tm->htotal = rs & 0x7fffU;
 	tm->vtotal = (rs >> 16) & 0x7fffU;
+	/* An armed raster whose blank end is not inside the total, or whose blank start is before
+	 * its blank end, gives no mode (the unsigned arithmetic below would wrap). */
+	if ((be & 0x7fffU) >= tm->htotal || ((be >> 16) & 0x7fffU) >= tm->vtotal ||
+	    (bs & 0x7fffU) < (be & 0x7fffU) || ((bs >> 16) & 0x7fffU) < ((be >> 16) & 0x7fffU))
+		return false;
 	tm->hsync_start = tm->htotal - ((be & 0x7fffU) + 1U);
 	tm->hsync_end = tm->hsync_start + (se & 0x7fffU) + 1U;
 	tm->vsync_start = tm->vtotal - (((be >> 16) & 0x7fffU) + 1U);
