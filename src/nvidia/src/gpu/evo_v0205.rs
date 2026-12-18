@@ -96,6 +96,9 @@ pub struct PreGspDisplayTopology {
     /// advertised and reported connected without an AUX probe; the kernel drives them in place
     /// on the GOP's head, link and mode.
     pub gop_dp_mask: u32,
+    /// Pascal GOP takeover: SORs the GOP drives (`GopTakeover::sors`). `DFP_ASSIGN_SOR` gives
+    /// them to no other display.
+    pub gop_sor_mask: u32,
     edids: [CachedEdidSlot; MAX_BOARD_OUTPUTS],
     probe_buf: [u8; MAX_CACHED_EDID_BYTES],
 }
@@ -117,6 +120,7 @@ impl PreGspDisplayTopology {
             hdmi_enabled_mask: 0,
             sor_assign: [0; 4],
             gop_dp_mask: 0,
+            gop_sor_mask: 0,
             edids: [CachedEdidSlot::empty(); MAX_BOARD_OUTPUTS],
             probe_buf: [0; MAX_CACHED_EDID_BYTES],
         }
@@ -142,6 +146,7 @@ impl PreGspDisplayTopology {
         self.pending_detach_mask = 0;
         self.hdmi_enabled_mask = 0;
         self.gop_dp_mask = 0;
+        self.gop_sor_mask = 0;
         let mut s = 0usize;
         while s < self.sor_assign.len() {
             self.sor_assign[s] = 0;
@@ -750,6 +755,13 @@ impl PreGspDisplayTopology {
                 if out.is_crt() || out.is_wfd() || out.entry.or_mask == 0 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
+                // Pascal GOP takeover: the GOP's SORs keep driving what the GOP lit; no other
+                // display gets one (a free SOR is still chosen where there is one).
+                let exclude_mask = if display_id & self.gop_dp_mask != 0 {
+                    exclude_mask
+                } else {
+                    exclude_mask | (self.gop_sor_mask & 0x0f)
+                };
                 // Build bitmask of SORs currently owned by another active or pending-detach display.
                 let reserved_mask = self.active_mask | self.pending_detach_mask;
                 let mut busy_sor_mask = 0u32;

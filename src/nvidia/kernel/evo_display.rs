@@ -1616,6 +1616,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
                 let gop_dpys = pascal_gop_dp_outputs(&slot.rt, &slot.topo);
                 slot.topo.gop_dp_mask = gop_dpys;
+                slot.topo.gop_sor_mask = slot.rt.gop_takeover().map_or(0, |g| g.sors);
                 slot.rt.gop.dpys = gop_dpys;
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;

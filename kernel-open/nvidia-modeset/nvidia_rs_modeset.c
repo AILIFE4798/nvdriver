@@ -7097,6 +7097,16 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		}
 		if (sor >= 4U)
 			return -EOPNOTSUPP;
+		/* Pascal GOP takeover: a SOR whose armed SOR_SET_CONTROL owner bits name a GOP head
+		 * keeps driving what the GOP lit. DFP_ASSIGN_SOR gives it to no other display; this
+		 * covers the OR_GET_INFO index of a board without SOR crossbar. Refused before
+		 * anything is pushed. */
+		if (dev->caps.core_channel_class == 0x987dU &&
+		    (readl(dev->disp_bar0 + 0x200U + sor * 0x20U) &
+		     nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU)) {
+			pr_info_ratelimited("nvidia_rs_modeset: head %u: SOR %u is the GOP's\n", head, sor);
+			return -EBUSY;
+		}
 
 		/* Up to 35 nvdisp_pb_push1 calls (280 bytes) when will_flip is true. */
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 640U)) {
