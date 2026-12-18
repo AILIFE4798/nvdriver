@@ -421,11 +421,17 @@ unsafe fn setup_maxwell_bar1(
     }
 }
 
+/// The GPU behind `pci` is Pascal (GP10x), from its live `NV_PMC_BOOT_0`.
+#[inline(always)]
+unsafe fn is_pascal(pci: *mut c_void) -> bool {
+    unsafe { family_from_boot0(rd32(pci, 0)) == ArchFamily::Pascal }
+}
+
 /// `NV_PDISP_EXCEPT(chn)` of the display in `pci`: `0x6101f0 + chn*0xc` up to GM20x, moved to
 /// `0x6111f0 + chn*0xc` on GP102+ (nouveau `gp102_disp_intr_error`).
 #[inline(always)]
 unsafe fn channel_exception_reg(pci: *mut c_void, chn_num: u32) -> u32 {
-    let pascal = unsafe { family_from_boot0(rd32(pci, 0)) } == ArchFamily::Pascal;
+    let pascal = unsafe { is_pascal(pci) };
     (if pascal { 0x6111f0 } else { 0x6101f0 }) + chn_num * 0x0c
 }
 
@@ -443,9 +449,7 @@ unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
         // exception has fired (0x61009c bit chn). Written with nothing pending, the strobe stays
         // latched while exception reporting is off (GTX 1060 boot display: 0x6111fc reads
         // 0x9000_013c after the init quiesce of Base 0).
-        if family_from_boot0(rd32(pci, 0)) == ArchFamily::Pascal
-            && rd32(pci, 0x61009c) & intr_bit == 0
-        {
+        if is_pascal(pci) && rd32(pci, 0x61009c) & intr_bit == 0 {
             return;
         }
         wr32(pci, 0x61009c, intr_bit);
