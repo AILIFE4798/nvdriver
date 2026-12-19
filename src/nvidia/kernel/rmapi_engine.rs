@@ -6011,16 +6011,26 @@ impl LiveEngine {
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
     /// see a clean PFIFO state.
+    ///
+    /// On Pascal the MMU fault units are not cleared here: they are first queued for RC
+    /// ([`Self::queue_pascal_mmu_faults`], which W1C-clears exactly the units it queued), and
+    /// `0x2100` bit 28 is not acknowledged (it follows `0x259c`; stock 580.178.04 never writes it
+    /// [A]). A unit the RC ring has no room for, one that faults meanwhile, or all of them when
+    /// the bitmap read fails, stay pending for the next poll instead of being dropped unreported.
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) {
-        self.clear_pfifo_pbdma_intrs_keeping(0);
+        self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal());
     }
 
-    /// [`Self::clear_pfifo_pbdma_intrs`], except that the MMU fault units in `keep_mmu_units` stay
-    /// pending in `0x259c` (and `0x2100` bit 28 is not acknowledged while any do), so the RC worker's
-    /// retry poll can still queue them.
+    /// [`Self::clear_pfifo_pbdma_intrs`] that drops pending MMU faults unreported: for teardown,
+    /// where no channel is left to notify.
     #[inline(never)]
-    fn clear_pfifo_pbdma_intrs_keeping(&self, keep_mmu_units: u32) {
+    fn clear_pfifo_pbdma_intrs_dropping_mmu_faults(&self) {
+        self.clear_pfifo_pbdma_intrs_inner(false);
+    }
+
+    #[inline(never)]
+    fn clear_pfifo_pbdma_intrs_inner(&self, capture_mmu_faults: bool) {
         if self.pci.is_null() {
             return;
         }
@@ -6044,7 +6054,10 @@ impl LiveEngine {
         if intr == u32::MAX {
             return;
         }
-        let intr_ack = if keep_mmu_units != 0 { intr & !(1 << 28) } else { intr };
+        if capture_mmu_faults {
+            self.queue_pascal_mmu_faults();
+        }
+        let intr_ack = if capture_mmu_faults { intr & !(1 << 28) } else { intr };
         if intr_ack != 0 {
             self.wr32(0x2100, intr_ack);
         }
@@ -6052,9 +6065,11 @@ impl LiveEngine {
         if fstat != 0 && fstat != u32::MAX {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
-        let fid = self.rd32(0x259c);
-        if fid != u32::MAX && fid & !keep_mmu_units != 0 {
-            self.wr32(0x259c, fid & !keep_mmu_units);
+        if !capture_mmu_faults {
+            let fid = self.rd32(0x259c);
+            if fid != 0 && fid != u32::MAX {
+                self.wr32(0x259c, fid);
+            }
         }
         self.flush_bus();
     }
@@ -7410,7 +7425,7 @@ impl LiveEngine {
                 let _ = self.rd32(0x200);
                 unsafe { nv_rs_os_busy_us(20) };
             }
-            self.clear_pfifo_pbdma_intrs();
+            self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
             // If a recovery step (fault cancel or CE reset) ran after an initial runlist
             // preempt timeout, clear the runlist failure ONLY when `RUNLIST_PREEMPT_REG`
             // independently confirms that all used runlist bits have retired. Never treat
@@ -7607,7 +7622,7 @@ impl LiveEngine {
                 quiesced && bar2_method_bufs_clean,
             );
         }
-        self.clear_pfifo_pbdma_intrs();
+        self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
         let bar1_clean = match self.restore_pascal_userd_bar1() {
             Ok(()) => true,
             Err(error) => {
@@ -8741,14 +8756,21 @@ impl LiveEngine {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
+        // On Pascal, real faults still pending are queued for RC first, and the ones the ring has
+        // no room for are left alone: only units the trigger raised are cleared here.
+        let uncaptured = if self.arch_mode.is_pascal() {
+            self.queue_pascal_mmu_faults()
+        } else {
+            0
+        };
         self.wr32(eng_reg, 0x100);
         for _ in 0..10_000 {
             let fault_id = self.rd32(0x259c);
             if fault_id == u32::MAX {
                 break;
             }
-            if fault_id != 0 {
-                self.wr32(0x259c, fault_id);
+            if fault_id & !uncaptured != 0 {
+                self.wr32(0x259c, fault_id & !uncaptured);
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
@@ -8898,10 +8920,10 @@ impl LiveEngine {
     /// the record goes to the fault service (`+0x138`, the RC path). Here each faulting unit is queued
     /// for the deferred RC worker as Xid 31 (`rc_recover_by_instance`: error notifier, channel/TSG
     /// disable, MMU fault cancel), with the faulting VA as `ex_mask:detail` and INFO as `warp_esr`. A
-    /// unit the RC ring has no room for stays pending (returned, and kept by the bulk clear); the
-    /// reservation then marks a retry poll, so the worker queues it again.
+    /// unit the RC ring has no room for stays pending (returned; no other Pascal path clears an
+    /// uncaptured unit); the reservation then marks a retry poll, so the worker queues it again.
     #[inline(never)]
-    fn queue_pascal_mmu_faults(&mut self) -> u32 {
+    fn queue_pascal_mmu_faults(&self) -> u32 {
         let Some(units) = self.read_pri_register(0x259c).filter(|&v| v != 0) else {
             return 0;
         };
@@ -8911,11 +8933,13 @@ impl LiveEngine {
                 continue;
             }
             let base = 0x2800 + unit * 0x10;
+            // The PRI-error heuristic fits the INST word (bits 31:30 unused) but not the payload:
+            // a fault VA such as 0x1_bad00000 is data.
             let (Some(inst), Some(va_lo), Some(va_hi), Some(info)) = (
                 self.read_pri_register(base),
-                self.read_pri_register(base + 4),
-                self.read_pri_register(base + 8),
-                self.read_pri_register(base + 0xc),
+                self.read_pci_checked(u64::from(base + 4)),
+                self.read_pci_checked(u64::from(base + 8)),
+                self.read_pci_checked(u64::from(base + 0xc)),
             ) else {
                 continue;
             };
@@ -8963,15 +8987,8 @@ impl LiveEngine {
                 self.wr32(0x2a00, rl_evt);
             }
         }
-        // Pascal MMU faults (bit 28) go to the RC worker before the bulk clear below, which W1C-clears
-        // `0x259c` and would otherwise drop them unreported.
-        let pending_mmu = if (fifo & (1 << 28)) != 0 && self.arch_mode.is_pascal() {
-            self.queue_pascal_mmu_faults()
-        } else {
-            0
-        };
         if (fifo & !0x4000_0000) != 0 {
-            self.clear_pfifo_pbdma_intrs_keeping(pending_mmu);
+            self.clear_pfifo_pbdma_intrs();
         }
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
@@ -14762,7 +14779,7 @@ mod tests {
 
     /// Engine on a mock GP10x with an MMU fault pending on unit 3: `0x2100` bit 28, `0x259c` bit 3 and
     /// the unit's record at `0x2830` (INST pointer 0x12345 in 4 KiB units, VA 0x0_dead0000, INFO 0x80).
-    fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard) -> LiveEngine {
+    fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {
         MOCK_PRAMIN.with(|m| {
             let mut b = m.borrow_mut();
             let p = b.as_mut().unwrap();
@@ -14773,7 +14790,10 @@ mod tests {
                 (0x2834, 0xdead_0000),
                 (0x2838, 0),
                 (0x283c, 0x80),
-            ] {
+            ]
+            .into_iter()
+            .chain(overrides.iter().copied())
+            {
                 p.plain_regs.insert(reg, val);
             }
         });
@@ -14798,7 +14818,7 @@ mod tests {
     fn pascal_mmu_fault_is_queued_for_rc_before_the_pfifo_clear() {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(false));
-        let mut eng = pascal_engine_with_mmu_fault(&mock);
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
         eng.service_interrupts();
         assert_eq!(
             SCHEDULED_RC.with(|v| v.borrow().clone()),
@@ -14814,11 +14834,40 @@ mod tests {
     fn pascal_mmu_fault_stays_pending_while_the_rc_ring_is_full() {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(true));
-        let mut eng = pascal_engine_with_mmu_fault(&mock);
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
         eng.service_interrupts();
         RC_RING_FULL.with(|f| f.set(false));
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x259c).iter().all(|&w| w & (1 << 3) == 0));
+        assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+        eng.clear_and_free();
+    }
+
+    /// The fault VA is data: a VA_LO of 0xbad00000 is not taken for a PRI error, so the fault is
+    /// still queued.
+    #[test]
+    fn pascal_mmu_fault_with_a_bad_looking_va_is_still_queued() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2834, 0xbad0_0000), (0x2838, 1)]);
+        eng.service_interrupts();
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 1, 0xbad0_0000, 0x80)]
+        );
+        eng.clear_and_free();
+    }
+
+    /// When the unit bitmap reads as a PRI error nothing is captured, and nothing is cleared
+    /// either: no `0x259c` write and no `0x2100` bit 28 acknowledge.
+    #[test]
+    fn pascal_mmu_faults_stay_pending_when_the_unit_bitmap_read_fails() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x259c, 0xbadf_5040)]);
+        eng.service_interrupts();
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(mock_writes_to(0x259c).is_empty());
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
         eng.clear_and_free();
     }
