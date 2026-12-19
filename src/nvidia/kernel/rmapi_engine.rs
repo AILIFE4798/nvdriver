@@ -8670,15 +8670,6 @@ impl LiveEngine {
         self.rc_clear_pgraph_exceptions_into(true, 0, None) == PgraphClearStatus::Cleared
     }
 
-    /// Clears post-fault PFIFO/PGRAPH (and, when `cancel_mmu_faults` is true, HUB MMU)
-    /// exception interrupts, resets stuck PGRAPH ctxsw state (only when `allow_gr0_reset`
-    /// is true, `is_faulting_context` confirms the resident context belongs to the faulting
-    /// TSG, and no uncaptured fatal exception is pending), preempts `runlist`, and
-    /// drains PGRAPH back to idle. Does NOT rearm the Linux IRQ handle; the caller
-    /// rearms after dropping `&mut LiveEngine`. Any distinct fatal PGRAPH exception
-    /// encountered before clearing is recorded into `follow_up`.
-    /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status_0x2640, gr_reset_in_flight)`.
-    #[inline(never)]
     /// Step 3 of [`Self::rc_clear_engine_faults`]: trigger an MMU fault on the engine
     /// (`NV_PFIFO_TRIGGER_MMU_FAULT` at `eng_reg`: ENABLE with fault id 0) and W1C it once it shows
     /// in `0x259c`. On Pascal, real faults still pending are queued for RC first and only the
@@ -8727,6 +8718,15 @@ impl LiveEngine {
         }
     }
 
+    /// Clears post-fault PFIFO/PGRAPH (and, when `cancel_mmu_faults` is true, HUB MMU)
+    /// exception interrupts, resets stuck PGRAPH ctxsw state (only when `allow_gr0_reset`
+    /// is true, `is_faulting_context` confirms the resident context belongs to the faulting
+    /// TSG, and no uncaptured fatal exception is pending), preempts `runlist`, and
+    /// drains PGRAPH back to idle. Does NOT rearm the Linux IRQ handle; the caller
+    /// rearms after dropping `&mut LiveEngine`. Any distinct fatal PGRAPH exception
+    /// encountered before clearing is recorded into `follow_up`.
+    /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status_0x2640, gr_reset_in_flight)`.
+    #[inline(never)]
     pub fn rc_clear_engine_faults(
         &mut self,
         runlist: u32,
@@ -8941,10 +8941,6 @@ impl LiveEngine {
         }
     }
 
-    /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
-    /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
-    /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
-    #[inline(never)]
     /// Pascal MMU faults: `NV_PFIFO_INTR_0` bit 28 with the faulting units in `0x259c` and each unit's
     /// record at `0x2800 + unit * 0x10` (INST: pointer `27:0` in 4 KiB units, VA_LO, VA_HI, INFO).
     /// Stock 580.178.04 `_nv027958rm` [A] reads `0x2100`, tests bit 28, then walks the 32 unit bits of
@@ -9011,6 +9007,10 @@ impl LiveEngine {
         units & !queued
     }
 
+    /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
+    /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
+    /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
+    #[inline(never)]
     pub fn service_interrupts(&mut self) {
         if !self.active || self.pci.is_null() {
             return;
