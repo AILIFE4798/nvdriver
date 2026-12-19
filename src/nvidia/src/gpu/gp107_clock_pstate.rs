@@ -14,9 +14,13 @@ const PSTATE_BYTES: usize = PSTATE_BASE_BYTES + DOMAIN_SLOTS * CLOCK_BYTES;
 const BASE_CLOCK_POINTER: usize = 0x38;
 const BASE_CLOCK_HEADER_GP102: u8 = 0x10;
 const BASE_CLOCK_HEADER_GP107: u8 = 0x12;
-const BASE_CLOCK_SLOTS: usize = 4;
-const BASE_CLOCK_SLOT_BYTES: usize = 10;
-const BASE_CLOCK_RECORD_BYTES: usize = 1 + BASE_CLOCK_SLOTS * BASE_CLOCK_SLOT_BYTES;
+// VPState 2.0 row: a base entry (header byte 2), then header byte 5 clock entries of
+// header byte 4 bytes each. `from_rom` admits only the 1 / 4 / 10 layout.
+const BASE_CLOCK_BASE_BYTES: usize = 1;
+const BASE_CLOCK_ENTRY_BYTES: usize = 4;
+const BASE_CLOCK_COUNT: usize = 10;
+const BASE_CLOCK_RECORD_BYTES: usize =
+    BASE_CLOCK_BASE_BYTES + BASE_CLOCK_COUNT * BASE_CLOCK_ENTRY_BYTES;
 const FREQUENCY_MASK: u32 = 0x3fff;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,18 +195,25 @@ impl<'a> ClockPstates<'a> {
         })
     }
 
+    /// Clock `clock_slot` of a VPState 2.0 row: the dword after the base entry at
+    /// `4 * clock_slot`, bits 13:0 in MHz. A zero value means the clock is absent.
+    ///
+    /// Evidence class: static analysis of 580.178.04 `_nv013055rm` (reported on
+    /// PR #530): it reads the dword at base entry size + 4 * k and keeps bits 13:0
+    /// as the clock and its presence test. Bits 27:14 hold a second 14-bit value,
+    /// which this reader does not use.
     fn decode_vpstate_slot(
         record: &[u8; BASE_CLOCK_RECORD_BYTES],
         clock_slot: usize,
     ) -> Option<BoostClock> {
-        if clock_slot >= BASE_CLOCK_SLOTS {
+        if clock_slot >= BASE_CLOCK_COUNT {
             return None;
         }
-        let offset = 1 + clock_slot * BASE_CLOCK_SLOT_BYTES + 2;
-        let value = le::idx::u16(record, offset);
+        let offset = BASE_CLOCK_BASE_BYTES + clock_slot * BASE_CLOCK_ENTRY_BYTES;
+        let value = le::idx::u32(record, offset) & FREQUENCY_MASK;
         (value != 0).then_some(BoostClock {
             pstate_id: 0xf - record[0],
-            frequency_mhz: u32::from(value) * 4,
+            frequency_mhz: value,
         })
     }
 
@@ -332,14 +343,16 @@ mod tests {
             for b in &mut rom[0x508..0x500 + h] {
                 *b = 0xff;
             }
-            let mut write_vp = |idx: usize, lvl: u8, mhz_div4: u16| {
+            let mut write_vp = |idx: usize, lvl: u8, mhz: u32| {
                 let off = 0x500 + h + idx * BASE_CLOCK_RECORD_BYTES;
                 rom[off] = lvl;
-                rom[off + 3..off + 5].copy_from_slice(&mhz_div4.to_le_bytes());
+                // Both 14-bit fields equal, as in the GP10x images in the PR #530 survey.
+                let word = mhz | (mhz << 14);
+                rom[off + 1..off + 5].copy_from_slice(&word.to_le_bytes());
             };
-            write_vp(0, 15, 2960 / 4);
-            write_vp(1, 15, 2960 / 4);
-            write_vp(2, vp2_lvl, 3164 / 4);
+            write_vp(0, 15, 2960);
+            write_vp(1, 15, 2960);
+            write_vp(2, vp2_lvl, 3164);
             rom
         };
 
@@ -390,5 +403,49 @@ mod tests {
                 .turbo_boost_clock(0),
             None
         );
+    }
+
+    fn vpstate_row(lvl: u8, clocks: &[u32]) -> [u8; BASE_CLOCK_RECORD_BYTES] {
+        let mut row = [0u8; BASE_CLOCK_RECORD_BYTES];
+        row[0] = lvl;
+        for (k, word) in clocks.iter().enumerate() {
+            let off = BASE_CLOCK_BASE_BYTES + k * BASE_CLOCK_ENTRY_BYTES;
+            row[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        row
+    }
+
+    #[test]
+    fn vpstate_clock_is_the_low_14_bits_of_its_dword() {
+        let mhz = |row: &[u8; BASE_CLOCK_RECORD_BYTES], k| {
+            ClockPstates::decode_vpstate_slot(row, k).map(|clock| clock.frequency_mhz)
+        };
+        // GTX 1080 Ti: 2960 and 3164 MHz GPC2CLK, both fields equal.
+        let row = vpstate_row(15, &[2960 | (2960 << 14), 3164 | (3164 << 14)]);
+        assert_eq!(
+            ClockPstates::decode_vpstate_slot(&row, 0),
+            Some(BoostClock {
+                pstate_id: 0,
+                frequency_mhz: 2960,
+            })
+        );
+        assert_eq!(mhz(&row, 1), Some(3164));
+        // 2961 is not a multiple of 4: the u16 at slot offset 2, times 4, read 2960.
+        let row = vpstate_row(15, &[2961 | (2961 << 14)]);
+        assert_eq!(mhz(&row, 0), Some(2961));
+        // Bits 14 and 15 (and the rest above 13) are not part of the clock.
+        let row = vpstate_row(15, &[2960 | 0x0000_c000]);
+        assert_eq!(mhz(&row, 0), Some(2960));
+        let row = vpstate_row(15, &[2960 | 0xffff_c000]);
+        assert_eq!(mhz(&row, 0), Some(2960));
+        // Bits 13:0 decide presence: only the upper field set is an absent clock.
+        let row = vpstate_row(15, &[2960 << 14]);
+        assert_eq!(mhz(&row, 0), None);
+        // Every clock of the row is addressable; past the last one is not.
+        let mut words = [0u32; BASE_CLOCK_COUNT];
+        words[BASE_CLOCK_COUNT - 1] = 1215;
+        let row = vpstate_row(15, &words);
+        assert_eq!(mhz(&row, BASE_CLOCK_COUNT - 1), Some(1215));
+        assert_eq!(mhz(&row, BASE_CLOCK_COUNT), None);
     }
 }

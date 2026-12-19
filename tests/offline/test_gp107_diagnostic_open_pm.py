@@ -110,6 +110,7 @@ struct nv_rs_gpu_owner {
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     int runtime_hshub_rc;
+    bool runtime_fast_tick;
     int runtime_error;
 };
 
