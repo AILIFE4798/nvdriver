@@ -2689,8 +2689,14 @@ fn try_gp107_runtime_pmu(
         fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
     }
     let clocks = unsafe { nv_rs_gp107_pmu_runtime_clock_control() };
+    // With the parameter off, GP107 boots the PMU without the clock policy (bootstrap-only).
+    // Every other chip routed here (GP102) keeps the no-clock path and its boot clocks, as
+    // before: the bootstrap-only mode has only been run on GP107.
+    if !clocks && profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+        return Ok(false);
+    }
     let pci = lease.pci_token();
-    let (firmware, board) = match gp107_firmware::prepare_runtime_pmu(lease, shadow, clocks) {
+    let (firmware, board) = match gp107_firmware::prepare_runtime_pmu(lease, shadow, profile.id, clocks) {
         Ok(prepared) => prepared,
         Err(error) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
@@ -2797,7 +2803,16 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+    // A session that cold-POSTed the board itself stays at boot clocks: PMU clock control
+    // after our own cold POST has not been run on any card (it is only verified on
+    // firmware-POSTed boards), so it falls through to the no-clock runtime below.
+    const NOTE_GP102_CLOCK_SKIPPED_AFTER_COLD_POST: u32 = 0x4c47_01f6;
+    let cold_posted = signed_post_fw.is_some();
+    if cold_posted {
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP102_CLOCK_SKIPPED_AFTER_COLD_POST, 1) };
+    }
+    if !cold_posted
+        && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
         && try_gp107_runtime_pmu(lease, profile, &graphics, shadow, fb_bytes)?
     {
         return Ok(true);

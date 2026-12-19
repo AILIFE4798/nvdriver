@@ -3414,6 +3414,18 @@ mod tests {
             "signed gate is chip-specific again"
         );
 
+        let clock = signed
+            .find("&& try_gp107_runtime_pmu(")
+            .expect("signed gate tries the PMU clock runtime");
+        let skip = signed
+            .find("if !cold_posted")
+            .expect("a session that cold-POSTed skips the PMU clock runtime");
+        assert!(signed.contains("let cold_posted = signed_post_fw.is_some();"));
+        assert!(
+            post < skip && skip < clock,
+            "clock runtime is no longer gated on the cold POST"
+        );
+
         let legacy = glue
             .split_once("fn boot_maxwell_pascal_pre_gsp_inner(")
             .and_then(|(_, rest)| rest.split_once("let posted_vram = if runtime {"))
