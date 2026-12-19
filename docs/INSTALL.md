@@ -37,6 +37,9 @@ sudo dnf install -y \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
+Install `xz` if the indexed modules needed for upgrade rollback use the
+`.ko.xz` format. The installer uses it to compare GNU build IDs.
+
 `tools/validate_all.sh --offline` also runs the host sanitizer fixtures, so the
 sanitizer runtimes must be present even when the kernel build succeeds without
 them. Install the package that matches the compiler's libasan soname: on
@@ -200,6 +203,19 @@ What `./install.sh` does automatically:
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` with the module options (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false` only under `AUTOLOAD=1`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
    Autoloading at boot is opt-in (`AUTOLOAD=1`): by default the installer loads the modules for the current boot only and writes no blacklist, so stock `nvidia` comes back on a reboot instead of a half-broken `nvidia_rs_drm` with `fbdev=0` and no stock driver behind it. That live rewrite does not touch the initramfs: if the image still embeds an earlier nvdriver blacklist, rebuild it before rebooting (Step 5).
+
+The installer requires a readable, permissive module signature and lockdown
+policy and an unsigned image with a matching loaded-module build ID
+before replacing a loaded companion it might need to restore. The build ID
+does not verify an appended module signature. If the policy is unreadable, make
+the running kernel's policy available, including lockdown status in securityfs.
+If rollback still cannot be verified, use a maintenance boot with the
+affected modules unloaded.
+
+The installer also checks that it can recreate any existing device aliases
+before it starts teardown. If a stock NVIDIA UVM or DRM module conflicts
+with a mounted NVDRIVER alias, arrange a maintenance state with the
+conflicting module or alias absent before running the installer.
 
 #### Common `./install.sh` options
 
@@ -426,13 +442,49 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
+- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel. The matching NVIDIA driver object supplies the optional PMU packs for automatic boost.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
+
+On GP107, the optional `gp107-nvenc.fw` pack enables the first hardware
+encoder. The extraction command above includes it. Without the pack, CUDA
+remains available and encoder allocations are rejected. The installer
+extracts and installs this pack by default when the matching RM object is
+available. H.264 encoding has been verified only on the Quadro P2000 Mobile.
+A [Quadro P620 report](https://github.com/nvdriver/nvdriver/pull/332#issuecomment-7487612224)
+describes an encoder hang followed by CUDA context creation failures; the
+cause is unresolved. To use CUDA without the optional encoder firmware,
+set `EXTRACT_FIRMWARE=0` when running the installer, supply the other
+required firmware separately, and omit `gp107-nvenc.fw` from both the
+staged `target/firmware/nvidia-rs/` tree and the installed firmware search
+paths. Disabling automatic extraction alone does not prevent the installer
+from copying an already staged pack.
+
+If GP107 initialization stops for insufficient memory, look in the kernel
+log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit
+hexadecimal value is usable VRAM in MiB after the driver's VRAM cap. For
+example, a 512 MiB cap reports `00000200` even when the GPU has more memory.
+Check the `vram_limit_mb` setting and any per-device `vram_limit_mb_map` override
+before investigating platform firmware. A zero value without a cap can
+indicate that the platform firmware did not initialize the GPU.
 
 ### GP104 recovery after a Devinit DMA timeout
 
 If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
+
+### Preparing a GP107 device for manual unbind
+
+Close GPU applications first. As root, write `1` to
+`/sys/bus/pci/devices/<BDF>/prepare_remove` before writing the device address
+to the driver's `unbind` file. Preparation stops the runtime worker and
+blocks new runtime starts until the next bind. Only proceed with unbind if
+preparation succeeds. If preparation is interrupted or times out, the driver
+keeps the device bound while the worker retires, and the write can be retried.
+
+If firmware retirement fails and the driver reports that a reboot is required,
+it retains the hardware backing and keeps the module pinned. Reboot before
+trying to bind this GPU again or unload the module.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

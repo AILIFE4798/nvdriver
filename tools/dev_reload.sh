@@ -4,8 +4,9 @@
 #   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
 #
 # NV_RS_DEV_RELOAD_BDF is required and names the only GPU this script may unbind; it also becomes
-# pci_target. Nothing else is bound or reset. Extra parameters are passed to insmod as given
-# (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
+# pci_target. Serialize this script with PCI bind/unbind and hotplug because driver unregister
+# can detach devices bound after the final inventory check. Extra parameters are passed to insmod
+# as given (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
 #
 # Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
 # The runtime thread keeps a module reference while a GPU is bound, so the script first
@@ -28,10 +29,34 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
-for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-    [ -e "$d" ] || continue
-    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
-done
+check_binding_scope() {
+    for bound in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+        [ -e "$bound" ] || continue
+        [ "${bound##*/}" = "$1" ] && continue
+        if [ -n "$1" ]; then
+            echo "refusing: nvidia_rs is also bound to ${bound##*/}; only $1 is allowed" >&2
+        else
+            echo "refusing: nvidia_rs is also bound to ${bound##*/}; module removal requires no PCI bindings" >&2
+        fi
+        return 1
+    done
+    return 0
+}
+check_binding_scope "$NV_RS_DEV_RELOAD_BDF" || exit 2
+selected_device="/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF"
+read_selected_binding() {
+    if [ -e "$selected_device" ]; then
+        # The driver symlink is recreated on bind. The PCI device it points to
+        # can survive an unbind and rebind, so stat the link itself.
+        stat -c '%d:%i' -- "$selected_device"
+    else
+        printf 'unbound\n'
+    fi
+}
+initial_binding=$(read_selected_binding) || exit 2
+selected_binding_matches() {
+    current_binding=$(read_selected_binding) && [ "$current_binding" = "$initial_binding" ]
+}
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -67,10 +92,13 @@ if [ -e /sys/module/nvidia_rs_modeset ]; then
         v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
         [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS $p=$v"
     done
-    if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
-        v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
-        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
-    fi
+    for p in virtual_heads max_alloc_mb; do
+        param="/sys/module/nvidia_rs_modeset/parameters/$p"
+        if [ -r "$param" ]; then
+            v=$(cat "$param" 2>/dev/null)
+            case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS $p=$v" ;; esac
+        fi
+    done
 fi
 
 if [ -e /sys/module/nvidia_rs_drm ]; then
@@ -120,6 +148,23 @@ apply_saved_aliases() (
     set -- $SAVED_ALIASES
     sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
 )
+
+restore_scope_aliases() {
+    [ -n "$SAVED_ALIASES" ] || return 0
+    if [ "$1" = still-bound ] && [ "$initial_binding" != unbound ] && selected_binding_matches &&
+        apply_saved_aliases --bind; then
+        return 0
+    fi
+    echo "After verifying the original device nodes are available again, restore the saved aliases:" >&2
+    (
+        set -f
+        # The snapshot contains only validated alias names.
+        printf '  sudo bash tools/bind_dev_nodes.sh --bind --only'
+        # shellcheck disable=SC2086
+        printf ' %s' $SAVED_ALIASES
+        printf '\n'
+    ) >&2
+}
 
 stop_persistence() {
     command -v systemctl >/dev/null 2>&1 || return 0
@@ -173,7 +218,50 @@ restore_persistence() {
     fi
 }
 
+report_draining_gpu() {
+    echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
+    if [ "$PERSISTED" -ne 0 ]; then
+        echo "Restore nvidia-persistenced after the driver and device nodes are usable again." >&2
+    fi
+}
+
+report_reload_recovery() {
+    alias_state=$1
+    pending=${2:-}
+    if [ -n "$pending" ]; then
+        echo "Confirm removal of $pending has finished before using the saved recovery settings." >&2
+    fi
+    if [ "$RELOAD_MODESET" -ne 0 ] && { [ -n "$pending" ] || [ ! -e /sys/module/nvidia_rs_modeset ]; }; then
+        echo "Use modeset and DRM companion images that match the still-loaded core." >&2
+        printf 'Saved modeset arguments%s\n' "$MODESET_ARGS" >&2
+        alias_state=display-removed
+    fi
+    if [ "$RELOAD_DRM" -ne 0 ] && { [ -n "$pending" ] || [ ! -e /sys/module/nvidia_rs_drm ]; }; then
+        if [ "$alias_state" != display-removed ]; then
+            echo "Use DRM companion images that match the still-loaded core." >&2
+        fi
+        echo "Restore any missing modeset companion before DRM." >&2
+        printf 'Saved DRM arguments%s\n' "$DRM_ARGS" >&2
+    fi
+    restore_scope_aliases "$alias_state"
+    if [ "$GP107_PREPARED" -ne 0 ]; then
+        report_draining_gpu
+    elif [ "$PERSISTED" -ne 0 ]; then
+        echo "Restore nvidia-persistenced after verifying the GPU binding, display modules and device nodes." >&2
+    fi
+}
+
+restart_old_persistence() {
+    if [ "$GP107_PREPARED" -ne 0 ]; then
+        report_draining_gpu
+    else
+        # Not draining: restart through the guarded restore_persistence path.
+        restore_persistence || :
+    fi
+}
+
 PERSISTED=0
+GP107_PREPARED=0
 SAVED_ALIASES=
 if [ -e /sys/module/nvidia_rs ]; then
     SAVED_ALIASES=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || {
@@ -192,14 +280,27 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
+    if ! selected_binding_matches; then
+        echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
+        restart_old_persistence
+        exit 1
+    fi
+    prepare="$selected_device/prepare_remove"
+    if [ "$initial_binding" != unbound ] && [ -e "$prepare" ]; then
+        if ! printf '1\n' | sudo tee "$prepare" >/dev/null; then
+            echo "prepare_remove could not confirm GP107 retirement; aborting before alias or PCI unbind." >&2
+            report_draining_gpu
+            exit 1
+        fi
+        GP107_PREPARED=1
+    fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
         if [ -n "$SAVED_ALIASES" ]; then
             apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
         fi
-        # No module teardown has started; restore the original service intent.
-        restore_persistence || :
+        restart_old_persistence
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
@@ -207,9 +308,12 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_wait nvidia_rs_drm || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             # A timed-out worker may still unregister devices; do not race it.
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                report_reload_recovery manual nvidia_rs_drm
+                exit 1
+            fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
     fi
@@ -217,34 +321,52 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                report_reload_recovery manual nvidia_rs_modeset
+                exit 1
+            fi
             if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
     fi
-    # Every PCI domain, not only 0000.
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-        [ -e "$d" ] || continue
-        echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
+    # Bindings can change while the display modules are being removed.
+    if ! check_binding_scope "$NV_RS_DEV_RELOAD_BDF"; then
+        report_reload_recovery still-bound
+        exit 1
+    fi
+    if ! selected_binding_matches; then
+        echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
+        report_reload_recovery still-bound
+        exit 1
+    fi
+    if [ "$initial_binding" != unbound ]; then
+        printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
         if kill -0 "$UNBIND" 2>/dev/null; then
-            echo "unbind of ${d##*/} has not returned after 60 s; not attempting rmmod or insmod."
+            echo "unbind of $NV_RS_DEV_RELOAD_BDF has not returned after 60 s; not attempting rmmod or insmod."
+            echo "Before retrying, confirm the outstanding PCI unbind has finished." >&2
+            report_reload_recovery manual
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-        if ! wait "$UNBIND" || [ -e "$d" ]; then
-            echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
+        if ! wait "$UNBIND" || [ -e "$selected_device" ]; then
+            echo "unbind of $NV_RS_DEV_RELOAD_BDF failed; not attempting rmmod or insmod." >&2
+            report_reload_recovery manual
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-    done
+    fi
+    if ! check_binding_scope ""; then
+        report_reload_recovery detached
+        exit 1
+    fi
     rmmod_wait nvidia_rs || exit 1
 fi
 

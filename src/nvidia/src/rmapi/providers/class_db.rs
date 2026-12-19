@@ -514,6 +514,13 @@ mod tests {
     }
 
     #[test]
+    fn gp107_reports_the_pascal_encoder_on_nvenc0() {
+        let mut records = records_for_arch([0x130, 7, 0xa1], Stage::Swept(PRESENT));
+        assert!(records.any(|record| record == (0xc2b7, 0xe97b6c00)));
+        assert_eq!(map_class_for_arch([0x140, 0, 0xa1], 0xc3b7), Some(0xc3b7));
+    }
+
+    #[test]
     fn gv11b_filters_discrete_bar0_media_engines() {
         let mut list = [0u8; 800];
         let count = class_list_for_arch([0x150, 0xb, 0xa2], Stage::Swept(ABSENT), 200, &mut list)

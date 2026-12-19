@@ -168,7 +168,11 @@ pub fn service<S: Io>(
     // establish a halt for the wake margin and one-shot ICD dump.
     let dispatch = dispatch_before_halt(io, transport, reply, &mut pass);
     let halt = if pass.pending & BIT_HALT != 0 {
-        io.halted()
+        if transport.is_gp107() {
+            transport.handle_halt(io)
+        } else {
+            io.halted()
+        }
     } else {
         Ok(())
     };
@@ -177,6 +181,12 @@ pub fn service<S: Io>(
     io.write32(IRQSCLR, pass.pending)?;
     if serviced {
         if !transport.is_ready() {
+            // GP107 startup owns the firmware INIT status. The queue was
+            // never constructed on error, so skip the head and tail reads.
+            if transport.is_gp107() && pass.init.is_some_and(|status| status != NvStatus::OK) {
+                pass.after = pending(io)?;
+                return Ok(pass);
+            }
             // The original calls through the unbuilt message queue here.
             return Err(INVALID_STATE);
         }
