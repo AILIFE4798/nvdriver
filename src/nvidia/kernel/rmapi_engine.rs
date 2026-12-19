@@ -8919,7 +8919,9 @@ impl LiveEngine {
     /// `0x259c`: each record is filled through a HAL read (`+0x570`), logged, `0x259c` is W1C-cleared and
     /// the record goes to the fault service (`+0x138`, the RC path). Here each faulting unit is queued
     /// for the deferred RC worker as Xid 31 (`rc_recover_by_instance`: error notifier, channel/TSG
-    /// disable, MMU fault cancel), with the faulting VA as `ex_mask:detail` and INFO as `warp_esr`. A
+    /// disable), with the faulting VA as `ex_mask:detail` and INFO as `warp_esr`. No MMU cancel: these
+    /// faults are not replayable, and in a stock trace the W1C of `0x259c` is followed by the engine
+    /// reset (`NV_PMC_ENABLE`), not by an invalidate with cancel (that is UVM's, for replayable ones). A
     /// unit the RC ring has no room for stays pending (returned; no other Pascal path clears an
     /// uncaptured unit); the reservation then marks a retry poll, so the worker queues it again.
     #[inline(never)]
