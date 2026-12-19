@@ -26631,3 +26631,95 @@ fn pascal_global_sm_order_matches_programmed_order_580_and_r620() {
         Some(status::INVALID_PARAM_STRUCT)
     );
 }
+
+#[test]
+fn gp10x_recorded_engine_lists_are_board_scoped() {
+    for (boot, pci, fuse_read) in [
+        (0x1320_00a1, 0x1b06_10de, true),
+        (0x1320_00a1, 0x1b00_10de, true),
+        (0x1340_00a1, 0x1b81_10de, true),
+        (0x1360_00a1, 0x1c03_10de, true),
+        (0x1370_00a1, 0x1c82_10de, true),
+        (0x1370_00a1, 0x1cba_10de, true),
+        (0x1340_00a1, 0x1b06_10de, true),
+        (0x1360_00a1, 0x1c07_10de, true),
+        (0x1320_00a1, 0x1c07_10de, true),
+        (0x1320_00a1, 0x1b81_10de, true),
+        // Swept, but the display fuse was never read: no list, as on the generic path.
+        (0x1320_00a1, 0x1b06_10de, false),
+        (0x1320_00a1, 0x1b00_10de, false),
+        (0x1340_00a1, 0x1b81_10de, false),
+        (0x1360_00a1, 0x1c07_10de, false),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = (pci >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(boot, pci, 0x10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut registers = [0xbadf_5040; super::node::ATTACH_REGISTERS.len()];
+        registers[0] = 0xa;
+        registers[1] = 1;
+        node.gpu_attach_registers(0, &registers).unwrap();
+        if !fuse_read {
+            node.gpus.facts_mut(0xb300).unwrap().display_fuse = None;
+        }
+        let mut expected = std::vec![0xa5; kernel_ce::ENGINES_BYTES];
+        if !fuse_read {
+            assert!(node.gpus.facts(0xb300).unwrap().engine_stage().is_none());
+        } else if (pci == 0x1b06_10de && boot == 0x1320_00a1)
+            || (pci == 0x1b81_10de && boot == 0x1340_00a1)
+        {
+            expected[..4].copy_from_slice(&10u32.to_le_bytes());
+            for (i, engine) in [1u32, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26]
+                .iter()
+                .enumerate()
+            {
+                expected[4 + 4 * i..8 + 4 * i].copy_from_slice(&engine.to_le_bytes());
+            }
+        } else if pci == 0x1c07_10de && boot == 0x1360_00a1 {
+            expected[..4].copy_from_slice(&7u32.to_le_bytes());
+            for (i, engine) in [1u32, 9, 10, 11, 12, 0x22, 0x26].iter().enumerate() {
+                expected[4 + 4 * i..8 + 4 * i].copy_from_slice(&engine.to_le_bytes());
+            }
+        } else if matches!(pci, 0x1cba_10de | 0x1c82_10de) {
+            assert_eq!(
+                kernel_ce::gp107_four_copy_engine_list(&mut expected, false),
+                status::OK
+            );
+        } else {
+            let facts = node.gpus.facts(0xb300).unwrap();
+            let stage = facts.engine_stage().unwrap();
+            assert_eq!(
+                kernel_ce::engines_for_arch(facts.arch(), stage, &mut expected),
+                status::OK
+            );
+        }
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let mut request = [0u8; 32];
+        request[..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&CMD_ENGINES.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(kernel_ce::ENGINES_BYTES as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5; kernel_ce::ENGINES_BYTES];
+        let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+        let status = if fuse_read {
+            0
+        } else {
+            status::NOT_SUPPORTED.0
+        };
+        assert_eq!((rc, word(&reply, 28)), (0, status));
+        assert_eq!(params, expected, "boot={boot:08x} pci={pci:08x}");
+    }
+}

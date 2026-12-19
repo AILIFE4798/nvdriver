@@ -815,24 +815,45 @@ fn gp104_cold_post(
     Err(-5)
 }
 
-/// Run GP104 Devinit before Pascal runtime or framebuffer discovery.
+/// Whether a board on the Pascal Devinit-on-PMU cold POST list
+/// (`ChipId::takes_pascal_devinit_cold_post`) has completed Devinit with no
+/// cold-POST step outstanding. Until then its framebuffer registers say nothing
+/// about DRAM, and the board belongs to `gp104_runtime_vram`, which posts it or
+/// reports why it cannot.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gp104_devinit_settled(guard: &mut LockedGpuRegisters, device: u16) -> bool {
+    matches!(
+        guard.devinit_progress().get(),
+        DevinitProgress::Fresh | DevinitProgress::Idle
+    ) && match vbios_devinit::gp104_posted(guard) {
+        Some(posted) => posted,
+        // As in gp104_runtime_vram (#1588): an unreadable completion marker on a fresh
+        // Quadro P400 is not evidence of a cold board, so its geometry is read as before.
+        None => device == nv_rs_core::gpu::legacy_hal::chip::QUADRO_P400_PCI_DEVICE,
+    }
+}
+
+/// Run the Pascal Devinit-on-PMU cold POST (verified GP102/GP104/GP107 boards plus
+/// opt-in Pascal boards via `pascal_cold_post_unverified`) before runtime or framebuffer
+/// discovery.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn gp104_runtime_vram(
     guard: &mut LockedGpuRegisters,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     device: u16,
     allow_unverified: bool,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
-    const TESLA_P4: u16 = 0x1bb3;
-    const GTX_1070: u16 = 0x1b81;
-    // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
-    const QUADRO_P400: u16 = 0x1cb3;
-    if vbios_devinit::is_gtx_1080(device) {
-        return Ok(None);
-    }
-    let verified_device = matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400);
-    if !allow_unverified && !verified_device {
+    use nv_rs_core::gpu::legacy_hal::chip::{
+        ChipId, GTX_1070_PCI_DEVICE, QUADRO_P400_PCI_DEVICE, TESLA_P4_PCI_DEVICE,
+    };
+    let verified_device = chip.takes_pascal_devinit_cold_post(device)
+        || matches!(device, TESLA_P4_PCI_DEVICE | GTX_1070_PCI_DEVICE | QUADRO_P400_PCI_DEVICE);
+    if !chip.takes_pascal_devinit_cold_post(device)
+        && !verified_device
+        && !allow_unverified
+    {
         return Ok(None);
     }
     let progress = guard.devinit_progress().get();
@@ -849,18 +870,28 @@ pub(crate) fn gp104_runtime_vram(
     }
     // Bind the chip-specific Devinit preparation to the device that admitted this path:
     // refuse before programming anything when PMC_BOOT_0 cannot be read or disagrees.
-    let chip = PascalDevinitChip::from_boot0(guard.read(0x0).ok()).ok_or(-5)?;
-    if verified_device && !chip.matches_verified_device(device) {
-        return Err(-5);
-    }
-    if !vbios_devinit::cold_post_admitted(device, chip, allow_unverified) {
-        // #545 reports cold GP102 and GTX 1080 legacy-path failures; #545/#1580 own those boards.
+    let boot0 = guard.read(0x0).ok();
+    let devinit_chip = PascalDevinitChip::from_boot0(boot0).ok_or(-5)?;
+    if verified_device {
+        let expected_arch = match chip {
+            ChipId::Gp102 => 0x132,
+            ChipId::Gp104 => 0x134,
+            ChipId::Gp107 => 0x137,
+            _ => return Err(-5),
+        };
+        let actual_arch = boot0.map(|v| (v >> 20) & 0x1ff);
+        if !chip.takes_pascal_devinit_cold_post(device) || actual_arch != Some(expected_arch) {
+            return Err(-5);
+        }
+    } else if !vbios_devinit::cold_post_admitted(device, devinit_chip, allow_unverified) {
         return Ok(None);
     }
     if progress == DevinitProgress::DmaRetained {
         return Err(-5);
     }
-    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) && device == GTX_1070 {
+    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle)
+        && device == nv_rs_core::gpu::legacy_hal::chip::GTX_1070_PCI_DEVICE
+    {
         // A firmware-initialized 1070 can already report usable memory.
         let raw = guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)?;
         if raw == u32::MAX || raw >> 20 == 0xbad {
@@ -879,7 +910,7 @@ pub(crate) fn gp104_runtime_vram(
         // An unreadable completion marker is not evidence of a cold board: on a P400 that this
         // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
         // behaviour). Only a readable "not posted" marker starts the cold POST.
-        None if device == QUADRO_P400
+        None if device == nv_rs_core::gpu::legacy_hal::chip::QUADRO_P400_PCI_DEVICE
             && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) =>
         {
             return Ok(None);
@@ -892,7 +923,7 @@ pub(crate) fn gp104_runtime_vram(
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let prom = capture_gp104_prom(guard)?;
-        gp104_cold_post(guard, firmware, prom.as_slice(), chip)?;
+        gp104_cold_post(guard, firmware, prom.as_slice(), devinit_chip)?;
     } else {
         reconcile_gp104_bus(guard)?;
     }

@@ -67,6 +67,7 @@ pub(super) struct RecordingEngine {
     pub no_replayable_faults: bool,
     pascal_pool: Option<u64>,
     pub(super) gp107_ramfc: bool,
+    pub(super) cuda_boost_provider: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     userd_block_owners: BTreeMap<(u32, u32), u64>,
@@ -103,6 +104,7 @@ impl Default for RecordingEngine {
             no_replayable_faults: false,
             pascal_pool: None,
             gp107_ramfc: false,
+            cuda_boost_provider: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
@@ -144,6 +146,23 @@ impl Engine for RecordingEngine {
     }
     fn uses_gp107_ramfc(&self, _: u32) -> bool {
         self.gp107_ramfc
+    }
+    fn has_cuda_boost_provider(&self, _: u32) -> bool {
+        self.cuda_boost_provider
+    }
+    fn gp107_cuda_boost(
+        &mut self,
+        _: u32,
+        _: u32,
+        handle: u32,
+        flags: u32,
+        duration: u32,
+        destroy: bool,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "cuda boost {handle:x} {flags:x} {duration:x} {destroy}"
+        ));
+        self.result("cuda_boost")
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
@@ -5109,10 +5128,48 @@ fn gp107_allocates_both_pascal_copy_classes() {
     }
 }
 
+/// PERF_BOOST goes to the PMU clock provider only where the chip has one. A signed-runtime chip
+/// without a provider (GP104, GP106) keeps the generic `OK` every other GPU returns.
+#[test]
+fn perf_boost_reaches_the_clock_provider_only_where_one_exists() {
+    let mut world = World::new();
+    world.engine.gp107_ramfc = true;
+    world.engine.fail = Some(("cuda_boost", NvStatus::NOT_SUPPORTED));
+    world.engine.take();
+    assert_eq!(world.control(SUBDEVICE, gpu::CMD_PERF_BOOST, &[0; 8]).0, 0);
+    assert!(world.engine.take().is_empty());
+
+    world.engine.cuda_boost_provider = true;
+    let mut params = [0u8; 8];
+    params[0] = 0x11;
+    params[4] = 5;
+    assert_eq!(
+        world.control(SUBDEVICE, gpu::CMD_PERF_BOOST, &params).0,
+        NvStatus::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        world.engine.take(),
+        [format!("cuda boost {SUBDEVICE:x} 11 5 false")]
+    );
+}
+
+/// Every chip on the GP107 retire path keeps a caller's USERD buffer reserved while a channel
+/// still points into it: GP107, and GP102, GP104 and GP106 since they joined that path.
 #[test]
 fn gp107_caller_video_userd_remains_reserved_until_the_last_channel_is_freed() {
+    for (boot0, device) in [
+        (0x1370_00a1, 0x1cba_10de),
+        (0x1320_00a1, 0x1b06_10de),
+        (0x1340_00a1, 0x1b81_10de),
+        (0x1360_00a1, 0x1c03_10de),
+    ] {
+        caller_video_userd_remains_reserved(boot0, device);
+    }
+}
+
+fn caller_video_userd_remains_reserved(boot0: u32, device: u32) {
     let mut world = World::bare();
-    let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+    let mut facts = GpuFacts::new(boot0, device, 0x0000_10de, 0xa1);
     facts.video = v100().facts.unwrap().video;
     world.node.gpus.set_facts(GPU, facts).unwrap();
     world.engine.gp107_ramfc = true;
@@ -7946,4 +8003,131 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![0, 1]);
+}
+
+#[test]
+fn gp102_device_parent_copy_channel_preempts_its_implicit_tsg_before_removal() {
+    use crate::rmapi::providers::class_db::DisplayFuse;
+    use crate::rmapi::providers::kernel_ce::CeMapping;
+
+    for (gp107_ramfc, scheduled, timeout) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let mut world = World::bare();
+        world.engine.gp107_ramfc = gp107_ramfc;
+        let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        facts.swept = true;
+        facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+        facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x130, 2, 0xa1]).unwrap());
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        let client = world.client;
+        world.populate(client);
+        world.engine.ce2_runlist = Some(5);
+        let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+        params.space = SPACE;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(
+                    CH0,
+                    0x5c00_0030,
+                    channel::CLASS_COPY_PASCAL_A,
+                    &copy_params(0, 2)
+                )
+                .0,
+            0
+        );
+        let info = world
+            .node
+            .classes
+            .channels
+            .channel_info(client, CH0)
+            .unwrap();
+        let (id, group) = (info.id, info.group_id);
+        world.engine.take();
+        if scheduled {
+            assert_eq!(
+                world
+                    .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+                    .0,
+                0
+            );
+            let ops = world.engine.take();
+            assert!(ops.iter().any(|op| op.starts_with("runlist-group ")));
+            assert!(ops.iter().any(|op| op.starts_with("runlist-channel ")));
+        }
+        if timeout {
+            world.engine.fail = Some(("preempt", NvStatus(0x65)));
+        }
+        assert_eq!(world.free(CH0), 0);
+        let mut ops = world.engine.take();
+        let unbind = format!("unbind ch={id:x}");
+        let free = format!("instance-free ch={id:x} {:x}", info.instance.address);
+        if timeout {
+            for attempt in 0..2 {
+                assert!(!ops.contains(&unbind));
+                assert!(!ops.contains(&free));
+                assert!(world
+                    .node
+                    .classes
+                    .channels
+                    .channels
+                    .iter()
+                    .flatten()
+                    .any(|ch| ch.retire_pending && ch.id == id && ch.instance == info.instance));
+                if attempt == 0 {
+                    world
+                        .node
+                        .classes
+                        .channels
+                        .reap_retired_channels(&mut world.engine, GPU, 5);
+                    ops = world.engine.take();
+                }
+            }
+            world.engine.fail = None;
+            world
+                .node
+                .classes
+                .channels
+                .reap_retired_channels(&mut world.engine, GPU, 5);
+            ops = world.engine.take();
+            assert!(!world
+                .node
+                .classes
+                .channels
+                .channels
+                .iter()
+                .flatten()
+                .any(|ch| ch.id == id));
+        }
+        let first = |name: &str| ops.iter().position(|op| op == name);
+        let preempt = first(&format!("preempt group={group:x} wait=1 timeout=None"))
+            .expect("implicit TSG preempt");
+        assert!(first(&format!("disable ch={id:x}")).unwrap() < preempt);
+        assert!(preempt < first(&format!("unbind ch={id:x}")).unwrap());
+        assert!(first(&unbind).unwrap() < first(&free).unwrap());
+        if scheduled && !timeout {
+            assert!(preempt < first("runlist-submit rl=5").unwrap());
+            assert!(
+                first("runlist-submit rl=5").unwrap()
+                    < first(&format!("unbind ch={id:x}")).unwrap()
+            );
+        } else if timeout {
+            assert!(first("runlist-submit rl=5").unwrap() < first(&unbind).unwrap());
+        } else {
+            assert!(first("runlist-submit rl=5").is_none());
+        }
+    }
 }

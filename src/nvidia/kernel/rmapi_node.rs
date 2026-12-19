@@ -2832,7 +2832,11 @@ fn stop_retained_channel(
     use nv_rs_core::rmapi::status;
 
     if evict_main {
-        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+        // `evict_ctx` disables the channel before it points NV_RAMIN_ENGINE_WFI_PTR at
+        // VA 0. The caller records a signed-runtime channel as stopped (disabled) or, when
+        // the stop is unconfirmed, as stop-pending; `stop_channel` re-enables neither when
+        // a sibling leaves the group.
+        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance).status;
     }
     let disabled = engine.disable(info.gpu, info.id);
     if disabled != status::OK {
@@ -4278,6 +4282,19 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
+/// Runs the same stall interrupt service as `MC_SERVICE_INTERRUPTS` (`0x20801702`) for one GPU.
+///
+/// # Safety
+/// Caller holds the RM API node lock (`nv_rs_rmapi_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
+    unsafe {
+        if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            engine.service_interrupts();
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn with_runtime_bar1_engines<T>(run: impl FnOnce(&mut LiveEnginePool) -> T) -> T {
     unsafe extern "C" {
@@ -4363,16 +4380,19 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             nv_rs_rm_api_unlock();
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
             nv_rs_rmapi_node_lock();
+            crate::gp102_events::release_stopped(pci);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 node.classes.channels.clear_deferred_instances(gpu_id);
-                node.recover_mem_mapper_map_pins(
-                    &mut KernelOs,
-                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                    gpu_id,
-                    false,
-                );
+                if !lost {
+                    node.recover_mem_mapper_map_pins(
+                        &mut KernelOs,
+                        &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                        gpu_id,
+                        false,
+                    );
+                }
                 // Release kernel `ioremap_wc` dynamic BAR1 mappings and remove stale dynamic
                 // BAR1 mapping records before hardware teardown reclaims the BAR1 aperture,
                 // so a later re-activation can neither alias a stale kernel `ioremap` nor
@@ -4421,6 +4441,15 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 crate::uvm_interface_ffi::retire_gpu_channels_locked(gpu_id);
             }
             return Ok(());
+        }
+        // No GPU id any more (removed): only a stopped GP102 event slot can be left to free,
+        // in the same lock order as above.
+        if crate::gp102_events::awaits_release(pci) {
+            nv_rs_rm_api_unlock();
+            nv_rs_rmapi_node_lock();
+            crate::gp102_events::release_stopped(pci);
+            nv_rs_rmapi_node_unlock();
+            nv_rs_rm_api_lock();
         }
         Err(-19)
     }

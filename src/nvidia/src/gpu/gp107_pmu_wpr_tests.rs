@@ -4,7 +4,7 @@ use super::{
     compose_pmu_clients, compose_with_pmu, write_pmu_entry, AuxiliaryWprClients, Error,
     GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware,
 };
-use crate::gpu::firmware_pack::{Pack, Record};
+use crate::gpu::firmware_pack::{Pack, Record, MAGIC, VERSION};
 use crate::gpu::firmware_unpack::{unpack, Limits, Workspace};
 use std::env;
 use std::fs;
@@ -32,6 +32,62 @@ fn words(slice: &[u8], count: usize) -> impl Iterator<Item = u32> + '_ {
     (0..count).map(|index| word(slice, index * 4))
 }
 
+#[test]
+fn prepare_remove_reports_the_stored_error_only_after_a_finished_quarantined_stop() {
+    assert_eq!(
+        super::prepare_remove_quarantine_error(0, true, -5),
+        Some(-5)
+    );
+    assert_eq!(super::prepare_remove_quarantine_error(0, true, 0), Some(0));
+    assert_eq!(super::prepare_remove_quarantine_error(0, false, -5), None);
+    // -110 is ETIMEDOUT, -4 is EINTR. Both stay retryable.
+    assert_eq!(super::prepare_remove_quarantine_error(-110, true, -5), None);
+    assert_eq!(super::prepare_remove_quarantine_error(-4, true, -5), None);
+
+    let owner = include_str!("../../../../kernel-open/nvidia/gpu_owner.c");
+    let start = owner
+        .find("int nv_rs_gpu_owner_prepare_remove(")
+        .expect("prepare_remove");
+    let body = &owner[start..];
+    let end = body
+        .find("\nvoid nv_rs_gpu_owner_begin_remove(")
+        .expect("begin_remove");
+    let body = &body[..end];
+    assert!(
+        body.contains("nv_rs_gp107_prepare_remove_quarantine_error("),
+        "prepare_remove must ask for the tracked quarantine error"
+    );
+    assert!(
+        body.contains("READ_ONCE(owner->runtime_error)"),
+        "the logged reason is the runtime_error the owner already stores"
+    );
+    assert!(
+        body.contains(
+            "\"nvidia_rs: GP107 runtime quarantined (error %d), reboot required before reuse or unload\\n\""
+        ),
+        "dev_err must name the quarantine and the reboot phrase the installer matches"
+    );
+    assert!(
+        body.contains("dev_err("),
+        "the quarantine reason is logged with dev_err"
+    );
+
+    let docs = include_str!("../../../../docs/INSTALL.md");
+    let prep = docs
+        .find("### Preparing a GP107 device for manual unbind")
+        .expect("prepare section");
+    let section = &docs[prep..];
+    let section = &section[..section.find("\n### ").unwrap_or(section.len())];
+    assert!(
+        section.contains("the write can be retried"),
+        "timeout retry wording stays"
+    );
+    assert!(
+        section.contains("dmesg"),
+        "operators see the quarantine reason in dmesg while the device is still bound"
+    );
+}
+
 fn decode(record: Record<'_>, workspace: &mut Workspace) -> Vec<u8> {
     let mut result = vec![0; record.header.decoded_size as usize];
     let limits = Limits {
@@ -48,6 +104,32 @@ fn decode(record: Record<'_>, workspace: &mut Workspace) -> Vec<u8> {
 fn stock_pack_bytes() -> Vec<u8> {
     let path = env::var_os("GP107_PMU_FIRMWARE_PACK").expect("set GP107_PMU_FIRMWARE_PACK");
     fs::read(path).expect("read NVIDIA GP107 firmware pack")
+}
+
+/// `compose_pmu_shadow` returns -22 unless the pack has 12 records, then
+/// decodes DPU and NVDEC with `?`. A present DPU descriptor is not that check.
+fn assert_gp107_pmu_pack(pack: &Pack<'_>) {
+    assert_eq!(pack.len(), 12);
+}
+
+/// Stored-empty records. `nvdec_hs_run_tests::container` builds the same table
+/// but is private to that host fixture, so this test cannot call it.
+fn descriptor_pack(descriptors: &[u32]) -> Vec<u8> {
+    const PREFIX: usize = 48;
+    const RECORD: usize = 64;
+    let table_end = PREFIX + RECORD * descriptors.len();
+    let mut bytes = Vec::with_capacity(table_end);
+    bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(descriptors.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0; 32]);
+    for descriptor in descriptors {
+        for value in [*descriptor, 0, 0, 0, 0, 0, table_end as u32, 0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0; 32]);
+    }
+    bytes
 }
 
 #[test]
@@ -230,7 +312,8 @@ fn pmu_entry_composes_with_matching_sec2() {
         ),
         Err(Error::Firmware)
     );
-    if pack.descriptor(0x114c290).is_some() {
+    assert_gp107_pmu_pack(&pack);
+    {
         let dpu = [0x114c290, 0x114c278, 0x1147a60].map(|id| decode(pack.descriptor(id).unwrap()));
         let nvdec =
             [0x1147190, 0x11471c0, 0x11475f8].map(|id| decode(pack.descriptor(id).unwrap()));
@@ -283,6 +366,31 @@ fn pmu_entry_composes_with_matching_sec2() {
         assert_eq!(qword(boot, 0x40), WPR_BASE + 0x51000);
         assert_eq!(word(boot, 0x50), 0x5fe0);
     }
+}
+
+#[test]
+fn gp107_pmu_dpu_descriptor_can_exist_in_a_short_pack() {
+    let bytes = descriptor_pack(&[0x114c290]);
+    let pack = Pack::parse(&bytes).unwrap();
+    assert!(pack.descriptor(0x114c290).is_some());
+    assert_eq!(pack.len(), 1);
+}
+
+#[test]
+#[should_panic]
+fn gp107_pmu_pack_rejects_dpu_descriptor_without_twelve_records() {
+    let bytes = descriptor_pack(&[0x114c290]);
+    let pack = Pack::parse(&bytes).unwrap();
+    assert_gp107_pmu_pack(&pack);
+}
+
+#[test]
+fn gp107_pmu_pack_accepts_twelve_records_without_dpu_descriptor() {
+    let ids: Vec<u32> = (1..=12).collect();
+    let bytes = descriptor_pack(&ids);
+    let pack = Pack::parse(&bytes).unwrap();
+    assert!(pack.descriptor(0x114c290).is_none());
+    assert_gp107_pmu_pack(&pack);
 }
 
 #[test]

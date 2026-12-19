@@ -125,8 +125,16 @@ impl Fixture {
         unsafe {
             let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
             let mut guard = lease.lock_register_io().unwrap();
+            let chip = match device {
+                0x1b06 => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102,
+                0x1c03 => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106,
+                0x1c81 | 0x1cb3 => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107,
+                0x1d01 => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108,
+                _ => nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104,
+            };
             let result = gp104_runtime_vram(
                 &mut guard,
+                chip,
                 device,
                 allow,
                 &Err(crate::firmware_pack::Error::Request(-123)),

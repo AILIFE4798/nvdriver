@@ -2487,7 +2487,7 @@ fn flush_eager_managed_trees_trylock(trees: &[SysmemPageTree], owner: usize) {
 /// Rolls back a partially populated `managed_map_cpu_gpu` allocation.
 ///
 /// When at least one eager GPU page tree may have received PTEs, transitions the partially
-/// allocated pages through `free_managed_range_slot(..., false)` so unmap + TLB invalidation
+/// allocated pages through `free_managed_range_slot(..., false, true)` so unmap + TLB invalidation
 /// complete *before* backing pages and DMA mappings are released (retaining them in
 /// `pending_free` if trylock contends on `nv_rs_rmapi_lock` or flush fails).
 fn rollback_managed_map_cpu_gpu(
@@ -2512,7 +2512,7 @@ fn rollback_managed_map_cpu_gpu(
             pages: allocated as u32,
             cpu_pages: ptr_array,
         };
-        free_managed_range_slot(&mut table.as_mut_slice()[slot_idx], false);
+        free_managed_range_slot(&mut table.as_mut_slice()[slot_idx], false, true);
     } else {
         free_managed_backing_pages(allocated, ptr_array);
     }
@@ -4513,7 +4513,7 @@ impl Backend for KernelUvmBackend {
             .iter_mut()
             .find(|e| e.active && e.owner == owner && e.base == base)
         {
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(slot, false, false);
         }
         Ok(())
     }
@@ -4952,7 +4952,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     );
 }
 
-fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
+fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool, rollback: bool) {
     if !slot.active {
         return;
     }
@@ -4968,16 +4968,23 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     } else {
         SplitTlb::TryLock
     };
+    // A rollback leaves trees that take no new mappings alone: under `nv_rs_uvm_lock` since
+    // `managed_map_cpu_gpu` mapped the range, only trees that take new mappings received its
+    // PTEs. If an unmap here fails, the deferred unmap in `drain_deferred_tlb_and_frees` covers
+    // every same-owner tree, as for any free: a tree's hold may have changed by then.
+    let participates = |tree: &SysmemPageTree| {
+        tree.active && tree.owner == owner && tree.hold.unmaps_managed_range(rollback)
+    };
     let mut all_unmapped = true;
     for tree in trees.iter_mut() {
-        if tree.active && tree.owner == owner && !tree.unmap_range_in(base, total_len, split_tlb) {
+        if participates(tree) && !tree.unmap_range_in(base, total_len, split_tlb) {
             all_unmapped = false;
         }
     }
     // 2. Flush GPU TLBs before returning backing host pages to Linux.
     let mut all_flushed = true;
     for tree in trees.iter() {
-        if tree.active && tree.owner == owner && !managed_tlb_flushed(tree, rmapi_lock_held) {
+        if participates(tree) && !managed_tlb_flushed(tree, rmapi_lock_held) {
             all_flushed = false;
         }
     }
@@ -5005,7 +5012,7 @@ fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     for slot in table.iter_mut() {
         if slot.active && slot.owner == owner {
-            free_managed_range_slot(slot, rmapi_lock_held);
+            free_managed_range_slot(slot, rmapi_lock_held, false);
         }
     }
 }
@@ -5884,7 +5891,7 @@ unsafe fn cleanup() {
         crate::uvm_interface_ffi::clear_iface_storage();
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
-            free_managed_range_slot(slot, true);
+            free_managed_range_slot(slot, true, false);
         }
         drain_deferred_tlb_and_frees(true);
         ranges.clear_and_free();
@@ -7395,7 +7402,7 @@ mod tests {
 
         // Release flush times out. The worker's first flush does too, and asks to be run again.
         TLB_FLUSH_OK.with(|ok| ok.set(false));
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true, false);
         assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         let kept = ranges.as_slice()[slot];
         assert!(kept.pending_free && kept.cpu_pages == cpu_pages);
@@ -7416,7 +7423,7 @@ mod tests {
         // A flush that keeps failing stops the worker after the bound. The page stays.
         TLB_FLUSH_OK.with(|ok| ok.set(false));
         let (stuck, stuck_pages) = push_managed_page(ranges, 1, 0x2_0000_1000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[stuck], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[stuck], true, false);
         for _ in 0..MANAGED_FLUSH_WORKER_TRIES {
             assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         }
@@ -7428,7 +7435,7 @@ mod tests {
 
         // A later free arms the worker again. A confirmed flush then frees what was held.
         let (again, again_pages) = push_managed_page(ranges, 1, 0x2_0000_2000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[again], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[again], true, false);
         assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         assert!(ranges.as_slice()[stuck].cpu_pages == stuck_pages);
         assert!(ranges.as_slice()[again].cpu_pages == again_pages);

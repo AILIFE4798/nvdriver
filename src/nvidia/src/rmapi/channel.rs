@@ -62,6 +62,54 @@ pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
+/// What to do with the scheduler mask saved before NVENC0 setup disabled runlist 2.
+///
+/// Restore only when the context-pointer store was not attempted. A store that
+/// happened, or that may have happened, leaves the runlist disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderSchedRestore {
+    Restore,
+    KeepDisabled,
+}
+
+#[inline]
+pub const fn decide_restore(may_have_stored: bool) -> EncoderSchedRestore {
+    if may_have_stored {
+        EncoderSchedRestore::KeepDisabled
+    } else {
+        EncoderSchedRestore::Restore
+    }
+}
+
+/// Whether the 4 KiB engine context page is still private to a failed NVENC0 alloc.
+///
+/// Reclaim it only when neither a PTE nor the context pointer was installed.
+/// Retain it when either may still reference the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderCtxPage {
+    Reclaim,
+    Retain,
+}
+
+#[inline]
+pub const fn decide_ctx_page(pte_installed: bool, pointer_installed: bool) -> EncoderCtxPage {
+    if pte_installed || pointer_installed {
+        EncoderCtxPage::Retain
+    } else {
+        EncoderCtxPage::Reclaim
+    }
+}
+
+/// The RAMFC read-modify-write is confirmed only when a later read matches the stored word.
+/// A missing readback is not confirmation, so the alloc must not return OK.
+#[inline]
+pub const fn ramfc_rmw_confirmed(stored: u32, readback: Option<u32>) -> bool {
+    match readback {
+        Some(word) => word == stored,
+        None => false,
+    }
+}
+
 #[inline]
 pub const fn is_compute_class(class: u32) -> bool {
     matches!(
@@ -215,6 +263,25 @@ pub struct Instance {
     pub aperture: Aperture,
 }
 
+/// What [`Engine::evict_ctx`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Eviction {
+    pub status: NvStatus,
+    /// The channel's disable was issued, whatever came after it. `false` only when the engine
+    /// stopped before writing it, so the channel is still enabled as before the call.
+    pub disabled: bool,
+}
+
+impl Eviction {
+    /// The eviction got at least as far as disabling the channel.
+    pub const fn disabled(status: NvStatus) -> Self {
+        Self {
+            status,
+            disabled: true,
+        }
+    }
+}
+
 /// RAMFC inputs that are state of the GPU object, not of the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RamfcPolicy {
@@ -288,6 +355,13 @@ pub trait Engine {
 
     /// GP107's client RAMFC layout uses Pascal CONFIG and no VEID or method buffer.
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Whether this GPU's chip has a PMU clock provider that `gp107_cuda_boost` serves. The
+    /// signed Pascal runtime also runs chips without one; their PERF_BOOST keeps the generic
+    /// reply instead of the provider's `NOT_SUPPORTED`.
+    fn has_cuda_boost_provider(&self, _gpu: u32) -> bool {
         false
     }
 
@@ -677,8 +751,11 @@ pub trait Engine {
         _group: u32,
         _channel: u32,
         _instance: Instance,
-    ) -> NvStatus {
-        status::NOT_SUPPORTED
+    ) -> Eviction {
+        Eviction {
+            status: status::NOT_SUPPORTED,
+            disabled: false,
+        }
     }
 
     /// Hardware-scrubs (zeroes) a newly allocated user VRAM range (`NV01_MEMORY_LOCAL_USER` `0x40`)
@@ -4644,13 +4721,13 @@ impl<A: RmAlloc> Table<A> {
             Ok(has_main) => has_main,
             Err(status) => return status,
         };
+        if self.has_retired_gp107_group(gpu, group.id) {
+            return status::INVALID_STATE;
+        }
         let mut result = status::OK;
         let mut restore_failed = false;
         let mut mode_unverified = group.compute_preemption_unverified;
         let mode_applied = if has_main {
-            if self.has_retired_gp107_group(gpu, group.id) {
-                return status::INVALID_STATE;
-            }
             let mut disabled = 0;
             if group.in_use {
                 result = engine.runlist_wait(gpu, group.runlist);
@@ -5623,7 +5700,18 @@ impl<A: RmAlloc> Table<A> {
             (ch.gpu, ch.group, ch.id, ch.instance)
         };
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
-        let result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
+        let Eviction {
+            status: result,
+            disabled,
+        } = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
+        // The engine disabled the channel before it cleared the context pointer, whatever
+        // came of the preempt: a sibling's `stop_channel` must not re-enable it. Only when the
+        // disable itself was never written is the channel still what the record says.
+        if let Some(evicted) = self.channels[ch_index].as_mut().filter(|_| disabled) {
+            evicted.enabled = false;
+            evicted.enable_staged = false;
+            evicted.restore_enable_pending = false;
+        }
         if result == status::OK {
             for slot in self.channels.iter_mut().flatten() {
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
@@ -6082,21 +6170,46 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if several && !skip_hardware_stop && (!gp107 || removal_confirmed) {
+            let can_restore_pending = gp107
+                && removal_confirmed
+                && !group_id.is_some_and(|gid| self.has_retired_gp107_group(gpu, gid))
+                && self
+                    .group(client, group_handle)
+                    .is_some_and(|group| !group.compute_preemption_unverified)
+                && !self
+                    .members(client, group_handle)
+                    .any(|member| member.uvm_stop_pending);
             let mut failed_restore = false;
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
-                if member.enabled
-                    && !member.uvm_stop_pending
-                    && member.id != id
-                    && engine.enable(gpu, member.id) != status::OK
-                    && gp107
-                {
-                    member.defer_enable_restore();
-                    failed_restore = true;
+                if member.id != id && !member.uvm_stop_pending {
+                    if member.enabled {
+                        if engine.enable(gpu, member.id) != status::OK && gp107 {
+                            member.defer_enable_restore();
+                            failed_restore = true;
+                        }
+                    } else if can_restore_pending && member.restore_enable_pending {
+                        if engine.enable(gpu, member.id) == status::OK {
+                            member.enabled = true;
+                            member.enable_staged = true;
+                            member.restore_enable_pending = false;
+                        } else {
+                            failed_restore = true;
+                        }
+                    }
                 }
             });
-            if failed_restore && let Some(group) = self.group_mut(client, group_handle) {
-                group.compute_preemption_restore_pending = true;
+            if failed_restore {
+                if let Some(group) = self.group_mut(client, group_handle) {
+                    group.compute_preemption_restore_pending = true;
+                }
+            } else if can_restore_pending
+                && !self
+                    .members(client, group_handle)
+                    .any(|member| member.restore_enable_pending)
+                && let Some(group) = self.group_mut(client, group_handle)
+            {
+                group.compute_preemption_restore_pending = false;
             }
             if let Some(group_id) = group_id {
                 let _ = engine.preempt_group(gpu, group_id, false, None);
@@ -6582,7 +6695,9 @@ mod unit_tests {
         }
     }
 
-    struct PromoteEngine;
+    struct PromoteEngine {
+        eviction: Eviction,
+    }
     impl Engine for PromoteEngine {
         fn present(&self, _: u32) -> bool {
             true
@@ -6702,8 +6817,8 @@ mod unit_tests {
         ) -> NvStatus {
             status::OK
         }
-        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
-            status::OK
+        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> Eviction {
+            self.eviction
         }
     }
 
@@ -6746,7 +6861,9 @@ mod unit_tests {
     #[test]
     fn promote_and_evict_ctx_do_not_clobber_other_clients_with_same_group_handle() {
         let mut table = Table::new();
-        let mut engine = PromoteEngine;
+        let mut engine = PromoteEngine {
+            eviction: Eviction::disabled(status::OK),
+        };
         let shared_group_handle = 0xcaf0_0001u32;
         let shared_chan_handle = 0xcaf0_0002u32;
         for (idx, client) in [0xc1d0_0001u32, 0xc1d0_0002u32].into_iter().enumerate() {
@@ -6868,12 +6985,26 @@ mod unit_tests {
                 .bound
         );
 
+        // The engine disables an evicted channel; the table must not keep it marked enabled,
+        // or a sibling's `stop_channel` re-enables it with its context pointer cleared.
+        for channel in table.channels.iter_mut().flatten() {
+            channel.enabled = true;
+            channel.enable_staged = true;
+        }
         let mut evict = [0u8; 20];
         put(&mut evict, 12, 0xc1d0_0001);
         put(&mut evict, 16, shared_chan_handle);
         assert_eq!(
             table.evict_ctx(&mut engine, 0xc1d0_0001, &evict),
             status::OK
+        );
+        let evicted = table.channel(0xc1d0_0001, shared_chan_handle).unwrap();
+        assert!(!evicted.enabled && !evicted.enable_staged);
+        assert!(
+            table
+                .channel(0xc1d0_0002, shared_chan_handle)
+                .unwrap()
+                .enabled
         );
         assert!(
             !table
@@ -6887,6 +7018,71 @@ mod unit_tests {
                 .unwrap()
                 .bound
         );
+
+        // An engine that failed before it wrote the disable left the channel running: the
+        // record keeps saying so. A failure after the disable still marks it disabled.
+        for (eviction, still_enabled) in [
+            (
+                Eviction {
+                    status: status::INVALID_STATE,
+                    disabled: false,
+                },
+                true,
+            ),
+            (Eviction::disabled(status::INVALID_STATE), false),
+        ] {
+            for channel in table.channels.iter_mut().flatten() {
+                channel.enabled = true;
+                channel.enable_staged = true;
+            }
+            engine.eviction = eviction;
+            assert_eq!(
+                table.evict_ctx(&mut engine, 0xc1d0_0001, &evict),
+                status::INVALID_STATE
+            );
+            let evicted = table.channel(0xc1d0_0001, shared_chan_handle).unwrap();
+            assert_eq!(
+                (evicted.enabled, evicted.enable_staged),
+                (still_enabled, still_enabled)
+            );
+        }
+    }
+
+    #[test]
+    fn default_evict_ctx_preserves_enabled_channel_for_sibling_stop() {
+        let (client, group, handle) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, handle);
+        let channel = table.channel_mut(client, handle).unwrap();
+        channel.enabled = true;
+        channel.enable_staged = true;
+        let base = *channel;
+        let sibling = table.channels.alloc_slot().unwrap();
+        table.channels[sibling] = Some(Channel {
+            id: base.id + 1,
+            cid: base.cid + 1,
+            handle: handle + 1,
+            ..base
+        });
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        let mut params = [0u8; 20];
+        put(&mut params, 12, client);
+        put(&mut params, 16, handle);
+        assert_eq!(
+            table.evict_ctx(&mut engine, client, &params),
+            status::NOT_SUPPORTED
+        );
+        let channel = table.channel(client, handle).unwrap();
+        assert!(channel.enabled && channel.enable_staged);
+        assert!(engine.log.is_empty());
+
+        table.stop_channel(&mut engine, None, sibling);
+        assert!(table.channel(client, handle).unwrap().enabled);
+        let disable = std::format!("disable ch={:x}", base.id);
+        let enable = std::format!("enable ch={:x}", base.id);
+        let disabled = engine.log.iter().position(|op| op == &disable).unwrap();
+        let enabled = engine.log.iter().position(|op| op == &enable).unwrap();
+        assert!(disabled < enabled);
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -7125,8 +7321,8 @@ mod unit_tests {
         ) -> NvStatus {
             status::OK
         }
-        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
-            status::OK
+        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> Eviction {
+            Eviction::disabled(status::OK)
         }
     }
 
@@ -7945,10 +8141,9 @@ mod unit_tests {
             on_runlist: false,
             ..base
         });
-        table
-            .group_mut(client, group)
-            .unwrap()
-            .compute_preemption_restore_pending = true;
+        let state = table.group_mut(client, group).unwrap();
+        state.in_use = true;
+        state.compute_preemption_restore_pending = true;
 
         let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
         engine.gp107_ramfc = true;
@@ -8024,6 +8219,238 @@ mod unit_tests {
             ["enable ch=3"]
         );
         assert!(table.channel(client, channel + 3).unwrap().enabled);
+    }
+
+    #[test]
+    fn gp107_no_main_set_preemption_respects_unconfirmed_stop() {
+        let (client, group, child_a) = (0xc1, 0xa06c, 0xc06f);
+        let sibling_b = child_a + 1;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, child_a);
+        table.group_mut(client, group).unwrap().in_use = true;
+        let first = table.channels[0].as_mut().unwrap();
+        first.physical = 99;
+        first.bound = true;
+        first.enabled = true;
+        first.enable_staged = true;
+        first.on_runlist = true;
+        let base = *first;
+        let b_slot = table.channels.alloc_slot().unwrap();
+        table.channels[b_slot] = Some(Channel {
+            id: 3,
+            cid: 3,
+            handle: sibling_b,
+            physical: 100,
+            ..base
+        });
+        let obj_slot = table.objects.alloc_slot().unwrap();
+        table.objects[obj_slot] = Some(Object {
+            client,
+            handle: 0xc1c0_0001,
+            channel: sibling_b,
+            class: CLASS_COMPUTE_PASCAL_B,
+            engine_descriptor: ENGDESC_GR0,
+            engine: ENGINE_GR0,
+        });
+
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.gp107_ramfc = true;
+        engine.preemption_mode = None;
+        engine.fail_unbind_channel = Some(2);
+        table.internal_free(&mut engine, client, 99);
+        assert!(table.has_retired_gp107_group(0, 1));
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+
+        engine.enables = 0;
+        let mut params = [0; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+        put(&mut params, 12, 1);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        assert_eq!(engine.enables, 0);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Wfi)
+        );
+    }
+
+    #[test]
+    fn gp107_confirmed_stop_retry_restores_pending_siblings() {
+        let setup = || {
+            let (client, group, child_a) = (0xc1, 0xa06c, 0xc06f);
+            let sibling_b = child_a + 1;
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, child_a);
+            table.group_mut(client, group).unwrap().in_use = true;
+            let first = table.channels[0].as_mut().unwrap();
+            first.physical = 99;
+            first.bound = true;
+            first.enabled = true;
+            first.enable_staged = true;
+            first.on_runlist = true;
+            let base = *first;
+            let b_slot = table.channels.alloc_slot().unwrap();
+            table.channels[b_slot] = Some(Channel {
+                id: 3,
+                cid: 3,
+                handle: sibling_b,
+                physical: 100,
+                ..base
+            });
+            let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+            engine.gp107_ramfc = true;
+            engine.fail = Some(("unbind", status::INVALID_STATE));
+            table.internal_free(&mut engine, client, 99);
+            assert!(table.has_retired_gp107_group(0, 1));
+            let b = table.channel(client, sibling_b).unwrap();
+            assert!(!b.enabled && !b.enable_staged && b.restore_enable_pending);
+            assert!(
+                table
+                    .group(client, group)
+                    .unwrap()
+                    .compute_preemption_restore_pending
+            );
+            engine.fail = None;
+            engine.log.clear();
+            (table, engine, client, group, child_a, sibling_b)
+        };
+
+        // 1. Failed unbind then retry succeeds -> sibling B is immediately re-enabled.
+        let (mut table, mut engine, client, group, child_a, sibling_b) = setup();
+        table.channel_free(&mut engine, client, child_a);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(b.enabled && b.enable_staged && !b.restore_enable_pending);
+        assert!(
+            !table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert_eq!(
+            engine
+                .log
+                .iter()
+                .filter(|op| op.as_str() == "enable ch=3")
+                .count(),
+            1
+        );
+
+        // 2. Retry succeeds, but sibling enable write fails -> marker is kept.
+        let (mut table, mut engine, client, group, child_a, sibling_b) = setup();
+        engine.fail_enable_once = Some(3);
+        table.channel_free(&mut engine, client, child_a);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && !b.enable_staged && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+
+        // 3. Retry succeeds while MAIN is unverified -> sibling stays disabled and pending.
+        let (mut table, mut engine, client, group, child_a, sibling_b) = setup();
+        table
+            .group_mut(client, group)
+            .unwrap()
+            .compute_preemption_unverified = true;
+        table.channel_free(&mut engine, client, child_a);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && !b.enable_staged && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert!(!engine.log.iter().any(|op| op.starts_with("enable")));
+
+        // 4. Retry succeeds while another channel stop in the same group is unconfirmed -> stays pending.
+        let (mut table, mut engine, client, group, child_a, sibling_b) = setup();
+        let other_slot = table.channels.alloc_slot().unwrap();
+        table.channels[other_slot] = Some(Channel {
+            id: 4,
+            cid: 4,
+            client: 0,
+            group: 0,
+            handle: 0,
+            physical: 0,
+            retire_pending: true,
+            retire_group: Some(1),
+            on_runlist: false,
+            ..table.channel(client, sibling_b).unwrap()
+        });
+        table.channel_free(&mut engine, client, child_a);
+        let b = table.channel(client, sibling_b).unwrap();
+        assert!(!b.enabled && !b.enable_staged && b.restore_enable_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert!(!engine.log.iter().any(|op| op.starts_with("enable")));
+    }
+
+    #[test]
+    fn rc_retiring_channel_with_stop_record_defers_reap_without_gp107_ramfc() {
+        // The fault-path reap is gated by the engine predicate its finalize
+        // step uses, not by the channel's stop record.
+        let (client, group, channel) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(Channel {
+            client: 0,
+            group: 0,
+            handle: 0,
+            physical: 0,
+            id: 7,
+            cid: 7,
+            runlist: 2,
+            bound: true,
+            on_runlist: false,
+            instance: Instance {
+                address: 0x6000,
+                aperture: Aperture::Video,
+            },
+            group_id: 5,
+            retire_pending: true,
+            retire_group: Some(1),
+            retire_owner: None,
+            ..table.channel(client, channel).unwrap()
+        });
+
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        engine.gp107_ramfc = false;
+        let mut os = NoOs;
+        // Without GP107 RAMFC a retiring channel is not live for RC (master's lookup): no
+        // identity, and nothing is unbound or freed.
+        assert_eq!(
+            table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x6000, 31, 1),
+            None
+        );
+        assert!(table.channels[slot].is_some());
+        assert!(!engine.log.iter().any(|op| op == "unbind ch=7"));
+        assert!(!engine.log.iter().any(|op| op == "instance-free ch=7 6000"));
     }
 
     #[test]
@@ -9656,5 +10083,28 @@ mod unit_tests {
             table.channels.iter().flatten().any(|ch| ch.id == 6),
         ];
         assert_eq!(remaining, [true, false]);
+    }
+
+    #[test]
+    fn decide_restore_puts_the_runlist_back_when_the_pointer_store_was_not_attempted() {
+        assert_eq!(decide_restore(false), EncoderSchedRestore::Restore);
+        assert_eq!(decide_restore(true), EncoderSchedRestore::KeepDisabled);
+    }
+
+    #[test]
+    fn decide_ctx_page_reclaims_only_when_neither_pte_nor_pointer_was_installed() {
+        assert_eq!(decide_ctx_page(false, false), EncoderCtxPage::Reclaim);
+        assert_eq!(decide_ctx_page(true, false), EncoderCtxPage::Retain);
+        assert_eq!(decide_ctx_page(false, true), EncoderCtxPage::Retain);
+        assert_eq!(decide_ctx_page(true, true), EncoderCtxPage::Retain);
+    }
+
+    #[test]
+    fn ramfc_rmw_confirmed_requires_the_readback_to_match_the_stored_word() {
+        let stored = 0x20u32 | 0x1_0000;
+        assert!(ramfc_rmw_confirmed(stored, Some(stored)));
+        assert!(!ramfc_rmw_confirmed(stored, Some(0x20)));
+        assert!(!ramfc_rmw_confirmed(stored, None));
+        assert!(!ramfc_rmw_confirmed(0, Some(0x1_0000)));
     }
 }

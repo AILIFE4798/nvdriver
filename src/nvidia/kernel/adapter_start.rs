@@ -2494,6 +2494,29 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
     }
 }
 
+/// Writes the owner's stored `runtime_error` when a finished stop left the
+/// runtime quarantined. A non-zero stop status is not quarantine.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gp107_prepare_remove_quarantine_error(
+    stop_status: i32,
+    quarantined: bool,
+    runtime_error: i32,
+    out_error: *mut i32,
+) -> bool {
+    let Some(error) = nv_rs_core::gpu::gp107_wpr::prepare_remove_quarantine_error(
+        stop_status,
+        quarantined,
+        runtime_error,
+    ) else {
+        return false;
+    };
+    if out_error.is_null() {
+        return false;
+    }
+    unsafe { out_error.write(error) };
+    true
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn park_legacy_runtime(
@@ -2556,6 +2579,7 @@ fn park_legacy_runtime(
                 rc if rc < 0 => return Err(rc),
                 _ => return Ok(true),
             }
+            crate::gp102_events::recheck_parked_stall(pci);
             if let Some(clock) = clock.as_deref_mut() {
                 // The node mutex also protects the PRAMIN window used by RM and UVM.
                 // An ioctl can hold it while waiting for its clock request, so a
@@ -2608,8 +2632,23 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+        // GP104 and GP106 route engine interrupts like GP102 (PTOP device info, CE0..3 present), and
+        // without the service libcuda polls MC_SERVICE_INTERRUPTS once a second on every open.
+        let events = matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+        );
+        if events {
+            crate::gp102_events::start(pci);
+        }
         let stopped = park_legacy_runtime(pci, clock, None);
-        crate::rmapi_node::deactivate_runtime_checked(pci, stopped == Ok(false))
+        let abandoned = stopped == Ok(false);
+        if events {
+            crate::gp102_events::stop(pci, abandoned);
+        }
+        crate::rmapi_node::deactivate_runtime_checked(pci, abandoned)
             .map_err(Gp107RuntimeError::Uncertain)?;
         stopped.map(|_| ()).map_err(Gp107RuntimeError::Clean)
     }
@@ -2695,8 +2734,40 @@ fn try_gp107_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
+    let device = lease.device()?;
+    // A Pascal Devinit-on-PMU cold POST board that firmware did not POST is posted
+    // before its framebuffer geometry is read here: a GP102 inside this gate, then
+    // on the signed path (the path verified on posted GP102 boards; a cold GP102
+    // left to the legacy path is zero-filled through PRAMIN for minutes, Runs
+    // 015/016), a GP104 by the legacy path, which runs after this one. Reading a
+    // cold board's geometry would fail the open before that could happen.
+    let signed_post_fw = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) is a read-only 0400 module param.
+        let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
+        let opt_in_unverified = allow_unverified && profile.id.is_pascal();
+        if (profile.id.takes_pascal_devinit_cold_post(device) || opt_in_unverified)
+            && !crate::devinit_bringup::gp104_devinit_settled(&mut guard, device)
+        {
+            if !profile.id.posts_in_signed_runtime_gate(device) {
+                return Ok(false);
+            }
+            // The pack is a sleepable request: drop the register lock for it, the
+            // same way the legacy path and prepare_runtime_clock do.
+            drop(guard);
+            Some(unsafe { LoadedPack::request_legacy(pci, profile.id) })
+        } else {
+            None
+        }
+    };
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
+        if let Some(firmware) = signed_post_fw.as_ref() {
+            // The GP102 cold POST ran; continue on the signed path below.
+            // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) is a read-only 0400 module param.
+            let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
+            crate::devinit_bringup::gp104_runtime_vram(&mut guard, profile.id, device, allow_unverified, firmware)?;
+        }
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| gp107_firmware::read_pri_status(&mut guard, reg))?,
             gp107_firmware::read_pri_status(&mut guard, 0x8_7408)? & 0x0010_0000 != 0,
@@ -2717,20 +2788,22 @@ fn try_gp107_signed_runtime(
             Err(-19)
         };
     }
-    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    if shadow <= runtime_floor {
+    let Some(shadow) = nv_rs_core::mmu::vram::gp107_signed_shadow(fb_bytes, runtime_floor)? else {
         return Ok(false);
-    }
+    };
+    unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
-    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, true) } {
+    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
         Ok(graphics) => graphics,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)? {
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
+    {
         return Ok(true);
     }
-    let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
+    let firmware = match unsafe { gp107_firmware::prepare(profile.id, pci, shadow, protected, debug) } {
         Ok(firmware) => firmware,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
@@ -2771,7 +2844,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(pci) }?;
     }
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+    if runtime
+        && matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        )
         && try_gp107_signed_runtime(lease, profile)?
     {
         return Ok(());
@@ -2816,24 +2896,30 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(nv_rs_edu_guest)]
     let posted_vram = None;
     #[cfg(not(nv_rs_edu_guest))]
-    let posted_vram = if runtime
-        && matches!(
-            profile.id,
-            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
-                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
-                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
-                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
-        )
-    {
+    let posted_vram = if runtime {
+        let device = lease.device()?;
         // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) takes no arguments and only
         // returns a read-only (0400) module parameter that is fixed once the module is loaded.
         let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
-        crate::devinit_bringup::gp104_runtime_vram(
-            &mut guard,
-            lease.device()?,
-            allow_unverified,
-            &legacy_fw,
-        )?
+        if profile.id.takes_pascal_devinit_cold_post(device)
+            || matches!(
+                profile.id,
+                nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                    | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                    | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+                    | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
+            )
+        {
+            crate::devinit_bringup::gp104_runtime_vram(
+                &mut guard,
+                profile.id,
+                device,
+                allow_unverified,
+                &legacy_fw,
+            )?
+        } else {
+            None
+        }
     } else {
         None
     };

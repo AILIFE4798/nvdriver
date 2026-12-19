@@ -459,6 +459,10 @@ staged `target/firmware/nvidia-rs/` tree and the installed firmware search
 paths. Disabling automatic extraction alone does not prevent the installer
 from copying an already staged pack.
 
+GP102, GP104 and GP106 run the same signed Pascal CUDA runtime but do not
+initialize NVENC. Encoder allocations on those chips are rejected before
+scheduling work.
+
 If GP107 initialization stops for insufficient memory, look in the kernel
 log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit
 hexadecimal value is usable VRAM in MiB after the driver's VRAM cap. For
@@ -481,10 +485,13 @@ to the driver's `unbind` file. Preparation stops the runtime worker and
 blocks new runtime starts until the next bind. Only proceed with unbind if
 preparation succeeds. If preparation is interrupted or times out, the driver
 keeps the device bound while the worker retires, and the write can be retried.
+A retry does not clear a quarantine.
 
 If firmware retirement fails and the driver reports that a reboot is required,
-it retains the hardware backing and keeps the module pinned. Reboot before
-trying to bind this GPU again or unload the module.
+`dmesg` shows the quarantine reason (`GP107 runtime quarantined` and the stored
+runtime error) while the device is still bound. The driver retains the hardware
+backing and keeps the module pinned. Reboot before trying to bind this GPU
+again or unload the module.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

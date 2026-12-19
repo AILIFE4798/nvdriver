@@ -10904,8 +10904,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
-    /// Removes `object`'s memory record. On GP107 a video extent that is still a live channel's
-    /// USERD stays as an unnamed record. Kept out of `destruct` so that frame stays within the
+    /// Removes `object`'s memory record. On a GP107-RAMFC runtime a video extent that is still a
+    /// live channel's USERD stays as an unnamed record. Kept out of `destruct` so that frame stays within the
     /// kernel's 1,024-byte limit.
     #[inline(never)]
     fn remove_memory_object(&mut self, object: &ObjectRef) -> Option<memory::Object> {
@@ -10922,11 +10922,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 else {
                     return false;
                 };
-                self.classes.channels.has_video_userd(memory.gpu, offset)
-                    && self.gpus.facts_mut(memory.gpu).is_some_and(|facts| {
-                        let arch = facts.arch();
-                        arch[0] == 0x130 && arch[1] == 7
-                    })
+                self.engine.uses_gp107_ramfc(memory.gpu)
+                    && self.classes.channels.has_video_userd(memory.gpu, offset)
             });
         self.classes.memory.remove_with_video_userd(
             object.client,
@@ -13362,7 +13359,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PERF_BOOST
-                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+                if entry.kind == Kind::Subdevice
+                    && self.engine.has_cuda_boost_provider(entry.gpu_id) =>
             {
                 if params.len() != 8 {
                     return status::INVALID_PARAM_STRUCT;
@@ -14232,6 +14230,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let arch = gpu.arch();
                 let four_copy_engines = gpu.swept && gpu.has_gp107_four_copy_engines();
                 let ready = gpu.gp107_copy_report_ready();
+                let gtx_1080_ti = gpu.swept
+                    && gpu.pci_device_id == 0x1b06_10de
+                    && matches!(gpu.arch(), [0x130, 2, _]);
+                let gtx_1070 = gpu.swept
+                    && gpu.pci_device_id == 0x1b81_10de
+                    && matches!(gpu.arch(), [0x130, 4, _]);
+                let p106_100 = gpu.swept
+                    && gpu.pci_device_id == 0x1c07_10de
+                    && matches!(gpu.arch(), [0x130, 6, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
@@ -14243,6 +14250,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                     let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
                     return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
+                }
+                // The recorded lists stand in for the generic one, under the same condition:
+                // without the display fuse neither is available.
+                if (gtx_1080_ti || gtx_1070) && stage.is_some() {
+                    return kernel_ce::gtx_1080_ti_engines(params);
+                }
+                if p106_100 && stage.is_some() {
+                    return kernel_ce::p106_100_engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),
