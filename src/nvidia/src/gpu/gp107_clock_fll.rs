@@ -51,6 +51,28 @@ impl FllScale {
     }
 }
 
+/// Bit 0 of a GP10x FLL request word (`+0x58`), outside the mode (`[3:2]`) and
+/// coefficient (`[12:4]`) fields. On a GP102 (EVGA FTW3, `#483`) the PMU firmware
+/// sets it in all eight controllers while the board-object groups load, with no
+/// clock transition requested, and it stays set after the PMU is reset. No CPU
+/// code in 580.178.04 `nv-kernel.o_binary` reads or writes the GP10x GPC request
+/// words (`0x1e0258`...), and its only `0x136458`/`0x136e58` accesses are in the
+/// GV100-layout functions that also address `0x132a58` (`_nv020630rm`..
+/// `_nv020637rm`, `_nv060155rm`), so stock never restores it.
+pub const REQUEST_FIRMWARE_BIT: u32 = 1;
+
+/// Whether word `index` of the pre-PMU clock snapshot reads back unchanged at
+/// teardown. Layout: 0-1 VID period and duty, then one `(control & lock-enable,
+/// request)` pair per FLL controller. Every bit is compared except
+/// [`REQUEST_FIRMWARE_BIT`] of the request words.
+pub fn clock_snapshot_word_matches(index: usize, observed: u32, baseline: u32) -> bool {
+    let ignored = if index >= 2 && index % 2 == 1 {
+        REQUEST_FIRMWARE_BIT
+    } else {
+        0
+    };
+    (observed ^ baseline) & !ignored == 0
+}
 pub fn frequency_scale(
     group: &[u8],
     domain: u32,
@@ -270,6 +292,68 @@ mod tests {
         ] {
             let scale = frequency_scale(&actual, mask, Some(id)).unwrap();
             assert_eq!(scale.coefficient_mhz(coefficient), mhz);
+        }
+    }
+
+    fn snapshot_matches(observed: &[u32; 18], baseline: &[u32; 18]) -> bool {
+        observed
+            .iter()
+            .zip(baseline)
+            .enumerate()
+            .all(|(index, (&observed, &baseline))| {
+                clock_snapshot_word_matches(index, observed, baseline)
+            })
+    }
+
+    /// The GP102 snapshot the FTW3 reported in #483: VID period/duty, then eight
+    /// FLL `(control & 0x0001_0001, +0x58)` pairs.
+    fn ftw3_baseline() -> [u32; 18] {
+        let mut words = [0x0000_0001; 18];
+        words[0] = 0x0000_00a0;
+        words[1] = 0x0000_0043;
+        for request in words[2..].iter_mut().skip(1).step_by(2) {
+            *request = 0x3020_030c;
+        }
+        words
+    }
+
+    #[test]
+    fn clock_snapshot_accepts_the_ftw3_firmware_request_bit() {
+        let baseline = ftw3_baseline();
+        let mut observed = baseline;
+        for request in observed[2..].iter_mut().skip(1).step_by(2) {
+            *request = 0x3020_030d;
+        }
+        assert!(snapshot_matches(&observed, &baseline));
+        // The bit is not restored by stock, so a later session's baseline may carry it.
+        assert!(snapshot_matches(&baseline, &observed));
+    }
+
+    #[test]
+    fn clock_snapshot_fails_closed_on_every_other_bit() {
+        let baseline = ftw3_baseline();
+        for index in 0..18 {
+            for bit in 0..32 {
+                let mut observed = baseline;
+                observed[index] ^= 1 << bit;
+                let expected = index >= 2 && index % 2 == 1 && bit == 0;
+                assert_eq!(
+                    snapshot_matches(&observed, &baseline),
+                    expected,
+                    "word {index} bit {bit}"
+                );
+                if expected {
+                    continue;
+                }
+                // The FTW3 firmware bit on every request word does not hide a real change.
+                for request in observed[2..].iter_mut().skip(1).step_by(2) {
+                    *request |= REQUEST_FIRMWARE_BIT;
+                }
+                assert!(
+                    !snapshot_matches(&observed, &baseline),
+                    "word {index} bit {bit} with bit 0 set"
+                );
+            }
         }
     }
 }

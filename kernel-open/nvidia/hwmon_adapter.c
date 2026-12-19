@@ -93,6 +93,8 @@ static const u32 nv_rs_hwmon_live_bits[NV_RS_HWMON_LIVE_COUNT] = {
 
 static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
               "nv_rs_hwmon_sample ABI mismatch with Rust HwmonSample");
+static_assert(sizeof(struct nv_rs_fan_curve_info) == 44,
+              "nv_rs_fan_curve_info ABI mismatch with Rust FanCurveInfo");
 
 /*
  * CONFIG_HWMON is optional: Debian's cloud-amd64 kernel ships with it unset, and
@@ -210,6 +212,11 @@ struct nv_rs_hwmon_slot {
     unsigned long pin_stamps[NV_RS_HWMON_PIN_COUNT];
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
+    atomic_t fan_pwm;
+    /* When fan_pwm was last published; written and read under sample_lock. */
+    unsigned long fan_pwm_stamp;
+    bool fan_curve_valid;
+    struct nv_rs_fan_curve_info fan_curve;
 };
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
@@ -772,6 +779,15 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
             (attr == hwmon_curr_input || attr == hwmon_curr_label || attr == hwmon_curr_crit))
             return 0444;
         return 0;
+    case hwmon_pwm: {
+        const struct nv_rs_hwmon_slot *slot = drvdata;
+        if (attr == hwmon_pwm_input && slot && slot->dev && dev_is_pci(slot->dev)) {
+            struct pci_dev *pdev = to_pci_dev(slot->dev);
+            if (pdev->vendor == 0x10de && pdev->device == 0x1b06)
+                return 0444;
+        }
+        return 0;
+    }
     default:
         return 0;
     }
@@ -950,6 +966,34 @@ static int nv_rs_hwmon_read_limit(struct nv_rs_hwmon_slot *slot, u32 bit,
     return 0;
 }
 
+/* pwm1 is a live reading like the channels above: it asks for a refresh
+ * and is served only while its last publication is inside the served-age
+ * window, so a duty published before the runtime stopped or the device
+ * suspended expires instead of being reported as current. A published
+ * duty of 0 is a valid reading. */
+static int nv_rs_hwmon_read_pwm(struct nv_rs_hwmon_slot *slot, long *val)
+{
+    unsigned long flags;
+    int pwm;
+
+    nv_rs_hwmon_maybe_refresh(slot);
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    pwm = atomic_read(&slot->fan_pwm);
+    if (READ_ONCE(slot->removing)) {
+        pwm = -1;
+    } else if (pwm >= 0 && !nv_rs_hwmon_age_fresh(slot->fan_pwm_stamp, 0)) {
+        /* Stays invalid until the next publication, so a jiffies
+         * wraparound cannot revive it. */
+        atomic_set(&slot->fan_pwm, -1);
+        pwm = -1;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    if (pwm < 0)
+        return -ENODATA;
+    *val = pwm;
+    return 0;
+}
+
 static int nv_rs_hwmon_read(struct device *dev,
                             enum hwmon_sensor_types type,
                             u32 attr,
@@ -1011,6 +1055,10 @@ static int nv_rs_hwmon_read(struct device *dev,
             return -EOPNOTSUPP;
         }
         return -EINVAL;
+    case hwmon_pwm:
+        if (attr == hwmon_pwm_input)
+            return nv_rs_hwmon_read_pwm(slot, val);
+        return -EOPNOTSUPP;
     default:
         return -EOPNOTSUPP;
     }
@@ -1111,6 +1159,7 @@ static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
                        HWMON_C_INPUT | HWMON_C_LABEL | HWMON_C_CRIT,
                        HWMON_C_INPUT | HWMON_C_LABEL | HWMON_C_CRIT,
                        HWMON_C_INPUT | HWMON_C_LABEL | HWMON_C_CRIT),
+    HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT),
     NULL,
 };
 
@@ -1215,12 +1264,78 @@ static ssize_t pstate_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(pstate);
 
+static ssize_t fan_curve_show(struct device *dev,
+                              struct device_attribute *attr,
+                              char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_fan_curve_info info;
+    unsigned long flags;
+    bool valid;
+    char pts[96];
+    int pos = 0;
+    unsigned int i, count, tj_abs;
+    const char *sign;
+    (void)attr;
+
+    if (!slot)
+        return -EINVAL;
+    if (READ_ONCE(slot->removing))
+        return -ENODATA;
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (READ_ONCE(slot->removing) || !slot->fan_curve_valid) {
+        valid = false;
+    } else {
+        valid = true;
+        info = slot->fan_curve;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    if (!valid)
+        return -ENODATA;
+
+    pts[0] = '\0';
+    count = info.sample_count;
+    if (count > NV_RS_FAN_CURVE_SAMPLES)
+        count = NV_RS_FAN_CURVE_SAMPLES;
+    for (i = 0; i < count; i++) {
+        int rem = (int)sizeof(pts) - pos;
+        int n;
+        if (rem <= 1)
+            break;
+        n = snprintf(pts + pos, (size_t)rem, "%s%u:%u",
+                     i ? "," : "", info.sample_temps[i], info.sample_pwms[i]);
+        if (n < 0)
+            break;
+        if (n >= rem) {
+            pos = (int)sizeof(pts) - 1;
+            break;
+        }
+        pos += n;
+    }
+
+    sign = info.tj_mid_c10 < 0 ? "-" : "";
+    tj_abs = info.tj_mid_c10 < 0
+                 ? (unsigned int)(-(long long)info.tj_mid_c10)
+                 : (unsigned int)info.tj_mid_c10;
+    return sysfs_emit(buf,
+                      "mode=%s min=%u%% max=%u%% pivot=%s%u.%uC:%u%%(%urpm) slope0=%u.%02u%%/C slope1=%u.%02u%%/C points=%s\n",
+                      info.is_custom ? "custom" : "vbios",
+                      info.pwm_min_pct, info.pwm_max_pct,
+                      sign, tj_abs / 10u, tj_abs % 10u,
+                      info.pwm_mid_pct, info.rpm_mid,
+                      info.pwm_slope0_c100 / 100u, info.pwm_slope0_c100 % 100u,
+                      info.pwm_slope1_c100 / 100u, info.pwm_slope1_c100 % 100u,
+                      pts);
+}
+static DEVICE_ATTR_RO(fan_curve);
+
 static struct attribute *nv_rs_hwmon_extra_attrs[] = {
     &dev_attr_gpc_clock_mhz.attr,
     &dev_attr_mem_clock_mhz.attr,
     &dev_attr_gpu_util_pct.attr,
     &dev_attr_mem_util_pct.attr,
     &dev_attr_pstate.attr,
+    &dev_attr_fan_curve.attr,
     NULL,
 };
 ATTRIBUTE_GROUPS(nv_rs_hwmon_extra);
@@ -1293,6 +1408,10 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     memset(slot->pin_stamps, 0, sizeof(slot->pin_stamps));
     memset(slot->curr_pin_ma, 0, sizeof(slot->curr_pin_ma));
     memset(slot->in_pin_mv, 0, sizeof(slot->in_pin_mv));
+    atomic_set(&slot->fan_pwm, -1);
+    slot->fan_pwm_stamp = 0;
+    slot->fan_curve_valid = false;
+    memset(&slot->fan_curve, 0, sizeof(slot->fan_curve));
 
     slot->in_use = true;
     hwmon = hwmon_device_register_with_info(dev, "nvdriver", slot,
@@ -1490,6 +1609,41 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     }
 }
 
+/* Recheck for a publisher that found its slot without the lock: called
+ * with sample_lock held, it is true only while the slot is still
+ * registered for gpu_id and not being unregistered, so a publication
+ * that raced an unregister (and a re-registration for another GPU)
+ * stores nothing. */
+static bool nv_rs_hwmon_slot_still_serves(const struct nv_rs_hwmon_slot *slot,
+                                          u32 gpu_id)
+{
+    return READ_ONCE(slot->in_use) && !READ_ONCE(slot->removing) &&
+           READ_ONCE(slot->gpu_id) == gpu_id;
+}
+
+void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
+{
+    int i;
+    int clamped = pwm < 0 ? -1 : (pwm > 255 ? 255 : pwm);
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                if (nv_rs_hwmon_slot_still_serves(slot, gpu_id)) {
+                    atomic_set(&slot->fan_pwm, clamped);
+                    slot->fan_pwm_stamp = jiffies;
+                }
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
+        }
+    }
+}
+
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
 {
     int i;
@@ -1555,6 +1709,33 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
+void nv_rs_hwmon_set_fan_curve(u32 gpu_id, const struct nv_rs_fan_curve_info *info)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                if (!nv_rs_hwmon_slot_still_serves(slot, gpu_id)) {
+                    /* Unregistered (and possibly reused) since the check above. */
+                } else if (info) {
+                    slot->fan_curve = *info;
+                    slot->fan_curve_valid = true;
+                } else {
+                    slot->fan_curve_valid = false;
+                    memset(&slot->fan_curve, 0, sizeof(slot->fan_curve));
+                }
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
+        }
+    }
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 /*
@@ -1609,6 +1790,11 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     (void)gpu_id; (void)sample;
 }
 
+void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
+{
+    (void)gpu_id; (void)pwm;
+}
+
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
 {
     (void)gpu_id;
@@ -1633,6 +1819,11 @@ u8 nv_rs_hwmon_bound_pin_source(u32 gpu_id)
 {
     (void)gpu_id;
     return NV_RS_HWMON_PIN_SRC_NONE;
+}
+
+void nv_rs_hwmon_set_fan_curve(u32 gpu_id, const struct nv_rs_fan_curve_info *info)
+{
+    (void)gpu_id; (void)info;
 }
 
 #endif /* IS_ENABLED(CONFIG_HWMON) */
