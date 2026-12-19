@@ -8679,6 +8679,42 @@ impl LiveEngine {
     /// encountered before clearing is recorded into `follow_up`.
     /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status_0x2640, gr_reset_in_flight)`.
     #[inline(never)]
+    /// Step 3 of [`Self::rc_clear_engine_faults`]: trigger an MMU fault on the engine
+    /// (`NV_PFIFO_TRIGGER_MMU_FAULT` at `eng_reg`: ENABLE with fault id 0) and W1C it once it shows
+    /// in `0x259c`. On Pascal, real faults still pending are queued for RC first and only the
+    /// triggered unit is cleared, so a unit the RC ring has no room for, one that faults meanwhile,
+    /// and every unit when the bitmap cannot be read stay pending for the RC poll.
+    #[inline(never)]
+    fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64) {
+        const TRIGGER: u32 = 0x100;
+        let triggered_unit = 1u32 << (TRIGGER & 0x1f);
+        let pascal = self.arch_mode.is_pascal();
+        let uncaptured = if pascal { self.queue_pascal_mmu_faults() } else { 0 };
+        self.wr32(eng_reg, TRIGGER);
+        for _ in 0..10_000 {
+            if pascal {
+                if let Some(fault_id) = self.read_pri_register(0x259c)
+                    && fault_id & triggered_unit != 0
+                {
+                    if uncaptured & triggered_unit == 0 {
+                        self.wr32(0x259c, triggered_unit);
+                    }
+                    break;
+                }
+            } else {
+                let fault_id = self.rd32(0x259c);
+                if fault_id == u32::MAX {
+                    break;
+                }
+                if fault_id != 0 {
+                    self.wr32(0x259c, fault_id);
+                    break;
+                }
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+    }
+
     pub fn rc_clear_engine_faults(
         &mut self,
         runlist: u32,
@@ -8756,25 +8792,7 @@ impl LiveEngine {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
-        // On Pascal, real faults still pending are queued for RC first, and the ones the ring has
-        // no room for are left alone: only units the trigger raised are cleared here.
-        let uncaptured = if self.arch_mode.is_pascal() {
-            self.queue_pascal_mmu_faults()
-        } else {
-            0
-        };
-        self.wr32(eng_reg, 0x100);
-        for _ in 0..10_000 {
-            let fault_id = self.rd32(0x259c);
-            if fault_id == u32::MAX {
-                break;
-            }
-            if fault_id & !uncaptured != 0 {
-                self.wr32(0x259c, fault_id & !uncaptured);
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
+        self.rc_trigger_engine_mmu_fault(eng_reg);
         self.wr32(0x2140, saved_intr_en);
 
         // 4. Exact 580.178.04 `_nv033167rm` (`grHaltAndReset`): if PGRAPH is still busy
@@ -8922,13 +8940,17 @@ impl LiveEngine {
     /// disable), with the faulting VA as `ex_mask:detail` and INFO as `warp_esr`. No MMU cancel: these
     /// faults are not replayable, and in a stock trace the W1C of `0x259c` is followed by the engine
     /// reset (`NV_PMC_ENABLE`), not by an invalidate with cancel (that is UVM's, for replayable ones). A
-    /// unit the RC ring has no room for stays pending (returned; no other Pascal path clears an
-    /// uncaptured unit); the reservation then marks a retry poll, so the worker queues it again.
+    /// unit the RC ring has no room for stays pending (returned, as all bits when the bitmap cannot
+    /// be read; no other Pascal path clears an uncaptured unit); the reservation then marks a retry
+    /// poll, so the worker queues it again.
     #[inline(never)]
     fn queue_pascal_mmu_faults(&self) -> u32 {
-        let Some(units) = self.read_pri_register(0x259c).filter(|&v| v != 0) else {
-            return 0;
+        let Some(units) = self.read_pri_register(0x259c) else {
+            return u32::MAX;
         };
+        if units == 0 {
+            return 0;
+        }
         let mut queued = 0u32;
         for unit in 0..32u32 {
             if units & (1 << unit) == 0 {
@@ -13574,6 +13596,8 @@ mod tests {
         vram: BTreeMap<u64, u32>,
         /// Plain registers a test sets (read before any modelled register) and every write seen.
         plain_regs: BTreeMap<u64, u32>,
+        /// Values a register returns on its next reads, before `plain_regs`.
+        read_seq: BTreeMap<u64, std::collections::VecDeque<u32>>,
         reg_writes: Vec<(u64, u32)>,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
@@ -13645,6 +13669,7 @@ mod tests {
                 removed: false,
                 vram: BTreeMap::new(),
                 plain_regs: BTreeMap::new(),
+                read_seq: BTreeMap::new(),
                 reg_writes: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
@@ -13722,6 +13747,9 @@ mod tests {
         }
 
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
+            if let Some(v) = self.read_seq.get_mut(&offset).and_then(|q| q.pop_front()) {
+                return Ok(v);
+            }
             if let Some(&v) = self.plain_regs.get(&offset) {
                 return Ok(v);
             }
@@ -14872,6 +14900,42 @@ mod tests {
         assert!(mock_writes_to(0x259c).is_empty());
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
         eng.clear_and_free();
+    }
+
+    /// Runs the RC isolate step on a mock GP10x whose `0x259c` reads return `reads` in turn
+    /// (then 0) and whose unit-3 record is present; returns the `0x259c` writes.
+    fn trigger_engine_mmu_fault_writes(reads: &[u32], ring_full: bool) -> Vec<u32> {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(ring_full));
+        let eng = pascal_engine_with_mmu_fault(&mock, &[(0x259c, 0)]);
+        MOCK_PRAMIN.with(|m| {
+            let mut b = m.borrow_mut();
+            let p = b.as_mut().unwrap();
+            p.read_seq.insert(0x259c, reads.iter().copied().collect());
+        });
+        eng.rc_trigger_engine_mmu_fault(0x2a30);
+        RC_RING_FULL.with(|f| f.set(false));
+        let writes = mock_writes_to(0x259c);
+        let mut eng = eng;
+        eng.clear_and_free();
+        writes
+    }
+
+    /// The isolate step clears only the unit its trigger raised (fault id 0): not a unit the RC
+    /// ring had no room for, and not a real fault that arrived after the snapshot.
+    #[test]
+    fn rc_isolate_step_clears_only_the_triggered_unit() {
+        // Unit 3 pending and the ring full; the trigger raises unit 0; unit 5 faults meanwhile.
+        assert_eq!(trigger_engine_mmu_fault_writes(&[1 << 3, (1 << 3) | (1 << 5) | 1], true), [1]);
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+    }
+
+    /// A failed bitmap read before the trigger leaves every unit pending, even when the read
+    /// after the trigger succeeds: nothing was captured, so nothing is cleared.
+    #[test]
+    fn rc_isolate_step_clears_nothing_after_a_failed_bitmap_read() {
+        assert!(trigger_engine_mmu_fault_writes(&[0xbadf_5040, (1 << 3) | 1], false).is_empty());
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
     }
 
     #[test]
