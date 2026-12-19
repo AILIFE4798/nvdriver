@@ -339,6 +339,26 @@ pub fn command_element(
     Some((element, heap_bytes))
 }
 
+/// GP107 without clock policy only registers WPR, boots LS Falcons and detaches.
+pub fn is_bootstrap_command(request: &[u8]) -> bool {
+    use super::pmu_unload::{detach_request, FUNCTION_DETACH, UNIT_MANAGEMENT};
+
+    // execute_with_scratch presets the status before staging the command.
+    fn accepts<const N: usize>(request: &[u8], mut expected: [u8; N]) -> bool {
+        expected[4] = STATUS_PRESET;
+        crate::le::idx::eq(request, &expected)
+    }
+
+    match request {
+        [_, UNIT_ACR, ACR_FUNCTION_REGION, ..] => accepts(request, region_request(1, 0)),
+        [_, UNIT_ACR, ACR_FUNCTION_BOOTSTRAP, ..] => [FALCON_SEC2, FALCON_FECS, FALCON_GPCCS]
+            .into_iter()
+            .any(|id| accepts(request, bootstrap_request(id, true))),
+        [_, UNIT_MANAGEMENT, FUNCTION_DETACH, ..] => accepts(request, detach_request()),
+        _ => false,
+    }
+}
+
 /// The region request (function 0) of the ACR unit.
 pub fn region_request(region: u32, offset: u32) -> [u8; ACR_REQUEST_BYTES] {
     let mut request = [0u8; ACR_REQUEST_BYTES];

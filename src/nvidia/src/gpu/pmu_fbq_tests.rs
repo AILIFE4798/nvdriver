@@ -2882,3 +2882,30 @@ fn truncated_reply_preserves_fixed_surface_ownership_until_valid_retirement() {
     assert!(!transport.is_fixed_surface_held(surface));
     assert_eq!(command_free(&transport), before);
 }
+
+#[test]
+fn bootstrap_only_accepts_exact_staged_requests() {
+    fn staged(mut request: impl AsMut<[u8]>) -> bool {
+        let bytes = request.as_mut();
+        bytes[4] = STATUS_PRESET;
+        is_bootstrap_command(bytes)
+    }
+
+    assert!(staged(region_request(1, 0)));
+    assert!(staged(crate::gpu::pmu_unload::detach_request()));
+    assert!(!staged(region_request(2, 0)));
+    assert!(!staged(region_request(1, 1)));
+    assert!(!is_bootstrap_command(&[]));
+    assert!(!staged(region_request(1, 0)[..0x14].to_vec()));
+    for id in [FALCON_SEC2, FALCON_FECS, FALCON_GPCCS] {
+        assert!(staged(bootstrap_request(id, true)));
+        assert!(!staged(bootstrap_request(id, false)));
+    }
+    assert!(!staged(bootstrap_request(FALCON_PMU, true)));
+    for (unit, function) in [(0x0e, 2), (0x0e, 5), (0x0d, 0x0b)] {
+        let mut request = region_request(1, 0);
+        request[1] = unit;
+        request[2] = function;
+        assert!(!staged(request));
+    }
+}

@@ -911,6 +911,7 @@ pub(super) struct Session {
     transport: pmu_fbq::Transport,
     gating: [u32; GATING_REGISTERS.len()],
     reset_on_stop: bool,
+    bootstrap_only: bool,
 }
 
 pub(super) struct SessionStorage(ImageBuffer);
@@ -951,17 +952,24 @@ impl Session {
             transport: pmu_fbq::Transport::for_gp107(),
             gating: [0; GATING_REGISTERS.len()],
             reset_on_stop: false,
+            bootstrap_only: false,
         }
     }
 
     #[inline(never)]
-    pub(super) fn start(&mut self, aperture: &mut Aperture<'_>) -> Result<(), StartError> {
+    pub(super) fn start(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        bootstrap_only: bool,
+    ) -> Result<(), StartError> {
+        self.bootstrap_only = bootstrap_only;
         let tables = prepare(aperture, self.framebuffer, &mut self.gating)?;
         let mut io = PmuIo {
             aperture,
             framebuffer: self.framebuffer,
             tables: tables.bytes(),
             saved_gating: self.gating,
+            bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
         };
         let result = gp107_pmu_init::start(
@@ -1003,6 +1011,7 @@ impl Session {
             framebuffer: self.framebuffer,
             tables: &[],
             saved_gating: self.gating,
+            bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
         };
         let baseline = read_clock_state(io.aperture.guard)
@@ -1102,6 +1111,7 @@ impl Session {
             framebuffer: self.framebuffer,
             tables: &[],
             saved_gating: self.gating,
+            bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
         };
         let hardware = &mut clock.data().hardware;
@@ -1152,6 +1162,7 @@ impl Session {
             framebuffer: self.framebuffer,
             tables: &[],
             saved_gating: self.gating,
+            bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
         };
         if request.is_none() && clock.hardware.has_pending_rollback() {
@@ -1218,6 +1229,7 @@ impl Session {
             framebuffer: self.framebuffer,
             tables: &[],
             saved_gating: self.gating,
+            bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
         };
         for (index, falcon) in [pmu_fbq::FALCON_FECS, pmu_fbq::FALCON_GPCCS]
@@ -1238,20 +1250,21 @@ impl Session {
     }
 
     #[inline(never)]
-    pub(super) fn stop(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+    pub(super) fn stop(&mut self, aperture: &mut Aperture<'_>) -> Result<bool, i32> {
         let mut io = PmuIo {
             aperture,
             framebuffer: self.framebuffer,
             tables: &[],
             saved_gating: self.gating,
+            bootstrap_only: self.bootstrap_only,
             clock: LinuxClock,
         };
-        io.stop(&mut self.transport, self.reset_on_stop).map_err(|status| {
+        let detached = io.stop(&mut self.transport, self.reset_on_stop).map_err(|status| {
             io.note(0x4c47_00d3, status.0);
             errno(status)
         })?;
         self.transport.shut_down();
-        Ok(())
+        Ok(detached)
     }
 }
 
@@ -1530,6 +1543,7 @@ struct PmuIo<'a, 'b> {
     framebuffer: Framebuffer,
     tables: &'a [u8],
     saved_gating: [u32; GATING_REGISTERS.len()],
+    bootstrap_only: bool,
     clock: LinuxClock,
 }
 
@@ -1561,11 +1575,12 @@ impl PmuIo<'_, '_> {
         }
     }
 
-    fn stop(&mut self, transport: &mut pmu_fbq::Transport, reset: bool) -> Result<(), NvStatus> {
+    fn stop(&mut self, transport: &mut pmu_fbq::Transport, reset: bool) -> Result<bool, NvStatus> {
         let detached = transport.is_ready()
             && !transport.has_failed()
             && !reset
-            && self.detach(transport).is_ok();
+            && self.detach(transport).is_ok()
+            && (!self.bootstrap_only || (!transport.has_failed() && !transport.has_unretired_reply()));
         if !detached {
             self.stop_partial_start()?;
         }
@@ -1575,7 +1590,7 @@ impl PmuIo<'_, '_> {
                 return Err(IO_ERROR);
             }
         }
-        Ok(())
+        Ok(detached)
     }
 
     #[inline(never)]
@@ -1662,19 +1677,7 @@ impl PmuIo<'_, '_> {
         self.write_register(pmu_ls_start::IRQMCLR, pmu_unload::MESSAGE_INTERRUPT)?;
         // The firmware can still be retiring its last access after sending
         // the detach event. Keep its mapping until both checks settle.
-        for (register, mask) in [
-            (pmu_irq_service::IRQMASK, pmu_unload::MESSAGE_INTERRUPT),
-            (pmu_ls_start::IDLESTATE, 0xffff),
-        ] {
-            super::wait_register(self.aperture.guard, register, |value| value & mask == 0)
-                .map_err(|error| {
-                    if error == -110 {
-                        pmu_ls_start::TIMEOUT
-                    } else {
-                        IO_ERROR
-                    }
-                })?;
-        }
+        self.wait_detached_idle()?;
         let status = pmu_ls_start::unbind(
             self,
             &pmu_ls_start::UnbindInputs {
@@ -1691,7 +1694,28 @@ impl PmuIo<'_, '_> {
         if self.register(pmu_ls_start::REG_10A050)? != 0 {
             return Err(INVALID_STATE);
         }
+        if self.bootstrap_only {
+            self.wait_detached_idle()?;
+        }
         self.note(0x4c47_0183, 1);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn wait_detached_idle(&mut self) -> Result<(), NvStatus> {
+        for (register, mask) in [
+            (pmu_irq_service::IRQMASK, pmu_unload::MESSAGE_INTERRUPT),
+            (pmu_ls_start::IDLESTATE, 0xffff),
+        ] {
+            super::wait_register(self.aperture.guard, register, |value| value & mask == 0)
+                .map_err(|error| {
+                    if error == -110 {
+                        pmu_ls_start::TIMEOUT
+                    } else {
+                        IO_ERROR
+                    }
+                })?;
+        }
         Ok(())
     }
 
@@ -1908,7 +1932,7 @@ impl pmu_ls_start::Io for PmuIo<'_, '_> {
 
     fn state_dump(&mut self) -> Result<(), NvStatus> {
         self.note(0x4c47_00da, 1);
-        Ok(())
+        if self.bootstrap_only { Err(IO_ERROR) } else { Ok(()) }
     }
 }
 
@@ -1959,6 +1983,9 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         header: &[u8; pmu_fbq::REQUEST_OFFSET as usize],
         request: &[u8],
     ) -> Result<(), NvStatus> {
+        if self.bootstrap_only && !pmu_fbq::is_bootstrap_command(request) {
+            return Err(IO_ERROR);
+        }
         let length = header.len() + request.len();
         if length > pmu_fbq::COMMAND_ELEMENT as usize
             || request.len() % 4 != 0
@@ -1995,7 +2022,11 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         // Poll the real Falcon interrupt under the exclusive register lease.
         // pmu_irq_service tests the local destination and mask before consuming it.
-        Ok(self.register(pmu_irq_service::IRQSTAT)?
+        let irq = self.register(pmu_irq_service::IRQSTAT)?;
+        if self.bootstrap_only && irq & pmu_irq_service::BIT_EXTERNAL_ERROR != 0 {
+            return Err(IO_ERROR);
+        }
+        Ok(irq
             & (pmu_irq_service::BIT_MESSAGE
                 | pmu_irq_service::BIT_HALT
                 | pmu_irq_service::BIT_EXTERNAL_ERROR)

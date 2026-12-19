@@ -2168,16 +2168,16 @@ impl From<i32> for Gp107ClockRunError {
 
 pub(crate) struct RuntimeClockBoard(pmu::BoardGroups);
 
-/// Load clock inputs in sleepable context. Prefer the board ACPI _ROM method and use
-/// the PCI expansion ROM when that method is absent.
+/// The signed ACR and LS bootstraps do not require a clock policy.
 #[inline(never)]
-pub(crate) fn prepare_runtime_clock(
+pub(crate) fn prepare_runtime_pmu(
     lease: &GpuLease,
     shadow: u64,
-) -> Result<(PreparedFirmware, RuntimeClockBoard), i32> {
+    clocks: bool,
+) -> Result<(PreparedFirmware, Option<RuntimeClockBoard>), i32> {
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
-    let fuses = pmu::read_vin_fuses(&mut guard)?;
+    let fuses = clocks.then(|| pmu::read_vin_fuses(&mut guard)).transpose()?;
     let debug = read_pri_status(&mut guard, PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: read_pri_status(&mut guard, PMU + 0x108)?,
@@ -2186,9 +2186,18 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses)? };
+    // ROM access may sleep. An unsupported clock table need not disable NVENC.
+    let board = fuses.and_then(|fuses| {
+        match unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses) } {
+            Ok(groups) => Some(RuntimeClockBoard(groups)),
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+                None
+            }
+        }
+    });
     let firmware = unsafe { prepare_image(ChipId::Gp107, pci, shadow, protected, debug, Some(registers))? };
-    Ok((firmware, RuntimeClockBoard(board)))
+    Ok((firmware, board))
 }
 
 pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
@@ -2286,37 +2295,7 @@ impl PreparedFirmware {
     }
 
     #[inline(never)]
-    pub(crate) fn run_runtime_with_clock(
-        self,
-        lease: &GpuLease,
-        shadow: u64,
-        fb_bytes: u64,
-        graphics: &NonContextInit,
-        board: &RuntimeClockBoard,
-        run: impl FnOnce(
-            &Gp107RuntimeResources,
-            Option<ImageBuffer>,
-            &mut RuntimeClockControl<'_, '_>,
-        ) -> Result<(), Gp107RuntimeError>,
-    ) -> Result<(), Gp107ClockRunError> {
-        self.run_runtime_inner(
-            lease,
-            shadow,
-            fb_bytes,
-            graphics,
-            Some(board),
-            |resources, golden, control| {
-                run(
-                    resources,
-                    golden,
-                    control.ok_or(Gp107RuntimeError::Clean(-5))?,
-                )
-            },
-        )
-    }
-
-    #[inline(never)]
-    fn run_runtime_inner(
+    pub(crate) fn run_runtime_inner(
         self,
         lease: &GpuLease,
         shadow: u64,
@@ -2351,7 +2330,7 @@ impl PreparedFirmware {
         let encoder_bytes = encoder.as_ref().and_then(|fw| fw.image.bytes()).map_or(0, <[u8]>::len);
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
-        let pmu_baseline = if board.is_some() {
+        let pmu_baseline = if matches!(self.load_ucode, LoadUcode::Nvidia(_)) {
             Some(pmu::read_clock_state(&mut guard).map_err(|error| Fallback(pmu::errno(error)))?)
         } else {
             None
@@ -2715,11 +2694,13 @@ impl ActiveAcrCycle {
         encoder: Option<&EncoderFirmware>,
     ) -> Result<(), pmu::StartError> {
         self.load_acr(aperture).map_err(pmu::StartError::Init)?;
-        let session = if let Some(board) = board {
-            let session = self.pmu.as_mut().ok_or(pmu::StartError::Init(-22))?.get();
-            session.start(aperture)?;
+        let session = if let Some(storage) = self.pmu.as_mut() {
+            let session = storage.get();
+            session.start(aperture, board.is_none())?;
             self.pmu_running = true;
-            self.clock = Some(session.start_runtime_clock(aperture, &board.0)?);
+            if let Some(board) = board {
+                self.clock = Some(session.start_runtime_clock(aperture, &board.0)?);
+            }
             Some(session)
         } else {
             None
@@ -2730,6 +2711,16 @@ impl ActiveAcrCycle {
             return Err(pmu::StartError::Init(-5));
         }
         self.detach_scratch(aperture.guard).map_err(pmu::StartError::Init)?;
+        // A bootstrap-only session must retire cleanly before the encoder
+        // image is staged. A confirmed partial reset only permits recovery.
+        if self.pmu_running && board.is_none() {
+            if !self.stop_session(aperture).map_err(pmu::StartError::Stop)? {
+                return Err(pmu::StartError::Init(-5));
+            }
+            let baseline = self.pmu_baseline.as_ref().ok_or(pmu::StartError::Init(-5))?;
+            pmu::verify_clock_state(aperture.guard, baseline)
+                .map_err(|status| pmu::StartError::Init(pmu::errno(status)))?;
+        }
         if let Some((encoder, address)) = encoder.zip(self.encoder_address) {
             let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
                 read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled))
@@ -2839,20 +2830,27 @@ impl ActiveAcrCycle {
     }
 
     #[inline(never)]
+    fn stop_session(&mut self, aperture: &mut Aperture<'_>) -> Result<bool, i32> {
+        if !self.pmu_running {
+            return Ok(true);
+        }
+        let session = self.pmu.as_mut().ok_or(-5)?.get();
+        if let Some(clock) = self.clock.as_mut() {
+            session.stop_runtime_clock(aperture, clock)?;
+        }
+        let detached = session.stop(aperture)?;
+        self.pmu_running = false;
+        Ok(detached)
+    }
+
+    #[inline(never)]
     fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         self.detach_scratch(aperture.guard)?;
         if self.encoder_touched {
             reset_falcon(aperture.guard, 0x1c8000)?;
             self.encoder_touched = false;
         }
-        if self.pmu_running {
-            let session = self.pmu.as_mut().ok_or(-5)?.get();
-            if let Some(clock) = self.clock.as_mut() {
-                session.stop_runtime_clock(aperture, clock)?;
-            }
-            session.stop(aperture)?;
-            self.pmu_running = false;
-        }
+        self.stop_session(aperture)?;
 
         let unload = AcrFirmware::parse(
             self.firmware.unload.bytes(),

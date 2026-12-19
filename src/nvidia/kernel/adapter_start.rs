@@ -2676,7 +2676,7 @@ fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn try_gp107_runtime_clock(
+fn try_gp107_runtime_pmu(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     graphics: &crate::gp107_gr::NonContextInit,
@@ -2687,11 +2687,9 @@ fn try_gp107_runtime_clock(
     unsafe extern "C" {
         fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
     }
-    if !unsafe { nv_rs_gp107_pmu_runtime_clock_control() } {
-        return Ok(false);
-    }
+    let clocks = unsafe { nv_rs_gp107_pmu_runtime_clock_control() };
     let pci = lease.pci_token();
-    let (firmware, board) = match gp107_firmware::prepare_runtime_clock(lease, shadow) {
+    let (firmware, board) = match gp107_firmware::prepare_runtime_pmu(lease, shadow, clocks) {
         Ok(prepared) => prepared,
         Err(error) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
@@ -2699,14 +2697,14 @@ fn try_gp107_runtime_clock(
         }
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime_with_clock(
+    let result = firmware.run_runtime_inner(
         lease,
         shadow,
         fb_bytes,
         graphics,
-        &board,
+        board.as_ref(),
         |resources, golden, clock| {
-            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, Some(clock))
+            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, clock)
         },
     );
     note_gp107_retirement(pci);
@@ -2753,7 +2751,7 @@ fn try_gp107_signed_runtime(
                 return Ok(false);
             }
             // The pack is a sleepable request: drop the register lock for it, the
-            // same way the legacy path and prepare_runtime_clock do.
+            // same way the legacy path and prepare_runtime_pmu do.
             drop(guard);
             Some(unsafe { LoadedPack::request_legacy(pci, profile.id) })
         } else {
@@ -2799,7 +2797,7 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
-        && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
+        && try_gp107_runtime_pmu(lease, profile, &graphics, shadow, fb_bytes)?
     {
         return Ok(true);
     }
