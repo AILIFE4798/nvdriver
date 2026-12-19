@@ -297,6 +297,15 @@ pub trait Engine {
     /// subcontext-mode group points there while no context share holds VEID 0. Level 6.
     fn dummy_page(&mut self, gpu: u32) -> Option<u64>;
 
+    /// Whether replayable MMU faults of `gpu` reach a serviced fault buffer, so a channel in
+    /// a fault-capable space may set `NV_RAMIN_PAGE_DIR_BASE_FAULT_REPLAY_TEX/_GCC`. With the
+    /// bits set and no buffer enabled, a faulting access is neither reported nor cancelled:
+    /// the SM waits for a replay forever and the GPU wedges (#2037). Without them the fault
+    /// is fatal at once and reaches PFIFO as an MMU fault (Xid 31).
+    fn services_replayable_faults(&mut self, _gpu: u32) -> bool {
+        true
+    }
+
     /// `kchangrpAllocFaultMethodBuffers_GV100` + `kchangrpMapFaultMethodBuffers_GV100`:
     /// one zeroed system-memory buffer of `gpuGetCeFaultMethodBufferSize` bytes per
     /// runqueue, mapped CPU-invisible into BAR2 (`kbusMapCpuInvisibleBar2Aperture`: BAR2
@@ -3229,7 +3238,11 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<usize>, NvStatus> {
         let gpu = physical.gpu;
         let instance = physical.instance;
-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
+        let replay = engine.services_replayable_faults(gpu);
+        let base = PdbWords::new(
+            &physical.directory,
+            physical.space.space.fault_capable && replay,
+        );
         let mut roots = DynVec::new();
         if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
@@ -3277,7 +3290,10 @@ impl<A: RmAlloc> Table<A> {
             if !roots.contains(&root) && !roots.try_push(root) {
                 return Err(status::NO_MEMORY);
             }
-            Ok(Some(PdbWords::new(&directory, space.fault_capable)))
+            Ok(Some(PdbWords::new(
+                &directory,
+                space.fault_capable && replay,
+            )))
         };
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)

@@ -9572,6 +9572,13 @@ impl Engine for LiveEngine {
         (self.dummy_page != 0).then_some(self.dummy_page)
     }
 
+    /// Maxwell has no replayable faults, and on Pascal nothing programs the GP10x replayable
+    /// buffer (`NV_PFIFO` `0x2a70..0x2a80`, which stock 580.178.04 enables for UVM [A]), so a
+    /// replayable fault there would stall the SM with no report (#2037).
+    fn services_replayable_faults(&mut self, _gpu: u32) -> bool {
+        !self.arch_mode.is_legacy_8b_runlist()
+    }
+
     fn default_page_dir(&mut self, _gpu: u32) -> Option<u64> {
         self.ensure_rm_default_pdb()
     }
@@ -12429,6 +12436,11 @@ impl Engine for LiveEnginePool {
 
     fn dummy_page(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu)?.dummy_page(gpu)
+    }
+
+    fn services_replayable_faults(&mut self, gpu: u32) -> bool {
+        self.by_gpu_mut(gpu)
+            .is_none_or(|e| e.services_replayable_faults(gpu))
     }
 
     fn method_buffers_alloc(&mut self, gpu: u32, group: u32) -> Result<[u64; RUNQUEUES], NvStatus> {

@@ -61,6 +61,8 @@ pub(super) struct RecordingEngine {
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
+    /// The engine has no serviced replayable fault buffer (the legacy Pascal runtime).
+    pub no_replayable_faults: bool,
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
@@ -93,6 +95,7 @@ impl Default for RecordingEngine {
             runlist_prefix: 0,
             timeslice: None,
             dummy: None,
+            no_replayable_faults: false,
             pascal_pool: None,
             ce2_runlist: None,
             unavailable_userd_block: None,
@@ -153,6 +156,9 @@ impl Engine for RecordingEngine {
     }
     fn dummy_page(&mut self, _: u32) -> Option<u64> {
         self.dummy
+    }
+    fn services_replayable_faults(&mut self, _: u32) -> bool {
+        !self.no_replayable_faults
     }
     fn instance_begin(&mut self, _: u32, instance: Instance, phase: Phase) -> NvStatus {
         self.log
@@ -1528,6 +1534,36 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
             "runlist-channel eee30000 7 fdb96001 7",
             "runlist-submit rl=0"
         ]
+    );
+}
+
+/// An engine that services no replayable faults (legacy Pascal: no GP10x fault buffer) gets
+/// a channel without the fault-replay bits even in a fault-capable space, in the base and
+/// the subcontext copy, so a bad access is a fatal MMU fault instead of a silent stall (#2037).
+#[test]
+fn channel_without_serviced_replayable_faults_has_no_fault_replay_bits() {
+    let mut world = World::new();
+    world.engine.no_replayable_faults = true;
+    world.compute_group(TSG, SHARE);
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x200), Some(0xfdf6_4c00));
+    assert_eq!(
+        world.engine.word(block, 0x2a0 + 16 * 0x3f),
+        Some(0xfdf6_4c00)
     );
 }
 
