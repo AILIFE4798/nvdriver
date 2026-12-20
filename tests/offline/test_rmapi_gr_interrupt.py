@@ -143,7 +143,7 @@ class GrInterruptServiceTests(unittest.TestCase):
         live = engine.split("impl LiveEngine {", 1)[1].split("\n}", 1)[0]
         methods = re.findall(
             r"^    (?:pub )?fn (?:rd32|wr32|pci_read32_checked|read_pci_checked|read_pri_register|"
-            r"service_interrupts)\(.*?^    \}",
+            r"service_interrupts|service_pgraph_interrupts)\(.*?^    \}",
             live, re.MULTILINE | re.DOTALL,
         )
         reader = re.search(
