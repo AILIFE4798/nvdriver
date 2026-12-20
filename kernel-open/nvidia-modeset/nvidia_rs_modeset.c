@@ -6808,6 +6808,11 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
  * identity CSC (0x140 = 0x80010000, 0x154 = 0x168 = 0x10000), CONTEXT_DMAS_ISO, surface
  * OFFSET/SIZE/STORAGE/PARAMS, UPDATE. Without it the base layer covers the core surface
  * and the background colour with black. */
+/* Packets evo987_base_flip emits (one method + one data word each): 8 control, 4 LUT, 1, 12 CSC,
+ * 4 surface/ctxdma, SIZE, STORAGE, PARAMS and UPDATE. The push-buffer reservation must cover
+ * every one of them. */
+#define EVO987_BASE_FLIP_PACKETS 33U
+
 static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
 			    const struct nv_rs_kms_head_commit *commit, bool interlock_core)
 {
@@ -6821,7 +6826,7 @@ static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
 	ctrl = dev->disp_bar0 + 0x1000U * (1U + head);
 	pb = &dev->win_pb[head];
 	put = &dev->win_put[head];
-	if (!nvdisp_pb_make_room(ctrl, pb, put, 256U))
+	if (!nvdisp_pb_make_room(ctrl, pb, put, EVO987_BASE_FLIP_PACKETS * 8U))
 		return -EBUSY;
 	(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
 	nvdisp_pb_push1(pb, put, 0x0e0U, 0x40000000U);
