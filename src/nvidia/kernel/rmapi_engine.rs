@@ -6058,9 +6058,66 @@ impl LiveEngine {
         let _ = self.flush_bus_checked();
     }
 
+    /// The runlist of `group` when it is one whose TSGs are not preempted through
+    /// `TSG_PREEMPT` ([`Engine::preempt_group`] cycles its scheduling instead).
+    fn tsg_preempt_skipped_runlist(&mut self, group: u32) -> Option<u8> {
+        let rl_u8 = self.tsg_runlist_of(group)?;
+        let copy_runlist_mask =
+            if matches!(rl_u8, 1..=5) && matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+                self.maxwell_copy_runlist_mask()
+            } else {
+                0
+            };
+        legacy_fifo::skips_tsg_preempt(
+            self.arch_mode.is_legacy_8b_runlist(),
+            self.arch_mode.is_maxwell(),
+            rl_u8,
+            copy_runlist_mask,
+        )
+        .then_some(rl_u8)
+    }
+
+    /// [`Engine::disable`] with checked register access: a CCSR word that cannot be read (or
+    /// reads as a PRI error) or a write that fails is reported instead of OK.
+    fn disable_checked(&self, channel: u32) -> NvStatus {
+        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        let Some(cur) = self.read_pri_register(reg as u32) else {
+            return status::INVALID_STATE;
+        };
+        let written = if self.arch_mode.is_legacy_8b_runlist() {
+            self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(channel, cur))
+                .map(|_| ())
+        } else {
+            self.pci_write32_checked(reg, cur | 0x800)
+        };
+        written.err().unwrap_or(status::OK)
+    }
+
+    /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads
+    /// (an unreadable word is a timeout), so a preempt that never started is not taken for one
+    /// that completed. Runlists that skip `TSG_PREEMPT` go through `preempt_group` as before.
+    fn preempt_group_checked(&mut self, gpu: u32, group: u32) -> NvStatus {
+        use nv_rs_core::rmapi::channel::Engine;
+        if self.tsg_preempt_skipped_runlist(group).is_some() {
+            return self.preempt_group(gpu, group, true, None);
+        }
+        if let Err(error) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
+        {
+            return error;
+        }
+        let st = preempt_wait_loop(
+            None,
+            || self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
+            || unsafe { nv_rs_os_busy_us(1) },
+        );
+        self.flush_bus();
+        st
+    }
+
     /// [`Engine::evict_ctx`] that reports whether the channel is known to be off the GPU: the
-    /// status of the disable, else of the TSG preempt (a TIMEOUT when the TSG did not leave
-    /// the engine, e.g. a kernel that does not end). The WFI pointer is cleared either way.
+    /// status of the checked disable, else of the checked TSG preempt (a TIMEOUT when the TSG
+    /// did not leave the engine, e.g. a kernel that does not end; an error when a register
+    /// access failed). The WFI pointer is cleared either way.
     pub(crate) fn evict_ctx_checked(
         &mut self,
         gpu: u32,
@@ -6068,12 +6125,11 @@ impl LiveEngine {
         channel: u32,
         instance: Instance,
     ) -> NvStatus {
-        use nv_rs_core::rmapi::channel::Engine;
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let disabled = self.disable(gpu, channel);
-        let preempted = self.preempt_group(gpu, group, true, None);
+        let disabled = self.disable_checked(channel);
+        let preempted = self.preempt_group_checked(gpu, group);
         self.flush_bus();
         self.pramin_write32(instance.address + 0x210, 0x4);
         self.pramin_write32(instance.address + 0x214, 0);
@@ -10598,30 +10654,16 @@ impl Engine for LiveEngine {
         // leaves the video guard in place.
         // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
         // TSG_PREEMPT (0x2634).
-        if let Some(rl_u8) = self.tsg_runlist_of(group) {
-            let copy_runlist_mask = if matches!(rl_u8, 1..=5)
-                && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
-            {
-                self.maxwell_copy_runlist_mask()
-            } else {
-                0
-            };
-            if legacy_fifo::skips_tsg_preempt(
-                self.arch_mode.is_legacy_8b_runlist(),
-                self.arch_mode.is_maxwell(),
-                rl_u8,
-                copy_runlist_mask,
-            ) {
-                let rl = rl_u8 as u32;
-                let rl_bit = 1u32 << (rl & 31);
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-                self.clear_pfifo_pbdma_intrs();
-                let clear = rl_bit & !self.hbm_sched_held();
-                self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
-                self.flush_bus();
-                return status::OK;
-            }
+        if let Some(rl_u8) = self.tsg_preempt_skipped_runlist(group) {
+            let rl = rl_u8 as u32;
+            let rl_bit = 1u32 << (rl & 31);
+            let sched = self.rd32(SCHED_DISABLE_REG);
+            self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+            self.clear_pfifo_pbdma_intrs();
+            let clear = rl_bit & !self.hbm_sched_held();
+            self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
+            self.flush_bus();
+            return status::OK;
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
@@ -13983,6 +14025,8 @@ mod tests {
         /// Values a register returns on its next reads, before `plain_regs`.
         read_seq: BTreeMap<u64, std::collections::VecDeque<u32>>,
         reg_writes: Vec<(u64, u32)>,
+        /// Register offsets whose writes fail.
+        fail_reg_writes: Vec<u64>,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
         bar1_block: u32,
@@ -14057,6 +14101,7 @@ mod tests {
                 plain_regs: BTreeMap::new(),
                 read_seq: BTreeMap::new(),
                 reg_writes: Vec::new(),
+                fail_reg_writes: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
                 bar1_block: 0,
@@ -14271,6 +14316,9 @@ mod tests {
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
             use nv_rs_core::gpu::gr_golden as gg;
             self.reg_writes.push((offset, val));
+            if self.fail_reg_writes.contains(&offset) {
+                return Err(status::INVALID_STATE);
+            }
             if offset as u32 == gg::FECS_METHOD_PUSH {
                 self.fecs_last_method = val;
                 return Ok(());
@@ -15308,6 +15356,18 @@ mod tests {
             assert_eq!(eng.evict_ctx(0x100, 6, 0x10, instance), status::OK);
             eng.clear_and_free();
         }
+        // A failed preempt write is not taken for a completed preempt (the poll would see the
+        // pending bit clear), and an unreadable CCSR word fails the disable.
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, 0), (0x2100, 0), (0x259c, 0)]);
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2634));
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
+        let ccsr = CCSR_BASE + 4 + 8 * 0x10;
+        MOCK_PRAMIN.with(|m| {
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(ccsr, 0xbadf_5040);
+        });
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        eng.clear_and_free();
     }
 
     fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {

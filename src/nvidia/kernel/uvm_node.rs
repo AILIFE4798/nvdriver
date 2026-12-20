@@ -8012,6 +8012,13 @@ mod tests {
     }
 
     fn release_real_flush_fixture() {
+        // Lift test holds first, so the drain below frees held ranges' pages instead of
+        // keeping them and the records being cleared under them.
+        for tree in unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.iter_mut() {
+            if managed_teardown_blocked(tree) {
+                tree.hold = TreeHold::Normal;
+            }
+        }
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(false));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
