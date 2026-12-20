@@ -2828,8 +2828,8 @@ pub(crate) unsafe fn bind_channel_context(
 
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
 /// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
-/// only for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`);
-/// the GV100 path below evicts synchronously and is `Stopped`, as before.
+/// for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`), and for
+/// a channel of the live engine whose disable or TSG preempt failed (`LiveEngine::evict_ctx_checked`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
@@ -2850,9 +2850,13 @@ pub(crate) unsafe fn stop_channel_context(
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
             let _ = node.classes.channels.mark_stopped(client, handle);
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                if eng.active {
-                    use nv_rs_core::rmapi::channel::Engine;
-                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                // A preempt that timed out leaves the channel possibly running: UVM then keeps
+                // what it maps instead of unmapping it (#2089).
+                if eng.active
+                    && eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance)
+                        != nv_rs_core::rmapi::status::OK
+                {
+                    return ChannelStop::Unconfirmed;
                 }
             }
         }

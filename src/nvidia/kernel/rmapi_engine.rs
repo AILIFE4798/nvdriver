@@ -797,6 +797,31 @@ fn register_live_irq_handle(gpu_id: u32, handle: *mut c_void) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+impl LiveEngine {
+    /// [`Engine::evict_ctx`] that reports whether the channel is known to be off the GPU: the
+    /// status of the disable, else of the TSG preempt (a TIMEOUT when the TSG did not leave
+    /// the engine, e.g. a kernel that does not end). The WFI pointer is cleared either way.
+    pub(crate) fn evict_ctx_checked(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        channel: u32,
+        instance: Instance,
+    ) -> NvStatus {
+        use nv_rs_core::rmapi::channel::Engine;
+        // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
+        // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
+        // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
+        let disabled = self.disable(gpu, channel);
+        let preempted = self.preempt_group(gpu, group, true, None);
+        self.flush_bus();
+        self.pramin_write32(instance.address + 0x210, 0x4);
+        self.pramin_write32(instance.address + 0x214, 0);
+        self.flush_bus();
+        if disabled != status::OK { disabled } else { preempted }
+    }
+}
+
 pub(crate) fn lookup_live_irq_handle(gpu_id: u32) -> *mut c_void {
     if gpu_id == 0 {
         return core::ptr::null_mut();
@@ -10810,15 +10835,8 @@ impl Engine for LiveEngine {
     }
 
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
-        // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
-        // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
-        // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let _ = self.disable(gpu, channel);
-        let _ = self.preempt_group(gpu, group, true, None);
-        self.flush_bus();
-        self.pramin_write32(instance.address + 0x210, 0x4);
-        self.pramin_write32(instance.address + 0x214, 0);
-        self.flush_bus();
+        // The RM control keeps answering OK, as before; UVM's channel stop uses the status.
+        let _ = self.evict_ctx_checked(gpu, group, channel, instance);
         status::OK
     }
 
@@ -15275,6 +15293,25 @@ mod tests {
 
     /// Engine on a mock GP10x with an MMU fault pending on unit 3: `0x2100` bit 28, `0x259c` bit 3 and
     /// the unit's record at `0x2830` (INST pointer 0x12345 in 4 KiB units, VA 0x0_dead0000, INFO 0x80).
+    /// #2089: UVM's channel stop needs to know when a TSG did not leave the engine. The
+    /// checked evict reports the preempt timeout; the RM control keeps answering OK.
+    #[test]
+    fn checked_evict_reports_a_preempt_timeout() {
+        use nv_rs_core::mmu::ramin::Aperture;
+        use nv_rs_core::rmapi::channel::{Engine, Instance};
+        let mock = MockPraminGuard::install();
+        let instance = Instance {
+            address: 0x7_7918_000,
+            aperture: Aperture::Video,
+        };
+        for (preempt, expected) in [(1u32 << 20, NvStatus(0x65)), (0, status::OK)] {
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, preempt), (0x2100, 0), (0x259c, 0)]);
+            assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), expected);
+            assert_eq!(eng.evict_ctx(0x100, 6, 0x10, instance), status::OK);
+            eng.clear_and_free();
+        }
+    }
+
     fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {
         MOCK_PRAMIN.with(|m| {
             let mut b = m.borrow_mut();

@@ -4957,13 +4957,29 @@ impl ManagedRange {
 
 static NEXT_CLOSED_OWNER: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
 
+/// A retirement identity no pending range or tree still carries: a range held for a kept
+/// tree can stay pending for long, and a reused id would let it match another file's tree.
+/// Callers hold the UVM lock. With every id taken (65,535 retained files) the next one is
+/// reused, as before.
 fn next_closed_owner() -> u16 {
-    loop {
+    let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let in_use = |id: u16| {
+        ranges.iter().any(|slot| slot.closed_owner == id)
+            || trees.iter().any(|tree| tree.active && tree.closed_owner == id)
+    };
+    let mut candidate = 0;
+    for _ in 0..=u16::MAX as u32 {
         let id = NEXT_CLOSED_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if id != 0 {
+        if id == 0 {
+            continue;
+        }
+        if !in_use(id) {
             return id;
         }
+        candidate = id;
     }
+    candidate.max(1)
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
@@ -5075,7 +5091,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     };
     if has_pending_free {
         for slot in ranges.iter_mut() {
-            if !slot.pending_free || !slot.unmap_pending {
+            if !slot.pending_free || !slot.unmap_pending || managed_slot_held(slot, trees.as_slice())
+            {
                 continue;
             }
             let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
@@ -5099,12 +5116,18 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     // the tree itself (unbounded tree count) so an unrelated GPU whose flush fails cannot
     // block another file's pending_free backing.
     let mut all_flushed = true;
-    for tree in trees.iter_mut() {
+    for index in 0..trees.len() {
+        let needed = {
+            let all = trees.as_slice();
+            let tree = &all[index];
+            tree.active
+                && (tlb_pending
+                    || ranges.iter().any(|s| {
+                        s.pending_free && s.matches_tree(tree) && !managed_slot_held(s, all)
+                    }))
+        };
+        let tree = &mut trees.as_mut_slice()[index];
         tree.drain_flush_failed = false;
-        if !tree.active {
-            continue;
-        }
-        let needed = tlb_pending || ranges.iter().any(|s| s.pending_free && s.matches_tree(tree));
         if !needed {
             continue;
         }
@@ -5116,7 +5139,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     let mut any_pending_failed = false;
     if has_pending_free {
         for slot in ranges.iter_mut() {
-            if !slot.pending_free {
+            if !slot.pending_free || managed_slot_held(slot, trees.as_slice()) {
                 continue;
             }
             let owner_flushed = !trees
@@ -5144,6 +5167,14 @@ fn managed_teardown_blocked(tree: &SysmemPageTree) -> bool {
     matches!(tree.hold, TreeHold::Unstopped | TreeHold::Kept)
 }
 
+/// A pending range that waits only for a held tree: no invalidate can make progress on it, so
+/// it neither asks for TLB flushes nor keeps the global flush flag set.
+fn managed_slot_held(slot: &ManagedRange, trees: &[SysmemPageTree]) -> bool {
+    trees
+        .iter()
+        .any(|tree| tree.active && slot.matches_tree(tree) && managed_teardown_blocked(tree))
+}
+
 fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     if !slot.active {
         return;
@@ -5169,9 +5200,11 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
             all_unmapped = false;
         }
     }
-    // 2. Flush GPU TLBs before returning backing host pages to Linux.
-    let mut all_flushed = true;
-    for tree in trees.iter() {
+    // 2. Flush GPU TLBs before returning backing host pages to Linux. A range held for a tree
+    //    keeps its pages: no flush now, the drain flushes once the hold is gone.
+    let held = managed_slot_held(slot, trees.as_slice());
+    let mut all_flushed = !held;
+    for tree in trees.iter().filter(|_| !held) {
         if tree.active && tree.owner == owner && !managed_tlb_flushed(tree, rmapi_lock_held) {
             all_flushed = false;
         }
@@ -5184,15 +5217,18 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         free_managed_backing_pages(pages, ptr_array);
         *slot = ManagedRange::empty();
     } else {
-        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         slot.active = false;
         slot.pending_free = true;
         slot.unmap_pending = !all_unmapped;
         if all_unmapped {
             slot.base = 0;
         }
-        arm_managed_flush_worker();
-        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+        // A range that waits only for a held tree waits for its retirement, not for a flush.
+        if !held {
+            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            arm_managed_flush_worker();
+            unsafe { nv_rs_uvm_schedule_deferred_drain() };
+        }
     }
 }
 
@@ -7802,16 +7838,42 @@ mod tests {
             let kept = ranges.as_slice()[slot];
             assert!(kept.pending_free && kept.unmap_pending, "{hold:?}");
             assert_eq!(kept.cpu_pages, pages);
+            // Waiting for a held tree is no flush work: the global flag stays clear.
+            assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire), "{hold:?}");
             let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
             let kept = ranges.as_slice()[slot];
             assert!(kept.pending_free && kept.unmap_pending, "{hold:?} after the drain");
             assert_eq!(kept.cpu_pages, pages);
+            assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire), "{hold:?}");
+            assert!(TLB_FLUSHES.with(|f| f.borrow().is_empty()), "{hold:?}: no flush for a held range");
             // A confirmed stop lifts the hold: the next drain unmaps and frees as before.
             trees.as_mut_slice()[0].hold = TreeHold::Normal;
             let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
             assert!(!ranges.as_slice()[slot].pending_free, "{hold:?} released");
             release_real_flush_fixture();
         }
+    }
+
+    /// A retirement id still carried by a pending range or a live tree is not handed out
+    /// again: a range held for a kept tree could otherwise match another file's tree.
+    #[test]
+    fn closed_owner_ids_in_use_are_skipped() {
+        let _guard = RealFlushGuard;
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let start = NEXT_CLOSED_OWNER.load(core::sync::atomic::Ordering::Relaxed).max(1);
+        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        ranges.as_mut_slice()[slot].closed_owner = start;
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.closed_owner = start.wrapping_add(1).max(1);
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert!(trees.push(tree).is_some());
+        NEXT_CLOSED_OWNER.store(start, core::sync::atomic::Ordering::Relaxed);
+        let id = next_closed_owner();
+        assert_ne!(id, start);
+        assert_ne!(id, start.wrapping_add(1).max(1));
+        release_real_flush_fixture();
     }
 
     #[test]
