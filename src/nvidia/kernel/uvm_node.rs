@@ -5083,7 +5083,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             for tree in trees.iter_mut() {
                 if tree.active
                     && slot.matches_tree(tree)
-                    && !tree.unmap_range_in(slot.base, total_len, split_tlb)
+                    && (managed_teardown_blocked(tree)
+                        || !tree.unmap_range_in(slot.base, total_len, split_tlb))
                 {
                     all_unmapped = false;
                 }
@@ -5135,6 +5136,14 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     );
 }
 
+/// Managed-range teardown leaves a tree's mappings alone while a channel in it may still run:
+/// after an unconfirmed stop ([`TreeHold::Unstopped`]) and once the tree is kept whole
+/// ([`TreeHold::Kept`]). The range then stays pending with its backing pages, the fail-safe
+/// `channel_stop` describes, instead of losing PTEs under a running channel (#2089).
+fn managed_teardown_blocked(tree: &SysmemPageTree) -> bool {
+    matches!(tree.hold, TreeHold::Unstopped | TreeHold::Kept)
+}
+
 fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     if !slot.active {
         return;
@@ -5153,7 +5162,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     };
     let mut all_unmapped = true;
     for tree in trees.iter_mut() {
-        if tree.active && tree.owner == owner && !tree.unmap_range_in(base, total_len, split_tlb) {
+        if tree.active
+            && tree.owner == owner
+            && (managed_teardown_blocked(tree) || !tree.unmap_range_in(base, total_len, split_tlb))
+        {
             all_unmapped = false;
         }
     }
@@ -6095,6 +6107,13 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 unsafe fn cleanup() {
     unsafe {
         crate::uvm_interface_ffi::clear_iface_storage();
+        // Unload frees everything (semaphore pools and every tree below, held or not), so the
+        // managed backing that held trees kept is released here too rather than leaked.
+        for tree in (&mut *ptr::addr_of_mut!(PAGE_TREES)).iter_mut() {
+            if managed_teardown_blocked(tree) {
+                tree.hold = TreeHold::Normal;
+            }
+        }
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
             free_managed_range_slot(slot, true);
@@ -7759,6 +7778,40 @@ mod tests {
     pub(super) fn managed_tlb_flush(gpu_id: u32, rmapi_lock_held: bool) -> bool {
         TLB_FLUSHES.with(|flushes| flushes.borrow_mut().push((gpu_id, rmapi_lock_held)));
         TLB_FLUSH_OK.with(core::cell::Cell::get)
+    }
+
+    /// #2089: after an unconfirmed channel stop the tree is held, so managed teardown neither
+    /// unmaps the range from it nor frees the backing, also on the deferred drain; a tree
+    /// kept whole is treated the same.
+    #[test]
+    fn managed_teardown_keeps_ranges_of_held_trees() {
+        let _guard = RealFlushGuard;
+        for hold in [TreeHold::Unstopped, TreeHold::Kept] {
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+            assert!(trees.is_empty() && ranges.is_empty());
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = 1;
+            tree.gpu_id = 3;
+            tree.hold = hold;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            assert_eq!(trees.push(tree), Some(0));
+            let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+            let kept = ranges.as_slice()[slot];
+            assert!(kept.pending_free && kept.unmap_pending, "{hold:?}");
+            assert_eq!(kept.cpu_pages, pages);
+            let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+            let kept = ranges.as_slice()[slot];
+            assert!(kept.pending_free && kept.unmap_pending, "{hold:?} after the drain");
+            assert_eq!(kept.cpu_pages, pages);
+            // A confirmed stop lifts the hold: the next drain unmaps and frees as before.
+            trees.as_mut_slice()[0].hold = TreeHold::Normal;
+            let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+            assert!(!ranges.as_slice()[slot].pending_free, "{hold:?} released");
+            release_real_flush_fixture();
+        }
     }
 
     #[test]
