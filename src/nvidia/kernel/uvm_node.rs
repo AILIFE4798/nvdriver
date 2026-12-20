@@ -6097,7 +6097,13 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
     unsafe {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
+        let active_before = trees.iter().filter(|t| t.active).count();
         retire_page_trees(trees.as_mut_slice(), pools, |tree| tree.dev == dev);
+        if trees.iter().filter(|t| t.active).count() < active_before {
+            // As after a deferred tree removal: a range held for a retired tree can go now,
+            // and nothing else schedules a drain for it (`managed_slot_held`).
+            drain_deferred_tlb_and_frees(false);
+        }
     }
 }
 
@@ -7881,6 +7887,32 @@ mod tests {
         release_real_flush_fixture();
     }
 
+    /// PCI retirement of the GPU whose kept tree held a managed range frees that range's
+    /// backing right away; nothing else would schedule a drain for a held range.
+    #[test]
+    fn pci_retirement_frees_ranges_held_for_its_trees() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        // The only tree here: a null device matches it alone (pages are freed without one).
+        let dev = ptr::null_mut::<c_void>();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 3;
+        tree.dev = dev;
+        tree.hold = TreeHold::Kept;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        assert!(ranges.as_slice()[slot].pending_free);
+        unsafe { with_rmapi_lock(|| nv_rs_uvm_retire_gpu_page_trees(dev)) };
+        let freed = ranges.as_slice()[slot];
+        assert!(!freed.pending_free && freed.cpu_pages.is_null());
+        release_real_flush_fixture();
+    }
+
     /// A retirement id still carried by a pending range or a live tree is not handed out
     /// again: a range held for a kept tree could otherwise match another file's tree.
     #[test]
@@ -8012,12 +8044,15 @@ mod tests {
     }
 
     fn release_real_flush_fixture() {
-        // Lift test holds first, so the drain below frees held ranges' pages instead of
-        // keeping them and the records being cleared under them.
+        // Lift test holds first and release ranges a test left active, so the drain below
+        // frees their pages instead of the records being cleared under them.
         for tree in unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.iter_mut() {
             if managed_teardown_blocked(tree) {
                 tree.hold = TreeHold::Normal;
             }
+        }
+        for slot in unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.iter_mut() {
+            free_managed_range_slot(slot, true);
         }
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(false));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
