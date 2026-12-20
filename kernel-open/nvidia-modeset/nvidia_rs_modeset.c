@@ -857,11 +857,11 @@ struct nv_rs_kms_head_state {
 	/* Pascal GOP head: the GOP's armed Core surface (0x460..0x474), restored on disable. */
 	u32  gop_surface[5];
 	bool gop_surface_saved;
-	/* Pascal GOP head: the framebuffer it scans out (no reference while the head is
-	 * enabled: DRM holds it), and the one a disable left it on, held by a reference
-	 * until the head is flipped to another one. */
+	/* Pascal GOP head: the framebuffer it scans out, held by a reference from the flip that
+	 * put it there until a later flip (or the GOP surface restore) is confirmed: DRM may free
+	 * it after a later commit that fails before kickoff, or after a disable that leaves the
+	 * head on it. */
 	struct nv_rs_kms_memory *gop_scanout_mem;
-	struct nv_rs_kms_memory *gop_held_mem;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -2956,7 +2956,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			 * teardown; retain ContextDMA-backed buffers while detach is unconfirmed. */
 			mutex_lock(&nv_rs_kms_lock);
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+				dev->heads[i].gop_scanout_mem = NULL;
 			list_splice_init(&dev->mem_list, &to_free);
 			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
 			mutex_unlock(&nv_rs_kms_lock);
@@ -3025,7 +3025,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			}
 			mutex_lock(&nv_rs_kms_lock);
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+				dev->heads[i].gop_scanout_mem = NULL;
 			list_splice_init(&dev->mem_list, &to_free);
 			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
 			mutex_unlock(&nv_rs_kms_lock);
@@ -6948,14 +6948,16 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 						     hs->gop_surface[4]);
 			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
 				head, sv_rc);
-		} else if (hs->hw_active) {
-			/* DRM frees the framebuffer after this commit: keep it while scanned out. */
-			if (hs->gop_scanout_mem && !hs->gop_held_mem) {
-				mutex_lock(&nv_rs_kms_lock);
-				hs->gop_scanout_mem->refcount++;
-				mutex_unlock(&nv_rs_kms_lock);
-				hs->gop_held_mem = hs->gop_scanout_mem;
+			/* Off the framebuffer only once the restore flip is confirmed. */
+			if (sv_rc == 0 && hs->gop_scanout_mem) {
+				struct nv_rs_kms_memory *old = hs->gop_scanout_mem;
+
+				hs->gop_scanout_mem = NULL;
+				kms_free_memory(dev, old);
 			}
+		} else if (hs->hw_active) {
+			/* DRM frees the framebuffer after this commit; the flip's reference keeps
+			 * it while the head scans it out. */
 			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
 		}
 		hs->hw_active = false;
@@ -7006,12 +7008,17 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 			hs->gop_surface[3], hs->gop_surface[4], sv_rc);
 	if (sv_rc != 0)
 		return sv_rc;
-	hs->gop_scanout_mem = commit->primary_mem;
-	if (hs->gop_held_mem) {
-		struct nv_rs_kms_memory *old = hs->gop_held_mem;
+	/* The head scans out the new framebuffer now: hold it, and only then drop the previous
+	 * one, which a failed flip would have kept on screen. */
+	if (hs->gop_scanout_mem != commit->primary_mem) {
+		struct nv_rs_kms_memory *old = hs->gop_scanout_mem;
 
-		hs->gop_held_mem = NULL;
-		kms_free_memory(dev, old);
+		mutex_lock(&nv_rs_kms_lock);
+		commit->primary_mem->refcount++;
+		mutex_unlock(&nv_rs_kms_lock);
+		hs->gop_scanout_mem = commit->primary_mem;
+		if (old)
+			kms_free_memory(dev, old);
 	}
 	hs->hw_active = true;
 	hs->hw_detach_pending = false;
