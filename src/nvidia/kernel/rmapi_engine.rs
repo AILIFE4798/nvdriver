@@ -9770,6 +9770,13 @@ impl LiveEngine {
         if (fifo & !0x4000_0000) != 0 {
             self.clear_pfifo_pbdma_intrs();
         }
+        self.service_pgraph_interrupts();
+    }
+
+    /// Services pending PGRAPH interrupts: trapped SW methods (`0x400100` bit 4) and fatal
+    /// exceptions (bit 21), up to 64 rounds. Also called while a runlist update waits: a
+    /// TSG switch waits for GR, and GR waits for its trapped SW method to be serviced.
+    fn service_pgraph_interrupts(&mut self) {
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
             let Some(gr_intr) = self.read_pri_register(0x40_0100).filter(|&value| value != 0) else {
@@ -11026,8 +11033,27 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        // A runlist update that has to switch TSGs on GR waits for the resident context to be
+        // saved, and a GR stalled on a trapped SW method (a Vulkan device's init methods, e.g.
+        // 0xc197 0x10b0) does not save it until the trap is serviced. The interrupt path
+        // needs the lock this caller holds, so the wait services the trap itself (a Vulkan
+        // vkCreateDevice gave -3 once runlist 0 had to switch, then GPFIFO_SCHEDULE 0x65).
+        let legacy = self.arch_mode.is_legacy_8b_runlist();
+        let mut polls = 0u32;
         match runlist_wait_loop(
-            || self.pci_read32_checked(eng_rl_reg),
+            || {
+                let v = self.pci_read32_checked(eng_rl_reg)?;
+                polls = polls.wrapping_add(1);
+                if legacy
+                    && polls % 64 == 0
+                    && v != u32::MAX
+                    && v & (1 << 20) != 0
+                    && self.read_pri_register(0x40_0100).is_some_and(|i| i & 0x10 != 0)
+                {
+                    self.service_pgraph_interrupts();
+                }
+                Ok(v)
+            },
             || unsafe { nv_rs_os_busy_us(1) },
         ) {
             Ok(()) => {
@@ -16290,6 +16316,30 @@ mod tests {
         eng.gpu_id = 0x100;
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         eng
+    }
+
+    /// Vulkan (vkCreateDevice -3): a runlist update that has to switch TSGs waits for GR, and GR
+    /// waits for its trapped SW method. The wait services the trap (0x400100 bit 4 acked) and then
+    /// sees the update complete, instead of timing out with the trap still pending.
+    #[test]
+    fn runlist_wait_services_a_trapped_gr_sw_method() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2100, 0), (0x259c, 0)]);
+        eng.runlist_pending[0] = [true, false];
+        MOCK_PRAMIN.with(|m| {
+            let mut b = m.borrow_mut();
+            let p = b.as_mut().unwrap();
+            // Pending for 200 polls; the trap stays raised until it is acked once.
+            p.read_seq.insert(0x2284, core::iter::repeat_n(0x0010_0011, 200).collect());
+            p.read_seq.insert(0x40_0100, [0x10, 0x10, 0x10, 0].into_iter().collect());
+            p.plain_regs.insert(0x2284, 0x11);
+            p.plain_regs.insert(0x40_0100, 0);
+            p.plain_regs.insert(0x40_0704, 0x10b0);
+        });
+        assert_eq!(eng.runlist_wait(0x100, 0), status::OK);
+        assert!(mock_writes_to(0x40_0100).contains(&0x10), "trap not serviced");
+        eng.clear_and_free();
     }
 
     fn mock_writes_to(reg: u64) -> Vec<u32> {
