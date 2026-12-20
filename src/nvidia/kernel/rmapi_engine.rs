@@ -797,31 +797,6 @@ fn register_live_irq_handle(gpu_id: u32, handle: *mut c_void) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-impl LiveEngine {
-    /// [`Engine::evict_ctx`] that reports whether the channel is known to be off the GPU: the
-    /// status of the disable, else of the TSG preempt (a TIMEOUT when the TSG did not leave
-    /// the engine, e.g. a kernel that does not end). The WFI pointer is cleared either way.
-    pub(crate) fn evict_ctx_checked(
-        &mut self,
-        gpu: u32,
-        group: u32,
-        channel: u32,
-        instance: Instance,
-    ) -> NvStatus {
-        use nv_rs_core::rmapi::channel::Engine;
-        // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
-        // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
-        // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let disabled = self.disable(gpu, channel);
-        let preempted = self.preempt_group(gpu, group, true, None);
-        self.flush_bus();
-        self.pramin_write32(instance.address + 0x210, 0x4);
-        self.pramin_write32(instance.address + 0x214, 0);
-        self.flush_bus();
-        if disabled != status::OK { disabled } else { preempted }
-    }
-}
-
 pub(crate) fn lookup_live_irq_handle(gpu_id: u32) -> *mut c_void {
     if gpu_id == 0 {
         return core::ptr::null_mut();
@@ -6081,6 +6056,29 @@ impl LiveEngine {
 
     fn flush_bus(&self) {
         let _ = self.flush_bus_checked();
+    }
+
+    /// [`Engine::evict_ctx`] that reports whether the channel is known to be off the GPU: the
+    /// status of the disable, else of the TSG preempt (a TIMEOUT when the TSG did not leave
+    /// the engine, e.g. a kernel that does not end). The WFI pointer is cleared either way.
+    pub(crate) fn evict_ctx_checked(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        channel: u32,
+        instance: Instance,
+    ) -> NvStatus {
+        use nv_rs_core::rmapi::channel::Engine;
+        // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
+        // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
+        // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
+        let disabled = self.disable(gpu, channel);
+        let preempted = self.preempt_group(gpu, group, true, None);
+        self.flush_bus();
+        self.pramin_write32(instance.address + 0x210, 0x4);
+        self.pramin_write32(instance.address + 0x214, 0);
+        self.flush_bus();
+        if disabled != status::OK { disabled } else { preempted }
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB

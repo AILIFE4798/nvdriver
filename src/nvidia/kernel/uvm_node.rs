@@ -5120,8 +5120,10 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         let needed = {
             let all = trees.as_slice();
             let tree = &all[index];
+            // A kept tree's mappings stay as they are, so the global fallback never flushes it;
+            // an Unstopped tree still serves a live process and keeps its flushes.
             tree.active
-                && (tlb_pending
+                && ((tlb_pending && tree.hold != TreeHold::Kept)
                     || ranges.iter().any(|s| {
                         s.pending_free && s.matches_tree(tree) && !managed_slot_held(s, all)
                     }))
@@ -7854,6 +7856,31 @@ mod tests {
         }
     }
 
+    /// The global flush fallback (set by unrelated unmap work) skips a kept tree, which only
+    /// holds frozen mappings, so its held range neither gets flushed nor keeps the flag set.
+    #[test]
+    fn global_flush_fallback_skips_kept_trees() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 3;
+        tree.hold = TreeHold::Kept;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        assert!(TLB_FLUSHES.with(|f| f.borrow().is_empty()));
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(ranges.as_slice()[slot].cpu_pages, pages);
+        release_real_flush_fixture();
+    }
+
     /// A retirement id still carried by a pending range or a live tree is not handed out
     /// again: a range held for a kept tree could otherwise match another file's tree.
     #[test]
@@ -8114,8 +8141,11 @@ mod tests {
         );
 
         unsafe { nv_rs_uvm_file_release(file_ptr) };
+        // Release keeps the tree (`Kept`): the range now waits for its retirement, which needs a
+        // confirmed invalidate, so it no longer keeps the global flush flag set.
+        let kept = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice()[0];
         assert!(
-            pending_page_kept(pages),
+            kept.pending_free && kept.cpu_pages == pages,
             "file release freed backing while its tree was still active"
         );
         {
