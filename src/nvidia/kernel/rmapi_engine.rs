@@ -6093,13 +6093,32 @@ impl LiveEngine {
         written.err().unwrap_or(status::OK)
     }
 
+    /// The scheduling cycle [`Engine::preempt_group`] uses on a runlist that skips
+    /// `TSG_PREEMPT` (disable the runlist in `0x2630`, clear PBDMA/PFIFO interrupts, enable it
+    /// again), with checked register access, so a failed cycle is not taken for a stop.
+    fn cycle_runlist_scheduling_checked(&self, runlist: u8) -> NvStatus {
+        let rl_bit = 1u32 << (u32::from(runlist) & 31);
+        let Some(sched) = self.read_pri_register(SCHED_DISABLE_REG as u32) else {
+            return status::INVALID_STATE;
+        };
+        if let Err(error) = self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit) {
+            return error;
+        }
+        self.clear_pfifo_pbdma_intrs();
+        let clear = rl_bit & !self.hbm_sched_held();
+        if let Err(error) = self.pci_write32_checked(SCHED_DISABLE_REG, (sched | rl_bit) & !clear) {
+            return error;
+        }
+        self.flush_bus_checked().err().unwrap_or(status::OK)
+    }
+
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads
     /// (an unreadable word is a timeout), so a preempt that never started is not taken for one
     /// that completed. Runlists that skip `TSG_PREEMPT` go through `preempt_group` as before.
     fn preempt_group_checked(&mut self, gpu: u32, group: u32) -> NvStatus {
-        use nv_rs_core::rmapi::channel::Engine;
-        if self.tsg_preempt_skipped_runlist(group).is_some() {
-            return self.preempt_group(gpu, group, true, None);
+        let _ = gpu;
+        if let Some(rl) = self.tsg_preempt_skipped_runlist(group) {
+            return self.cycle_runlist_scheduling_checked(rl);
         }
         if let Err(error) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
         {
@@ -15356,6 +15375,16 @@ mod tests {
             assert_eq!(eng.evict_ctx(0x100, 6, 0x10, instance), status::OK);
             eng.clear_and_free();
         }
+        // A runlist that skips TSG_PREEMPT (GV100 runlists 1..=5) cycles its scheduling with
+        // checked accesses: a failed 0x2630 write is reported.
+        let mut gv = pascal_engine_with_mmu_fault(&mock, &[(0x2630, 0), (0x2100, 0), (0x259c, 0)]);
+        gv.arch_mode = EngineArchMode::VoltaGv100;
+        assert!(gv.tracked_tsgs.push(TsgTrack { tsg_id: 6, runlist: 2 }).is_some());
+        assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2630));
+        assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
+        gv.clear_and_free();
         // A failed preempt write is not taken for a completed preempt (the poll would see the
         // pending bit clear), and an unreadable CCSR word fails the disable.
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, 0), (0x2100, 0), (0x259c, 0)]);
