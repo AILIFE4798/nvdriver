@@ -3861,8 +3861,21 @@ impl<A: RmAlloc> Table<A> {
         (low_mult, med_mult, high_mult)
     }
 
-    fn standalone_entry(encoder: bool, count: usize, rm_group: u32) -> bool {
-        encoder && count == 1 && rm_group != 0
+    /// Whether RM-grouped single channels of this runlist are listed without a TSG header.
+    /// NVIDIA 580.196.07 on a Quadro P620 does this on the copy (5, 6) and NVENC (2) runlists.
+    /// PBDMA2 serves both 2 and 5 there; with TSG headers on 5, Host can leave a copy channel
+    /// pending while the NVENC channel holds PBDMA2. The graphics runlist keeps the headers,
+    /// and so do chips without a verified encoder runlist.
+    fn bare_single_channels(engine: &mut dyn Engine, gpu: u32, runlist: u32) -> bool {
+        engine.uses_gp107_ramfc(gpu)
+            && engine.engine_runlist(gpu, 0x1b).is_some()
+            && engine
+                .engine_runlist(gpu, 1)
+                .is_some_and(|graphics| graphics != runlist)
+    }
+
+    fn standalone_entry(bare_singles: bool, count: usize, rm_group: u32) -> bool {
+        bare_singles && count == 1 && rm_group != 0
     }
 
     fn emit_runlist_group(
@@ -3878,12 +3891,11 @@ impl<A: RmAlloc> Table<A> {
             .filter(listed)
             .count();
         let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-        let encoder =
-            engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
+        let bare_singles = Self::bare_single_channels(engine, gpu, runlist);
         let standalone = self
             .members(group.client, group.handle)
             .find(listed)
-            .is_some_and(|ch| Self::standalone_entry(encoder, count, ch.rm_group));
+            .is_some_and(|ch| Self::standalone_entry(bare_singles, count, ch.rm_group));
         if !standalone {
             let result = engine.runlist_group(
                 gpu,
@@ -4157,8 +4169,7 @@ impl<A: RmAlloc> Table<A> {
         let mut groups_scratch: DynVec<RunlistGroupScratch, A> = DynVec::new();
         let mut channels_scratch: DynVec<RunlistChannelScratch, A> = DynVec::new();
         let mut scratch_ok = true;
-        let encoder =
-            engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
+        let bare_singles = Self::bare_single_channels(engine, gpu, runlist);
 
         for group in self.groups.iter().flatten() {
             if group.gpu != gpu {
@@ -4172,7 +4183,7 @@ impl<A: RmAlloc> Table<A> {
                     continue;
                 }
                 ch_count += 1;
-                standalone = Self::standalone_entry(encoder, ch_count, ch.rm_group);
+                standalone = Self::standalone_entry(bare_singles, ch_count, ch.rm_group);
                 if scratch_ok {
                     let Some(entry) = image::runlist_entry_with_aperture(
                         ch.userd,
