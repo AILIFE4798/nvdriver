@@ -2908,6 +2908,8 @@ pub struct GpuProps {
     pub last_mmu_fault_info: u32,
     /// Instance block of the context that took that fault.
     pub last_mmu_fault_inst: u64,
+    /// `HWW_WARP_ESR` of the latest fault if it was a GP10x SM exception (Xid 13), else `0`.
+    pub last_sm_warp_esr: u32,
     /// Per-GPU HWPM & SM debugger (`0x83de`/`0x83df`/`0xb0cc`) state.
     pub hwpm: crate::gpu::hwpm::HwpmState,
     /// Compact live InfoROM cache populated from SPI/PROM (`inforom_spi`).
@@ -2935,7 +2937,12 @@ impl GpuProps {
     /// another context makes the recorded MMU fault stale, so later contexts don't inherit it.
     /// A new context that reuses the instance block address of the last MMU-faulted one would
     /// still see that fault.
-    pub fn note_rc_fault(&mut self, xid: u32, inst_ptr: u64) {
+    pub fn note_rc_fault(&mut self, xid: u32, inst_ptr: u64, warp_esr: u32) {
+        self.last_sm_warp_esr = if xid == crate::gpu::rc_recovery::xid::GR_EXCEPTION {
+            warp_esr
+        } else {
+            0
+        };
         if xid == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
             self.last_mmu_fault_valid = true;
             self.last_mmu_fault_inst = inst_ptr;
@@ -2975,6 +2982,7 @@ impl GpuProps {
             last_mmu_fault_valid: false,
             last_mmu_fault_info: 0,
             last_mmu_fault_inst: 0,
+            last_sm_warp_esr: 0,
             hwpm: crate::gpu::hwpm::HwpmState::new(),
             inforom_valid: false,
             inforom_obd_valid: false,
@@ -13440,6 +13448,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::OK;
                 }
                 clear(&mut params[8..0x12c8]);
+                // smErrorStateArray[0].hwwWarpEsr
+                put(params, 0xc, gpu.props.last_sm_warp_esr);
                 if gpu.props.last_mmu_fault_valid {
                     let info = gpu.props.last_mmu_fault_info;
                     put(params, 0x12c8, info);
@@ -13450,6 +13460,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     put(params, 0x12cc, 0);
                     put(params, 0x12d0, 0);
                 }
+                status::OK
+            }
+            // NV83DE_CTRL_CMD_DEBUG_CLEAR_ALL_SM_ERROR_STATES. CUDA sends it after reading the SM
+            // error states and ignores what it read (719 instead of 716) unless this succeeds.
+            // Only GP10x records a warp ESR, so other chips keep their status.
+            ctrl_ext8::CMD_DBG_0310
+                if params.len() >= 8
+                    && (1..=100).contains(&get(params, 4))
+                    && crate::gpu::chip_arch::BootId::decode(gpu.boot0, 0).is_gp10x() =>
+            {
+                gpu.props.last_sm_warp_esr = 0;
                 status::OK
             }
             CMD_GPU_ECC_STATUS => {

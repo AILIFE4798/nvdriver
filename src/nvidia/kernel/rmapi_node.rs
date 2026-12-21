@@ -5729,6 +5729,7 @@ unsafe fn rc_recover_fault_inner(
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    warp_esr: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -5797,7 +5798,11 @@ unsafe fn rc_recover_fault_inner(
                 let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
                 if let Some(gpu) = node.gpus.facts_mut(gpu_id) {
-                    gpu.props.note_rc_fault(xid_code, inst_ptr);
+                    // Only GP10x: elsewhere the value is not known to match stock's hwwWarpEsr.
+                    let gp10x =
+                        nv_rs_core::gpu::chip_arch::BootId::decode(gpu.boot0, 0).is_gp10x();
+                    let warp_esr = if gp10x { warp_esr } else { 0 };
+                    gpu.props.note_rc_fault(xid_code, inst_ptr, warp_esr);
                 }
                 let mut os = KernelOs;
                 // Signal adaptive HBM2 stability backoff only on genuine FB/DRAM ECC Xids
@@ -5974,6 +5979,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             0,
             inst_ptr,
             xid_code,
+            0,
             ch_out,
             tsg_out,
             diag_out,
@@ -5994,6 +6000,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    warp_esr: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -6007,6 +6014,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            warp_esr,
             ch_out,
             tsg_out,
             diag_out,
@@ -6023,6 +6031,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            warp_esr,
             ch_out,
             tsg_out,
             diag_out,
