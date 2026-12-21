@@ -202,9 +202,11 @@ pub struct PgraphExceptionSummary {
     /// Snapshot of `NV_PGRAPH_EXCEPTION` (`0x400108`) before clearing.
     pub exception: u32,
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
-    /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)`.
+    /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)` on Volta;
+    /// `(gpc << 28) | (tpc << 24)` on GP10x (no SM ECC status is read there).
     pub gpc_detail: u32,
-    /// Non-zero SM0/SM1 `HWW_WARP_ESR & 0xffff` error code captured on a faulting TPC.
+    /// SM `HWW_WARP_ESR` captured on a faulting TPC (non-zero error code in bits 15:0): the
+    /// SM0/SM1 code `& 0xffff` on Volta, the whole register (`+0x648`) on GP10x.
     pub warp_esr: u32,
     /// Non-zero SM0/SM1 `HWW_GLOBAL_ESR` (`base + 0x734`/`0x7b4`, `_nv032293rm`) or
     /// TPC `SM_HWW_GLOBAL_ESR` (`base + 0x614`) bits observed before clearing.
