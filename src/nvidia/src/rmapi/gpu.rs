@@ -9374,19 +9374,15 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             .find(|entry| entry.client == client && entry.handle == handle)
         {
             Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => {
-                // `resolve_memory_with_offset`'s offset; the limit as the context DMA stored it.
+                // `resolve_memory_with_offset`'s offset and the inclusive limit the context DMA
+                // was allocated with: `ctxdmaConstruct` covers `limit + 1` bytes, also for a
+                // limit of 0 (both allocation paths always pass the full parameter block).
                 let (offset, limit) = if entry.ctxdma_offset != 0 || entry.ctxdma_limit != 0 {
                     (entry.ctxdma_offset, entry.ctxdma_limit)
                 } else {
                     (entry.dma_offset, entry.dma_limit)
                 };
-                // A context DMA allocated without its limit field stored 0: the rest of the memory.
-                let bytes = if limit == 0 {
-                    u64::MAX
-                } else {
-                    limit.saturating_add(1)
-                };
-                (entry.instance, Some((offset, bytes)))
+                (entry.instance, Some((offset, limit.saturating_add(1))))
             }
             _ => (handle, None),
         };
@@ -12571,6 +12567,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         let client = object.client;
         let handle = object.handle;
+        // A context DMA depends on the memory it names (`ctxdmaConstruct`: `refAddDependant`).
+        if handle != 0
+            && self.classes.entries().any(|entry| {
+                entry.kind == Kind::ContextDma && entry.client == client && entry.instance == handle
+            })
+        {
+            return true;
+        }
         if !self.classes.channels.channels.is_empty()
             && self.classes.channels.channels.iter().flatten().any(|ch| {
                 ch.client == client
@@ -12618,6 +12622,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 return true;
             }
+        }
+        // A context DMA depends on its memory (context_dma.c `ctxdmaConstruct`), so freeing the
+        // memory frees the context DMA and, through it, a channel naming it as notifier.
+        if self
+            .classes
+            .find(client, candidate.handle)
+            .is_some_and(|entry| entry.kind == Kind::ContextDma && entry.instance == object.handle)
+        {
+            return true;
         }
         let channels = &self.classes.channels;
         // Channel depends on its error notifier and on its context share.

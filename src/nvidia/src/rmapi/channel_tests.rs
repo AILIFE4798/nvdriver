@@ -2365,6 +2365,47 @@ fn a_context_dma_error_notifier_is_written_at_its_offset() {
     assert!(!world.os.stored.contains_key(&(notifier.pages, 0x18)));
 }
 
+/// A context DMA's limit is inclusive also when it is 0 (`ctxdmaConstruct` covers `limit + 1`
+/// bytes): a one-byte window holds no record, so nothing is written past it. Freeing the memory
+/// frees the context DMA that depends on it and the channel that names that as its notifier, so
+/// no notification can land in memory that has been given back.
+#[test]
+fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.notifier(world.client, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    let client = world.client;
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap();
+    assert_eq!((notifier.base, notifier.size), (0x50, 1));
+    let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!(result, 0);
+    assert!(world.os.stored.is_empty(), "{:x?}", world.os.stored);
+    world.free(PAGE);
+    assert!(world.node.classes.find(client, CTXDMA).is_none());
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+}
+
 #[test]
 fn work_submit_token_writes_the_notifier() {
     let mut world = World::new();

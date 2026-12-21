@@ -577,8 +577,14 @@ fn round18_mem_mapper_map_rejects_reused_backing_and_context_dma_handles() {
         f.node.classes.stamp_mem_mapper_op(f.client, 0, op);
         assert_eq!(f.node.classes.verify_mem_mapper_op(f.client, 0, op), Ok(()));
     }
+    // Freeing the memory destroys the context DMA naming it (a dependant, as in
+    // `ctxdmaConstruct`); its handle stays invalidated until freed. Both handles allocated
+    // again are new objects.
     f.free(f.device, PHYS);
+    assert!(f.node.classes.find(f.client, ctx).is_none());
+    f.free(f.client, ctx);
     f.sysmem(PHYS);
+    f.alloc(f.client, ctx, 0x2, &mut ctx_params);
     for op in &mut ops {
         assert_eq!(
             f.node.classes.verify_mem_mapper_op(f.client, 0, op),

@@ -60,9 +60,9 @@ pub const MAX_WALK_DEPTH: u8 = 16;
 /// Across every compiled-in RM resource table (580 `resources::RESOURCES` and the 615/620/621
 /// profile tables), the non-`any_parent` parent->child hierarchy is acyclic with maximum depth 4
 /// below the client root (`0x37a701 -> 0xe0ac20 -> 0x2b5b80 -> 0x5d8d70 -> 0x8c1ce`), and
-/// `gpu.rs::depends_on` has maximum acyclic chain length 4 (`VASPACE -> ContextShare -> Channel
-/// -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes (`0x02`
-/// `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
+/// `gpu.rs::depends_on` has maximum acyclic chain length 5 (`VASPACE -> virtual Memory ->
+/// ContextDma -> Channel -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes
+/// (`0x02` `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
 /// [`MAX_WALK_DEPTH`]. Enforcing `MAX_RESOURCE_DEPTH = 8` on every resource insertion leaves
 /// 4 extra levels of `any_parent` headroom under the deepest real class and 8 levels of
 /// `depends_on` headroom below [`MAX_WALK_DEPTH`], guaranteeing allocation-free `update_pending`
