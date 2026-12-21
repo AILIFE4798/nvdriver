@@ -1768,6 +1768,8 @@ pub struct MemoryInfo {
     pub handle: u32,
     pub size: u64,
     pub backing: Backing,
+    /// The GPU the memory was allocated on.
+    pub gpu: u32,
     /// Where a `ContextDma` alias starts in that memory, and how many bytes it covers
     /// (`limit + 1`); 0 and `size` for a memory handle.
     pub window: (u64, u64),
@@ -2721,10 +2723,14 @@ impl<A: RmAlloc> Table<A> {
     /// The error notifier of a new channel: `hObjectError` or the group's, looked up as
     /// a Memory object. A handle that names no usable memory leaves the channel without
     /// a notifier (the original only asserts), except non-contiguous scattered video memory
-    /// which is explicitly rejected so notifications are never silently dropped.
+    /// which is explicitly rejected so notifications are never silently dropped. Video memory
+    /// is written through the channel GPU's PRAMIN window one 32-bit word at a time, so it has
+    /// to be that GPU's memory, and the notifier array 4-byte aligned (every word a record
+    /// touches is then the record's own); anything else is refused the same way.
     pub(crate) fn notifier(
         resolver: &dyn Resolver,
         client: u32,
+        gpu: u32,
         handle: u32,
     ) -> Result<Option<Notifier>, NvStatus> {
         if handle == 0 {
@@ -2743,6 +2749,11 @@ impl<A: RmAlloc> Table<A> {
             return Ok(None);
         }
         let size = window.min(memory.size - base);
+        if let Backing::Video { offset, .. } = memory.backing {
+            if memory.gpu != gpu || (offset + base) % 4 != 0 {
+                return Err(status::NOT_SUPPORTED);
+            }
+        }
         match memory.backing {
             Backing::System {
                 pages,
@@ -2867,6 +2878,7 @@ impl<A: RmAlloc> Table<A> {
         let notifier = match Self::notifier(
             resolver,
             request.client,
+            request.gpu,
             if error != 0 {
                 error
             } else {

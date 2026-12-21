@@ -9394,6 +9394,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             handle: resolved,
             size: object.size,
             backing: object.backing,
+            gpu: object.gpu,
             window: window.unwrap_or((0, object.size)),
         })
     }

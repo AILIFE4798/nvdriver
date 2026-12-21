@@ -1361,6 +1361,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
         },
         memory: MemoryInfo {
             handle: 9,
+            gpu: GPU,
             size: 0x20_0000,
             window: (0, 0x20_0000),
             backing: Backing::Video {
@@ -2425,6 +2426,7 @@ fn work_submit_token_writes_the_notifier() {
         },
         memory: MemoryInfo {
             handle: 9,
+            gpu: GPU,
             size: 0x18,
             window: (0, 0x18),
             backing: Backing::System {
@@ -2494,7 +2496,8 @@ fn work_submit_token_writes_the_notifier() {
 }
 
 /// Scattered video memory stays refused as an error notifier also when a context DMA names a
-/// window past its end (which, in plain memory, only leaves the channel without a notifier).
+/// window past its end (which, in plain memory, only leaves the channel without a notifier), and
+/// so is video memory of another GPU or a window that is not 4-byte aligned.
 #[test]
 fn a_scattered_video_notifier_is_refused_whatever_its_window() {
     type Lookup = Table<super::slab::DefaultAlloc>;
@@ -2506,6 +2509,7 @@ fn a_scattered_video_notifier_is_refused_whatever_its_window() {
         },
         memory: MemoryInfo {
             handle: 9,
+            gpu: GPU,
             size: 0x800,
             window,
             backing: Backing::Video {
@@ -2519,21 +2523,31 @@ fn a_scattered_video_notifier_is_refused_whatever_its_window() {
     };
     for window in [(0, 0x800), (0x1000, 0x100)] {
         assert_eq!(
-            Lookup::notifier(&resolver(window, 1), 1, 5),
+            Lookup::notifier(&resolver(window, 1), 1, GPU, 5),
             Err(status::NOT_SUPPORTED),
             "{window:x?}"
         );
     }
     assert_eq!(
-        Lookup::notifier(&resolver((0x1000, 0x100), 0), 1, 5),
+        Lookup::notifier(&resolver((0x1000, 0x100), 0), 1, GPU, 5),
         Ok(None)
     );
-    let contiguous = Lookup::notifier(&resolver((0x50, 0x100), 0), 1, 5)
+    let contiguous = Lookup::notifier(&resolver((0x50, 0x100), 0), 1, GPU, 5)
         .unwrap()
         .unwrap();
     assert_eq!(
         (contiguous.video, contiguous.size),
         (Some(0x7_eee0_0050), 0x100)
+    );
+    // Video memory of another GPU, or an array that is not 4-byte aligned (its first and last
+    // words would be shared with bytes outside the window), is refused too.
+    assert_eq!(
+        Lookup::notifier(&resolver((0x50, 0x100), 0), 1, GPU + 0x100, 5),
+        Err(status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        Lookup::notifier(&resolver((0x52, 0x100), 0), 1, GPU, 5),
+        Err(status::NOT_SUPPORTED)
     );
 }
 
@@ -6201,6 +6215,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
         },
         memory: MemoryInfo {
             handle: USERD,
+            gpu: GPU,
             size: 0x4000,
             window: (0, 0x4000),
             backing: Backing::System {
