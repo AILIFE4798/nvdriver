@@ -1744,6 +1744,10 @@ pub struct LiveEngine {
     pub gr_ctx_vram: u64,
     /// Host-RAM shadow of the immutable Pascal FECS-saved golden GR context image.
     golden_shadow: GoldenShadow,
+    /// `NV_PFIFO_SCHED_DISABLE` bits fenced after a GR reset that broke GR or ran past its
+    /// deadline (`GrResetOutcome::keep_fenced`): no path re-enables them (see `sched_held`)
+    /// until a later reset completes. Lives as long as the engine (cleared at unload).
+    gr_sched_fence: u32,
     gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
@@ -2013,6 +2017,7 @@ impl LiveEngine {
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
             golden_shadow: GoldenShadow::empty(),
+            gr_sched_fence: 0,
             gp107_graphics: None,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
@@ -2554,6 +2559,30 @@ impl LiveEngine {
         }
     }
 
+    /// Scheduling-disable bits a runlist restore must leave set: HBM's and the GR reset fence.
+    fn sched_held(&self) -> u32 {
+        self.hbm_sched_held() | self.gr_sched_fence
+    }
+
+    /// Re-enables scheduling of `rl_bit` (`NV_PFIFO_SCHED_DISABLE`), leaving held bits set.
+    fn restore_runlist_scheduling(&self, rl_bit: u32) {
+        let sched = self.rd32(SCHED_DISABLE_REG);
+        if sched != u32::MAX {
+            let clear = rl_bit & !self.sched_held();
+            self.wr32(SCHED_DISABLE_REG, sched & !clear);
+        }
+    }
+
+    /// Updates the GR reset fence after RC's reset request: set for `keep_fenced`, lifted by a
+    /// completed reset (`reset_rc == 0`).
+    fn apply_gr_reset_fence(&mut self, outcome: GrResetOutcome, reset_rc: i32, rl_bit: u32) {
+        if outcome.keep_fenced {
+            self.gr_sched_fence |= rl_bit;
+        } else if reset_rc == 0 {
+            self.gr_sched_fence &= !rl_bit;
+        }
+    }
+
     /// Returns only the `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits HBM itself added and
     /// owns restoring (excluding pre-existing disables protected only by the unknown-clock
     /// guard). Used by RC/CE when normalizing captured pre-HBM original state.
@@ -2586,7 +2615,8 @@ impl LiveEngine {
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = handoff;
-        let clear_mask = mask & !hbm_held;
+        // The GR reset fence stays as well (`gr_sched_fence`).
+        let clear_mask = mask & !hbm_held & !self.gr_sched_fence;
         if clear_mask == 0 {
             return true;
         }
@@ -9374,7 +9404,6 @@ impl LiveEngine {
             return (0, 0, 0, false);
         }
         let mut gr_reset_in_flight = is_gr_reset_in_flight(self.pci);
-        let mut keep_gr_fenced = false;
         let rl_bit = 1u32 << (runlist & 31);
         // 1. Disable scheduling on the faulting runlist (`0x2630`).
         let sched = self.rd32(SCHED_DISABLE_REG);
@@ -9430,7 +9459,7 @@ impl LiveEngine {
         if saved_intr_en == u32::MAX {
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
-                let clear = rl_bit & !self.hbm_sched_held();
+                let clear = rl_bit & !self.sched_held();
                 self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
             }
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
@@ -9476,7 +9505,7 @@ impl LiveEngine {
             if outcome.discard_golden {
                 self.golden_shadow.clear_and_free();
             }
-            keep_gr_fenced = outcome.keep_fenced;
+            self.apply_gr_reset_fence(outcome, reset_rc, rl_bit);
             if outcome.in_flight {
                 gr_reset_in_flight = true;
             } else {
@@ -9555,13 +9584,9 @@ impl LiveEngine {
             }
         }
         //    Not after a GR reset that broke GR or is still running past the request's
-        //    deadline: the runlist stays fenced, so no admitted work reaches a GR being reset
-        //    or left without FECS/GPCCS.
-        let sched = self.rd32(SCHED_DISABLE_REG);
-        if sched != u32::MAX && !keep_gr_fenced {
-            let clear = rl_bit & !self.hbm_sched_held();
-            self.wr32(SCHED_DISABLE_REG, sched & !clear);
-        }
+        //    deadline (`gr_sched_fence`, kept across later recoveries): no admitted work reaches
+        //    a GR being reset or left without FECS/GPCCS.
+        self.restore_runlist_scheduling(rl_bit);
 
         // 7. Acknowledge PFIFO runlist and top-level PFIFO interrupts.
         let rl_evt = self.rd32(0x2a00);
@@ -11204,7 +11229,7 @@ impl Engine for LiveEngine {
                 let sched = self.rd32(SCHED_DISABLE_REG);
                 self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
                 self.clear_pfifo_pbdma_intrs();
-                let clear = rl_bit & !self.hbm_sched_held();
+                let clear = rl_bit & !self.sched_held();
                 self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
                 self.flush_bus();
                 return status::OK;
@@ -11391,7 +11416,7 @@ impl Engine for LiveEngine {
             }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
-                let clear = rl_bit & !self.hbm_sched_held();
+                let clear = rl_bit & !self.sched_held();
                 self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
                 self.flush_bus();
             }
@@ -11406,7 +11431,7 @@ impl Engine for LiveEngine {
             }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
-                let clear = rl_bit & !self.hbm_sched_held();
+                let clear = rl_bit & !self.sched_held();
                 self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
                 self.flush_bus();
             }
@@ -11549,7 +11574,7 @@ impl Engine for LiveEngine {
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
         self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
         self.flush_bus();
-        let clear = rl_bit & !self.hbm_sched_held();
+        let clear = rl_bit & !self.sched_held();
         self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
         self.flush_bus();
         status::OK
@@ -16428,6 +16453,32 @@ mod tests {
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         let mut eng = eng;
         eng.clear_and_free();
+    }
+
+    /// The GR reset fence outlives the recovery that set it: after `GR_RESET_BROKEN` (and after
+    /// `-EINPROGRESS`) a later recovery's scheduling restore leaves the graphics runlist disabled
+    /// while another runlist is restored as usual, until a later reset completes.
+    #[test]
+    fn gr_reset_fence_survives_later_recoveries() {
+        for first in [-131, -115] {
+            let mock = MockPraminGuard::install();
+            // Runlists 0 (graphics) and 4 read disabled.
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[(SCHED_DISABLE_REG, 0x11)]);
+            eng.apply_gr_reset_fence(GrResetOutcome::of(first, false), first, 1);
+            eng.restore_runlist_scheduling(1);
+            // A second recovery on the same runlist that requests no reset.
+            eng.restore_runlist_scheduling(1);
+            // Another runlist is restored, the fenced one stays.
+            eng.restore_runlist_scheduling(1 << 4);
+            assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [0x11, 0x11, 0x01], "after {first}");
+            // A refused reset (GR untouched) does not lift it; a completed one does.
+            eng.apply_gr_reset_fence(GrResetOutcome::of(-95, false), -95, 1);
+            eng.restore_runlist_scheduling(1);
+            eng.apply_gr_reset_fence(GrResetOutcome::of(0, false), 0, 1);
+            eng.restore_runlist_scheduling(1);
+            assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [0x11, 0x11, 0x01, 0x11, 0x10], "after {first}");
+            eng.clear_and_free();
+        }
     }
 
     /// What RC does after a GR reset request: PGRAPH is cleared only once GR was reset (by the
