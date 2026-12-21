@@ -104,6 +104,13 @@ pub const SM_ECC_UNIT_TPC_SUMMARY: u32 = 1 << 5;
 /// use RESET = bit 30; GPCCS `_nv032497rm` uses RESET = bit 31).
 const BCAST_GPC_ECC_BIT30_REGS: [u32; 2] = [0x0041_9044, 0x0041_8310];
 const BCAST_GPCCS_ECC_STATUS: u32 = 0x0041_a678;
+/// GP10x per-TPC SM error registers (`base + off`; one SM per TPC). Volta moved them to
+/// `+0x730`/`+0x734` and put SM ECC status registers in this range: on GP10x `+0x64c` is
+/// the warp ESR report mask (`0x17f`), not an ICACHE ECC status.
+const GP10X_SM_HWW_WARP_ESR: u32 = 0x648;
+const GP10X_SM_HWW_GLOBAL_ESR: u32 = 0x650;
+const BCAST_TPC_BASE: u32 = 0x0041_9800;
+const PMC_BOOT_0: u32 = 0;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
 const PPWR_FALCON_IRQSCLR: u32 = 0x0010_a004;
 const THERM_INTR_0: u32 = 0x0002_0100;
@@ -340,6 +347,10 @@ fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
     }
 }
 
+const fn is_pri_error(value: u32) -> bool {
+    value >> 16 == 0xbadf
+}
+
 fn clear_pgraph_exceptions_impl(
     io: &mut impl RegisterIo,
     force_all: bool,
@@ -370,6 +381,8 @@ fn clear_pgraph_exceptions_impl(
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { ex };
+    let gp10x = (eff & PGRAPH_EX_GPC) != 0
+        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
 
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
@@ -386,7 +399,27 @@ fn clear_pgraph_exceptions_impl(
                     // snapshot into CaptureFailed.
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
-                    if tpc_ex != 0 {
+                    if tpc_ex != 0 && gp10x {
+                        let warp = read_required_snapshot_reg(
+                            io,
+                            base + GP10X_SM_HWW_WARP_ESR,
+                            strict_tpc,
+                        )?;
+                        let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
+                        // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
+                        let warp = if is_pri_error(warp) { 0 } else { warp };
+                        let global = if is_pri_error(global) { 0 } else { global };
+                        let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
+                        if out.gpc_detail == 0 {
+                            out.gpc_detail = detail;
+                        }
+                        if (warp & 0xffff) != 0 && out.warp_esr == 0 {
+                            out.warp_esr = warp;
+                            out.gpc_detail = detail;
+                        }
+                        out.sm_global_esr |= global;
+                        out.sm_global_esr_fatal |= global & SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                    } else if tpc_ex != 0 {
                         let lrf_st = read_optional_snapshot_reg(io, base + 0x358);
                         let l1_data_st = read_optional_snapshot_reg(io, base + 0x36c);
                         let g_esr = read_optional_snapshot_reg(io, base + 0x614);
@@ -490,10 +523,13 @@ fn clear_pgraph_exceptions_impl(
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
-        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE).
-        for reg in BCAST_SM_ECC_STATUS_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
-                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE). GP10x
+        // has other SM registers at these offsets.
+        if !gp10x {
+            for reg in BCAST_SM_ECC_STATUS_REGS {
+                io.write32(reg, PGRAPH_HWW_RESET_BIT30)
+                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            }
         }
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
@@ -505,16 +541,21 @@ fn clear_pgraph_exceptions_impl(
 
         // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
         // (`_nv032293rm`) and TPC TEX/PE HWW ESR (`_nv032405rm`).
-        io.write32(0x0041_9f30, 0)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9fb0, 0)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9f34, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9fb4, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9e14, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        const GP10X_SM: &[(u32, u32)] = &[
+            (BCAST_TPC_BASE + GP10X_SM_HWW_WARP_ESR, 0),
+            (BCAST_TPC_BASE + GP10X_SM_HWW_GLOBAL_ESR, u32::MAX),
+        ];
+        const GV100_SM: &[(u32, u32)] = &[
+            (0x0041_9f30, 0),
+            (0x0041_9fb0, 0),
+            (0x0041_9f34, u32::MAX),
+            (0x0041_9fb4, u32::MAX),
+            (0x0041_9e14, u32::MAX),
+        ];
+        for &(reg, value) in if gp10x { GP10X_SM } else { GV100_SM } {
+            io.write32(reg, value)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        }
         io.write32(0x0041_9c30, 0x403f_0000)
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
 
@@ -1569,6 +1610,41 @@ mod tests {
         assert_eq!(gpu.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
         // Unrelated unit ESR not touched when force_all=false.
         assert_eq!(gpu.get(0x0040_4600), 0);
+    }
+
+    /// A misaligned store on a GP107, with the values stock 580.196.07 logs for it: Xid 13 with
+    /// the warp ESR, not an uncorrectable ECC error read out of the warp ESR report mask.
+    #[test]
+    fn gp10x_warp_exception_is_not_an_ecc_error() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0x0100_000f);
+        gpu.set(0x0050_464c, 0x17f);
+        gpu.set(0x0041_9e4c, 0x17f);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.warp_esr, 0x0100_000f);
+        assert_eq!(summary.sm_ecc_uncorrected, 0);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+        // The warp ESR report mask survives the clear.
+        assert_eq!(gpu.get(0x0041_9e4c), 0x17f);
+        assert_eq!(gpu.get(0x0041_9e50), u32::MAX);
+
+        // An SM that answers with a PRI error reports no exception of its own.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0xbadf_1300);
+        gpu.set(0x0050_4650, 0xbadf_1300);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.fatal_xid_code(), None);
     }
 
     #[test]
