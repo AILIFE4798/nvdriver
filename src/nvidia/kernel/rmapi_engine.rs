@@ -10661,11 +10661,23 @@ impl Engine for LiveEngine {
         offset: u64,
         bytes: &[u8],
     ) -> NvStatus {
-        let mut i = 0usize;
-        while i + 4 <= bytes.len() {
-            let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-            self.pramin_write32(address + offset + (i as u64), w);
-            i += 4;
+        // Per 32-bit word: a field that covers only part of a word (a notification's info16 at
+        // +12 and status at +14 are 2 bytes) is merged into the word it shares.
+        let start = address + offset;
+        let end = start + bytes.len() as u64;
+        let mut word = start & !3;
+        while word < end {
+            let (lo, hi) = (start.max(word), end.min(word + 4));
+            let mut value = if lo == word && hi == word + 4 {
+                [0; 4]
+            } else {
+                self.pramin_read32(word).to_le_bytes()
+            };
+            for at in lo..hi {
+                value[(at - word) as usize] = bytes[(at - start) as usize];
+            }
+            self.pramin_write32(word, u32::from_le_bytes(value));
+            word += 4;
         }
         self.flush_bus();
         status::OK
@@ -15331,6 +15343,22 @@ mod tests {
                 assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
         }
+    }
+
+    /// A video-memory notification's 2-byte info16 (+12) and status (+14) fields reach memory,
+    /// each merged into the word it shares; whole words are stored as before.
+    #[test]
+    fn video_notify_write_stores_two_byte_fields() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2100, 0), (0x259c, 0)]);
+        let base = 0x10_0000u64;
+        mock.with(|p| p.write64(base + 8, 0xaaaa_aaaa_bbbb_bbbb));
+        assert_eq!(eng.video_notify_write(0x100, base, 8, &0x1234_5678u32.to_le_bytes()), status::OK);
+        assert_eq!(eng.video_notify_write(0x100, base, 12, &0x0007u16.to_le_bytes()), status::OK);
+        assert_eq!(eng.video_notify_write(0x100, base, 14, &0xffffu16.to_le_bytes()), status::OK);
+        assert_eq!(mock.with(|p| p.read64(base + 8)), 0xffff_0007_1234_5678);
+        eng.clear_and_free();
     }
 
     fn mock_writes_to(reg: u64) -> Vec<u32> {
