@@ -419,6 +419,15 @@ fn clear_pgraph_exceptions_impl(
                             out.warp_esr = warp;
                             out.gpc_detail = detail;
                         }
+                        // As on Volta: the first fatal evidence names its TPC (here a fatal
+                        // global ESR on a TPC whose warp ESR read as zero or a PRI error).
+                        if (global & SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0
+                            && out.sm_global_esr_fatal == 0
+                            && out.sm_ecc_uncorrected == 0
+                            && out.warp_esr == 0
+                        {
+                            out.gpc_detail = detail;
+                        }
                         out.sm_global_esr |= global;
                         out.sm_global_esr_fatal |= global & SM_HWW_GLOBAL_ESR_FATAL_MASK;
                     } else if tpc_ex != 0 {
@@ -1647,6 +1656,20 @@ mod tests {
         gpu.set(0x0050_4650, 0xbadf_1300);
         let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
         assert_eq!(summary.fatal_xid_code(), None);
+
+        // A benign exception on TPC 1, then a fatal global ESR on TPC 2 whose warp ESR is a PRI
+        // error: the detail names TPC 2, as on Volta.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4d08, 2);
+        gpu.set(0x0050_5508, 2);
+        gpu.set(0x0050_5648, 0xbadf_1300);
+        gpu.set(0x0050_5650, SM_HWW_GLOBAL_ESR_FATAL_MASK & (1 << 2));
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 2 << 24);
+        assert_ne!(summary.sm_global_esr_fatal, 0);
     }
 
     #[test]
