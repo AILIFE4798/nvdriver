@@ -12568,7 +12568,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let client = object.client;
         let handle = object.handle;
         // A context DMA depends on the memory it names (`ctxdmaConstruct`: `refAddDependant`).
+        // Only on a memory object: a context DMA naming another one forms no chain.
         if handle != 0
+            && self.classes.memory.find(client, handle).is_some()
             && self.classes.entries().any(|entry| {
                 entry.kind == Kind::ContextDma && entry.client == client && entry.instance == handle
             })
@@ -12624,11 +12626,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
         }
         // A context DMA depends on its memory (context_dma.c `ctxdmaConstruct`), so freeing the
-        // memory frees the context DMA and, through it, a channel naming it as notifier.
+        // memory frees the context DMA and, through it, a channel naming it as notifier. Only a
+        // memory object: a context DMA naming another context DMA forms no dependency chain
+        // (`ctxdmaConstruct` takes `hMemory` only as a Memory), so the walk stays bounded.
         if self
             .classes
             .find(client, candidate.handle)
             .is_some_and(|entry| entry.kind == Kind::ContextDma && entry.instance == object.handle)
+            && self.classes.memory.find(client, object.handle).is_some()
         {
             return true;
         }

@@ -2401,9 +2401,14 @@ fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
     let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
     assert_eq!(result, 0);
     assert!(world.os.stored.is_empty(), "{:x?}", world.os.stored);
+    // A context DMA naming another context DMA depends on nothing: freeing that one leaves it.
+    const ALIAS: u32 = 0x5c00_000d;
+    put(&mut ctxdma, 8, CTXDMA);
+    assert_eq!(world.alloc_in(client, client, ALIAS, 0x2, &ctxdma).0, 0);
     world.free(PAGE);
     assert!(world.node.classes.find(client, CTXDMA).is_none());
     assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    assert!(world.node.classes.find(client, ALIAS).is_some());
 }
 
 #[test]
