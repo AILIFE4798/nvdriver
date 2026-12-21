@@ -2241,6 +2241,20 @@ pub(crate) fn prepare_runtime_pmu(
 /// until unload so `GrReset` can bootstrap FECS/GPCCS through it again after a GR reset.
 pub(crate) struct PmuBootstrap<'runtime> {
     session: &'runtime mut pmu::Session,
+    /// The PRAMIN selector to restore when `GrReset` could not close its window (as in
+    /// `RuntimeClockControl`); handed to the cycle's `restore_selector` at the end of the runtime.
+    aperture_to_restore: Option<u32>,
+}
+
+/// `GrReset::run` failed after the GR PMC cycle: FECS/GPCCS are not running again and GR is
+/// unusable until unload, so RC keeps the graphics runlist's scheduling disabled
+/// (`ENOTRECOVERABLE`). Failures before the cycle return their own errno: GR was not touched.
+pub(crate) const GR_RESET_BROKEN: i32 = -131;
+
+/// Where `gr_reset_steps` failed: before the GR PMC cycle (GR untouched) or after it.
+enum GrResetFailure {
+    Before(i32),
+    After(i32),
 }
 
 pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
@@ -2328,6 +2342,10 @@ pub(crate) struct GrReset<'a> {
     lease: &'a GpuLease,
     graphics: &'a NonContextInit,
     resources: Gp107RuntimeResources,
+    /// SEC2's retained rings are not used again after a bootstrap through them failed: a reply
+    /// that arrives after its timeout stays at the message tail and would be taken for (or
+    /// rejected as) the answer to a later request.
+    sec2_poisoned: core::cell::Cell<bool>,
 }
 
 impl<'a> GrReset<'a> {
@@ -2336,7 +2354,12 @@ impl<'a> GrReset<'a> {
         graphics: &'a NonContextInit,
         resources: Gp107RuntimeResources,
     ) -> Self {
-        Self { lease, graphics, resources }
+        Self {
+            lease,
+            graphics,
+            resources,
+            sec2_poisoned: core::cell::Cell::new(false),
+        }
     }
 
     /// Runs on the runtime thread while the RC requester holds the node lock and waits, so it
@@ -2356,13 +2379,15 @@ impl<'a> GrReset<'a> {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01d3, (step << 16) | (error as u32 & 0xffff)) };
             error
         };
-        let sec2 = self.resources.sec2_queues;
+        let sec2 = self.resources.sec2_queues.filter(|_| !self.sec2_poisoned.get());
         let mut clock = clock;
         let mut pmu = pmu;
         if sec2.is_none() && clock.is_none() && pmu.is_none() {
             return refuse(1, -95);
         }
-        if clock.as_ref().is_some_and(|c| c.aperture_to_restore.is_some()) {
+        if clock.as_ref().is_some_and(|c| c.aperture_to_restore.is_some())
+            || pmu.as_ref().is_some_and(|p| p.aperture_to_restore.is_some())
+        {
             return refuse(2, -5);
         }
         if !unsafe { nv_rs_runtime_clock_mmio_allowed(pci) } {
@@ -2376,12 +2401,16 @@ impl<'a> GrReset<'a> {
             Ok(aperture) => aperture,
             Err(error) => return refuse(5, error),
         };
+        let poisoned = &self.sec2_poisoned;
         let mut bootstrap = |aperture: &mut Aperture<'_>| -> Result<(), i32> {
             if let Some(queues) = sec2.as_ref() {
                 gp107_sec2::rebootstrap_graphics(aperture.guard, queues, 250, || unsafe {
                     nv_rs_os_schedule_tick()
                 })
-                .map_err(|error| sec2_bootstrap_error(aperture.guard, error))
+                .map_err(|error| {
+                    poisoned.set(true);
+                    sec2_bootstrap_error(aperture.guard, error)
+                })
             } else if let Some(clock) = clock.as_deref_mut() {
                 clock.session.start_graphics(aperture)
             } else if let Some(pmu) = pmu.as_deref_mut() {
@@ -2391,18 +2420,28 @@ impl<'a> GrReset<'a> {
             }
         };
         let result = gr_reset_steps(&mut aperture, &mut bootstrap, self.graphics, &self.resources);
-        unsafe {
-            nv_rs_bringup_note(pci, 0x4c47_01d0, result.err().map_or(0, |error| error as u32))
+        let (noted, touched) = match result {
+            Ok(()) => (0, true),
+            Err(GrResetFailure::Before(error)) => (error, false),
+            Err(GrResetFailure::After(error)) => (error, true),
         };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01d0, noted as u32) };
         let original = aperture.original;
         if let Err(error) = aperture.close() {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
             if let Some(clock) = clock {
                 clock.aperture_to_restore = Some(original);
+            } else if let Some(pmu) = pmu {
+                pmu.aperture_to_restore = Some(original);
             }
-            return error;
+            // Once GR was cycled, a reset that cannot finish cleanly leaves it unusable.
+            return if touched { GR_RESET_BROKEN } else { error };
         }
-        result.err().unwrap_or(0)
+        match result {
+            Ok(()) => 0,
+            Err(GrResetFailure::Before(error)) => error,
+            Err(GrResetFailure::After(_)) => GR_RESET_BROKEN,
+        }
     }
 }
 
@@ -2413,9 +2452,21 @@ fn gr_reset_steps(
     bootstrap: &mut dyn FnMut(&mut Aperture<'_>) -> Result<(), i32>,
     graphics: &NonContextInit,
     resources: &Gp107RuntimeResources,
+) -> Result<(), GrResetFailure> {
+    let graphics_mask = engine_pmc_mask(aperture.guard, 0).map_err(GrResetFailure::Before)?;
+    gr_reset_cycle(aperture, bootstrap, graphics, resources, graphics_mask)
+        .map_err(GrResetFailure::After)
+}
+
+/// `gr_reset_steps` from the GR PMC cycle on: every failure here leaves GR cycled.
+fn gr_reset_cycle(
+    aperture: &mut Aperture<'_>,
+    bootstrap: &mut dyn FnMut(&mut Aperture<'_>) -> Result<(), i32>,
+    graphics: &NonContextInit,
+    resources: &Gp107RuntimeResources,
+    graphics_mask: u32,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
-    let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
     masked_write(aperture.guard, PMC_ENABLE, graphics_mask, 0)?;
     let _ = aperture.guard.read(PMC_ENABLE)?;
     unsafe { nv_rs_os_busy_us(2) };
@@ -2594,13 +2645,19 @@ impl PreparedFirmware {
                         }),
                         None,
                     ),
-                    (None, Some(session)) if pmu_running => {
-                        (None, Some(PmuBootstrap { session: session.get() }))
-                    }
+                    (None, Some(session)) if pmu_running => (
+                        None,
+                        Some(PmuBootstrap {
+                            session: session.get(),
+                            aperture_to_restore: None,
+                        }),
+                    ),
                     _ => (None, None),
                 };
                 let result = run(&resources, golden, control.as_mut(), bootstrap.as_mut());
-                aperture_to_restore = control.and_then(|control| control.aperture_to_restore);
+                aperture_to_restore = control
+                    .and_then(|control| control.aperture_to_restore)
+                    .or_else(|| bootstrap.and_then(|bootstrap| bootstrap.aperture_to_restore));
                 result
             });
         cycle.restore_selector = aperture_to_restore;
