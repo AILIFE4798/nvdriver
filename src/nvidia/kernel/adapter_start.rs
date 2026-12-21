@@ -2639,6 +2639,7 @@ fn serve_gp107_runtime(
             nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
         );
         if events {
             crate::gp102_events::start(pci);
