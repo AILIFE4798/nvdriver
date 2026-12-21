@@ -443,19 +443,24 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
     status::OK
 }
 
-/// Engine list returned by the NVIDIA driver on the Quadro P2000 Mobile, GTX 1050 Ti and Quadro P620.
-pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], encoder_ready: bool) -> NvStatus {
+/// Engine list returned by the NVIDIA driver on the Quadro P2000 Mobile, GTX 1050 Ti and Quadro P620,
+/// without the encoder (0x1b) or the decoder (0x13) while the engine has no runlist for it. The
+/// 580 Vulkan driver makes a queue family of each listed video engine and `vkCreateDevice` of
+/// that family fails where its channel or object cannot be made.
+pub(crate) fn gp107_four_copy_engine_list(
+    params: &mut [u8],
+    encoder_ready: bool,
+    decoder_ready: bool,
+) -> NvStatus {
     const ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];
     if params.len() < ENGINES_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    let count = ENGINES.len() - usize::from(!encoder_ready);
+    let listed =
+        |engine: u32| (encoder_ready || engine != 0x1b) && (decoder_ready || engine != 0x13);
+    let count = ENGINES.iter().filter(|&&engine| listed(engine)).count();
     le::set::u32(params, 0, count as u32);
-    for (index, &engine) in ENGINES
-        .iter()
-        .filter(|&&engine| encoder_ready || engine != 0x1b)
-        .enumerate()
-    {
+    for (index, &engine) in ENGINES.iter().filter(|&&engine| listed(engine)).enumerate() {
         le::idx::put_u32_opaque(params, 4 + index * 4, engine);
     }
     status::OK

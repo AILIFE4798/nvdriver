@@ -3003,18 +3003,32 @@ fn check_gp107_copy_controls(pci: u32) {
     assert_eq!(word(&caps, 4), 0x03e0_03e0);
     assert_eq!(word(&caps, 0x80), 0x0f);
     let engines = control(&mut node, CMD_ENGINES, kernel_ce::ENGINES_BYTES, 0);
-    // The software-only node has no encoder firmware or usable encoder runlist.
-    assert_eq!(word(&engines, 0), 8);
-    let ids: Vec<_> = (0..8).map(|index| word(&engines, 4 + index * 4)).collect();
-    assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x22, 0x26]);
-    let mut engines = [0; kernel_ce::ENGINES_BYTES];
-    assert_eq!(
-        kernel_ce::gp107_four_copy_engine_list(&mut engines, true),
-        status::OK
-    );
-    assert_eq!(word(&engines, 0), 9);
-    let ids: Vec<_> = (0..9).map(|index| word(&engines, 4 + index * 4)).collect();
-    assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]);
+    // The software-only node has no encoder or decoder runlist (no firmware for either).
+    assert_eq!(word(&engines, 0), 7);
+    let ids: Vec<_> = (0..7).map(|index| word(&engines, 4 + index * 4)).collect();
+    assert_eq!(ids, [1, 9, 10, 11, 12, 0x22, 0x26]);
+    // With both video engines ready the list is stock's; each one alone drops only its type.
+    for (encoder, decoder, want) in [
+        (
+            true,
+            true,
+            &[1u32, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26][..],
+        ),
+        (false, true, &[1, 9, 10, 11, 12, 0x13, 0x22, 0x26][..]),
+        (true, false, &[1, 9, 10, 11, 12, 0x1b, 0x22, 0x26][..]),
+        (false, false, &[1, 9, 10, 11, 12, 0x22, 0x26][..]),
+    ] {
+        let mut engines = [0; kernel_ce::ENGINES_BYTES];
+        assert_eq!(
+            kernel_ce::gp107_four_copy_engine_list(&mut engines, encoder, decoder),
+            status::OK
+        );
+        let count = word(&engines, 0) as usize;
+        let ids: Vec<_> = (0..count)
+            .map(|index| word(&engines, 4 + index * 4))
+            .collect();
+        assert_eq!(ids, want);
+    }
     for (ce, display) in [(CeState::NotLoaded, Some(fuse)), (CeState::Unknown, None)] {
         let facts = node.gpus.facts_mut(0xb300).unwrap();
         facts.ce = ce;
@@ -26789,7 +26803,7 @@ fn gp10x_recorded_engine_lists_are_board_scoped() {
             }
         } else if matches!(pci, 0x1cba_10de | 0x1c82_10de) {
             assert_eq!(
-                kernel_ce::gp107_four_copy_engine_list(&mut expected, false),
+                kernel_ce::gp107_four_copy_engine_list(&mut expected, false, false),
                 status::OK
             );
         } else {
