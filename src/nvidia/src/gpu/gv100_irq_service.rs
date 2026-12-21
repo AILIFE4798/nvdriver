@@ -109,6 +109,10 @@ const BCAST_GPCCS_ECC_STATUS: u32 = 0x0041_a678;
 /// the warp ESR report mask (`0x17f`), not an ICACHE ECC status.
 const GP10X_SM_HWW_WARP_ESR: u32 = 0x648;
 const GP10X_SM_HWW_GLOBAL_ESR: u32 = 0x650;
+/// Fatal GP10x global ESR bits: Volta's, and bit 5 (`BPT_PAUSE`). A shader `trap` raises only
+/// that bit, with a zero warp ESR; with no debugger to resume the SM the kernel never ends, and
+/// stock fails the channel (CUDA 719).
+const GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = SM_HWW_GLOBAL_ESR_FATAL_MASK | (1 << 5);
 const BCAST_TPC_BASE: u32 = 0x0041_9800;
 const PMC_BOOT_0: u32 = 0;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
@@ -238,7 +242,7 @@ impl PgraphExceptionSummary {
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         } else if (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0
             || (self.warp_esr & 0x0000_ffff) != 0
-            || (self.sm_global_esr_fatal & SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0
+            || self.sm_global_esr_fatal != 0
         {
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         } else {
@@ -419,8 +423,8 @@ fn clear_pgraph_exceptions_impl(
                         let warp = if is_pri_error(warp) { 0 } else { warp };
                         let global = if is_pri_error(global) { 0 } else { global };
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
-                        let fatal_here =
-                            (warp & 0xffff) != 0 || (global & SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
+                        let fatal_here = (warp & 0xffff) != 0
+                            || (global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
                         if !gp10x_detail_fatal && (fatal_here || !gp10x_detail_set) {
                             out.gpc_detail = detail;
                             gp10x_detail_set = true;
@@ -432,7 +436,7 @@ fn clear_pgraph_exceptions_impl(
                             out.warp_esr = warp;
                         }
                         out.sm_global_esr |= global;
-                        out.sm_global_esr_fatal |= global & SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                        out.sm_global_esr_fatal |= global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK;
                     } else if tpc_ex != 0 {
                         let lrf_st = read_optional_snapshot_reg(io, base + 0x358);
                         let l1_data_st = read_optional_snapshot_reg(io, base + 0x36c);
@@ -1624,6 +1628,25 @@ mod tests {
         assert_eq!(gpu.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
         // Unrelated unit ESR not touched when force_all=false.
         assert_eq!(gpu.get(0x0040_4600), 0);
+    }
+
+    /// A shader `trap` on GP10x: only `BPT_PAUSE` in the global ESR, no warp ESR. It must end the
+    /// channel (Xid 13); left alone, the kernel hangs. On Volta the bit stays non-fatal.
+    #[test]
+    fn gp10x_trap_is_fatal() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_464c, 0x17f);
+        gpu.set(0x0050_4650, 0x20);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.warp_esr, 0);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
     }
 
     /// A misaligned store on a GP107, with the values stock 580.196.07 logs for it: Xid 13 with
