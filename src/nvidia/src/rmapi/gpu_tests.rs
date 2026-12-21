@@ -26836,17 +26836,82 @@ fn gp10x_recorded_engine_lists_are_board_scoped() {
 fn a_later_fault_of_another_context_forgets_the_mmu_fault() {
     const MMU: u32 = crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
     let mut props = GpuProps::new();
-    props.note_rc_fault(MMU, 0x7_7900_0000);
+    props.note_rc_fault(MMU, 0x7_7900_0000, 0);
     assert!(props.last_mmu_fault_valid);
     assert_eq!(props.last_mmu_fault_info, 0x8012_0080);
     // Another fault of the same context keeps it (its MMU fault may be the cause).
-    props.note_rc_fault(13, 0x7_7900_0000);
+    props.note_rc_fault(13, 0x7_7900_0000, 0);
     assert!(props.last_mmu_fault_valid);
     // A new context's SM exception: no longer valid.
-    props.note_rc_fault(13, 0x7_7a00_0000);
+    props.note_rc_fault(13, 0x7_7a00_0000, 0);
     assert!(!props.last_mmu_fault_valid);
     // The next MMU fault is reported again, for its own context.
-    props.note_rc_fault(MMU, 0x7_7b00_0000);
+    props.note_rc_fault(MMU, 0x7_7b00_0000, 0);
     assert!(props.last_mmu_fault_valid);
     assert_eq!(props.last_mmu_fault_inst, 0x7_7b00_0000);
+}
+
+/// CUDA tells a misaligned address (716) from a plain launch failure (719) by reading the SM
+/// error states (`0x83de030c`) and then clearing them (`0x83de0310`): GP10x must return the warp
+/// ESR of the latest SM exception and accept the clear. Other chips keep their status.
+#[test]
+fn gp10x_sm_error_state_reports_and_clears_the_warp_esr() {
+    const CLEAR: u32 = 0x83de_0310;
+    let sms = |len: usize, count: u32| {
+        let mut params = Vec::from([0u8; 0x12d8]);
+        params.truncate(len);
+        params[4..8].copy_from_slice(&count.to_le_bytes());
+        params
+    };
+    // A GT200_DEBUGGER (0x83de) on the subdevice; `control` then addresses it.
+    let debugger = |boot0: u32, pci: u32| {
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
+        let who = gpu.who;
+        let (rc, device) = alloc(
+            &mut gpu.node,
+            &who,
+            gpu.client,
+            CLASS_DEVICE,
+            &device_block(gpu.client),
+        );
+        assert_eq!(rc, 0);
+        let mut params = [0u8; 12];
+        params[8..12].copy_from_slice(&gpu.subdevice.to_le_bytes());
+        let (rc, handle) = alloc(&mut gpu.node, &who, device, CLASS_DEBUGGER, &params);
+        assert_eq!(rc, 0);
+        gpu.subdevice = handle;
+        gpu
+    };
+    let mut gp107 = debugger(0x1370_00a1, 0x1cb6_10de);
+    let read = |gpu: &mut Gp100Subdevice| {
+        let mut params = sms(0x12d8, 4);
+        assert_eq!(
+            gpu.control(CMD_DEBUG_READ_ALL_SM_ERROR_STATES, &mut params),
+            0
+        );
+        (word(&params, 0xc), word(&params, 0x12cc))
+    };
+    gp107
+        .facts()
+        .props
+        .note_rc_fault(13, 0x7_7900_0000, 0x0b00_000f);
+    assert_eq!(read(&mut gp107), (0x0b00_000f, 0));
+    assert_eq!(gp107.control(CLEAR, &mut sms(8, 4)), 0);
+    assert_eq!(read(&mut gp107), (0, 0));
+    // An MMU fault forgets the earlier warp ESR.
+    gp107
+        .facts()
+        .props
+        .note_rc_fault(13, 0x7_7900_0000, 0x0b00_000f);
+    gp107
+        .facts()
+        .props
+        .note_rc_fault(31, 0x7_7a00_0000, 0x0b00_000f);
+    assert_eq!(read(&mut gp107), (0, 1));
+
+    let mut gv100 = debugger(0x1400_00a1, 0x1db6_10de);
+    assert_eq!(
+        gv100.control(CLEAR, &mut sms(8, 4)),
+        status::NOT_SUPPORTED.0
+    );
 }

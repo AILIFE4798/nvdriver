@@ -204,8 +204,8 @@ extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         u32 *ch_out, u32 *tsg_out, u32 *diag_out);
 extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
-                                               u32 xid_code, u32 *ch_out, u32 *tsg_out,
-                                               u32 *diag_out, bool *stale_out, bool *retry_out);
+                                               u32 xid_code, u32 warp_esr, u32 *ch_out,
+                                               u32 *tsg_out, u32 *diag_out, bool *stale_out, bool *retry_out);
 extern void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
 extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
@@ -13591,7 +13591,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
             stale = true;
         } else {
             notified = nv_rs_rmapi_rc_recover_pgraph_fault(gpu_id, runtime_gen, inst_ptr, xid_code,
-                                                           &chid, &tsg_id, diag, &stale, &retry);
+                                                           warp_esr, &chid, &tsg_id, diag, &stale, &retry);
         }
     } else {
         notified = nv_rs_rmapi_rc_recover_fault(gpu_id, inst_ptr, xid_code, &chid, &tsg_id, diag);
