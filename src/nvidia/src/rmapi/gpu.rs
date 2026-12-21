@@ -2932,6 +2932,25 @@ pub struct GpuProps {
 }
 
 impl GpuProps {
+    /// Records an RC fault for `0x83de030c` (`mmuFaultInfo`): an MMU fault (Xid 31) becomes the
+    /// reported fault together with its context's instance block; a fault of another kind in
+    /// another context makes the recorded MMU fault stale, so later contexts don't inherit it.
+    /// A new context that reuses the instance block address of the last MMU-faulted one would
+    /// still see that fault.
+    pub fn note_rc_fault(&mut self, xid: u32, inst_ptr: u64) {
+        if xid == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+            self.last_mmu_fault_valid = true;
+            self.last_mmu_fault_inst = inst_ptr;
+            // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
+            // | replayable(bit 7) | fault_type=PDE(0).
+            self.last_mmu_fault_info = 0x8012_0080;
+        } else if self.last_mmu_fault_inst != inst_ptr {
+            self.last_mmu_fault_valid = false;
+        }
+    }
+}
+
+impl GpuProps {
     pub const fn new() -> Self {
         Self {
             is_virtual: false,

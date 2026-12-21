@@ -6144,21 +6144,8 @@ unsafe fn rc_recover_fault_inner(
             } else {
                 let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
-                if let Some(gpu) = node.gpus.facts_mut(gpu_id)
-                    && xid_code != nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
-                    && gpu.props.last_mmu_fault_inst != inst_ptr
-                {
-                    // Another context's fault: the recorded MMU fault is not its cause.
-                    gpu.props.last_mmu_fault_valid = false;
-                }
-                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
-                    && let Some(gpu) = node.gpus.facts_mut(gpu_id)
-                {
-                    gpu.props.last_mmu_fault_valid = true;
-                    gpu.props.last_mmu_fault_inst = inst_ptr;
-                    // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-                    // | replayable(bit 7) | fault_type=PDE(0).
-                    gpu.props.last_mmu_fault_info = 0x8012_0080;
+                if let Some(gpu) = node.gpus.facts_mut(gpu_id) {
+                    gpu.props.note_rc_fault(xid_code, inst_ptr);
                 }
                 let mut os = KernelOs;
                 // Signal adaptive HBM2 stability backoff only on genuine FB/DRAM ECC Xids
