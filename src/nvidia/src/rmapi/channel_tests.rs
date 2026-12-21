@@ -2493,6 +2493,50 @@ fn work_submit_token_writes_the_notifier() {
     );
 }
 
+/// Scattered video memory stays refused as an error notifier also when a context DMA names a
+/// window past its end (which, in plain memory, only leaves the channel without a notifier).
+#[test]
+fn a_scattered_video_notifier_is_refused_whatever_its_window() {
+    type Lookup = Table<super::slab::DefaultAlloc>;
+    let resolver = |window: (u64, u64), scatter_id: u32| Fixed {
+        space: SpaceInfo {
+            handle: 7,
+            space: VaSpace::DEVICE_DEFAULT,
+            directory: Some(DIRECTORY),
+        },
+        memory: MemoryInfo {
+            handle: 9,
+            size: 0x800,
+            window,
+            backing: Backing::Video {
+                offset: 0x7_eee0_0000,
+                bytes: 0x800,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id,
+            },
+        },
+    };
+    for window in [(0, 0x800), (0x1000, 0x100)] {
+        assert_eq!(
+            Lookup::notifier(&resolver(window, 1), 1, 5),
+            Err(status::NOT_SUPPORTED),
+            "{window:x?}"
+        );
+    }
+    assert_eq!(
+        Lookup::notifier(&resolver((0x1000, 0x100), 0), 1, 5),
+        Ok(None)
+    );
+    let contiguous = Lookup::notifier(&resolver((0x50, 0x100), 0), 1, 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (contiguous.video, contiguous.size),
+        (Some(0x7_eee0_0050), 0x100)
+    );
+}
+
 #[test]
 fn channel_list_and_context_buffer_size() {
     let mut world = World::new();

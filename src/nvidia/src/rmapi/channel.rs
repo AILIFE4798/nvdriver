@@ -2722,7 +2722,7 @@ impl<A: RmAlloc> Table<A> {
     /// a Memory object. A handle that names no usable memory leaves the channel without
     /// a notifier (the original only asserts), except non-contiguous scattered video memory
     /// which is explicitly rejected so notifications are never silently dropped.
-    fn notifier(
+    pub(crate) fn notifier(
         resolver: &dyn Resolver,
         client: u32,
         handle: u32,
@@ -2733,6 +2733,10 @@ impl<A: RmAlloc> Table<A> {
         let Some(memory) = resolver.memory(client, handle) else {
             return Ok(None);
         };
+        // Scattered video memory is refused whatever window a context DMA names in it.
+        if matches!(memory.backing, Backing::Video { scatter_id, .. } if scatter_id != 0) {
+            return Err(status::NOT_SUPPORTED);
+        }
         // A context DMA names a window of its memory: the notifier array starts there.
         let (base, window) = memory.window;
         if base >= memory.size {
