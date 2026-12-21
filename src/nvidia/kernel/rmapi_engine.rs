@@ -6090,26 +6090,33 @@ impl LiveEngine {
         } else {
             self.pci_write32_checked(reg, cur | 0x800)
         };
-        written.err().unwrap_or(status::OK)
+        // A failed access, whatever status the transport gave (a flush can time out too).
+        written.map_or(status::INVALID_STATE, |()| status::OK)
     }
 
     /// The scheduling cycle [`Engine::preempt_group`] uses on a runlist that skips
     /// `TSG_PREEMPT` (disable the runlist in `0x2630`, clear PBDMA/PFIFO interrupts, enable it
-    /// again), with checked register access, so a failed cycle is not taken for a stop.
+    /// again), with checked register access, so a failed cycle is not taken for a stop. Any
+    /// failure is INVALID_STATE, also a bus flush that timed out: only the `TSG_PREEMPT` poll
+    /// reports TIMEOUT (see [`Self::evict_ctx_checked`]).
     fn cycle_runlist_scheduling_checked(&self, runlist: u8) -> NvStatus {
         let rl_bit = 1u32 << (u32::from(runlist) & 31);
         let Some(sched) = self.read_pri_register(SCHED_DISABLE_REG as u32) else {
             return status::INVALID_STATE;
         };
-        if let Err(error) = self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit) {
-            return error;
+        if self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit).is_err() {
+            return status::INVALID_STATE;
         }
         self.clear_pfifo_pbdma_intrs();
         let clear = rl_bit & !self.hbm_sched_held();
-        if let Err(error) = self.pci_write32_checked(SCHED_DISABLE_REG, (sched | rl_bit) & !clear) {
-            return error;
+        if self
+            .pci_write32_checked(SCHED_DISABLE_REG, (sched | rl_bit) & !clear)
+            .is_err()
+        {
+            return status::INVALID_STATE;
         }
-        self.flush_bus_checked().err().unwrap_or(status::OK)
+        self.flush_bus_checked()
+            .map_or(status::INVALID_STATE, |_| status::OK)
     }
 
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
@@ -6122,9 +6129,11 @@ impl LiveEngine {
         if let Some(rl) = self.tsg_preempt_skipped_runlist(group) {
             return self.cycle_runlist_scheduling_checked(rl);
         }
-        if let Err(error) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
+        if self
+            .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
+            .is_err()
         {
-            return error;
+            return status::INVALID_STATE;
         }
         let lost = core::cell::Cell::new(false);
         let st = preempt_wait_loop(
@@ -6143,9 +6152,10 @@ impl LiveEngine {
     }
 
     /// [`Engine::evict_ctx`] that reports whether the channel is known to be off the GPU: the
-    /// status of the checked disable, else of the checked TSG preempt (a TIMEOUT when the TSG
-    /// did not leave the engine, e.g. a kernel that does not end; an error when a register
-    /// access failed). The WFI pointer is cleared only once the preempt completed: a context
+    /// status of the checked disable, else of the checked TSG preempt. TIMEOUT (0x65) only
+    /// when the `TSG_PREEMPT` poll ran out (the TSG did not leave the engine, e.g. a kernel
+    /// that does not end); INVALID_STATE for every failed access, including a scheduling cycle
+    /// or bus flush that timed out. The WFI pointer is cleared only once the preempt completed: a context
     /// that may still be loaded keeps it, so FECS can still save it and the preempt-timeout
     /// recovery finds the channel as the hardware has it.
     pub(crate) fn evict_ctx_checked(
@@ -15408,6 +15418,15 @@ mod tests {
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2630));
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
+        // A cycle whose bus flush stays pending is a failed access, never the preempt TIMEOUT
+        // that UVM takes for a stop.
+        MOCK_PRAMIN.with(|m| {
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(BUS_FLUSH_REG, 1);
+        });
+        assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
+        MOCK_PRAMIN.with(|m| {
+            m.borrow_mut().as_mut().unwrap().plain_regs.remove(&BUS_FLUSH_REG);
+        });
         gv.clear_and_free();
         // A failed preempt write is not taken for a completed preempt (the poll would see the
         // pending bit clear), and an unreadable CCSR word fails the disable.
