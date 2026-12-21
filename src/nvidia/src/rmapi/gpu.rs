@@ -14249,7 +14249,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         return status::NOT_SUPPORTED;
                     }
                     let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
-                    return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
+                    let decoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x13).is_some();
+                    return kernel_ce::gp107_four_copy_engine_list(
+                        params,
+                        encoder_ready,
+                        decoder_ready,
+                    );
                 }
                 // The recorded lists stand in for the generic one, under the same condition:
                 // without the display fuse neither is available.

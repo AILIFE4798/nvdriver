@@ -10174,6 +10174,10 @@ impl Engine for LiveEngine {
             }
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
+            // No Pascal NVDEC: the falcon is not booted and `object_alloc` refuses its class
+            // (0xc2b0), so a decoder channel could only fail later (a Vulkan device with the
+            // video-decode queue failed with -3 on a P400).
+            0x13 if self.arch_mode.is_pascal() => None,
             0x13 => Some(1),
             0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => {
                 (engine == 0x1b && self.gp107_graphics.as_ref()?.encoder_ready).then_some(2)
@@ -15195,6 +15199,23 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    /// P400: no Pascal chip has an NVDEC runlist, so GET_ENGINES leaves 0x13 out and
+    /// the Vulkan driver makes no video-decode queue family whose device creation would fail.
+    /// Volta keeps its decoder on runlist 1.
+    #[test]
+    fn pascal_has_no_decoder_runlist() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mut pool = LiveEnginePool::new();
+        let engine = &mut pool.engines[0];
+        for chip in [ChipId::Gp107, ChipId::Gp104, ChipId::Gp102] {
+            engine.arch_mode = EngineArchMode::Pascal(chip);
+            assert_eq!(engine.engine_runlist(0, 0x13), None, "{chip:?}");
+            assert_eq!(engine.engine_runlist(0, 1), Some(0), "{chip:?}");
+        }
+        engine.arch_mode = EngineArchMode::VoltaGv100;
+        assert_eq!(engine.engine_runlist(0, 0x13), Some(1));
+    }
+
     #[test]
     fn first_open_finishes_deferred_bar1_through_pramin_after_engine_retirement() {
         unsafe extern "C" {
