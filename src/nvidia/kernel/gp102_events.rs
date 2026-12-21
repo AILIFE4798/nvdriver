@@ -804,7 +804,21 @@ pub(crate) fn reassert_nonstall(pci: *mut c_void) {
     }
     let m = e.nonstall.load(Ordering::Acquire);
     if m != 0 {
-        Io::new(pci).wr(ns::PMC_INTR_EN_SET_NONSTALL, m);
+        set_nonstall_unless_tripped(e, pci, m);
+    }
+}
+
+/// Enables `mask` in `PMC_INTR_EN_SET_NONSTALL`, then rechecks the storm trip: a trip that the top
+/// half takes between the caller's check and this write has already cleared the owned enables,
+/// and later top halves pass zero masks, so the write would leave `mask` armed. As in
+/// `gp102_nonstall::rearm_stall`, the recheck after a full fence clears it again (clearing bits
+/// that are already clear is harmless).
+fn set_nonstall_unless_tripped(e: &Entry, pci: *mut c_void, mask: u32) {
+    let mut io = Io::new(pci);
+    io.wr(ns::PMC_INTR_EN_SET_NONSTALL, mask);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if e.tripped.load(Ordering::Acquire) {
+        io.wr(ns::PMC_INTR_EN_CLEAR_NONSTALL, mask);
     }
 }
 
@@ -834,7 +848,7 @@ pub(crate) fn rearm_after_gr_reset(pci: *mut c_void) {
     e.stuck.fetch_and(!gr, Ordering::AcqRel);
     e.nonstall.fetch_or(gr, Ordering::AcqRel);
     if e.on.load(Ordering::Acquire) {
-        Io::new(pci).wr(ns::PMC_INTR_EN_SET_NONSTALL, gr);
+        set_nonstall_unless_tripped(e, pci, gr);
     }
     unsafe { nv_rs_bringup_note(pci, 0x4c47_01d4, gr) };
     e.recheck_parked_stall();

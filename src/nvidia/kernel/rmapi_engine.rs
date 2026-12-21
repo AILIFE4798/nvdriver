@@ -739,6 +739,43 @@ fn clear_gr_reset_deferred(gpu_id: u32) {
 /// deferred poll/rearm if the reset had already completed) to wake the deferred
 /// PGRAPH worker without touching any sleeping lock on the runtime kthread.
 #[cfg(not(nv_rs_edu_guest))]
+/// What RC may do after asking the runtime for a GR reset (`nv_rs_runtime_request_gr_reset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GrResetOutcome {
+    /// The golden context shadow no longer matches GR.
+    discard_golden: bool,
+    /// The runtime still owns GR (`-EBUSY`, `-EINPROGRESS`): no FECS access, no runlist preempt.
+    in_flight: bool,
+    /// The reset was not done and RC may pulse FECS's ctxsw itself (`allow_gr0_reset`).
+    fallback_pulse: bool,
+    /// Clear the PGRAPH exceptions and FECS's current-context valid bit: only once GR was reset
+    /// (by the runtime, or the pulse). A refused reset leaves GR untouched.
+    clear_pgraph: bool,
+    /// Keep the graphics runlist's scheduling disabled: GR is broken (`GR_RESET_BROKEN`) or the
+    /// runtime is still resetting it after the request's deadline (`-EINPROGRESS`).
+    keep_fenced: bool,
+}
+
+impl GrResetOutcome {
+    const ERR_EBUSY: i32 = -16;
+    const ERR_EINPROGRESS: i32 = -115;
+    /// `gp107_firmware::GR_RESET_BROKEN` (`-ENOTRECOVERABLE`).
+    const ERR_BROKEN: i32 = -131;
+
+    fn of(reset_rc: i32, allow_gr0_reset: bool) -> Self {
+        let in_flight = reset_rc == Self::ERR_EBUSY || reset_rc == Self::ERR_EINPROGRESS;
+        let broken = reset_rc == Self::ERR_BROKEN;
+        let fallback_pulse = reset_rc != 0 && !in_flight && !broken && allow_gr0_reset;
+        Self {
+            discard_golden: reset_rc == 0 || in_flight || broken,
+            in_flight,
+            fallback_pulse,
+            clear_pgraph: reset_rc == 0 || fallback_pulse,
+            keep_fenced: broken || reset_rc == Self::ERR_EINPROGRESS,
+        }
+    }
+}
+
 pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
     if pci.is_null() {
         return;
@@ -9235,11 +9272,14 @@ impl LiveEngine {
     /// The four words (INST, VA_LO, VA_HI, INFO) of a Pascal MMU fault unit record at `record`;
     /// `None` when one of them reads as a PRI error.
     fn pascal_fault_record(&self, record: u32) -> Option<[u32; 4]> {
-        let mut words = [0u32; 4];
-        for (i, word) in words.iter_mut().enumerate() {
-            *word = self.read_pri_register(record + 4 * i as u32)?;
-        }
-        Some(words)
+        // As in `queue_pascal_mmu_faults`: the PRI-error heuristic fits INST only; VA_LO, VA_HI and
+        // INFO are data (a VA_LO of 0xbad00000 is a fault address, not a PRI error).
+        Some([
+            self.read_pri_register(record)?,
+            self.read_pci_checked(u64::from(record + 4))?,
+            self.read_pci_checked(u64::from(record + 8))?,
+            self.read_pci_checked(u64::from(record + 0xc))?,
+        ])
     }
 
     fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64, is_recovering: &dyn Fn(u64) -> bool) {
@@ -9316,12 +9356,11 @@ impl LiveEngine {
         is_faulting_context: &dyn Fn(u64) -> bool,
         mut follow_up: Option<&mut FatalFaultBatch>,
     ) -> (u32, u32, u32, bool) {
-        const ERR_EBUSY: i32 = -16;
-        const ERR_EINPROGRESS: i32 = -115;
         if !self.active || self.pci.is_null() {
             return (0, 0, 0, false);
         }
         let mut gr_reset_in_flight = is_gr_reset_in_flight(self.pci);
+        let mut keep_gr_fenced = false;
         let rl_bit = 1u32 << (runlist & 31);
         // 1. Disable scheduling on the faulting runlist (`0x2630`).
         let sched = self.rd32(SCHED_DISABLE_REG);
@@ -9419,14 +9458,15 @@ impl LiveEngine {
         {
             let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01df, reset_rc as u32) };
-            if reset_rc == ERR_EBUSY || reset_rc == ERR_EINPROGRESS {
-                // The reset still in flight discards the golden context as well.
+            let outcome = GrResetOutcome::of(reset_rc, allow_gr0_reset);
+            if outcome.discard_golden {
                 self.golden_shadow.clear_and_free();
+            }
+            keep_gr_fenced = outcome.keep_fenced;
+            if outcome.in_flight {
                 gr_reset_in_flight = true;
             } else {
-                if reset_rc == 0 {
-                    self.golden_shadow.clear_and_free();
-                } else if allow_gr0_reset {
+                if outcome.fallback_pulse {
                     for clk_reg in [0x40_988cu64, 0x41_a88c, 0x40_8a14] {
                         let v = self.rd32(clk_reg);
                         self.wr32(clk_reg, v | 0x10);
@@ -9444,11 +9484,15 @@ impl LiveEngine {
                         let _ = self.rd32(clk_reg);
                     }
                 }
-                let post_clear =
-                    self.rc_clear_pgraph_exceptions_into(true, skip_inst_ptr, follow_up);
-                if post_clear != PgraphClearStatus::CaptureRefused {
-                    let cur_ctx = self.rd32(0x40_9b00);
-                    self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
+                // Only after a completed reset or the fallback pulse: a refused or failed reset
+                // leaves GR as it was, and FECS's current context word is not touched.
+                if outcome.clear_pgraph {
+                    let post_clear =
+                        self.rc_clear_pgraph_exceptions_into(true, skip_inst_ptr, follow_up);
+                    if post_clear != PgraphClearStatus::CaptureRefused {
+                        let cur_ctx = self.rd32(0x40_9b00);
+                        self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
+                    }
                 }
             }
         }
@@ -9496,8 +9540,11 @@ impl LiveEngine {
                 unsafe { nv_rs_os_busy_us(1) };
             }
         }
+        //    Not after a GR reset that broke GR or is still running past the request's
+        //    deadline: the runlist stays fenced, so no admitted work reaches a GR being reset
+        //    or left without FECS/GPCCS.
         let sched = self.rd32(SCHED_DISABLE_REG);
-        if sched != u32::MAX {
+        if sched != u32::MAX && !keep_gr_fenced {
             let clear = rl_bit & !self.hbm_sched_held();
             self.wr32(SCHED_DISABLE_REG, sched & !clear);
         }
@@ -16290,6 +16337,53 @@ mod tests {
         let stale = 0x7_7836_000;
         assert_eq!(trigger_engine_mmu_fault_writes_with(&[0, 1, 1], false, stale, None), [1]);
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+    }
+
+    /// The stale-record check reads VA_LO as data: an unchanged record whose fault address reads
+    /// 0xbad00000 is still recognised as unchanged and not reported again.
+    #[test]
+    fn rc_isolate_step_reads_a_bad_looking_fault_address_as_data() {
+        let mock = MockPraminGuard::install();
+        let unit0 = 0x1000_0000 | (0x7_7836_000u64 >> 12) as u32;
+        let eng = pascal_engine_with_mmu_fault(
+            &mock,
+            &[(0x259c, 0), (0x2800, unit0), (0x2804, 0xbad0_0000), (0x280c, 0x10100)],
+        );
+        MOCK_PRAMIN.with(|m| {
+            m.borrow_mut().as_mut().unwrap().read_seq.insert(0x259c, [0, 1, 1].into_iter().collect());
+        });
+        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST);
+        assert_eq!(mock_writes_to(0x259c), [1]);
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        let mut eng = eng;
+        eng.clear_and_free();
+    }
+
+    /// What RC does after a GR reset request: PGRAPH is cleared only once GR was reset (by the
+    /// runtime or the fallback pulse), and the graphics runlist stays fenced while GR is broken
+    /// or still being reset past the deadline. `-EBUSY` (another requester's reset) keeps the old
+    /// behaviour: in flight, not fenced (that requester re-enables scheduling).
+    #[test]
+    fn gr_reset_outcome_cleans_up_only_after_a_reset() {
+        let of = GrResetOutcome::of;
+        // (rc, allow_gr0_reset) -> (discard_golden, in_flight, fallback_pulse, clear_pgraph, keep_fenced)
+        for (rc, allow, want) in [
+            (0, false, (true, false, false, true, false)),
+            (-95, false, (false, false, false, false, false)),
+            (-5, false, (false, false, false, false, false)),
+            (-95, true, (false, false, true, true, false)),
+            (-131, false, (true, false, false, false, true)),
+            (-131, true, (true, false, false, false, true)),
+            (-16, false, (true, true, false, false, false)),
+            (-115, false, (true, true, false, false, true)),
+        ] {
+            let o = of(rc, allow);
+            assert_eq!(
+                (o.discard_golden, o.in_flight, o.fallback_pulse, o.clear_pgraph, o.keep_fenced),
+                want,
+                "rc {rc} allow {allow}"
+            );
+        }
     }
 
     #[test]
