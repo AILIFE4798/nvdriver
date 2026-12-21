@@ -75,10 +75,16 @@ fn write_emem(io: &mut impl RegisterIo, address: u32, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct Queues {
     command: Ring,
     message: Ring,
 }
+
+/// The command and message rings SEC2 announced in its INIT message. The message is read
+/// once; a later bootstrap (GR reset on the runtime) reuses the rings it described.
+#[derive(Clone, Copy)]
+pub struct Sec2Queues(Queues);
 
 impl Queues {
     fn initialize(
@@ -202,8 +208,22 @@ pub fn bootstrap_graphics(
     io: &mut impl RegisterIo,
     polls: usize,
     mut wait: impl FnMut(),
+) -> Result<Sec2Queues, Error> {
+    let queues = Sec2Queues(Queues::initialize(io, polls, &mut wait)?);
+    rebootstrap_graphics(io, &queues, polls, wait)?;
+    Ok(queues)
+}
+
+/// ACR `BOOTSTRAP_FALCON` for FECS and then GPCCS on the rings of an earlier
+/// [`bootstrap_graphics`], while SEC2 still runs: after a GR engine reset the LS images are
+/// reloaded from the WPR that ACR still holds (stock `_nv033633rm` sends the same requests).
+pub fn rebootstrap_graphics(
+    io: &mut impl RegisterIo,
+    queues: &Sec2Queues,
+    polls: usize,
+    mut wait: impl FnMut(),
 ) -> Result<(), Error> {
-    let queues = Queues::initialize(io, polls, &mut wait)?;
+    let queues = &queues.0;
     for (sequence, falcon) in [GraphicsFalcon::Fecs, GraphicsFalcon::Gpccs]
         .into_iter()
         .enumerate()
@@ -276,30 +296,16 @@ mod tests {
                 }
                 CMD_HEAD => {
                     let start = (self.command_head - EMEM_BASE) as usize;
-                    let id = 2 + self.started;
+                    // FECS (id 2) then GPCCS (id 3) with sequence 0 then 1, each round.
+                    let round = self.started % 2;
+                    let id = 2 + round;
                     assert_eq!(
                         &self.memory[start..start + 16],
-                        &[8, 16, 3, self.started, 0, 0, 0, 0, 0, 0, 0, 0, id, 0, 0, 0]
+                        &[8, 16, 3, round, 0, 0, 0, 0, 0, 0, 0, 0, id, 0, 0, 0]
                     );
                     let message = (self.message_head - EMEM_BASE) as usize;
-                    self.memory[message..message + 16].copy_from_slice(&[
-                        8,
-                        16,
-                        0,
-                        self.started,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        id,
-                        0,
-                        0,
-                        0,
-                    ]);
+                    self.memory[message..message + 16]
+                        .copy_from_slice(&[8, 16, 0, round, 0, 0, 0, 0, 0, 0, 0, 0, id, 0, 0, 0]);
                     self.started += 1;
                     self.message_head += 16;
                     self.command_head = value;
@@ -315,7 +321,7 @@ mod tests {
         let mut controller = Sec2::new();
         controller.memory[0x8c] = 32;
         assert_eq!(
-            bootstrap_graphics(&mut controller, 10, || {}),
+            bootstrap_graphics(&mut controller, 10, || {}).map(|_| ()),
             Err(Error::Malformed)
         );
         assert_eq!(controller.started, 0);
@@ -324,14 +330,17 @@ mod tests {
     #[test]
     fn gp107_sec2_bootstraps_fecs_then_gpccs() {
         let mut controller = Sec2::new();
-        assert_eq!(bootstrap_graphics(&mut controller, 10, || {}), Ok(()));
+        assert_eq!(
+            bootstrap_graphics(&mut controller, 10, || {}).map(|_| ()),
+            Ok(())
+        );
         assert_eq!(controller.started, 2);
         assert_eq!(controller.message_tail, controller.message_head);
 
         let mut controller = Sec2::new();
         controller.memory[0x85] = 3;
         assert_eq!(
-            bootstrap_graphics(&mut controller, 10, || {}),
+            bootstrap_graphics(&mut controller, 10, || {}).map(|_| ()),
             Err(Error::Malformed)
         );
         assert_eq!(controller.started, 0);
@@ -340,8 +349,51 @@ mod tests {
         let mut controller = Sec2::new();
         controller.message_head = controller.message_tail;
         assert_eq!(
-            bootstrap_graphics(&mut controller, 2, || {}),
+            bootstrap_graphics(&mut controller, 2, || {}).map(|_| ()),
             Err(Error::Timeout)
         );
+    }
+
+    /// A GR reset re-bootstraps FECS and GPCCS on the rings of the first bootstrap, without a
+    /// second INIT message (SEC2 sends it once).
+    #[test]
+    fn gp107_sec2_rebootstraps_on_the_rings_of_the_first_bootstrap() {
+        let mut controller = Sec2::new();
+        let queues = bootstrap_graphics(&mut controller, 10, || {}).unwrap();
+        assert_eq!(controller.started, 2);
+        let tail = controller.message_tail;
+        assert_eq!(
+            rebootstrap_graphics(&mut controller, &queues, 10, || {}),
+            Ok(())
+        );
+        assert_eq!(controller.started, 4);
+        assert_eq!(controller.message_tail, controller.message_head);
+        assert_eq!(controller.message_tail, tail + 32);
+        // No INIT message to wait for: a silent SEC2 times out on the first reply instead.
+        let mut silent = Sec2::new();
+        let queues = bootstrap_graphics(&mut silent, 10, || {}).unwrap();
+        silent.message_head = silent.message_tail;
+        silent.started = 0;
+        let mut stalled = Stalled(silent);
+        assert_eq!(
+            rebootstrap_graphics(&mut stalled, &queues, 3, || {}),
+            Err(Error::Timeout)
+        );
+    }
+
+    /// SEC2 that takes commands but never answers.
+    struct Stalled(Sec2);
+
+    impl RegisterIo for Stalled {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.0.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == CMD_HEAD {
+                self.0.command_head = value;
+                return Ok(());
+            }
+            self.0.write32(offset, value)
+        }
     }
 }
