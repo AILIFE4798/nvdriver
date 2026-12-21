@@ -74,6 +74,7 @@ struct nv_rs_gpu_owner {
     bool aer_recovering;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
+    bool runtime_gr_broken;
     int runtime_error;
 };
 

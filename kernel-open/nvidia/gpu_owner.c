@@ -114,6 +114,9 @@ struct nv_rs_gpu_owner {
     spinlock_t runtime_gr_reset_spin; /* also guards runtime_hshub_* state and args */
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
+    /* The last reset that cycled GR failed (-ENOTRECOVERABLE): runlist 0 stays paused until a
+     * later reset succeeds or the runtime starts again. Written under runtime_gr_reset_spin. */
+    bool runtime_gr_broken;
     u64 runtime_hshub_pending_seq;
     u64 runtime_hshub_claimed_seq;
     u64 runtime_hshub_done_seq;
@@ -2169,10 +2172,36 @@ void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
      * requester's sleeping mutex. */
     spin_lock(&owner->runtime_gr_reset_spin);
     owner->runtime_gr_reset_rc = rc;
+    if (rc == -ENOTRECOVERABLE || rc == 0)
+        WRITE_ONCE(owner->runtime_gr_broken, rc != 0);
     atomic_set_release(&owner->runtime_gr_reset_state, 0);
     complete(&owner->runtime_gr_reset_done);
     atomic_set_release(&owner->runtime_gr_reset_state, 0);
     spin_unlock(&owner->runtime_gr_reset_spin);
+}
+
+/* Whether the last GR reset left GR without running FECS/GPCCS. Read it after
+ * nv_rs_runtime_gr_reset_in_flight() said false: it is published before the slot goes idle. */
+bool nv_rs_runtime_gr_broken(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    return owner && READ_ONCE(owner->runtime_gr_broken);
+}
+
+/* Waits up to `timeout_ms` for the GR reset a requester got -EINPROGRESS for and returns its
+ * result, or -EINPROGRESS while it still runs. The requester keeps the RM lock, so no other
+ * request can follow and the reset can hand its PRAMIN window back before RM uses it again. */
+int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci, unsigned int timeout_ms)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    int rc;
+    if (!owner)
+        return -ENODEV;
+    wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(timeout_ms));
+    spin_lock(&owner->runtime_gr_reset_spin);
+    rc = atomic_read(&owner->runtime_gr_reset_state) ? -EINPROGRESS : owner->runtime_gr_reset_rc;
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    return rc;
 }
 
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
@@ -2435,6 +2464,7 @@ retry_runtime_start:
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
+    WRITE_ONCE(owner->runtime_gr_broken, false);
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {

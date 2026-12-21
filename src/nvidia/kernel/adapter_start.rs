@@ -3172,6 +3172,7 @@ where
 fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
     mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    gr_reset: Option<&crate::gp107_firmware::GrReset<'_>>,
 ) -> Result<bool, i32> {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
@@ -3191,7 +3192,19 @@ fn park_legacy_runtime(
         }
         loop {
             match nv_rs_runtime_park_wait(pci) {
-                1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                1 => {
+                    // The GP107 signed runtime resets GR itself (`GrReset`); without it the
+                    // RC path falls back.
+                    let rc = match gr_reset {
+                        Some(reset) => reset.run(clock.as_deref_mut()),
+                        None => -95,
+                    };
+                    if rc == 0 {
+                        crate::gp102_events::rearm_after_gr_reset(pci);
+                    }
+                    nv_rs_runtime_gr_reset_complete(pci, rc);
+                    crate::rmapi_engine::notify_gr_reset_complete(pci);
+                }
                 2 => {
                     crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false);
                     crate::gp102_events::recheck_parked_stall(pci);
@@ -3235,6 +3248,10 @@ fn park_legacy_runtime(
                     nv_rs_runtime_stop_from_worker(pci);
                 }
             }
+            // The same for a selector a GR reset left in the runtime's handback (SEC2 route).
+            if gr_reset.is_some_and(|reset| reset.requires_retirement()) {
+                nv_rs_runtime_stop_from_worker(pci);
+            }
         }
     }
 }
@@ -3248,6 +3265,8 @@ fn serve_gp107_runtime(
     resources: &crate::gp107_firmware::Gp107RuntimeResources,
     golden: Option<crate::gp107_firmware::ImageBuffer>,
     clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    graphics: &crate::gp107_gr::NonContextInit,
+    handback: &crate::gp107_firmware::ApertureHandback,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
     let pci = lease.pci_token();
@@ -3291,7 +3310,8 @@ fn serve_gp107_runtime(
         // Both start and stop enter with the API lock and no register guard.
         let mut with_node = |op: &mut dyn FnMut()| crate::rmapi_node::with_rmapi_node_lock_from_api(op);
         crate::gp102_events::start(pci, &mut with_node);
-        let stopped = park_legacy_runtime(pci, clock);
+        let gr_reset = crate::gp107_firmware::GrReset::new(lease, graphics, *resources, handback);
+        let stopped = park_legacy_runtime(pci, clock, Some(&gr_reset));
         let abandoned = stopped == Ok(false) || nv_rs_pci_is_removed(pci);
         // Drain IRQs before deactivation releases the stopped event slot.
         // Even on close failure retire the engine and retain firmware backing.
@@ -3354,8 +3374,8 @@ fn try_gp107_runtime_clock(
         fb_bytes,
         graphics,
         &board,
-        |resources, golden, clock| {
-            serve_gp107_runtime(lease, profile, fb_bytes, resources, golden, Some(clock))
+        |resources, golden, clock, handback| {
+            serve_gp107_runtime(lease, profile, fb_bytes, resources, golden, Some(clock), graphics, handback)
         },
     );
     note_gp107_retirement(pci);
@@ -3429,8 +3449,8 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
-        serve_gp107_runtime(lease, profile, fb_bytes, resources, golden, None)
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden, handback| {
+        serve_gp107_runtime(lease, profile, fb_bytes, resources, golden, None, &graphics, handback)
     });
     note_gp107_retirement(pci);
     result.map(|()| true)

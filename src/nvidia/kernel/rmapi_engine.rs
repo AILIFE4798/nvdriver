@@ -140,6 +140,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id: u32, inst_ptr: u64);
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
+    fn nv_rs_runtime_gr_broken(pci: *mut c_void) -> bool;
+    fn nv_rs_runtime_wait_gr_reset(pci: *mut c_void, timeout_ms: u32) -> i32;
     fn nv_rs_runtime_request_clock(
         pci: *mut c_void,
         client: u32,
@@ -1268,6 +1270,13 @@ const MAX_IRQ_REFRESH_RETRIES: u32 = 8;
 const IRQ_REFRESH_RETRY_DELAY_MS: u32 = 10;
 #[cfg(not(nv_rs_edu_guest))]
 const IRQ_REFRESH_SLOW_RETRY_DELAY_MS: u32 = 1000;
+
+/// How long RC keeps waiting, holding the node lock, for a GP107 runtime GR reset that still runs
+/// after the request's own deadline (`nv_rs_runtime_request_gr_reset`, 2 x 5 s).
+const GR_RESET_OVERDUE_WAIT_MS: u32 = 30_000;
+
+/// `gp107_firmware::GR_RESET_BROKEN` (`-ENOTRECOVERABLE`): GR was cycled and did not come back.
+const ERR_GR_RESET_BROKEN: i32 = -131;
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -4067,7 +4076,41 @@ impl LiveEngine {
     /// Returns `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits that must not be re-enabled by
     /// RMAPI/RC/CE while an HBM pause or unknown-clock guard is active on this GPU.
     /// All callers run under `nv_rs_rmapi_lock`.
+    ///
+    /// Also runlist 0 while GR is broken ([`Self::gr_broken_held`]).
     fn hbm_sched_held(&self) -> u32 {
+        self.hbm_pause_held() | self.gr_broken_held()
+    }
+
+    /// Runlist 0's bit while the last GP107 GR reset left GR without FECS/GPCCS: no path may
+    /// schedule work onto it until a later reset succeeds or the runtime starts again. A paused
+    /// restore stays journaled and is retried (`retry_pending_rc_sched_restores`).
+    fn gr_broken_held(&self) -> u32 {
+        // SAFETY: `self.pci` is the live PCI device of this engine; the call only looks up its owner.
+        u32::from(!self.pci.is_null() && unsafe { nv_rs_runtime_gr_broken(self.pci) })
+    }
+
+    /// Asks the runtime thread for a GR reset. The GP107 runtime's reset borrows the PRAMIN window
+    /// while the caller holds the node lock, so one that outlasts the request's deadline is waited
+    /// for here (bounded; each of its steps has a timeout) before RM uses the window again.
+    fn request_gr_reset(&self) -> i32 {
+        const ERR_EINPROGRESS: i32 = -115;
+        // SAFETY: `self.pci` is the live PCI device pointer bound to this engine while active,
+        // and `nv_rs_runtime_request_gr_reset` serializes runtime GR0 resets internally.
+        let rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+        let rc = if rc == ERR_EINPROGRESS && self.gp107_graphics.is_some() {
+            // SAFETY: as above.
+            unsafe { nv_rs_runtime_wait_gr_reset(self.pci, GR_RESET_OVERDUE_WAIT_MS) }
+        } else {
+            rc
+        };
+        // SAFETY: records a note for the live PCI device.
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01e5, rc as u32) };
+        rc
+    }
+
+    /// The HBM part of [`Self::hbm_sched_held`].
+    fn hbm_pause_held(&self) -> u32 {
         #[cfg(not(nv_rs_edu_guest))]
         {
             crate::rmapi_node::hbm_sched_held_mask(self.gpu_id)
@@ -4098,7 +4141,7 @@ impl LiveEngine {
     /// pre-disabled in RC's `pending_sched_orig_mask`) are handed off to HBM's
     /// `sched_pause_mask` so HBM baseline recovery restores them after this engine retires.
     fn clear_sched_disable_mask(&self, mask: u32) -> bool {
-        let hbm_held = self.hbm_sched_held();
+        let hbm_held = self.hbm_pause_held();
         let hbm_owned = self.hbm_sched_pause_owned();
         let guard_only = mask & hbm_held & !hbm_owned;
         let rc_pre_disabled =
@@ -4110,7 +4153,7 @@ impl LiveEngine {
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = handoff;
-        let clear_mask = mask & !hbm_held;
+        let clear_mask = mask & !(hbm_held | self.gr_broken_held());
         if clear_mask == 0 {
             return true;
         }
@@ -9918,9 +9961,7 @@ impl LiveEngine {
                 let _ = self.restore_runlist_after_rc(0, orig_disabled);
                 return false;
             }
-            // SAFETY: `self.pci` is the live PCI device pointer bound to this engine while active,
-            // and `nv_rs_runtime_request_gr_reset` serializes runtime GR0 resets internally.
-            let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+            let reset_rc = self.request_gr_reset();
             if reset_rc != 0 {
                 if reset_rc == ERR_EBUSY
                     || reset_rc == ERR_EINPROGRESS
@@ -9950,7 +9991,7 @@ impl LiveEngine {
                 && if allow_shared_gr_reset {
                     self.rc_clear_pgraph_exceptions()
                 } else {
-                    self.rc_clear_pgraph_exceptions_into(false, 0, &|_| false, None)
+                    self.rc_clear_pgraph_exceptions_into(false, 0, None)
                         == PgraphClearStatus::Cleared
                 };
             let rl_ok = self.finish_pascal_rc_runlist(0, orig_disabled);
@@ -10032,7 +10073,7 @@ impl LiveEngine {
                 let restored = self.restore_runlist_after_rc(0, orig_disabled);
                 return cleared && restored;
             }
-            let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+            let reset_rc = self.request_gr_reset();
             if reset_rc != 0 {
                 // Keep the runlist-0 scheduler hold while an asynchronous runtime GR0 reset
                 // still owns GR0; restore immediately only on synchronous non-in-flight errors.
@@ -10478,6 +10519,7 @@ impl LiveEngine {
             // Async CE runlists 6..=12 (`GV100_ASYNC_CE_RUNLIST_MASK`).
             mask |= 0x1fc0;
         }
+        mask |= self.gr_broken_held();
         if self.ce_topo_gr0_sched_restore.is_some()
             || self.torn_wfi_sched_held() != 0
             || is_gr_reset_in_flight(self.pci)
@@ -13693,6 +13735,18 @@ impl LiveEngine {
         self.rc_clear_pgraph_exceptions_into(true, 0, None) == PgraphClearStatus::Cleared
     }
 
+    /// The four words (INST, VA_LO, VA_HI, INFO) of the MMU fault unit record at `record`. As in
+    /// `queue_pascal_mmu_faults`, the PRI-error heuristic fits INST only: the rest is data (a VA_LO
+    /// of 0xbad00000 is a fault address).
+    fn pascal_fault_record(&self, record: u32) -> Option<[u32; 4]> {
+        Some([
+            self.read_pri_register(record)?,
+            self.read_pci_checked(u64::from(record + 4))?,
+            self.read_pci_checked(u64::from(record + 8))?,
+            self.read_pci_checked(u64::from(record + 0xc))?,
+        ])
+    }
+
     /// Step 3 of [`Self::rc_clear_engine_faults`]: trigger an MMU fault on the engine
     /// (`NV_PFIFO_TRIGGER_MMU_FAULT` at `eng_reg`: ENABLE with fault id 0) and W1C it once it shows
     /// in `0x259c`. On Maxwell and Pascal, real faults still pending are queued for RC first and only the
@@ -13701,12 +13755,23 @@ impl LiveEngine {
     /// unit (fault id 0, GRAPHICS) is cleared only when its record names a channel of the TSG under
     /// recovery (`is_recovering`), which the trigger's record does: a real GR fault of another
     /// channel that lands there meanwhile is queued instead, and an unreadable record stays pending.
+    /// A triggered fault that leaves the record unchanged, or whose record names no live channel
+    /// (`is_live_instance`), is the trigger's too: with no context bound (GR right after a reset)
+    /// the hardware keeps the previous record, in whole or in part, and that can be an old fault of
+    /// a long-gone channel (seen on a Quadro P400 and a Tesla P40).
     #[inline(never)]
-    fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64, is_recovering: &dyn Fn(u64) -> bool) {
+    fn rc_trigger_engine_mmu_fault(
+        &self,
+        eng_reg: u64,
+        is_recovering: &dyn Fn(u64) -> bool,
+        is_live_instance: &dyn Fn(u64) -> bool,
+    ) {
         const TRIGGER: u32 = 0x100;
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
         let capture = self.arch_mode.is_pascal() || self.arch_mode.is_maxwell();
         let uncaptured = if capture { self.queue_pascal_mmu_faults() } else { 0 };
+        let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
+        let before = if capture { self.pascal_fault_record(record) } else { None };
         self.wr32(eng_reg, TRIGGER);
         for _ in 0..10_000 {
             if capture {
@@ -13714,9 +13779,14 @@ impl LiveEngine {
                     && fault_id & triggered_unit != 0
                 {
                     if uncaptured & triggered_unit == 0 {
-                        let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
+                        let unchanged =
+                            before.is_some() && self.pascal_fault_record(record) == before;
                         match self.read_pri_register(record) {
-                            Some(inst) if is_recovering(u64::from(inst & 0x0fff_ffff) << 12) => {
+                            Some(inst)
+                                if unchanged
+                                    || is_recovering(u64::from(inst & 0x0fff_ffff) << 12)
+                                    || !is_live_instance(u64::from(inst & 0x0fff_ffff) << 12) =>
+                            {
                                 self.wr32(0x259c, triggered_unit);
                             }
                             Some(_) => {
@@ -13757,6 +13827,7 @@ impl LiveEngine {
         allow_gr0_reset: bool,
         skip_inst_ptr: u64,
         is_faulting_context: &dyn Fn(u64) -> bool,
+        is_live_instance: &dyn Fn(u64) -> bool,
         mut follow_up: Option<&mut FatalFaultBatch>,
     ) -> (u32, u32, u32, bool) {
         const ERR_EBUSY: i32 = -16;
@@ -13823,9 +13894,11 @@ impl LiveEngine {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
-        self.rc_trigger_engine_mmu_fault(eng_reg, &|inst| {
-            inst == skip_inst_ptr || is_faulting_context(inst)
-        });
+        self.rc_trigger_engine_mmu_fault(
+            eng_reg,
+            &|inst| inst == skip_inst_ptr || is_faulting_context(inst),
+            is_live_instance,
+        );
         self.wr32(0x2140, saved_intr_en);
 
         // 4. Exact 580.178.04 `_nv033167rm` (`grHaltAndReset`): Step 1 already paused
@@ -13855,13 +13928,15 @@ impl LiveEngine {
                 is_faulting_context,
             )
         {
-            let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
-            if reset_rc == 0 {
+            let reset_rc = self.request_gr_reset();
+            if reset_rc == 0 || reset_rc == ERR_GR_RESET_BROKEN {
                 self.golden_shadow.clear_and_free();
             }
             if reset_rc == ERR_EBUSY || reset_rc == ERR_EINPROGRESS {
                 gr_reset_in_flight = true;
-            } else {
+            } else if reset_rc != ERR_GR_RESET_BROKEN {
+                // A broken GR has no running FECS to pulse and nothing to clear; step 6 keeps
+                // runlist 0 paused (`gr_broken_held`).
                 if reset_rc != 0 {
                     for clk_reg in [0x40_988cu64, 0x41_a88c, 0x40_8a14] {
                         let v = self.rd32(clk_reg);
@@ -21337,6 +21412,7 @@ mod tests {
         fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
         fn nv_rs_test_gr_reset_calls() -> u32;
         fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+        fn nv_rs_test_gr_reset_set_overdue_rc(rc: i32);
         fn fixture_clock_advance(ns: u64);
         fn fixture_clock_stop_host_time(stop: bool);
     }
@@ -22272,7 +22348,7 @@ mod tests {
             LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
             assert_eq!((irq.pfifo(|p| p.pending), eng.irq_servicer.pfifo_left), (left, left));
             irq.pfifo(|p| p.pending = 0x8000_0001);
-            let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, None);
+            let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| true, None);
             assert_eq!(irq.pfifo(|p| p.pending), left);
         }
         // A channel stop that times out, while another program waits.
@@ -25663,8 +25739,10 @@ mod tests {
             let mut b = m.borrow_mut();
             let p = b.as_mut().unwrap();
             p.read_seq.insert(0x259c, reads.iter().copied().collect());
+            // The snapshot before the trigger reads an older record once.
+            p.read_seq.insert(0x280c, [0x0].into_iter().collect());
         });
-        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST);
+        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| true);
         RC_RING_FULL.with(|f| f.set(false));
         let writes = mock_writes_to(0x259c);
         eng.clear_and_free();
@@ -25709,6 +25787,39 @@ mod tests {
                 SCHEDULED_RC.with(|v| v.borrow().clone()),
                 vec![(other, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0x4000, 0x10100)]
             );
+        }
+    }
+
+    /// The trigger's own fault is not reported as a new Xid 31 when the unit-0 record is an old one:
+    /// left unchanged (no context bound, GR right after a reset; also with a fault address that
+    /// looks like a PRI error), or rewritten only in part and naming no live channel. A rewritten
+    /// record of a live channel is reported.
+    #[test]
+    fn rc_isolate_step_does_not_report_a_stale_record() {
+        for (old_info, va_lo, live, reported) in [
+            (0x102, 0xbad0_0000, true, false),
+            (0x1_0100, 0x4000, false, false),
+            (0x1_0100, 0x4000, true, true),
+        ] {
+            let mock = MockPraminGuard::install();
+            let unit0 = 0x1000_0000 | (0x7_7836_000u64 >> 12) as u32;
+            let mut eng = pascal_engine_with_mmu_fault(
+                &mock,
+                &[(0x259c, 0), (0x2800, unit0), (0x2804, va_lo), (0x280c, 0x102)],
+            );
+            MOCK_PRAMIN.with(|m| {
+                let mut b = m.borrow_mut();
+                let p = b.as_mut().unwrap();
+                p.read_seq.insert(0x259c, [0, 1, 1].into_iter().collect());
+                p.read_seq.insert(0x280c, [old_info].into_iter().collect());
+            });
+            eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| live);
+            assert_eq!(!SCHEDULED_RC.with(|v| v.borrow().is_empty()), reported, "{live} {old_info:#x}");
+            if !reported {
+                assert_eq!(mock_writes_to(0x259c), [1]);
+            }
+            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+            eng.clear_and_free();
         }
     }
 
@@ -37584,7 +37695,7 @@ mod tests {
             // entering with runlist 0 enabled or disabled under the torn-WFI hold:
             eng.pending_runlist_reenable_mask = 0;
             mock.with(|m| m.sched_disabled = 0);
-            let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, None);
+            let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| true, None);
             assert_eq!(
                 mock.with(|m| m.sched_disabled & 1),
                 1,
@@ -38050,7 +38161,7 @@ mod tests {
             m.plain_regs.insert(0x2640, 0x9009_d009);
             m.plain_regs.insert(0x2140, 0x1000_0000);
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, &|_| true, None);
         // SAFETY: reads the host-test reset call counter armed above.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
@@ -38062,7 +38173,7 @@ mod tests {
             m.plain_regs.insert(0x40_9b00, other_ctx_word);
             m.plain_regs.insert(0x40_0700, 0x0124_2081);
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, &|_| true, None);
         // SAFETY: reads the host-test reset call counter armed above.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
@@ -38087,7 +38198,7 @@ mod tests {
         assert_eq!(eng.scrub_ce.pending_sched_orig_mask & 1, 0);
 
         let (gr_s, fecs_s, eng_s, _) =
-            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, &|_| true, None);
         assert_eq!((gr_s, fecs_s, eng_s), (u32::MAX, u32::MAX, u32::MAX));
         // SAFETY: reads the host-test reset call counter armed above.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
@@ -38228,7 +38339,7 @@ mod tests {
             m.plain_regs.insert(0x2140, 0x1000_0000);
         });
         let (_, _, _, in_flight_out) =
-            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, &|_| true, None);
         assert!(in_flight_out);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
         assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
@@ -38248,7 +38359,7 @@ mod tests {
             m.plain_regs.insert(TSG_PREEMPT_REG, 1 << 20);
             m.plain_regs.insert(0x2140, 0x1000_0000);
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, &|_| true, None);
         // SAFETY: reads host-test GR reset call counter.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
@@ -38294,7 +38405,7 @@ mod tests {
                 std::collections::VecDeque::from([u32::MAX, 0x0020_0000]),
             );
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, &|_| true, None);
         // SAFETY: reads host-test GR reset call counter.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
@@ -40659,7 +40770,7 @@ mod tests {
             m.plain_regs.insert(0x10_0e5c, 0xdead_beef);
             m.reg_writes.clear();
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, 0, &|_| false, None);
+        let _ = eng.rc_clear_engine_faults(0, true, false, 0, &|_| false, &|_| true, None);
         RC_RING_FULL.with(|f| f.set(false));
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x10_0e60).is_empty());
@@ -40672,7 +40783,7 @@ mod tests {
             m.read_seq
                 .insert(0x10_0e60, std::collections::VecDeque::from([0x8000_0002]));
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, 0, &|_| false, None);
+        let _ = eng.rc_clear_engine_faults(0, true, false, 0, &|_| false, &|_| true, None);
         mock.with(|m| {
             m.read_seq.remove(&0x10_0e60);
         });
@@ -43531,6 +43642,87 @@ mod tests {
             engine.arch_mode = mode;
             assert_eq!(Engine::mmu_v1_chip(&engine, 0), want_chip, "{mode:?}");
             assert_eq!(Engine::max_subcontexts(&engine, 0), want_limit, "{mode:?}");
+        }
+    }
+
+    /// A GP107 reset that cycled GR and failed keeps runlist 0 paused through both recovery paths
+    /// and every later one; only a completed reset resumes it. One past the request's deadline is
+    /// waited for, and its late result counts.
+    #[test]
+    fn a_broken_gr_keeps_runlist_0_paused_until_a_reset_completes() {
+        let fault_inst = 0x1_7c4a_8000u64;
+        let ctx = 0x8000_0000u32 | ((fault_inst >> 12) as u32);
+        let is_faulting = |inst: u64| inst == fault_inst;
+        for (kill, rc, overdue) in [
+            (true, -131, -115),
+            (false, -131, -115),
+            (true, -115, -131),
+            (false, -115, -131),
+        ] {
+            let case = (kill, rc, overdue);
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x100;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+            eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+            let stuck = || {
+                mock.with(|m| {
+                    m.plain_regs.insert(0x40_9b00, ctx);
+                    m.plain_regs.insert(0x40_0700, 0x0124_2081);
+                    m.plain_regs.insert(0x40_0100, 0);
+                    m.plain_regs.insert(0x2640, 0x900b_d00b);
+                    m.plain_regs.insert(0x2140, 0x1000_0000);
+                    m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+                    m.plain_regs.insert(0x2284, 0);
+                    m.plain_regs
+                        .insert(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000);
+                    m.plain_regs.insert(MMU_INVALIDATE_REG, 0);
+                    m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+                    m.reg_writes.clear();
+                });
+            };
+            let recover = |eng: &mut LiveEngine, kill: bool| {
+                stuck();
+                if kill {
+                    eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting)
+                } else {
+                    eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, &|_| true, None);
+                    true
+                }
+            };
+            mock.with(|m| m.sched_disabled = 0);
+            // SAFETY: host-test-only GR reset mock hooks serialized by `MockPraminGuard`.
+            unsafe {
+                nv_rs_test_gr_reset_arm(true, rc);
+                nv_rs_test_gr_reset_set_overdue_rc(overdue);
+            }
+            let recovered = recover(&mut eng, kill);
+            assert!(!kill || !recovered, "{case:?}");
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 1, "{case:?}");
+            assert!(
+                mock.with(|m| !m.reg_writes.iter().any(|w| w.0 == 0x40_9614 || w.0 == 0x40_9b00)),
+                "{case:?}: FECS of a broken GR must not be touched"
+            );
+            // The background retry and a recovery whose reset is refused keep it paused.
+            assert!(eng.retry_pending_rc_sched_restores(), "{case:?}");
+            // SAFETY: as above.
+            unsafe { nv_rs_test_gr_reset_arm(true, -95) };
+            recover(&mut eng, true);
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 1, "{case:?}");
+            // SAFETY: as above.
+            unsafe {
+                nv_rs_test_gr_reset_arm(true, 0);
+                nv_rs_test_gr_reset_set_overdue_rc(-115);
+            }
+            recover(&mut eng, kill);
+            let _ = eng.retry_pending_rc_sched_restores();
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 0, "{case:?}");
+            // SAFETY: as above.
+            unsafe { nv_rs_test_gr_reset_arm(false, 0) };
+            eng.gp107_graphics = None;
+            eng.clear_and_free();
         }
     }
 

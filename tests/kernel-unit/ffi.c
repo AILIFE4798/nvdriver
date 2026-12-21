@@ -1472,6 +1472,17 @@ void nv_rs_test_gr_reset_set_in_flight(bool in_flight)
     test_gr_reset_in_flight = in_flight;
 }
 u32 nv_rs_test_gr_reset_calls(void) { return test_gr_reset_calls; }
+static bool test_gr_broken = false;
+bool nv_rs_runtime_gr_broken(void *pci) { (void)pci; return test_gr_broken; }
+static int test_gr_reset_overdue_rc = -115;
+void nv_rs_test_gr_reset_set_overdue_rc(int rc) { test_gr_reset_overdue_rc = rc; }
+int nv_rs_runtime_wait_gr_reset(void *pci, unsigned int timeout_ms)
+{
+    (void)pci; (void)timeout_ms;
+    if (test_gr_reset_overdue_rc == 0 || test_gr_reset_overdue_rc == -131)
+        test_gr_broken = test_gr_reset_overdue_rc != 0;
+    return test_gr_reset_overdue_rc;
+}
 int nv_rs_runtime_request_gr_reset(void *pci)
 {
     (void)pci;
@@ -1480,6 +1491,9 @@ int nv_rs_runtime_request_gr_reset(void *pci)
         abort();
     }
     test_gr_reset_calls++;
+    /* As nv_rs_runtime_gr_reset_complete(). */
+    if (test_gr_reset_rc == 0 || test_gr_reset_rc == -131)
+        test_gr_broken = test_gr_reset_rc != 0;
     return test_gr_reset_rc;
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)

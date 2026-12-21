@@ -30,6 +30,7 @@ struct nv_rs_gpu_owner {
     unsigned runtime_clock_done, runtime_clock_status;
     bool runtime_gr_reset_spin, runtime_gr_reset_lock, runtime_hshub_lock;
     int runtime_gr_reset_rc, runtime_hshub_rc;
+    bool runtime_gr_broken;
     u64 runtime_hshub_pending_seq, runtime_hshub_claimed_seq, runtime_hshub_done_seq;
     u32 runtime_hshub_pending_cfg[4], runtime_hshub_cfg[4];
     unsigned runtime_gr_reset_done, runtime_hshub_done;

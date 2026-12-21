@@ -1155,6 +1155,38 @@ pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
     }
 }
 
+/// After a GR engine reset on the runtime (`gp107_firmware::GrReset`): while GR was held in
+/// reset the top half can see GR's PMC non-stall bit with `0x400120` reading clear, call it
+/// stuck and mask it for good; GL/Vulkan fences then only wake on their timeouts (glxgears at
+/// 1 FPS after a recovered Xid 13). GR is back, so its non-stall interrupt is enabled again; a
+/// status left set fires at once and wakes the waiters.
+pub(crate) fn rearm_after_gr_reset(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    {
+        let lock = EventsLock::acquire();
+        let Some(idx) = find_idx_locked(&lock, pci) else {
+            return;
+        };
+        // SAFETY: `lock` is held and `idx < MAX_GP102`.
+        let e = unsafe { entry_mut(&lock, idx) };
+        let gr = 1u32.checked_shl(e.routing.gr_bit).unwrap_or(0) & e.owned_nonstall;
+        if gr != 0 && !e.tripped && !e.lost {
+            e.stuck &= !gr;
+            e.nonstall |= gr;
+            if e.on {
+                let mut io = Io::new(e.pci);
+                io.wr(ns::PMC_INTR_EN_SET_NONSTALL, gr);
+                if io.failed {
+                    e.lost = true;
+                }
+            }
+        }
+    }
+    recheck_parked_stall(pci);
+}
+
 /// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
 ///
 /// Because the caller (`nv_rs_gpu_events_retry`) already holds `nv_rs_rmapi_lock`, `post_now`

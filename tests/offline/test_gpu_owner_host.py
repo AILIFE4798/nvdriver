@@ -719,6 +719,7 @@ static struct {
     bool try_tick;
     struct completion tick_done;
     bool first_open_hang_gr_reset;
+    int gr_reset_rc;
     bool first_open_ignore_stop_once;
     bool wait_gr_claimed_on_timeout;
     struct completion worker_gr_claimed;
@@ -1409,7 +1410,7 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
                 complete(&M.worker_gr_claimed);
                 wait_for_completion(&M.worker_allow_gr_done);
             }
-            nv_rs_runtime_gr_reset_complete(M.active_pci, 0);
+            nv_rs_runtime_gr_reset_complete(M.active_pci, M.gr_reset_rc);
         } else if (ev == 2 && __atomic_exchange_n(&M.try_tick, false, __ATOMIC_ACQ_REL)) {
             assert(M.saved_lock(M.saved_owner_ctx) == -EBUSY);
             complete(&M.tick_done);
@@ -1820,6 +1821,15 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_runtime_request_gr_reset(&pci) == 0);
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == false);
 
+    /* A reset that broke GR is remembered past a refused one until a reset succeeds. */
+    assert(!nv_rs_runtime_gr_broken(&pci));
+    int gr_results[] = { -95, -ENOTRECOVERABLE, -95, 0 };
+    for (size_t i = 0; i < ARRAY_SIZE(gr_results); i++) {
+        M.gr_reset_rc = gr_results[i];
+        assert(nv_rs_runtime_request_gr_reset(&pci) == gr_results[i]);
+        assert(nv_rs_runtime_gr_broken(&pci) == (i == 1 || i == 2));
+    }
+
     /* Normal HSHUB update round-trip verifies all 4 arguments reach worker and PM refs stay balanced */
     assert(nv_rs_runtime_request_hshub_update(&pci, 0x11, 0x22, 0x33, 0x44) == 0);
     assert(__atomic_load_n(&pci.power_refs, __ATOMIC_SEQ_CST) == 0);
@@ -1837,9 +1847,15 @@ static void test_runtime_kthread_and_requests(void)
      * cancelled. Its wake must not be answered after the slot is reused. */
     nv_rs_runtime_set_clock_available(&pci, true);
     assert(nv_rs_runtime_request_clock(&pci, 1, 2, 0, 0, false) == 0x65);
+    /* The requester can wait on for the reset and then gets its result. */
+    assert(nv_rs_runtime_wait_gr_reset(&pci, 1) == -EINPROGRESS);
+    M.gr_reset_rc = -ENOTRECOVERABLE;
     complete(&M.worker_allow_gr_done);
-    for (int i = 0; i < 100 && nv_rs_runtime_gr_reset_in_flight(&pci); i++)
-        usleep(5000);
+    int overdue_rc = -EINPROGRESS;
+    for (int i = 0; i < 100 && overdue_rc == -EINPROGRESS; i++)
+        overdue_rc = nv_rs_runtime_wait_gr_reset(&pci, 20);
+    assert(overdue_rc == -ENOTRECOVERABLE && nv_rs_runtime_gr_broken(&pci));
+    M.gr_reset_rc = 0;
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == false);
     __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
