@@ -203,10 +203,12 @@ pub struct PgraphExceptionSummary {
     pub exception: u32,
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
     /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)` on Volta;
-    /// `(gpc << 28) | (tpc << 24)` on GP10x (no SM ECC status is read there).
+    /// `(gpc << 28) | (tpc << 24)` on GP10x (no SM ECC status is read there), of the first TPC
+    /// with fatal evidence, else of the first TPC with an exception.
     pub gpc_detail: u32,
     /// SM `HWW_WARP_ESR` captured on a faulting TPC (non-zero error code in bits 15:0): the
-    /// SM0/SM1 code `& 0xffff` on Volta, the whole register (`+0x648`) on GP10x.
+    /// SM0/SM1 code `& 0xffff` on Volta, the whole register (`+0x648`) on GP10x, where it is the
+    /// first non-zero one and can come from a later TPC than `gpc_detail` names.
     pub warp_esr: u32,
     /// Non-zero SM0/SM1 `HWW_GLOBAL_ESR` (`base + 0x734`/`0x7b4`, `_nv032293rm`) or
     /// TPC `SM_HWW_GLOBAL_ESR` (`base + 0x614`) bits observed before clearing.
@@ -389,6 +391,11 @@ fn clear_pgraph_exceptions_impl(
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
         if gpc_mask != 0 {
+            // GP10x: which TPC `gpc_detail` names. The first TPC with fatal evidence (a warp ESR
+            // or a fatal global ESR), else the first TPC with an exception. Tracked here because
+            // GPC 0 / TPC 0 encodes as a detail of 0.
+            let mut gp10x_detail_set = false;
+            let mut gp10x_detail_fatal = false;
             let mut rem = gpc_mask & 0x3f;
             while rem != 0 {
                 let gpc = rem.trailing_zeros();
@@ -412,21 +419,17 @@ fn clear_pgraph_exceptions_impl(
                         let warp = if is_pri_error(warp) { 0 } else { warp };
                         let global = if is_pri_error(global) { 0 } else { global };
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
-                        if out.gpc_detail == 0 {
+                        let fatal_here =
+                            (warp & 0xffff) != 0 || (global & SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
+                        if !gp10x_detail_fatal && (fatal_here || !gp10x_detail_set) {
                             out.gpc_detail = detail;
+                            gp10x_detail_set = true;
+                            gp10x_detail_fatal = fatal_here;
                         }
+                        // The first non-zero warp ESR, also when an earlier TPC's fatal global
+                        // ESR named the detail.
                         if (warp & 0xffff) != 0 && out.warp_esr == 0 {
                             out.warp_esr = warp;
-                            out.gpc_detail = detail;
-                        }
-                        // As on Volta: the first fatal evidence names its TPC (here a fatal
-                        // global ESR on a TPC whose warp ESR read as zero or a PRI error).
-                        if (global & SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0
-                            && out.sm_global_esr_fatal == 0
-                            && out.sm_ecc_uncorrected == 0
-                            && out.warp_esr == 0
-                        {
-                            out.gpc_detail = detail;
                         }
                         out.sm_global_esr |= global;
                         out.sm_global_esr_fatal |= global & SM_HWW_GLOBAL_ESR_FATAL_MASK;
@@ -1670,6 +1673,46 @@ mod tests {
         let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
         assert_eq!(summary.gpc_detail, 2 << 24);
         assert_ne!(summary.sm_global_esr_fatal, 0);
+
+        // A fatal global ESR on TPC 1 (warp ESR a PRI error), then a warp ESR on TPC 2: the
+        // detail stays on TPC 1, the warp ESR is TPC 2's.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4d08, 2);
+        gpu.set(0x0050_4e48, 0xbadf_1300);
+        gpu.set(0x0050_4e50, 1 << 2);
+        gpu.set(0x0050_5508, 2);
+        gpu.set(0x0050_5648, 0x0100_000f);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(
+            (summary.gpc_detail, summary.warp_esr),
+            (1 << 24, 0x0100_000f)
+        );
+
+        // A fatal TPC 0 (detail 0), then a benign TPC 1: the detail stays on TPC 0.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0xbadf_1300);
+        gpu.set(0x0050_4650, 1 << 2);
+        gpu.set(0x0050_4d08, 2);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
+        assert_ne!(summary.sm_global_esr_fatal, 0);
+
+        // Two benign TPCs: the first (TPC 0, detail 0) is named, not the later one.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4d08, 2);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
     }
 
     #[test]
