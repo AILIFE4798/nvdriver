@@ -929,6 +929,9 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         let mut irq_io = IrqTopIo(pci);
         let _ = irq_io.write32(XVE_EOI, 0);
         let _ = irq_io.write32(PMC_INTR_EN_SET_0, active);
+        // `live_irq_mask` cleared the non-stall bank too; its owner gets its bits back.
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gp102_events::reassert_nonstall(pci);
         irq.armed.store(true, Ordering::SeqCst);
         0
     }
@@ -2315,6 +2318,8 @@ impl LiveEngine {
         self.disarm_pgraph_irq();
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         let _ = StormGuardedServicer::mask_all(self);
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gp102_events::reassert_nonstall(self.pci);
         if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
             let mut outcome = ServiceOutcome::default();
@@ -2450,6 +2455,9 @@ impl LiveEngine {
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         let _ = StormGuardedServicer::mask_all(self);
+        // Only the stall bank is this servicer's; the GP107 event service owns non-stall.
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gp102_events::reassert_nonstall(self.pci);
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
@@ -9286,6 +9294,13 @@ impl LiveEngine {
     /// encountered before clearing is recorded into `follow_up`.
     /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status_0x2640, gr_reset_in_flight)`.
     #[inline(never)]
+    /// Whether this engine's runtime answers a GR reset request itself: the GP107 signed runtime
+    /// (`gp107_firmware::GrReset`, through SEC2 or the PMU session; -95 when neither can
+    /// bootstrap FECS/GPCCS, and RC then carries on as before).
+    fn gp107_gr_reset_available(&self) -> bool {
+        self.has_gp107_graphics()
+    }
+
     pub fn rc_clear_engine_faults(
         &mut self,
         runlist: u32,
@@ -9376,8 +9391,14 @@ impl LiveEngine {
         //    (i.e. not `-EBUSY` / `-EINPROGRESS`).
         //    Skip FECS reads entirely while `gr_reset_in_flight` is true, and use a checked
         //    read so a transport error is never misread as an empty context.
+        // The GP107 signed runtime resets GR itself (`gp107_firmware::GrReset`): with the
+        // faulting context resident (`rc_may_reset_gr`), the other TSGs of runlist 0 are saved
+        // in their own images and reload afterwards, as under stock (whose `grHaltAndReset` does
+        // not look at them). The FECS ctxsw pulse fallback below stays limited to
+        // `allow_gr0_reset`.
+        let may_request_reset = allow_gr0_reset || self.gp107_gr_reset_available();
         let maybe_fecs_ctx = if !gr_reset_in_flight
-            && allow_gr0_reset
+            && may_request_reset
             && pre_clear != PgraphClearStatus::CaptureRefused
         {
             self.pci_read32_checked(0x40_9b00).ok()
@@ -9391,6 +9412,7 @@ impl LiveEngine {
                 || (self.rd32(0x2640) & 0x8000_0000) != 0)
         {
             let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01df, reset_rc as u32) };
             if reset_rc == ERR_EBUSY || reset_rc == ERR_EINPROGRESS {
                 // The reset still in flight discards the golden context as well.
                 self.golden_shadow.clear_and_free();
@@ -9398,7 +9420,7 @@ impl LiveEngine {
             } else {
                 if reset_rc == 0 {
                     self.golden_shadow.clear_and_free();
-                } else {
+                } else if allow_gr0_reset {
                     for clk_reg in [0x40_988cu64, 0x41_a88c, 0x40_8a14] {
                         let v = self.rd32(clk_reg);
                         self.wr32(clk_reg, v | 0x10);

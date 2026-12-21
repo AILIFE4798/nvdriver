@@ -1117,13 +1117,27 @@ fn start_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+fn verify_graphics_falcons(
+    guard: &mut LockedGpuRegisters,
+) -> Result<(usize, gp107_sec2::Sec2Queues), i32> {
     let pci = guard.pci_token();
     let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
     guard.write(SEC2 + 0x014, u32::MAX)?;
     start_falcon(guard, SEC2)?;
     let seq = gp107_sec2::bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() });
-    if let Err(error) = seq {
+    let queues = match seq {
+        Ok(queues) => queues,
+        Err(error) => return Err(sec2_bootstrap_error(guard, error)),
+    };
+    note(0x4c47_0045, 2);
+    Ok((start_graphics_falcons(guard)?, queues))
+}
+
+/// Notes a failed SEC2 bootstrap (stage, reason, SEC2 state) and maps it to an errno.
+fn sec2_bootstrap_error(guard: &mut LockedGpuRegisters, error: gp107_sec2::Error) -> i32 {
+    let pci = guard.pci_token();
+    let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
+    {
         let (stage, reason) = match error {
             gp107_sec2::Error::Io(status) => (1, status.0),
             gp107_sec2::Error::Malformed => (2, 0),
@@ -1135,14 +1149,11 @@ fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32>
         };
         note(0x4c47_0040, stage);
         note(0x4c47_0041, reason);
-        note(0x4c47_0042, guard.read(SEC2 + 0x100)?);
-        note(0x4c47_0043, guard.read(SEC2 + 0xa30)?);
-        note(0x4c47_0044, guard.read(SEC2 + 0xa34)?);
-        return Err(if stage == 3 { -110 } else { -5 });
+        for (step, offset) in [(0x4c47_0042, 0x100), (0x4c47_0043, 0xa30), (0x4c47_0044, 0xa34)] {
+            note(step, guard.read(SEC2 + offset).unwrap_or(u32::MAX));
+        }
+        if stage == 3 { -110 } else { -5 }
     }
-    note(0x4c47_0045, 2);
-
-    start_graphics_falcons(guard)
 }
 
 #[inline(never)]
@@ -2299,6 +2310,137 @@ impl RuntimeClockControl<'_, '_> {
     }
 }
 
+/// GR engine reset for RC recovery on the parked GP107 runtime (stock `grHaltAndReset`,
+/// `_nv033167rm`: engine reset, GR StateLoad `_nv033298rm`, ACR bootstrap of FECS and GPCCS
+/// `_nv033633rm`; the GV100 counterpart is `pmu_bringup::runtime_gr_reset_and_reload`). GP107
+/// replays its own bring-up steps of `start_graphics`: only the GR PMC bit is cycled (FIFO
+/// keeps the live channels), `NonContextInit::initialize` reloads the non-context state, ACR
+/// re-bootstraps FECS/GPCCS from the WPR it still holds (through SEC2 on the Linux ACR path,
+/// through the PMU session on the clock path), and context switching is reset. The golden
+/// image and the global buffers in VRAM are kept, as stock keeps its golden context.
+pub(crate) struct GrReset<'a> {
+    lease: &'a GpuLease,
+    graphics: &'a NonContextInit,
+    resources: Gp107RuntimeResources,
+}
+
+impl<'a> GrReset<'a> {
+    pub(crate) fn new(
+        lease: &'a GpuLease,
+        graphics: &'a NonContextInit,
+        resources: Gp107RuntimeResources,
+    ) -> Self {
+        Self { lease, graphics, resources }
+    }
+
+    /// Runs on the runtime thread while the RC requester holds the node lock and waits, so it
+    /// borrows the PRAMIN window (`Aperture` saves and restores it) and never takes the node
+    /// lock. 0, a negative errno, or -95 when neither SEC2's rings nor a PMU session can
+    /// bootstrap the falcons.
+    pub(crate) fn run(&self, clock: Option<&mut RuntimeClockControl<'_, '_>>) -> i32 {
+        unsafe extern "C" {
+            fn nv_rs_runtime_clock_mmio_allowed(pci: *mut c_void) -> bool;
+        }
+        let pci = self.lease.pci_token();
+        let refuse = |step: u32, error: i32| {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01d3, (step << 16) | (error as u32 & 0xffff)) };
+            error
+        };
+        let sec2 = self.resources.sec2_queues;
+        let mut clock = clock;
+        if sec2.is_none() && clock.is_none() {
+            return refuse(1, -95);
+        }
+        if clock.as_ref().is_some_and(|c| c.aperture_to_restore.is_some()) {
+            return refuse(2, -5);
+        }
+        if !unsafe { nv_rs_runtime_clock_mmio_allowed(pci) } {
+            return refuse(3, -5);
+        }
+        let mut guard = match unsafe { self.lease.lock_register_io() } {
+            Ok(guard) => guard,
+            Err(error) => return refuse(4, error),
+        };
+        let mut aperture = match Aperture::open(&mut guard) {
+            Ok(aperture) => aperture,
+            Err(error) => return refuse(5, error),
+        };
+        let mut bootstrap = |aperture: &mut Aperture<'_>| -> Result<(), i32> {
+            if let Some(queues) = sec2.as_ref() {
+                gp107_sec2::rebootstrap_graphics(aperture.guard, queues, 250, || unsafe {
+                    nv_rs_os_schedule_tick()
+                })
+                .map_err(|error| sec2_bootstrap_error(aperture.guard, error))
+            } else if let Some(clock) = clock.as_deref_mut() {
+                clock.session.start_graphics(aperture)
+            } else {
+                Err(-95)
+            }
+        };
+        let result = gr_reset_steps(&mut aperture, &mut bootstrap, self.graphics, &self.resources);
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_01d0, result.err().map_or(0, |error| error as u32))
+        };
+        let original = aperture.original;
+        if let Err(error) = aperture.close() {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
+            if let Some(clock) = clock {
+                clock.aperture_to_restore = Some(original);
+            }
+            return error;
+        }
+        result.err().unwrap_or(0)
+    }
+}
+
+/// The steps of `GrReset::run` under the register lock and PRAMIN window.
+#[inline(never)]
+fn gr_reset_steps(
+    aperture: &mut Aperture<'_>,
+    bootstrap: &mut dyn FnMut(&mut Aperture<'_>) -> Result<(), i32>,
+    graphics: &NonContextInit,
+    resources: &Gp107RuntimeResources,
+) -> Result<(), i32> {
+    let pci = aperture.guard.pci_token();
+    let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
+    masked_write(aperture.guard, PMC_ENABLE, graphics_mask, 0)?;
+    let _ = aperture.guard.read(PMC_ENABLE)?;
+    unsafe { nv_rs_os_busy_us(2) };
+    masked_write(aperture.guard, PMC_ENABLE, graphics_mask, graphics_mask)?;
+    let enabled = aperture.guard.read(PMC_ENABLE)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d1, enabled) };
+    if enabled & graphics_mask != graphics_mask {
+        return Err(-5);
+    }
+    unsafe { nv_rs_os_busy_us(2) };
+    let (floorsweeping, pes_masks, global_bytes) = graphics.initialize(aperture.guard)?;
+    // The contexts and global buffers were laid out for this topology. Compared word by word:
+    // a derived `PartialEq` on the arrays becomes a `memcmp` call the kernel build can't link.
+    let same_tpcs = floorsweeping.gpc_mask == resources.floorsweeping.gpc_mask
+        && (0..8).all(|i| {
+            core::hint::black_box(floorsweeping.tpc_masks[i]) == resources.floorsweeping.tpc_masks[i]
+        });
+    let same_pes = pes_masks.gpcs == resources.pes_masks.gpcs
+        && pes_masks.ppc_nr == resources.pes_masks.ppc_nr
+        && pes_masks.masks.iter().zip(resources.pes_masks.masks.iter()).all(|(a, b)| {
+            a.iter().zip(b.iter()).all(|(x, y)| core::hint::black_box(*x) == *y)
+        });
+    if !same_tpcs || !same_pes || global_bytes as u64 > resources.global_bytes {
+        return Err(-5);
+    }
+    bootstrap(aperture)?;
+    let main_bytes = start_graphics_falcons(aperture.guard)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d2, main_bytes as u32) };
+    if main_bytes as u64 != resources.template_bytes {
+        return Err(-5);
+    }
+    aperture.guard.write(0x70000, 1)?;
+    wait_register(aperture.guard, 0x70000, |value| value & 2 == 0)?;
+    reset_context_switch(aperture.guard)?;
+    aperture.guard.write(0x40802c, 1)?;
+    Ok(())
+}
+
 impl PreparedFirmware {
     /// Run with the verified golden context and its globals resident. The
     /// callback owns runtime BAR1 and must return only after unpublishing it.
@@ -2841,6 +2983,7 @@ impl ActiveAcrCycle {
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
             pes_masks: self.state.pes_masks.ok_or(-5)?,
+            sec2_queues: self.state.sec2_queues,
         })
     }
 
@@ -2938,6 +3081,8 @@ struct AcrState {
     global_bytes: usize,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
     pes_masks: Option<nv_rs_core::gpu::pascal_sm_order::PesMasks>,
+    /// SEC2's rings after it bootstrapped FECS/GPCCS (Linux ACR path), for a GR reset.
+    sec2_queues: Option<gp107_sec2::Sec2Queues>,
 }
 
 /// GPU allocations borrowed from the active firmware transaction. The RM
@@ -2953,6 +3098,8 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
     pub(crate) pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks,
+    /// SEC2's command/message rings when SEC2 bootstrapped FECS/GPCCS (and still runs).
+    sec2_queues: Option<gp107_sec2::Sec2Queues>,
 }
 
 impl Gp107RuntimeResources {
@@ -2972,6 +3119,7 @@ impl Gp107RuntimeResources {
                 ppc_nr: 0,
                 masks: Default::default(),
             },
+            sec2_queues: None,
         }
     }
 
@@ -3084,7 +3232,9 @@ fn start_graphics(
         pmu.start_graphics(aperture)?;
         start_graphics_falcons(aperture.guard)?
     } else {
-        verify_graphics_falcons(aperture.guard)?
+        let (main_bytes, queues) = verify_graphics_falcons(aperture.guard)?;
+        state.sec2_queues = Some(queues);
+        main_bytes
     };
     state.golden_image = Some(verify_context_transfer(
         aperture, channel, main_bytes, graphics,
