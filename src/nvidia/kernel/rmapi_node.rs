@@ -5871,6 +5871,7 @@ unsafe fn rc_recover_fault_inner(
                             allow_gr0_reset,
                             inst_ptr,
                             &|inst| table.same_group_instance(gpu_id, inst, inst_ptr),
+                            &|inst| table.has_live_instance(gpu_id, inst),
                             Some(&mut follow_up_faults),
                         )
                     };

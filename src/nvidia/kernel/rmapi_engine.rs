@@ -9312,7 +9312,12 @@ impl LiveEngine {
         ])
     }
 
-    fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64, is_recovering: &dyn Fn(u64) -> bool) {
+    fn rc_trigger_engine_mmu_fault(
+        &self,
+        eng_reg: u64,
+        is_recovering: &dyn Fn(u64) -> bool,
+        is_live_instance: &dyn Fn(u64) -> bool,
+    ) {
         const TRIGGER: u32 = 0x100;
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
         let pascal = self.arch_mode.is_pascal();
@@ -9332,10 +9337,14 @@ impl LiveEngine {
                     if uncaptured & triggered_unit == 0 {
                         let unchanged =
                             before.is_some() && self.pascal_fault_record(record) == before;
+                        // The trigger's own fault: the record left unchanged, the recovering
+                        // context's, or one naming no live channel (an old record, also from an
+                        // earlier driver load, that the trigger only rewrote in part).
                         match self.read_pri_register(record) {
                             Some(inst)
                                 if unchanged
-                                    || is_recovering(u64::from(inst & 0x0fff_ffff) << 12) =>
+                                    || is_recovering(u64::from(inst & 0x0fff_ffff) << 12)
+                                    || !is_live_instance(u64::from(inst & 0x0fff_ffff) << 12) =>
                             {
                                 self.wr32(0x259c, triggered_unit);
                             }
@@ -9384,6 +9393,7 @@ impl LiveEngine {
         allow_gr0_reset: bool,
         skip_inst_ptr: u64,
         is_faulting_context: &dyn Fn(u64) -> bool,
+        is_live_instance: &dyn Fn(u64) -> bool,
         mut follow_up: Option<&mut FatalFaultBatch>,
     ) -> (u32, u32, u32, bool) {
         if !self.active || self.pci.is_null() {
@@ -9451,9 +9461,11 @@ impl LiveEngine {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
-        self.rc_trigger_engine_mmu_fault(eng_reg, &|inst| {
-            inst == skip_inst_ptr || is_faulting_context(inst)
-        });
+        self.rc_trigger_engine_mmu_fault(
+            eng_reg,
+            &|inst| inst == skip_inst_ptr || is_faulting_context(inst),
+            is_live_instance,
+        );
         self.wr32(0x2140, saved_intr_en);
 
         // 4. Exact 580.178.04 `_nv033167rm` (`grHaltAndReset`): if PGRAPH is still busy
@@ -16310,7 +16322,7 @@ mod tests {
                 p.read_seq.insert(0x2800, [0x1000_0000 | (previous >> 12) as u32].into_iter().collect());
             }
         });
-        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST);
+        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| true);
         RC_RING_FULL.with(|f| f.set(false));
         let writes = mock_writes_to(0x259c);
         let mut eng = eng;
@@ -16364,6 +16376,36 @@ mod tests {
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
     }
 
+    /// A record the trigger rewrote only in part (INFO changed, a Tesla P40 after a stock run on
+    /// the same boot) still names an old instance block. With no live channel on it, it is the
+    /// trigger's and cleared without a report; on a live channel's block it is reported.
+    #[test]
+    fn rc_isolate_step_clears_a_partly_rewritten_record_of_no_live_channel() {
+        for (live, reported) in [(false, false), (true, true)] {
+            let mock = MockPraminGuard::install();
+            let unit0 = 0x1000_0000 | (0x7_7836_000u64 >> 12) as u32;
+            let eng = pascal_engine_with_mmu_fault(
+                &mock,
+                &[(0x259c, 0), (0x2800, unit0), (0x2804, 0x4000), (0x280c, 0x102)],
+            );
+            MOCK_PRAMIN.with(|m| {
+                let mut b = m.borrow_mut();
+                let p = b.as_mut().unwrap();
+                p.read_seq.insert(0x259c, [0, 1, 1].into_iter().collect());
+                // The snapshot before the trigger reads the old INFO once.
+                p.read_seq.insert(0x280c, [0x1_0100].into_iter().collect());
+            });
+            eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| live);
+            assert_eq!(!SCHEDULED_RC.with(|v| v.borrow().is_empty()), reported, "live {live}");
+            if !reported {
+                assert_eq!(mock_writes_to(0x259c), [1]);
+            }
+            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+            let mut eng = eng;
+            eng.clear_and_free();
+        }
+    }
+
     /// The stale-record check reads VA_LO as data: an unchanged record whose fault address reads
     /// 0xbad00000 is still recognised as unchanged and not reported again.
     #[test]
@@ -16377,7 +16419,7 @@ mod tests {
         MOCK_PRAMIN.with(|m| {
             m.borrow_mut().as_mut().unwrap().read_seq.insert(0x259c, [0, 1, 1].into_iter().collect());
         });
-        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST);
+        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| true);
         assert_eq!(mock_writes_to(0x259c), [1]);
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         let mut eng = eng;
@@ -16414,14 +16456,14 @@ mod tests {
                 m.plain_regs.insert(0x40_9b00, fecs_faulting);
             });
             unsafe { nv_rs_test_set_gr_reset(first, false) };
-            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, None);
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| true, None);
             // Second recovery: no reset requested (GR idle on another context), or still in flight.
             mock.with(|m| {
                 m.plain_regs.insert(0x40_0700, 0);
                 m.plain_regs.insert(0x40_9b00, 0x8000_1234);
             });
             unsafe { nv_rs_test_set_gr_reset(-95, second_in_flight) };
-            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, None);
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| true, None);
             assert!(
                 mock.with(|m| gr0_writes(m)).iter().all(|&bit| bit == 1),
                 "after {first}: {:?}",
@@ -16433,7 +16475,7 @@ mod tests {
                 m.plain_regs.insert(0x40_9b00, fecs_faulting);
             });
             unsafe { nv_rs_test_set_gr_reset(0, false) };
-            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, None);
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| true, None);
             assert_eq!(mock.with(|m| gr0_writes(m)).last(), Some(&0), "after {first} and a reset");
             unsafe { nv_rs_test_set_gr_reset(-95, false) };
             eng.clear_and_free();
@@ -26047,7 +26089,7 @@ mod tests {
         let mut eng = active_pri_error_engine(&mock, &[0x10_0e60]);
 
         // cancel_mmu_faults = true: master's step 5 path, where the 0x100e60 clear lives now.
-        eng.rc_clear_engine_faults(3, true, false, 0, &|_| false, None);
+        eng.rc_clear_engine_faults(3, true, false, 0, &|_| false, &|_| true, None);
         mock.with(|m| {
             assert_eq!(
                 m.reg_writes.iter().filter(|&&(off, _)| off == 0x10_0e60).count(),
