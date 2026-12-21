@@ -2219,6 +2219,12 @@ pub(crate) fn prepare_runtime_pmu(
     Ok((firmware, board))
 }
 
+/// The PMU session of a runtime without clock control (the bootstrap-only session), kept attached
+/// until unload so `GrReset` can bootstrap FECS/GPCCS through it again after a GR reset.
+pub(crate) struct PmuBootstrap<'runtime> {
+    session: &'runtime mut pmu::Session,
+}
+
 pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
     lease: &'lease GpuLease,
     session: &'runtime mut pmu::Session,
@@ -2313,9 +2319,13 @@ impl<'a> GrReset<'a> {
 
     /// Runs on the runtime thread while the RC requester holds the node lock and waits, so it
     /// borrows the PRAMIN window (`Aperture` saves and restores it) and never takes the node
-    /// lock. 0, a negative errno, or -95 when neither SEC2's rings nor a PMU session can
-    /// bootstrap the falcons.
-    pub(crate) fn run(&self, clock: Option<&mut RuntimeClockControl<'_, '_>>) -> i32 {
+    /// lock. 0, a negative errno, or -95 when neither SEC2's rings nor a PMU session (with clock
+    /// control, or the attached bootstrap-only one) can bootstrap the falcons.
+    pub(crate) fn run(
+        &self,
+        clock: Option<&mut RuntimeClockControl<'_, '_>>,
+        pmu: Option<&mut PmuBootstrap<'_>>,
+    ) -> i32 {
         unsafe extern "C" {
             fn nv_rs_runtime_clock_mmio_allowed(pci: *mut c_void) -> bool;
         }
@@ -2326,7 +2336,8 @@ impl<'a> GrReset<'a> {
         };
         let sec2 = self.resources.sec2_queues;
         let mut clock = clock;
-        if sec2.is_none() && clock.is_none() {
+        let mut pmu = pmu;
+        if sec2.is_none() && clock.is_none() && pmu.is_none() {
             return refuse(1, -95);
         }
         if clock.as_ref().is_some_and(|c| c.aperture_to_restore.is_some()) {
@@ -2351,6 +2362,8 @@ impl<'a> GrReset<'a> {
                 .map_err(|error| sec2_bootstrap_error(aperture.guard, error))
             } else if let Some(clock) = clock.as_deref_mut() {
                 clock.session.start_graphics(aperture)
+            } else if let Some(pmu) = pmu.as_deref_mut() {
+                pmu.session.start_graphics(aperture)
             } else {
                 Err(-95)
             }
@@ -2437,7 +2450,7 @@ impl PreparedFirmware {
             fb_bytes,
             graphics,
             None,
-            |resources, golden, _| run(resources, golden),
+            |resources, golden, _, _| run(resources, golden),
         )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
@@ -2456,6 +2469,7 @@ impl PreparedFirmware {
             &Gp107RuntimeResources,
             Option<ImageBuffer>,
             Option<&mut RuntimeClockControl<'_, '_>>,
+            Option<&mut PmuBootstrap<'_>>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
         use Gp107ClockRunError::{Fallback, Fatal};
@@ -2542,15 +2556,25 @@ impl PreparedFirmware {
             .map_err(Gp107RuntimeError::Clean)
             .and_then(|resources| {
                 let golden = cycle.state.golden_image.take();
-                let mut control = cycle.clock.as_mut().and_then(|clock| {
-                    cycle.pmu.as_mut().map(|session| RuntimeClockControl {
-                        lease,
-                        session: session.get(),
-                        clock,
-                        aperture_to_restore: None,
-                    })
-                });
-                let result = run(&resources, golden, control.as_mut());
+                // With clock control the session is the clock's; without, the bootstrap-only
+                // session stays attached (it detaches in `restore` at unload) for `GrReset`.
+                let pmu_running = cycle.pmu_running;
+                let (mut control, mut bootstrap) = match (cycle.clock.as_mut(), cycle.pmu.as_mut()) {
+                    (Some(clock), Some(session)) => (
+                        Some(RuntimeClockControl {
+                            lease,
+                            session: session.get(),
+                            clock,
+                            aperture_to_restore: None,
+                        }),
+                        None,
+                    ),
+                    (None, Some(session)) if pmu_running => {
+                        (None, Some(PmuBootstrap { session: session.get() }))
+                    }
+                    _ => (None, None),
+                };
+                let result = run(&resources, golden, control.as_mut(), bootstrap.as_mut());
                 aperture_to_restore = control.and_then(|control| control.aperture_to_restore);
                 result
             });
@@ -2861,16 +2885,10 @@ impl ActiveAcrCycle {
             return Err(pmu::StartError::Init(-5));
         }
         self.detach_scratch(aperture.guard).map_err(pmu::StartError::Init)?;
-        // A bootstrap-only session must retire cleanly before the encoder
-        // image is staged. A confirmed partial reset only permits recovery.
-        if self.pmu_running && board.is_none() {
-            if !self.stop_session(aperture).map_err(pmu::StartError::Stop)? {
-                return Err(pmu::StartError::Init(-5));
-            }
-            let baseline = self.pmu_baseline.as_ref().ok_or(pmu::StartError::Init(-5))?;
-            pmu::verify_clock_state(aperture.guard, baseline)
-                .map_err(|status| pmu::StartError::Init(pmu::errno(status)))?;
-        }
+        // A bootstrap-only session stays attached through MSENC staging and the runtime, so
+        // `GrReset` can bootstrap FECS/GPCCS through it again (the FBQ filter still admits only
+        // the bootstrap, region and detach requests). `restore` detaches it at unload and then
+        // checks the VID/FLL words against the baseline (4c4701b7).
         if let Some((encoder, address)) = encoder.zip(self.encoder_address) {
             let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
                 read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled))
