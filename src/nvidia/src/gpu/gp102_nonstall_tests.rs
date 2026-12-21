@@ -155,6 +155,43 @@ fn top_shared_gr_and_ce_bit_is_not_marked_stuck_when_one_clears() {
     assert!(m.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
 }
 
+/// The Quadro P620 table entry of NVDEC0 behind the synthetic GR and LCE entries.
+fn nvdec_routing(nvdec: bool) -> Routing {
+    let mut t = ptop();
+    t.splice(18..18, [0x8428_9e3e, 0x8000_0043, 0x0008_4015]);
+    Routing::from_ptop_with_nvdec(|i| t[i as usize], GP102_CE_PRESENT, nvdec)
+}
+
+#[test]
+fn ptop_routes_nvdec_only_when_its_firmware_runs() {
+    assert_eq!(nvdec_routing(false), routing());
+    let r = nvdec_routing(true);
+    assert_eq!(r.nvdec_bit, 17);
+    assert_eq!(r.nonstall_mask(), routing().nonstall_mask() | 1 << 17);
+}
+
+#[test]
+fn top_clears_nvdec_and_masks_only_its_bit_when_the_source_is_quiet_or_unreadable() {
+    let r = nvdec_routing(true);
+    let mut m = Mock::default();
+    m.set(PMC_INTR_NONSTALL, 1 << 17);
+    m.set(NVDEC_IRQSTAT, NVDEC_SWGEN1 | 4);
+    let t = top(&mut m, &r, r.nonstall_mask(), 0);
+    assert_eq!((t.slots, t.stuck), (1 << SLOT_NVDEC0, 0));
+    assert_eq!(m.wrote(NVDEC_IRQSCLR), [NVDEC_SWGEN1]);
+    assert!(m.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
+    for status in [4, 0xbadf_1201] {
+        let mut m = Mock::default();
+        m.set(PMC_INTR_NONSTALL, 1 << 17 | 1 << 12);
+        m.set(GR_NONSTALL_STATUS, 2);
+        m.set(NVDEC_IRQSTAT, status);
+        let t = top(&mut m, &r, r.nonstall_mask(), 0);
+        assert_eq!((t.slots, t.stuck), (1 << SLOT_GR0, 1 << 17));
+        assert!(m.wrote(NVDEC_IRQSCLR).is_empty());
+        assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_NONSTALL), [1 << 17]);
+    }
+}
+
 #[test]
 fn top_masks_a_bit_whose_source_shows_nothing() {
     let r = routing();

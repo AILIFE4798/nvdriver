@@ -2897,7 +2897,7 @@ fn bootstrap_only_accepts_exact_staged_requests() {
     assert!(!staged(region_request(1, 1)));
     assert!(!is_bootstrap_command(&[]));
     assert!(!staged(region_request(1, 0)[..0x14].to_vec()));
-    for id in [FALCON_SEC2, FALCON_FECS, FALCON_GPCCS] {
+    for id in [FALCON_SEC2, FALCON_FECS, FALCON_GPCCS, FALCON_NVDEC] {
         assert!(staged(bootstrap_request(id, true)));
         assert!(!staged(bootstrap_request(id, false)));
     }

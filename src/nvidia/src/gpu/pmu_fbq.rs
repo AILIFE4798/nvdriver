@@ -109,6 +109,7 @@ pub const GENERIC: NvStatus = NvStatus(0xffff);
 pub const FALCON_PMU: u32 = 0;
 pub const FALCON_FECS: u32 = 2;
 pub const FALCON_GPCCS: u32 = 3;
+pub const FALCON_NVDEC: u32 = 4;
 pub const FALCON_SEC2: u32 = 7;
 pub const ACR_FUNCTION_REGION: u8 = 0;
 pub const ACR_FUNCTION_BOOTSTRAP: u8 = 2;
@@ -351,9 +352,11 @@ pub fn is_bootstrap_command(request: &[u8]) -> bool {
 
     match request {
         [_, UNIT_ACR, ACR_FUNCTION_REGION, ..] => accepts(request, region_request(1, 0)),
-        [_, UNIT_ACR, ACR_FUNCTION_BOOTSTRAP, ..] => [FALCON_SEC2, FALCON_FECS, FALCON_GPCCS]
-            .into_iter()
-            .any(|id| accepts(request, bootstrap_request(id, true))),
+        [_, UNIT_ACR, ACR_FUNCTION_BOOTSTRAP, ..] => {
+            [FALCON_SEC2, FALCON_FECS, FALCON_GPCCS, FALCON_NVDEC]
+                .into_iter()
+                .any(|id| accepts(request, bootstrap_request(id, true)))
+        }
         [_, UNIT_MANAGEMENT, FUNCTION_DETACH, ..] => accepts(request, detach_request()),
         _ => false,
     }

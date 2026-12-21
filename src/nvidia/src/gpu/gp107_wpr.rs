@@ -34,6 +34,9 @@ use super::wpr_blob::{
 };
 
 const FIRST_LSB: u32 = 0x300;
+/// Where `write_nvdec` puts the NVDEC image. The running firmware loads its overlays relative
+/// to this address.
+pub const NVDEC_IMAGE_OFFSET: u32 = 0x1000;
 const FALCON_DPU: u32 = 1;
 const WPR_ALIGNMENT: u32 = 0x4_0000;
 const SEC2_EMEM_ARGUMENT: u32 = 0x100_0000;
@@ -530,6 +533,9 @@ fn nvdec_entry<'a>(firmware: &AuxiliaryWprClients<'a>) -> Result<Entry<'a>, Erro
 fn write_nvdec(firmware: &AuxiliaryWprClients<'_>, output: &mut [u8]) -> Result<(), Error> {
     let mut entry = nvdec_entry(firmware)?;
     let placement = entry.place(FIRST_LSB).map_err(|_| Error::Placement)?;
+    if placement.image_offset != NVDEC_IMAGE_OFFSET {
+        return Err(Error::Placement);
+    }
     let (table, records) = output.split_at_mut(placement.lsb_offset as usize);
     entry
         .write_headers(table, records, true)

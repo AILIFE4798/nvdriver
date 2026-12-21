@@ -88,6 +88,7 @@ struct Entry {
     gpu: AtomicU32,
     gr_bit: AtomicU32,
     ce_bit: [AtomicU32; ns::MAX_LCE],
+    nvdec_bit: AtomicU32,
     owned_nonstall: AtomicU32,
     owned_stall: AtomicU32,
     nonstall: AtomicU32,
@@ -130,6 +131,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     gpu: AtomicU32::new(0),
     gr_bit: AtomicU32::new(Routing::NONE.gr_bit),
     ce_bit: [const { AtomicU32::new(u32::MAX) }; ns::MAX_LCE],
+    nvdec_bit: AtomicU32::new(u32::MAX),
     owned_nonstall: AtomicU32::new(0),
     owned_stall: AtomicU32::new(0),
     nonstall: AtomicU32::new(0),
@@ -193,6 +195,7 @@ impl Entry {
         for (bit, slot) in routing.ce_bit.iter_mut().zip(self.ce_bit.iter()) {
             *bit = slot.load(Ordering::Acquire);
         }
+        routing.nvdec_bit = self.nvdec_bit.load(Ordering::Acquire);
         routing
     }
 
@@ -201,6 +204,7 @@ impl Entry {
         for (slot, bit) in self.ce_bit.iter().zip(routing.ce_bit.iter()) {
             slot.store(*bit, Ordering::Release);
         }
+        self.nvdec_bit.store(routing.nvdec_bit, Ordering::Release);
     }
 
     fn clear_owned(&self, io: &mut Io) {
@@ -623,7 +627,7 @@ fn errno_note(rc: i32) -> u32 {
 }
 
 #[inline(never)]
-pub(crate) fn start(pci: *mut c_void) {
+pub(crate) fn start(pci: *mut c_void, nvdec: bool) {
     if pci.is_null() {
         return;
     }
@@ -648,7 +652,7 @@ pub(crate) fn start(pci: *mut c_void) {
     e.gpu.store(gpu, Ordering::Release);
     let mut io = Io::new(pci);
     let routing =
-        Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), ns::GP102_CE_PRESENT);
+        Routing::from_ptop_with_nvdec(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), ns::GP102_CE_PRESENT, nvdec);
     e.set_routing(&routing);
     let owned_nonstall = if want & mode::NONSTALL != 0 {
         routing.nonstall_mask()

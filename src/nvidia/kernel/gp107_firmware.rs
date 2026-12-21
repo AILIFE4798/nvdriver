@@ -3029,6 +3029,7 @@ impl ActiveAcrCycle {
             template_bytes: self.state.context_bytes as u64,
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
             encoder_ready: self.encoder_touched,
+            decoder_ready: self.state.decoder_ready,
             global_bytes: self.state.global_bytes as u64,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
@@ -3120,6 +3121,8 @@ impl ActiveAcrCycle {
 #[derive(Default)]
 struct AcrState {
     started: bool,
+    decoder_ready: bool,
+    touched_nvdec: bool,
     touched_sec2: bool,
     touched_pmu: bool,
     scratch_detached: bool,
@@ -3144,6 +3147,7 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template_bytes: u64,
     globals: u64,
     pub(crate) encoder_ready: bool,
+    pub(crate) decoder_ready: bool,
     global_bytes: u64,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
@@ -3161,6 +3165,7 @@ impl Gp107RuntimeResources {
             template_bytes: 0,
             globals: 0,
             encoder_ready: false,
+            decoder_ready: false,
             global_bytes: 0,
             graphics_runlist: 0,
             floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping::from_registers(&[0; 9]),
@@ -3280,7 +3285,12 @@ fn start_graphics(
     state.global_bytes = global_bytes;
     let main_bytes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;
-        start_graphics_falcons(aperture.guard)?
+        let main_bytes = start_graphics_falcons(aperture.guard)?;
+        if let Ok([(wpr, _), _]) = wpr_bounds(aperture.guard) {
+            state.touched_nvdec = true;
+            state.decoder_ready = pmu.start_nvdec(aperture, wpr);
+        }
+        main_bytes
     } else {
         let (main_bytes, queues) = verify_graphics_falcons(aperture.guard)?;
         state.sec2_queues = Some(queues);
@@ -3315,6 +3325,10 @@ fn restore_acr_transaction(
     }
     if let Some(channel) = state.channel.as_ref() {
         channel.restore_mmu(aperture.guard)?;
+    }
+    // NVDEC loads its overlays from the WPR, so stop it before the WPR goes away.
+    if state.touched_nvdec {
+        reset_falcon(aperture.guard, pmu::NVDEC)?;
     }
     // Both microcontrollers can reference the staging pages. SEC2 must
     // finish resetting before those pages can hold the PMU recovery image.

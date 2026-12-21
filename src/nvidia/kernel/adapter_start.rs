@@ -2655,7 +2655,7 @@ fn serve_gp107_runtime(
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
         );
         if events {
-            crate::gp102_events::start(pci);
+            crate::gp102_events::start(pci, resources.decoder_ready);
         }
         let gr_reset = gr.map(|(lease, init)| crate::gp107_firmware::GrReset::new(lease, init, *resources));
         let stopped = park_legacy_runtime(pci, clock, None, gr_reset.as_ref(), pmu);
