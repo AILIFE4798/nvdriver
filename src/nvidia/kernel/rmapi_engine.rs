@@ -10369,7 +10369,11 @@ impl Engine for LiveEngine {
             }
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
-            // No Pascal NVDEC: the falcon is not booted and `object_alloc` refuses its class
+            // GP107 NVDEC runs once the PMU ACR has booted its falcon (`decoder_ready`).
+            0x13 if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => {
+                self.gp107_graphics.as_ref()?.decoder_ready.then_some(1)
+            }
+            // No other Pascal NVDEC: the falcon is not booted and `object_alloc` refuses its class
             // (0xc2b0), so a decoder channel could only fail later (a Vulkan device with the
             // video-decode queue failed with -3 on a P400).
             0x13 if self.arch_mode.is_pascal() => None,
@@ -11404,10 +11408,16 @@ impl Engine for LiveEngine {
         //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
         //    or leaves orphaned page-table entries.
         let rl_bit = 1u32 << (runlist & 31);
-        let nvenc0 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
-            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_GP104
-            && runlist == 2;
-        let sched = if nvenc0 {
+        let gp107 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107);
+        let nvdec0 = gp107
+            && class == nv_rs_core::rmapi::channel::CLASS_NVDEC_GP104
+            && runlist == 1;
+        // Both GP107 video engines use the checked path below.
+        let checked = nvdec0
+            || (gp107
+                && class == nv_rs_core::rmapi::channel::CLASS_NVENC_GP104
+                && runlist == 2);
+        let sched = if checked {
             match self.pci_read32_checked(SCHED_DISABLE_REG) {
                 Ok(mask) if mask != u32::MAX && mask >> 20 != 0xbad => mask,
                 Ok(_) => return status::INVALID_STATE,
@@ -11420,7 +11430,7 @@ impl Engine for LiveEngine {
             }
             mask
         };
-        if nvenc0 {
+        if checked {
             // Teardown must drain this runlist even if setup loses BAR0 before
             // the channel or its engine object can be published.
             self.used_runlists |= rl_bit;
@@ -11435,7 +11445,7 @@ impl Engine for LiveEngine {
         }
         let mut preempted = false;
         for _ in 0..50_000 {
-            let v = if nvenc0 {
+            let v = if checked {
                 let Some(value) = self.read_pri_register(RUNLIST_PREEMPT_REG as u32) else {
                     break;
                 };
@@ -11453,7 +11463,7 @@ impl Engine for LiveEngine {
             unsafe { nv_rs_os_busy_us(1) };
         }
         if !preempted {
-            if nvenc0 {
+            if checked {
                 return self.set_encoder_scheduler_mask(sched).err().unwrap_or(NvStatus(0x65));
             }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
@@ -11468,7 +11478,7 @@ impl Engine for LiveEngine {
         //    channel's VA space (`PDE3` at instance + 0x200).
         let saved_cursor = self.vram_cursor;
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
-            if nvenc0 {
+            if checked {
                 return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
             }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
@@ -11479,7 +11489,7 @@ impl Engine for LiveEngine {
             }
             return status::NO_MEMORY;
         };
-        if nvenc0 {
+        if checked {
             if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
                 return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, false, false);
             }
@@ -11499,7 +11509,7 @@ impl Engine for LiveEngine {
                 let pte_idx = (va >> 12) & 0x1ff;
                 let pte = pte4k + pte_idx * 8;
                 let entry = ((ctx_phys >> 12) << 8) | 0x01;
-                let mapped = if nvenc0 {
+                let mapped = if checked {
                     match self.pramin_write64_checked(pte, entry) {
                         Ok(()) => {
                             pte_installed = true;
@@ -11555,10 +11565,11 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
-        if nvenc0 {
+        if checked {
             // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
             // Keep scheduling disabled on an ambiguous write to either half.
-            let slot = instance.address + 0x290;
+            // NVIDIA 580.196.07 on a Quadro P620 uses slot 0x270 for NVDEC0.
+            let slot = instance.address + if nvdec0 { 0x270 } else { 0x290 };
             let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
             if let Err((st, may_have_stored)) = self.pramin_write64_checked(slot, pointer) {
                 return self.abandon_nvenc_ctx(
@@ -15396,9 +15407,9 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    /// P400: no Pascal chip has an NVDEC runlist, so GET_ENGINES leaves 0x13 out and
-    /// the Vulkan driver makes no video-decode queue family whose device creation would fail.
-    /// Volta keeps its decoder on runlist 1.
+    /// P400: no Pascal chip has an NVDEC runlist while its decoder falcon is not booted, so
+    /// GET_ENGINES leaves 0x13 out and the Vulkan driver makes no video-decode queue family whose
+    /// device creation would fail. Volta keeps its decoder on runlist 1.
     #[test]
     fn pascal_has_no_decoder_runlist() {
         use nv_rs_core::rmapi::channel::Engine;
@@ -15607,6 +15618,21 @@ mod tests {
             assert_eq!(recover(pool), Ok(true));
             assert_eq!(mock.with(|m| (m.win, m.bar1_block)), (7, 0x100));
         });
+    }
+
+    #[test]
+    fn gp107_maps_nvdec_only_after_its_firmware_started() {
+        let mut pool = LiveEnginePool::new();
+        let engine = &mut pool.engines[0];
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        assert_eq!(engine.engine_runlist(0, 0x13), None);
+        let mut resources = crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture();
+        engine.gp107_graphics = Some(resources);
+        assert_eq!(engine.engine_runlist(0, 0x13), None);
+        resources.decoder_ready = true;
+        engine.gp107_graphics = Some(resources);
+        assert_eq!(engine.engine_runlist(0, 0x13), Some(1));
+        assert_eq!(engine.engine_runlist(0, 0x1b), None);
     }
 
     #[cfg(not(nv_rs_edu_guest))]

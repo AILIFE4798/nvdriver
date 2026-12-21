@@ -2464,6 +2464,38 @@ impl Session {
         self.reset_on_stop = accounting.reset_on_stop;
     }
 
+    /// ACR-bootstraps NVDEC through the PMU and starts its CPU, which then waits for the first
+    /// channel context (`DMACTL.REQUIRE_CTX`). Returns whether the decoder is usable; a failure
+    /// leaves CUDA and NVENC available. `wpr` is the start of the protected region.
+    #[inline(never)]
+    pub(super) fn start_nvdec(&mut self, aperture: &mut Aperture<'_>, wpr: u64) -> bool {
+        let mut io = PmuIo {
+            aperture,
+            framebuffer: self.framebuffer,
+            tables: &[],
+            saved_gating: self.gating,
+            bootstrap_only: self.bootstrap_only,
+            clock: LinuxClock,
+        };
+        let mut request = pmu_fbq::bootstrap_request(pmu_fbq::FALCON_NVDEC, true);
+        let status = match self.transport.execute(&mut io, &mut request) {
+            Ok(status) | Err(status) => status,
+        };
+        io.note(0x4c47_0270, status.0);
+        if status != NvStatus::OK {
+            return false;
+        }
+        let started = start_nvdec_falcon(io.aperture.guard, wpr);
+        unsafe { super::nv_rs_os_busy_us(1000) };
+        let words = [0x100, 0x240, 0x10c, 0x008, 0x048]
+            .map(|offset| io.aperture.guard.read(NVDEC + offset).unwrap_or(u32::MAX));
+        io.note(0x4c47_0271, words[0]);
+        io.note(0x4c47_0272, words[1]);
+        let ready = started.is_ok() && nvdec_waits_for_context(words);
+        io.note(0x4c47_0273, u32::from(ready));
+        ready
+    }
+
     #[inline(never)]
     pub(super) fn stop(&mut self, aperture: &mut Aperture<'_>) -> Result<bool, i32> {
         let mut io = PmuIo {
@@ -2499,6 +2531,66 @@ impl Session {
         }
         self.transport.shut_down();
         Ok(detached)
+    }
+}
+
+pub(super) const NVDEC: u32 = nv_rs_core::gpu::nvdec_hs_run::NVDEC_BASE;
+
+/// Starts NVDEC after its ACR bootstrap: BOOT_0 into +0x084, the IRQ mask and destination, the DMA
+/// base of the image and STARTCPU, with the values NVIDIA 580.196.07 leaves on a Quadro P620.
+/// `pmu_bringup.rs` starts the GV100 NVDEC with similar steps (no BOOT_0 copy, plus the high DMA
+/// base), inline, with its own register I/O and no error path; sharing them would change that
+/// GV100 path, which this change does not test.
+fn start_nvdec_falcon(guard: &mut LockedGpuRegisters, wpr: u64) -> Result<(), i32> {
+    let image = wpr + u64::from(nv_rs_core::gpu::gp107_wpr::NVDEC_IMAGE_OFFSET);
+    let boot0 = guard.read(0)?;
+    guard.write(NVDEC + 0x084, boot0)?;
+    guard.write(NVDEC + 0x010, 0xffd2)?;
+    guard.write(NVDEC + 0x01c, 0xfff2)?;
+    // The ACR loader leaves the WPR start and its last offsets here, but the firmware loads its
+    // overlays relative to the image.
+    guard.write(NVDEC + 0x110, (image >> 8) as u32)?;
+    guard.write(NVDEC + 0x114, 0)?;
+    guard.write(NVDEC + 0x11c, 0)?;
+    let start = if guard.read(NVDEC + 0x100)? & 0x40 != 0 { 0x130 } else { 0x100 };
+    guard.write(NVDEC + start, 2)?;
+    let interfaces = guard.read(NVDEC + 0x048)?;
+    guard.write(NVDEC + 0x048, interfaces | 3)
+}
+
+/// `[CPUCTL, SCTL, DMACTL, IRQSTAT, ITFEN]` of a light-secure Falcon that runs, or whose latched
+/// STARTCPU waits for a context (HALTED is still set then).
+fn nvdec_waits_for_context([cpuctl, sctl, dmactl, irqstat, itfen]: [u32; 5]) -> bool {
+    let readable = [cpuctl, sctl, dmactl, irqstat, itfen]
+        .into_iter()
+        .all(|value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value));
+    let latched = cpuctl & 0x12 == 0x12 && dmactl & 1 != 0;
+    readable
+        && sctl & 3 == 1
+        && dmactl & 6 == 0
+        && irqstat & 0x10 == 0
+        && itfen & 3 == 3
+        && (cpuctl & 0x10 == 0 || latched)
+}
+
+#[cfg(test)]
+#[test]
+fn nvdec_readiness_matches_the_p620_states() {
+    // Latched start, running and idle with a context, as read on a Quadro P620.
+    for cpuctl in [0x52, 0x40, 0x20] {
+        assert!(nvdec_waits_for_context([cpuctl, 0x7021, 1, 0, 7]));
+    }
+    for words in [
+        [0x50, 0x7021, 1, 0, 7],
+        [0x52, 0x7021, 0, 0, 7],
+        [0x52, 0x3000, 1, 0, 7],
+        [0x52, 0x7021, 7, 0, 7],
+        [0x40, 0x7021, 1, 0x10, 7],
+        [0x40, 0x7021, 1, 0, 4],
+        [0xbadf_1201, 0x7021, 1, 0, 7],
+        [0x40, 0x7021, 1, u32::MAX, 7],
+    ] {
+        assert!(!nvdec_waits_for_context(words), "{words:x?}");
     }
 }
 

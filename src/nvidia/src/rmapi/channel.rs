@@ -3702,10 +3702,9 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_CLASS;
         }
         // GM107 and GP104 advertise these classes, but have no supported video constructor.
-        if matches!(
-            request.class,
-            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104
-        ) || (request.class == CLASS_NVENC_GP104 && !engine.uses_gp107_ramfc(ch_gpu))
+        if matches!(request.class, CLASS_NVDEC_GM107 | CLASS_NVENC_GM107)
+            || (matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104)
+                && !engine.uses_gp107_ramfc(ch_gpu))
         {
             return status::NOT_SUPPORTED;
         }
@@ -3761,7 +3760,10 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
-        } else if matches!(request.class, CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC) {
+        } else if matches!(
+            request.class,
+            CLASS_NVDEC_GP104 | CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
+        ) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {

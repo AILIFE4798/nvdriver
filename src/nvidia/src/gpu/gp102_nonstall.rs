@@ -13,6 +13,8 @@
 //!   `gp107_gr.rs` (`nvkm/engine/gr/gf100.c` `gf100_gr_init`).
 //! - LCE `i` status `0x104410 + 0x80 * i`, bit 1 `NONBLOCKPIPE`, write 1 to clear; enable
 //!   `0x10440c + 0x80 * i` (`nvkm/engine/ce/gp100.c` `gp100_ce_intr`).
+//! - NVDEC0 (type `0x10`) falcon status `0x84008`, bit 7 `SWGEN1`, cleared through `0x84004`. Its
+//!   firmware routes that bit to the non-stall tree (`IRQDEST` `0x03ac00d2`, Quadro P620).
 //! - MSI re-arm `NV_XVE` `0x88704 = 0` (`nvkm/subdev/pci/gp100.c` `gp100_pci_msi_rearm`).
 
 pub const PMC_INTR_STALL: u32 = 0x100;
@@ -31,11 +33,16 @@ pub const CE_INTR_ENABLE: u32 = 0x10_440c;
 pub const CE_INTR_STATUS: u32 = 0x10_4410;
 pub const CE_STRIDE: u32 = 0x80;
 pub const NONSTALL_BIT: u32 = 2;
+pub const NVDEC_IRQSCLR: u32 = 0x8_4004;
+pub const NVDEC_IRQSTAT: u32 = 0x8_4008;
+pub const NVDEC_SWGEN1: u32 = 0x80;
 pub const MAX_LCE: usize = 9;
 /// GP102 exposes CE0..CE3 (2 shared GRCEs + 2 async CEs, matching `kernel_ce::default_for_arch`).
 pub const GP102_CE_PRESENT: u32 = 0x0f;
 
 pub const SLOT_GR0: u32 = 0;
+/// `ga10x_events` slot of NVDEC0 (`NV2080_NOTIFIERS_NVDEC0`).
+pub const SLOT_NVDEC0: u32 = 13;
 pub const fn slot_of_lce(lce: usize) -> u32 {
     1 + lce as u32
 }
@@ -102,15 +109,27 @@ pub trait Bar0 {
 pub struct Routing {
     pub gr_bit: u32,
     pub ce_bit: [u32; MAX_LCE],
+    /// Only set when the runtime started the NVDEC0 firmware.
+    pub nvdec_bit: u32,
 }
 
 impl Routing {
     pub const NONE: Self = Self {
         gr_bit: u32::MAX,
         ce_bit: [u32::MAX; MAX_LCE],
+        nvdec_bit: u32::MAX,
     };
 
-    pub fn from_ptop(mut read: impl FnMut(u32) -> u32, ce_present: u32) -> Self {
+    pub fn from_ptop(read: impl FnMut(u32) -> u32, ce_present: u32) -> Self {
+        Self::from_ptop_with_nvdec(read, ce_present, false)
+    }
+
+    /// `nvdec`: also route NVDEC0, whose firmware the runtime started.
+    pub fn from_ptop_with_nvdec(
+        mut read: impl FnMut(u32) -> u32,
+        ce_present: u32,
+        nvdec: bool,
+    ) -> Self {
         let mut r = Self::NONE;
         let (mut kind, mut inst, mut intr) = (u32::MAX, 0u32, u32::MAX);
         for i in 0..64 {
@@ -139,6 +158,8 @@ impl Routing {
                 && ce_present & (1 << inst) != 0
             {
                 r.ce_bit[inst as usize] = intr;
+            } else if nvdec && kind == 0x10 && inst == 0 && intr < 32 {
+                r.nvdec_bit = intr;
             }
             kind = u32::MAX;
             inst = 0;
@@ -157,6 +178,9 @@ impl Routing {
             if b < 32 {
                 m |= 1 << b;
             }
+        }
+        if self.nvdec_bit < 32 {
+            m |= 1 << self.nvdec_bit;
         }
         m
     }
@@ -227,6 +251,21 @@ fn top_inner(
             ce_status[i] = s;
         }
     }
+    let nvdec_pending = routing.nvdec_bit < 32 && p & (1 << routing.nvdec_bit) != 0;
+    let nvdec_status = if nvdec_pending {
+        let s = io.rd(NVDEC_IRQSTAT);
+        if io.failed() {
+            return (t, true);
+        }
+        // An unreadable decoder only loses its own bit (masked as stuck below).
+        if super::gr_golden::is_pri_error(s) {
+            0
+        } else {
+            s
+        }
+    } else {
+        0
+    };
     if stall_mask != 0 && stall & stall_mask != 0 {
         io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
         t.stall = true;
@@ -260,6 +299,14 @@ fn top_inner(
             t.slots |= 1 << slot_of_lce(i);
         } else {
             t.stuck |= 1 << b;
+        }
+    }
+    if nvdec_pending {
+        if nvdec_status & NVDEC_SWGEN1 != 0 {
+            io.wr(NVDEC_IRQSCLR, NVDEC_SWGEN1);
+            t.slots |= 1 << SLOT_NVDEC0;
+        } else {
+            t.stuck |= 1 << routing.nvdec_bit;
         }
     }
     let cleared = routing_bits_of_slots(routing, t.slots);
@@ -320,6 +367,9 @@ fn routing_bits_of_slots(routing: &Routing, slots: u32) -> u32 {
         if b < 32 && slots & (1 << slot_of_lce(i)) != 0 {
             m |= 1 << b;
         }
+    }
+    if slots & (1 << SLOT_NVDEC0) != 0 && routing.nvdec_bit < 32 {
+        m |= 1 << routing.nvdec_bit;
     }
     m
 }
