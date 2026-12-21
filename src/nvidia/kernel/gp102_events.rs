@@ -481,14 +481,35 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
         if t.foreign != 0 {
             e.foreign.fetch_or(t.foreign, Ordering::Relaxed);
         }
+        let mut thread_slots = 0;
         if t.slots != 0 {
-            e.pending.fetch_or(t.slots, Ordering::AcqRel);
             e.seen.fetch_or(t.slots, Ordering::Relaxed);
+            // Posts the OS events here, as the GA10x top half does. `nv_rs_gpu_events` only posts
+            // slots that this call recorded as unposted, so skipping it loses every wakeup.
+            thread_slots =
+                crate::ga10x_events::fast_post_nonstall(e.gpu.load(Ordering::Acquire), t.slots);
+            if thread_slots != t.slots {
+                e.posts.fetch_add(1, Ordering::Relaxed);
+            }
+            if !e.first_logged.load(Ordering::Acquire) {
+                // Lets the thread log the first interrupt; it does not post these slots again.
+                thread_slots = t.slots;
+            }
+            e.pending.fetch_or(thread_slots, Ordering::AcqRel);
         }
         if t.stall {
             e.stall_pending.store(true, Ordering::Release);
         }
         match action {
+            // The thread also re-arms a parked GR stall bit, so it still runs while one is parked.
+            ns::IrqResult::WakeThread
+                if thread_slots == 0
+                    && !t.stall
+                    && !log_trip
+                    && !e.stall_parked.load(Ordering::Acquire) =>
+            {
+                HANDLED
+            }
             ns::IrqResult::WakeThread => WAKE_THREAD,
             ns::IrqResult::Handled => HANDLED,
             ns::IrqResult::None => NONE,
