@@ -15,6 +15,20 @@ pub const LUT_STEP_UV: u32 = 10_000;
 pub const LUT_POINTS: u8 = (800_000 / LUT_STEP_UV) as u8;
 const MAX_COEFFICIENT: u16 = 0x1ff;
 
+/// FUSE_STATUS_OPT_GPC: one bit per physical GPC, set when it is fused off.
+pub const GPC_DISABLE_FUSE: u32 = 0x2_1c1c;
+/// GP107 has two physical GPCs.
+pub const GPC_MASK: u32 = 0b11;
+
+/// Whether the controller exists on this board. Controllers 3 and 4 belong to
+/// physical GPC0 and GPC1; a fused-off GPC answers reads with a PRI error.
+pub fn controller_present(id: u8, disabled_gpcs: u32) -> bool {
+    match id {
+        3 | 4 => disabled_gpcs & (1 << (id - 3)) == 0,
+        _ => true,
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct FllScale {
     reference_mhz: u32,
@@ -189,6 +203,20 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn only_controllers_of_fused_off_gpcs_are_absent() {
+        // (OPT_GPC fuse, absent controller IDs). 0b01 is a Quadro P400.
+        for (fuse, absent) in [(0b00, &[][..]), (0b01, &[3][..]), (0b10, &[4][..])] {
+            for id in [3, 4, 2, 0] {
+                assert_eq!(
+                    controller_present(id, fuse),
+                    !absent.contains(&id),
+                    "{fuse:#b} {id}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn fll_round_down_respects_the_frequency_grid() {

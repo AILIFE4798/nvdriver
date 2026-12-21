@@ -43,7 +43,8 @@ const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
 /// Snapshot the voltage command and the clock controllers before loading the
 /// optional firmware policy. Keep the raw requests for comparison even when a
-/// controller has not been initialized by the PMU yet.
+/// controller has not been initialized by the PMU yet. The words of a
+/// fused-off GPC's controller stay 0, because that controller is unreadable.
 #[inline(never)]
 pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters) -> Result<[u32; 10], NvStatus> {
     let read = |guard: &mut LockedGpuRegisters, register| {
@@ -56,7 +57,15 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters) -> Result<[u32; 1
     let mut state = [0; 10];
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
-    for (pair, base) in state[2..].chunks_exact_mut(2).zip(FLL_BASES) {
+    let disabled_gpcs = read(guard, gp107_clock_fll::GPC_DISABLE_FUSE)?;
+    for ((pair, base), (_, id)) in state[2..]
+        .chunks_exact_mut(2)
+        .zip(FLL_BASES)
+        .zip(FLL_READBACK)
+    {
+        if !gp107_clock_fll::controller_present(id, disabled_gpcs) {
+            continue;
+        }
         pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
         pair[1] = read(guard, base + 0x58)?;
     }

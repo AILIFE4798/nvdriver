@@ -7,6 +7,7 @@ use nv_rs_core::gpu::{
     firmware_unpack::{Limits, Role},
     gp107_acr::{self, AcrFirmware, StockLoad},
     gp107_boost,
+    gp107_clock_fll::{GPC_DISABLE_FUSE, GPC_MASK},
     legacy_hal::pre_gsp_boot::wpr_address,
     gp107_pmu_init::Framebuffer,
     gp107_sec2::{self, GP107_SEC2 as SEC2},
@@ -2177,6 +2178,13 @@ pub(crate) fn prepare_runtime_pmu(
 ) -> Result<(PreparedFirmware, Option<RuntimeClockBoard>), i32> {
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
+    // The clock policy reads back both GPC controllers. A board with a fused-off
+    // GPC therefore boots the signed PMU without it.
+    let disabled_gpcs = read_pri_status(&mut guard, GPC_DISABLE_FUSE)? & GPC_MASK;
+    if disabled_gpcs != 0 {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01cc, disabled_gpcs) };
+    }
+    let clocks = clocks && disabled_gpcs == 0;
     let fuses = clocks.then(|| pmu::read_vin_fuses(&mut guard)).transpose()?;
     let debug = read_pri_status(&mut guard, PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
