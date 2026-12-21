@@ -2906,6 +2906,8 @@ pub struct GpuProps {
     /// Latest Xid 31 MMU fault status (`_nv041130rm` -> `0x83de030c` `mmuFaultInfo`).
     pub last_mmu_fault_valid: bool,
     pub last_mmu_fault_info: u32,
+    /// Instance block of the context that took that fault.
+    pub last_mmu_fault_inst: u64,
     /// Per-GPU HWPM & SM debugger (`0x83de`/`0x83df`/`0xb0cc`) state.
     pub hwpm: crate::gpu::hwpm::HwpmState,
     /// Compact live InfoROM cache populated from SPI/PROM (`inforom_spi`).
@@ -2953,6 +2955,7 @@ impl GpuProps {
             perf_flag_337: false,
             last_mmu_fault_valid: false,
             last_mmu_fault_info: 0,
+            last_mmu_fault_inst: 0,
             hwpm: crate::gpu::hwpm::HwpmState::new(),
             inforom_valid: false,
             inforom_obd_valid: false,
