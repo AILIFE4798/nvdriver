@@ -9232,11 +9232,27 @@ impl LiveEngine {
     /// recovery (`is_recovering`), which the trigger's record does: a real GR fault of another
     /// channel that lands there meanwhile is queued instead, and an unreadable record stays pending.
     #[inline(never)]
+    /// The four words (INST, VA_LO, VA_HI, INFO) of a Pascal MMU fault unit record at `record`;
+    /// `None` when one of them reads as a PRI error.
+    fn pascal_fault_record(&self, record: u32) -> Option<[u32; 4]> {
+        let mut words = [0u32; 4];
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = self.read_pri_register(record + 4 * i as u32)?;
+        }
+        Some(words)
+    }
+
     fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64, is_recovering: &dyn Fn(u64) -> bool) {
         const TRIGGER: u32 = 0x100;
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
         let pascal = self.arch_mode.is_pascal();
         let uncaptured = if pascal { self.queue_pascal_mmu_faults() } else { 0 };
+        let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
+        // The unit's fault record before the trigger. The record of a triggered fault names the
+        // engine's bound context; with none bound (GR right after a reset) the hardware leaves
+        // the previous record, which can be an old fault of a long-gone channel (seen: a VFIO
+        // guest's 0xdead0000 test record, reported again as a host Xid 31 on channel 0).
+        let before = if pascal { self.pascal_fault_record(record) } else { None };
         self.wr32(eng_reg, TRIGGER);
         for _ in 0..10_000 {
             if pascal {
@@ -9244,9 +9260,13 @@ impl LiveEngine {
                     && fault_id & triggered_unit != 0
                 {
                     if uncaptured & triggered_unit == 0 {
-                        let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
+                        let unchanged =
+                            before.is_some() && self.pascal_fault_record(record) == before;
                         match self.read_pri_register(record) {
-                            Some(inst) if is_recovering(u64::from(inst & 0x0fff_ffff) << 12) => {
+                            Some(inst)
+                                if unchanged
+                                    || is_recovering(u64::from(inst & 0x0fff_ffff) << 12) =>
+                            {
                                 self.wr32(0x259c, triggered_unit);
                             }
                             Some(_) => {
@@ -16188,8 +16208,20 @@ mod tests {
 
     /// Runs the RC isolate step on a mock GP10x whose `0x259c` reads return `reads` in turn
     /// (then 0), with the unit-3 record and a unit-0 record naming `unit0_inst`, while
-    /// recovering [`RECOVERING_INST`]; returns the `0x259c` writes.
+    /// recovering [`RECOVERING_INST`]; returns the `0x259c` writes. The unit-0 record is new
+    /// (written after the trigger): before it, the record names another, older instance.
     fn trigger_engine_mmu_fault_writes(reads: &[u32], ring_full: bool, unit0_inst: u64) -> Vec<u32> {
+        trigger_engine_mmu_fault_writes_with(reads, ring_full, unit0_inst, Some(0x6_0000_000))
+    }
+
+    /// As [`trigger_engine_mmu_fault_writes`]; `previous` is the instance the unit-0 record named
+    /// before the trigger, `None` when the trigger leaves the record as it was.
+    fn trigger_engine_mmu_fault_writes_with(
+        reads: &[u32],
+        ring_full: bool,
+        unit0_inst: u64,
+        previous: Option<u64>,
+    ) -> Vec<u32> {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(ring_full));
         let unit0 = 0x1000_0000 | (unit0_inst >> 12) as u32;
@@ -16201,6 +16233,10 @@ mod tests {
             let mut b = m.borrow_mut();
             let p = b.as_mut().unwrap();
             p.read_seq.insert(0x259c, reads.iter().copied().collect());
+            if let Some(previous) = previous {
+                // The snapshot before the trigger reads the old record once.
+                p.read_seq.insert(0x2800, [0x1000_0000 | (previous >> 12) as u32].into_iter().collect());
+            }
         });
         eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST);
         RC_RING_FULL.with(|f| f.set(false));
@@ -16244,6 +16280,16 @@ mod tests {
             SCHEDULED_RC.with(|v| v.borrow().clone()),
             vec![(other, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0x4000, 0x10100)]
         );
+    }
+
+    /// With no context bound (GR right after a reset) the trigger leaves the unit-0 record as it
+    /// was, here an old fault of a long-gone channel: that is the trigger's own fault, cleared and
+    /// not reported again as an Xid 31.
+    #[test]
+    fn rc_isolate_step_clears_its_fault_when_the_record_is_left_unchanged() {
+        let stale = 0x7_7836_000;
+        assert_eq!(trigger_engine_mmu_fault_writes_with(&[0, 1, 1], false, stale, None), [1]);
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
     }
 
     #[test]
