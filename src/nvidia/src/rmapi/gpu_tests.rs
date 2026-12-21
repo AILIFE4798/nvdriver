@@ -26723,3 +26723,25 @@ fn gp10x_recorded_engine_lists_are_board_scoped() {
         assert_eq!(params, expected, "boot={boot:08x} pci={pci:08x}");
     }
 }
+
+/// `0x83de030c` (`mmuFaultInfo`) reports an MMU fault only until a context faults otherwise:
+/// after an Xid 31 in one process, a later SM exception (Xid 13) in a new process must not see
+/// the old MMU fault (it made CUDA report 700 instead of 719 once the GPU survived faults).
+#[test]
+fn a_later_fault_of_another_context_forgets_the_mmu_fault() {
+    const MMU: u32 = crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+    let mut props = GpuProps::new();
+    props.note_rc_fault(MMU, 0x7_7900_0000);
+    assert!(props.last_mmu_fault_valid);
+    assert_eq!(props.last_mmu_fault_info, 0x8012_0080);
+    // Another fault of the same context keeps it (its MMU fault may be the cause).
+    props.note_rc_fault(13, 0x7_7900_0000);
+    assert!(props.last_mmu_fault_valid);
+    // A new context's SM exception: no longer valid.
+    props.note_rc_fault(13, 0x7_7a00_0000);
+    assert!(!props.last_mmu_fault_valid);
+    // The next MMU fault is reported again, for its own context.
+    props.note_rc_fault(MMU, 0x7_7b00_0000);
+    assert!(props.last_mmu_fault_valid);
+    assert_eq!(props.last_mmu_fault_inst, 0x7_7b00_0000);
+}
