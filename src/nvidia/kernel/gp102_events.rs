@@ -784,6 +784,62 @@ pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
     }
 }
 
+/// The PGRAPH stall servicer (`rmapi_engine`) masks both PMC banks while it quiesces or
+/// rebuilds (`StormGuardedServicer::mask_all`) and re-enables only the stall bits it owns. The
+/// non-stall bits are this service's: put them back, or every GL/Vulkan fence after an RC
+/// recovery waits for its timeout (glxgears at 1 FPS after a recovered Xid 13). Callable from
+/// the IRQ unmask path (atomics and one register write).
+pub(crate) fn reassert_nonstall(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let Some(e) = find(pci) else {
+        return;
+    };
+    if !e.on.load(Ordering::Acquire)
+        || e.tripped.load(Ordering::Acquire)
+        || e.lost.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let m = e.nonstall.load(Ordering::Acquire);
+    if m != 0 {
+        Io::new(pci).wr(ns::PMC_INTR_EN_SET_NONSTALL, m);
+    }
+}
+
+/// After a GR engine reset on the runtime (`gp107_firmware::GrReset`): while GR was held in
+/// reset the top half can see GR's PMC non-stall bit with `0x400120` reading clear, call it
+/// stuck and mask it for good; GL/Vulkan fences then only wake on their timeouts (glxgears at
+/// 1 FPS after a recovered Xid 13). GR is back, so its non-stall interrupt is enabled again; a
+/// status left set fires at once and wakes the waiters.
+pub(crate) fn rearm_after_gr_reset(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let Some(e) = find(pci) else {
+        return;
+    };
+    if e.tripped.load(Ordering::Acquire) || e.lost.load(Ordering::Acquire) {
+        return;
+    }
+    let gr_bit = e.gr_bit.load(Ordering::Acquire);
+    if gr_bit >= 32 {
+        return;
+    }
+    let gr = (1u32 << gr_bit) & e.owned_nonstall();
+    if gr == 0 {
+        return;
+    }
+    e.stuck.fetch_and(!gr, Ordering::AcqRel);
+    e.nonstall.fetch_or(gr, Ordering::AcqRel);
+    if e.on.load(Ordering::Acquire) {
+        Io::new(pci).wr(ns::PMC_INTR_EN_SET_NONSTALL, gr);
+    }
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d4, gr) };
+    e.recheck_parked_stall();
+}
+
 /// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
 pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
     for cell in GP102.0.iter() {

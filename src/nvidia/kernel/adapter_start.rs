@@ -2523,6 +2523,7 @@ fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
     mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
     power: Option<(&GpuLease, nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221)>,
+    gr_reset: Option<&crate::gp107_firmware::GrReset<'_>>,
 ) -> Result<bool, i32> {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
@@ -2543,7 +2544,16 @@ fn park_legacy_runtime(
         loop {
             match nv_rs_runtime_park_wait(pci) {
                 1 => {
-                    nv_rs_runtime_gr_reset_complete(pci, -95);
+                    // The GP107 signed runtime resets GR itself (`GrReset`); without it the
+                    // RC path falls back.
+                    let rc = match gr_reset {
+                        Some(reset) => reset.run(clock.as_deref_mut()),
+                        None => -95,
+                    };
+                    if rc == 0 {
+                        crate::gp102_events::rearm_after_gr_reset(pci);
+                    }
+                    nv_rs_runtime_gr_reset_complete(pci, rc);
                     crate::rmapi_engine::notify_gr_reset_complete(pci);
                 }
                 2 => {
@@ -2610,6 +2620,7 @@ fn serve_gp107_runtime(
     resources: &crate::gp107_firmware::Gp107RuntimeResources,
     golden: Option<crate::gp107_firmware::ImageBuffer>,
     clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    gr: Option<(&GpuLease, &crate::gp107_gr::NonContextInit)>,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
@@ -2644,7 +2655,8 @@ fn serve_gp107_runtime(
         if events {
             crate::gp102_events::start(pci);
         }
-        let stopped = park_legacy_runtime(pci, clock, None);
+        let gr_reset = gr.map(|(lease, init)| crate::gp107_firmware::GrReset::new(lease, init, *resources));
+        let stopped = park_legacy_runtime(pci, clock, None, gr_reset.as_ref());
         let abandoned = stopped == Ok(false);
         if events {
             crate::gp102_events::stop(pci, abandoned);
@@ -2705,7 +2717,7 @@ fn try_gp107_runtime_pmu(
         graphics,
         board.as_ref(),
         |resources, golden, clock| {
-            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, clock)
+            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, clock, Some((lease, graphics)))
         },
     );
     note_gp107_retirement(pci);
@@ -2809,7 +2821,7 @@ fn try_gp107_signed_runtime(
     };
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None)
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None, Some((lease, &graphics)))
     });
     note_gp107_retirement(pci);
     result.map(|()| true)
@@ -3198,7 +3210,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            let park_result = park_legacy_runtime(pci, None, legacy_ina3221.map(|cfg| (lease, cfg)));
+            let park_result = park_legacy_runtime(pci, None, legacy_ina3221.map(|cfg| (lease, cfg)), None);
             if park_result == Ok(false) {
                 // Same invalidation as the normal stop below: a stopped producer
                 // never leaves a stale reading in RMAPI GPU facts.
