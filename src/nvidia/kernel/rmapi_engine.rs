@@ -6112,9 +6112,11 @@ impl LiveEngine {
         self.flush_bus_checked().err().unwrap_or(status::OK)
     }
 
-    /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads
-    /// (an unreadable word is a timeout), so a preempt that never started is not taken for one
-    /// that completed. Runlists that skip `TSG_PREEMPT` go through `preempt_group` as before.
+    /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
+    /// so a preempt that never started is not taken for one that completed. TIMEOUT (0x65) when
+    /// the TSG did not leave the engine within the budget; INVALID_STATE when a register access
+    /// failed (the word could not be read). Runlists that skip `TSG_PREEMPT` go through
+    /// `preempt_group` as before.
     fn preempt_group_checked(&mut self, gpu: u32, group: u32) -> NvStatus {
         let _ = gpu;
         if let Some(rl) = self.tsg_preempt_skipped_runlist(group) {
@@ -6124,19 +6126,28 @@ impl LiveEngine {
         {
             return error;
         }
+        let lost = core::cell::Cell::new(false);
         let st = preempt_wait_loop(
             None,
-            || self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
+            || {
+                self.read_pri_register(TSG_PREEMPT_REG as u32)
+                    .unwrap_or_else(|| {
+                        lost.set(true);
+                        u32::MAX
+                    })
+            },
             || unsafe { nv_rs_os_busy_us(1) },
         );
         self.flush_bus();
-        st
+        if lost.get() { status::INVALID_STATE } else { st }
     }
 
     /// [`Engine::evict_ctx`] that reports whether the channel is known to be off the GPU: the
     /// status of the checked disable, else of the checked TSG preempt (a TIMEOUT when the TSG
     /// did not leave the engine, e.g. a kernel that does not end; an error when a register
-    /// access failed). The WFI pointer is cleared either way.
+    /// access failed). The WFI pointer is cleared only once the preempt completed: a context
+    /// that may still be loaded keeps it, so FECS can still save it and the preempt-timeout
+    /// recovery finds the channel as the hardware has it.
     pub(crate) fn evict_ctx_checked(
         &mut self,
         gpu: u32,
@@ -6150,9 +6161,11 @@ impl LiveEngine {
         let disabled = self.disable_checked(channel);
         let preempted = self.preempt_group_checked(gpu, group);
         self.flush_bus();
-        self.pramin_write32(instance.address + 0x210, 0x4);
-        self.pramin_write32(instance.address + 0x214, 0);
-        self.flush_bus();
+        if preempted == status::OK {
+            self.pramin_write32(instance.address + 0x210, 0x4);
+            self.pramin_write32(instance.address + 0x214, 0);
+            self.flush_bus();
+        }
         if disabled != status::OK { disabled } else { preempted }
     }
 
@@ -15369,12 +15382,23 @@ mod tests {
             address: 0x7_7918_000,
             aperture: Aperture::Video,
         };
-        for (preempt, expected) in [(1u32 << 20, NvStatus(0x65)), (0, status::OK)] {
+        // The WFI pointer goes only with a completed preempt: after a timeout the context may
+        // still be loaded, and it keeps the pointer FECS saves it through (#2107, GV100).
+        for (preempt, expected, wfi) in [
+            (1u32 << 20, NvStatus(0x65), 0x1234_5000_0000_0005u64),
+            (0, status::OK, 0x4),
+        ] {
             let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, preempt), (0x2100, 0), (0x259c, 0)]);
+            mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
             assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), expected);
+            assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), wfi);
             assert_eq!(eng.evict_ctx(0x100, 6, 0x10, instance), status::OK);
             eng.clear_and_free();
         }
+        // A TSG_PREEMPT word that cannot be read while polling is a failed access, not a timeout.
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, 0xbadf_5040), (0x2100, 0), (0x259c, 0)]);
+        assert_eq!(eng.preempt_group_checked(0x100, 6), status::INVALID_STATE);
+        eng.clear_and_free();
         // A runlist that skips TSG_PREEMPT (GV100 runlists 1..=5) cycles its scheduling with
         // checked accesses: a failed 0x2630 write is reported.
         let mut gv = pascal_engine_with_mmu_fault(&mock, &[(0x2630, 0), (0x2100, 0), (0x259c, 0)]);
