@@ -425,7 +425,17 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
 void nv_rs_gsp_log(void *, u32, u32, u32) {}
-UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
+/* The runtime GR reset as RC sees it: what nv_rs_runtime_request_gr_reset answers and whether
+ * a reset is in flight. Per thread (the unit tests run in parallel); the default answers -95
+ * (no reset available) and not in flight. */
+static _Thread_local int test_gr_reset_rc = -95;
+static _Thread_local bool test_gr_reset_in_flight;
+void nv_rs_test_set_gr_reset(int rc, bool in_flight)
+{
+    test_gr_reset_rc = rc;
+    test_gr_reset_in_flight = in_flight;
+}
+int nv_rs_runtime_request_gr_reset(void *pci) { (void)pci; return test_gr_reset_rc; }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
@@ -545,7 +555,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_runtime_request_clock, void *, u32, u32, u32, u32, bool)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
-bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
+bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_cpu_to_dma, u32, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)

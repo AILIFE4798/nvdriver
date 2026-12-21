@@ -735,10 +735,6 @@ fn clear_gr_reset_deferred(gpu_id: u32) {
     }
 }
 
-/// Called after `nv_rs_runtime_gr_reset_complete(pci, rc)` (and after recording a
-/// deferred poll/rearm if the reset had already completed) to wake the deferred
-/// PGRAPH worker without touching any sleeping lock on the runtime kthread.
-#[cfg(not(nv_rs_edu_guest))]
 /// What RC may do after asking the runtime for a GR reset (`nv_rs_runtime_request_gr_reset`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GrResetOutcome {
@@ -776,6 +772,10 @@ impl GrResetOutcome {
     }
 }
 
+/// Called after `nv_rs_runtime_gr_reset_complete(pci, rc)` (and after recording a
+/// deferred poll/rearm if the reset had already completed) to wake the deferred
+/// PGRAPH worker without touching any sleeping lock on the runtime kthread.
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
     if pci.is_null() {
         return;
@@ -16453,6 +16453,62 @@ mod tests {
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         let mut eng = eng;
         eng.clear_and_free();
+    }
+
+    /// The same through RC itself: a recovery whose reset request returns `GR_RESET_BROKEN` or
+    /// `-EINPROGRESS` leaves the graphics runlist disabled, a second recovery that requests no
+    /// reset (or finds it still in flight) leaves it disabled too, and a recovery whose reset
+    /// completes re-enables it.
+    #[test]
+    fn gr_reset_fence_holds_across_rc_recoveries() {
+        unsafe extern "C" {
+            fn nv_rs_test_set_gr_reset(rc: i32, in_flight: bool);
+        }
+        const FAULT_INST: u64 = 0x7_7900_0000;
+        let faulting = |inst: u64| inst == FAULT_INST;
+        let fecs_faulting = 0x8000_0000 | (FAULT_INST >> 12) as u32;
+        let gr0_writes = |m: &MockPramin| {
+            m.reg_writes
+                .iter()
+                .filter(|&&(off, _)| off == SCHED_DISABLE_REG)
+                .map(|&(_, v)| v & 1)
+                .collect::<Vec<_>>()
+        };
+        for (first, second_in_flight) in [(-131, false), (-115, true)] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            arm_verified_gp107(&mut eng, mock.pci(), 76, 9, 6, 44);
+            mock.with(|m| {
+                // The graphics runlist reads disabled; GR busy on the faulting context.
+                m.plain_regs.insert(SCHED_DISABLE_REG, 1);
+                m.plain_regs.insert(0x40_0700, 1);
+                m.plain_regs.insert(0x40_9b00, fecs_faulting);
+            });
+            unsafe { nv_rs_test_set_gr_reset(first, false) };
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, None);
+            // Second recovery: no reset requested (GR idle on another context), or still in flight.
+            mock.with(|m| {
+                m.plain_regs.insert(0x40_0700, 0);
+                m.plain_regs.insert(0x40_9b00, 0x8000_1234);
+            });
+            unsafe { nv_rs_test_set_gr_reset(-95, second_in_flight) };
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, None);
+            assert!(
+                mock.with(|m| gr0_writes(m)).iter().all(|&bit| bit == 1),
+                "after {first}: {:?}",
+                mock.with(|m| gr0_writes(m))
+            );
+            // A recovery whose reset completes lifts the fence.
+            mock.with(|m| {
+                m.plain_regs.insert(0x40_0700, 1);
+                m.plain_regs.insert(0x40_9b00, fecs_faulting);
+            });
+            unsafe { nv_rs_test_set_gr_reset(0, false) };
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, None);
+            assert_eq!(mock.with(|m| gr0_writes(m)).last(), Some(&0), "after {first} and a reset");
+            unsafe { nv_rs_test_set_gr_reset(-95, false) };
+            eng.clear_and_free();
+        }
     }
 
     /// The GR reset fence outlives the recovery that set it: after `GR_RESET_BROKEN` (and after
