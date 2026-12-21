@@ -9367,19 +9367,34 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         })
     }
     fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo> {
-        let resolved = match self
+        let (resolved, window) = match self
             .entries
             .iter()
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
         {
-            Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => entry.instance,
-            _ => handle,
+            Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => {
+                // `resolve_memory_with_offset`'s offset; the limit as the context DMA stored it.
+                let (offset, limit) = if entry.ctxdma_offset != 0 || entry.ctxdma_limit != 0 {
+                    (entry.ctxdma_offset, entry.ctxdma_limit)
+                } else {
+                    (entry.dma_offset, entry.dma_limit)
+                };
+                // A context DMA allocated without its limit field stored 0: the rest of the memory.
+                let bytes = if limit == 0 {
+                    u64::MAX
+                } else {
+                    limit.saturating_add(1)
+                };
+                (entry.instance, Some((offset, bytes)))
+            }
+            _ => (handle, None),
         };
         self.memory.find(client, resolved).map(|object| MemoryInfo {
             handle: resolved,
             size: object.size,
             backing: object.backing,
+            window: window.unwrap_or((0, object.size)),
         })
     }
     fn exists(&self, client: u32, handle: u32) -> bool {

@@ -1362,6 +1362,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
         memory: MemoryInfo {
             handle: 9,
             size: 0x20_0000,
+            window: (0, 0x20_0000),
             backing: Backing::Video {
                 offset: 0x7_eee0_0000,
                 bytes: 0x20_0000,
@@ -2314,6 +2315,55 @@ fn schedule_needs_bound_graphics_channels() {
     );
 }
 
+/// The 580 Vulkan driver names a context DMA (class 0x0002) at 0x50 into a system-memory page
+/// as its channels' `hObjectError`. Notifications go into the context DMA's window, not to the
+/// start of the page, where the driver never looks (a faulted Vulkan channel then waited forever
+/// instead of reporting VK_ERROR_DEVICE_LOST).
+#[test]
+fn a_context_dma_error_notifier_is_written_at_its_offset() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.notifier(world.client, PAGE, 0x1000), 0);
+    // NV_CONTEXT_DMA_ALLOCATION_PARAMS: flags +4, hMemory +8, offset +16, limit +24.
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfafu64.to_le_bytes());
+    let client = world.client;
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap();
+    assert_eq!((notifier.base, notifier.size), (0x50, 0xfb0));
+    let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!(result, 0);
+    // Record 1 of the window: info32 = token at 0x50 + 0x18, status at 0x50 + 0x1e.
+    assert_eq!(
+        world.os.stored[&(notifier.pages, 0x68)],
+        0x10u32.to_le_bytes()
+    );
+    assert_eq!(
+        world.os.stored[&(notifier.pages, 0x6e)],
+        0xffffu16.to_le_bytes()
+    );
+    assert!(!world.os.stored.contains_key(&(notifier.pages, 0x18)));
+}
+
 #[test]
 fn work_submit_token_writes_the_notifier() {
     let mut world = World::new();
@@ -2376,6 +2426,7 @@ fn work_submit_token_writes_the_notifier() {
         memory: MemoryInfo {
             handle: 9,
             size: 0x18,
+            window: (0, 0x18),
             backing: Backing::System {
                 pages: 9,
                 contiguous: false,
@@ -6107,6 +6158,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
         memory: MemoryInfo {
             handle: USERD,
             size: 0x4000,
+            window: (0, 0x4000),
             backing: Backing::System {
                 pages: 7,
                 contiguous: false,
