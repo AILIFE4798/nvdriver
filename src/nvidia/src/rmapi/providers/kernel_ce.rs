@@ -535,18 +535,21 @@ mod tests {
 
         let mut short = [0xa5u8; ENGINES_BYTES - 1];
         assert_eq!(
-            gp107_four_copy_engine_list(&mut short, true),
+            gp107_four_copy_engine_list(&mut short, true, true),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(short, [0xa5u8; ENGINES_BYTES - 1]);
         assert_eq!(
-            gp107_four_copy_engine_list(&mut short, false),
+            gp107_four_copy_engine_list(&mut short, false, true),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(short, [0xa5u8; ENGINES_BYTES - 1]);
 
         let mut ready = [0xa5u8; ENGINES_BYTES];
-        assert_eq!(gp107_four_copy_engine_list(&mut ready, true), status::OK);
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut ready, true, true),
+            status::OK
+        );
         assert_eq!(word(&ready, 0), 9);
         assert_eq!(
             [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|index| word(&ready, index)),
@@ -555,7 +558,10 @@ mod tests {
         assert_eq!(word(&ready, 10), 0xa5a5_a5a5);
 
         let mut skipped = [0xa5u8; ENGINES_BYTES];
-        assert_eq!(gp107_four_copy_engine_list(&mut skipped, false), status::OK);
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut skipped, false, true),
+            status::OK
+        );
         assert_eq!(word(&skipped, 0), 8);
         assert_eq!(
             [1, 2, 3, 4, 5, 6, 7, 8].map(|index| word(&skipped, index)),
