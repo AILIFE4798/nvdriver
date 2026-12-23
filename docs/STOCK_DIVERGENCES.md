@@ -263,8 +263,8 @@ a new entry starts at SD-26.
   client, or to none. With none, a channel naming the copy as its error notifier gets no notifier.
 - **Why:** the notifier holds the memory's pages, and only the owning client's dependency walk frees the channels
   that use a memory object. A copy bound to another client's memory would keep its pages after that client frees it.
-- **Stock's likely reason:** stock's resource server tracks dependants across clients, so the source memory's free
-  reaches the copy.
+- **Stock's likely reason:** guess: stock's resource server tracks dependants across clients, so the source memory's
+  free reaches the copy.
 - **Suspect it when:** a program that received a context DMA by dup or fd import gets no error notifications (Vulkan
   `VK_ERROR_DEVICE_LOST` missing, or a hang where stock reports a fault), and the copying client has no memory object
   under the source's memory handle.
