@@ -6223,11 +6223,13 @@ unsafe fn cleanup() {
             free_managed_range_slot(slot, true);
         }
         drain_deferred_tlb_and_frees(true);
-        ranges.clear_and_free();
 
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         retire_page_trees(trees.as_mut_slice(), pools, |_| true);
+        // A range whose unmap or flush still failed in that drain stays pending; with every tree
+        // destroyed nothing maps its pages any more, so they are freed before the records go.
+        let _ = free_ranges_left_at_unload(ranges);
         for pool in pools.pools.iter_mut() {
             pool.free_pages();
         }
@@ -6235,6 +6237,22 @@ unsafe fn cleanup() {
         trees.clear_and_free();
         *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR) = 0;
     }
+}
+
+/// Unload, after every page tree is destroyed: frees the backing of the managed ranges still
+/// pending (their unmap or flush failed in the last drain) and drops every record. Returns how
+/// many pending ranges it freed.
+fn free_ranges_left_at_unload(ranges: &mut KernelVec<ManagedRange>) -> usize {
+    let mut freed = 0;
+    for slot in ranges.iter_mut() {
+        if slot.pending_free {
+            free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
+            *slot = ManagedRange::empty();
+            freed += 1;
+        }
+    }
+    ranges.clear_and_free();
+    freed
 }
 
 fn retire_page_trees(
@@ -8034,6 +8052,22 @@ mod tests {
         assert!(!range.unheld_unmap_pending);
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         release_real_flush_fixture();
+    }
+
+    /// Unload frees the backing of a managed range that is still pending after the last drain
+    /// (its flush failed): the trees are gone by then, and the records are dropped.
+    #[test]
+    fn unload_frees_ranges_still_pending_after_the_last_drain() {
+        let _guard = RealFlushGuard;
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        {
+            let range = &mut ranges.as_mut_slice()[slot];
+            range.active = false;
+            range.pending_free = true;
+        }
+        assert_eq!(free_ranges_left_at_unload(ranges), 1);
+        assert!(ranges.is_empty());
     }
 
     /// The global flush fallback (set by unrelated unmap work) skips a kept tree, which only
