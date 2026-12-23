@@ -3074,9 +3074,12 @@ impl<A: RmAlloc> Table<A> {
                     return status::INVALID_ADDRESS;
                 };
                 let slot_offset = memory_offset & !0x1ff;
-                let in_bounds = userd_offset
-                    .checked_add(fifo::USERD_BYTES as u64)
-                    .is_some_and(|end| end <= window_len)
+                // The 512-byte slot USERD is cleared and programmed through is the rounded-down
+                // one: it has to start inside the window too, or setup would clear bytes before it.
+                let in_bounds = slot_offset >= window_start
+                    && userd_offset
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= window_len)
                     && memory_offset
                         .checked_add(fifo::USERD_BYTES as u64)
                         .is_some_and(|end| end <= memory.size);
@@ -3090,7 +3093,9 @@ impl<A: RmAlloc> Table<A> {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ADDRESS;
                         };
-                        if !in_bounds {
+                        // The slot is rounded in addresses: also for a backing not 512-aligned
+                        // it has to start inside the window.
+                        if !in_bounds || (addr & !0x1ff) < base.saturating_add(window_start) {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ARGUMENT;
                         }

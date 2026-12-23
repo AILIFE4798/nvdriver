@@ -2411,6 +2411,63 @@ fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
     assert!(world.node.classes.find(client, ALIAS).is_some());
 }
 
+/// An import batch (`NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD`) that brings a context DMA
+/// before its memory binds the context DMA to that memory once the batch has it: a channel of the
+/// importing client gets its notifier through the context DMA.
+#[test]
+fn a_context_dma_imported_before_its_memory_binds_to_it() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x40u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+    // Export the context DMA in slot 0 and its memory in slot 1.
+    let mut export = vec![0u8; 2128];
+    put(&mut export, 0, 7);
+    put(&mut export, 4, DEVICE);
+    export[8] = 4;
+    put(&mut export, 0x4c, CTXDMA);
+    put(&mut export, 0x50, PAGE);
+    export[0x84c] = 2;
+    assert_eq!(world.control(a, 0x0000_3d0b, &export).0, 0);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let mut import = vec![0u8; 652];
+    put(&mut import, 0, 7);
+    put(&mut import, 4, DEVICE);
+    put(&mut import, 8, CTXDMA);
+    put(&mut import, 12, PAGE);
+    import[0x288] = 2;
+    world.client = b;
+    let (st, import) = world.control(b, 0x0000_3d0c, &import);
+    assert_eq!(st, 0);
+    assert!(import[0x208] != 0 && import[0x209] != 0);
+    assert_eq!(world.node.classes.context_dma_memory(b, CTXDMA), Some(PAGE));
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(b, CH0)
+        .unwrap()
+        .notifier;
+    assert_eq!(notifier.map(|n| n.base), Some(0x40));
+}
+
 /// Freeing a memory object frees the context DMA naming it and, through it, every channel naming
 /// that context DMA as notifier. Channels allocated straight under the device each have a group the
 /// RM allocated for them outside the memory's subtree: every one of those groups goes too, not just
@@ -6584,6 +6641,35 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
     let ch = world.node.classes.channels.channel(client, CH1).unwrap();
     assert_eq!(ch.userd_memory, USERD);
     assert_eq!(ch.userd, 0x8100_2200);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CTX_WIN), 0);
+    // A window that starts inside a 512-byte slot: offset 0 lies in the window, but the slot
+    // USERD is cleared through (0x1000) starts before it, so the channel is refused.
+    put(&mut win_params, 8, USERD);
+    win_params[16..24].copy_from_slice(&0x1100u64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_WIN, 0x2, &win_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x100))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH1)
+            .unwrap()
+            .userd,
+        0x8100_1200
+    );
     assert_eq!(world.free(CH1), 0);
     assert_eq!(world.free(CTX_WIN), 0);
 
