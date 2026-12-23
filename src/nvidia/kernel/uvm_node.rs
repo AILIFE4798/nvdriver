@@ -5144,6 +5144,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             }
             if all_unmapped {
                 slot.unmap_pending = false;
+                slot.unheld_unmap_pending = false;
                 slot.base = 0;
             }
         }
@@ -5271,8 +5272,9 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         slot.active = false;
         slot.pending_free = true;
         slot.unmap_pending = !all_unmapped;
-        // The drain retries a failed removal from a non-blocked tree although the range is held.
-        slot.unheld_unmap_pending = held && unheld_failed;
+        // A failed removal from a non-blocked tree is remembered also without a hold: a hold that
+        // appears later sends the drain to the held branch, which retries it only by this flag.
+        slot.unheld_unmap_pending = unheld_failed;
         if all_unmapped {
             slot.base = 0;
         }
@@ -7995,6 +7997,36 @@ mod tests {
             [4]
         );
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        release_real_flush_fixture();
+    }
+
+    /// Without a hold, the drain's ordinary unmap retry also settles a recorded healthy-tree
+    /// failure: once every tree is unmapped the flag goes, even while the flush is still owed.
+    #[test]
+    fn an_unheld_unmap_retry_clears_its_flag() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 4;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert!(trees.push(tree).is_some());
+        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        {
+            let range = &mut ranges.as_mut_slice()[slot];
+            range.active = false;
+            range.pending_free = true;
+            range.unmap_pending = true;
+            range.unheld_unmap_pending = true;
+        }
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        let range = ranges.as_slice()[slot];
+        assert!(range.pending_free && !range.unmap_pending, "unmapped, flush still owed");
+        assert!(!range.unheld_unmap_pending);
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
         release_real_flush_fixture();
     }
 
