@@ -2217,7 +2217,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                             objects.destruct(&nested_res.object());
                         }
                     } else if target.is_some()
-                        && !self.deferred_nested.as_slice()[deferred_from..]
+                        // Against the whole list: an outer frame may have queued it already.
+                        && !self
+                            .deferred_nested
+                            .as_slice()
                             .contains(&(object.client, nested_handle))
                     {
                         // Outside the target's list (e.g. a device-parented channel's

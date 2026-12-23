@@ -2456,6 +2456,39 @@ fn video_userd_through_a_context_dma_lies_in_its_window() {
     assert_eq!(channel.userd, base + 0x1200);
 }
 
+/// A copy of an unbound context DMA stays unbound: one created before its memory existed doesn't
+/// pick up the memory its handle names in the copy's client either.
+#[test]
+fn a_copy_of_an_unbound_context_dma_stays_unbound() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    assert_eq!(world.node.classes.context_dma_memory(a, CTXDMA), None);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let who = world.who;
+    for (parent, handle) in [(DEVICE, PAGE), (b, CTXDMA)] {
+        let mut top = [0u8; 28];
+        put(&mut top, 0, b);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, a);
+        put(&mut top, 16, handle);
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0), "dup {handle:#x}");
+    }
+    assert_eq!(world.node.classes.context_dma_memory(b, CTXDMA), None);
+}
+
 /// An import batch (`NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD`) that brings a context DMA
 /// before its memory binds the context DMA to that memory once the batch has it: a channel of the
 /// importing client gets its notifier through the context DMA.

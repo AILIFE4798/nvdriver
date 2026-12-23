@@ -1881,9 +1881,16 @@ impl XidNotification {
     }
 
     fn write(self, os: &mut dyn OsMemory, gpu: u32, notifier: Notifier) -> NvStatus {
+        // The record has to fit the notifier's window (its callers check this too).
+        if NOTIFICATION_BYTES > notifier.size {
+            return status::INVALID_LIMIT;
+        }
+        let Some(mapped) = notifier.base.checked_add(notifier.size) else {
+            return status::INVALID_LIMIT;
+        };
         let temp_map = !notifier.kernel_mapped;
         if temp_map {
-            if let Err(st) = os.kernel_map(gpu, notifier.pages, notifier.base + notifier.size) {
+            if let Err(st) = os.kernel_map(gpu, notifier.pages, mapped) {
                 return st;
             }
         }

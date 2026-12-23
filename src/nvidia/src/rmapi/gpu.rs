@@ -7723,19 +7723,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// use it). Stock's copy keeps the source's Memory; here a copy resolves only to memory its own
     /// client has under that handle, and freeing that memory takes the copy with it (stock divergence
     /// SD-66, docs/STOCK_DIVERGENCES.md).
+    ///
+    /// A copy of an unbound context DMA (`ctxdma_memory_id == 0`) stays unbound. While the copy's
+    /// client has no memory object under the handle (an import batch inserts it later), the copy
+    /// keeps the source's identity, which no object of this client carries: it resolves to nothing
+    /// until a later call (the batch's) finds the memory.
     pub fn rebind_copied_context_dma(&mut self, client: u32, handle: u32) {
-        let Some(instance) = self
+        let Some((instance, source_id)) = self
             .find(client, handle)
             .filter(|entry| entry.kind == Kind::ContextDma)
-            .map(|entry| entry.instance)
+            .map(|entry| (entry.instance, entry.ctxdma_memory_id))
         else {
             return;
         };
-        let id = if instance != 0 {
-            memory_id32(self.memory.object_id(client, instance))
-        } else {
-            0
-        };
+        if instance == 0 || source_id == 0 {
+            return;
+        }
+        let id = memory_id32(self.memory.object_id(client, instance));
+        if id == 0 {
+            return;
+        }
         if let Some(entry) = self.find_mut(client, handle) {
             entry.ctxdma_memory_id = id;
         }
