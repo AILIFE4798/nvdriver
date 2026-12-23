@@ -7721,7 +7721,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// the source client, which a resolution in `client` never reaches, and a cross-client binding
     /// would outlive that object (only the owning client's dependency walk frees the channels that
     /// use it). Stock's copy keeps the source's Memory; here a copy resolves only to memory its own
-    /// client has under that handle, and freeing that memory takes the copy with it.
+    /// client has under that handle, and freeing that memory takes the copy with it (stock divergence
+    /// SD-66, docs/STOCK_DIVERGENCES.md).
     pub fn rebind_copied_context_dma(&mut self, client: u32, handle: u32) {
         let Some(instance) = self
             .find(client, handle)

@@ -251,3 +251,23 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`),
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
 - **Status:** open.
+
+## RM API objects
+
+### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
+- **Stock:** a context DMA can be copied (`ctxdmaCanCopy`), and the copy constructor of `ctxdmaConstruct`
+  (`src/nvidia/src/kernel/mem_mgr/context_dma.c`, `RS_IS_COPY_CTOR`) takes the source's Memory object and its
+  memory descriptor: the copy keeps naming the source client's memory, and depends on it.
+- **nvdriver:** a copy made by `NV_ESC_RM_DUP_OBJECT` or by `NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD` binds, at
+  copy time (for an import batch, after the batch), to the memory object its `hMemory` handle names in the copy's own
+  client, or to none. With none, a channel naming the copy as its error notifier gets no notifier.
+- **Why:** the notifier holds the memory's pages, and only the owning client's dependency walk frees the channels
+  that use a memory object. A copy bound to another client's memory would keep its pages after that client frees it.
+- **Stock's likely reason:** stock's resource server tracks dependants across clients, so the source memory's free
+  reaches the copy.
+- **Suspect it when:** a program that received a context DMA by dup or fd import gets no error notifications (Vulkan
+  `VK_ERROR_DEVICE_LOST` missing, or a hang where stock reports a fault), and the copying client has no memory object
+  under the source's memory handle.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuClasses::rebind_copied_context_dma`), `src/nvidia/src/rmapi/node.rs`
+  (`dup_object`, `import_slot`, the import batch).
+- **Status:** open.

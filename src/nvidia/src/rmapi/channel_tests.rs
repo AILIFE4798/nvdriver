@@ -2411,6 +2411,51 @@ fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
     assert!(world.node.classes.find(client, ALIAS).is_some());
 }
 
+/// USERD in video memory through a context DMA alias: the offset counts from the window's start,
+/// and the 512-byte slot USERD is cleared through has to lie in the window, also when the window
+/// starts inside a slot.
+#[test]
+fn video_userd_through_a_context_dma_lies_in_its_window() {
+    const CTX_WIN: u32 = 0x5c00_0078;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    let client = world.client;
+    let Backing::Video { offset: base, .. } = world
+        .node
+        .classes
+        .memory
+        .find(client, USERD)
+        .unwrap()
+        .backing
+    else {
+        panic!("video memory");
+    };
+    let mut win = [0u8; 32];
+    put(&mut win, 8, USERD);
+    win[16..24].copy_from_slice(&0x1001u64.to_le_bytes());
+    win[24..32].copy_from_slice(&0x3ffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTX_WIN, 0x2, &win).0, 0);
+    let params = |userd_offset| ChannelParams {
+        userd: CTX_WIN,
+        userd_offset,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    // Offset 0 is at 0x1001, inside the window, but its slot starts at 0x1000.
+    assert_eq!(
+        world.channel(TSG, CH0, &params(0)).0,
+        status::INVALID_ARGUMENT.0
+    );
+    // 0x200 past the window's end.
+    assert_eq!(
+        world.channel(TSG, CH0, &params(0x300)).0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(world.channel(TSG, CH0, &params(0x1ff)).0, 0);
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(channel.userd, base + 0x1200);
+}
+
 /// An import batch (`NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD`) that brings a context DMA
 /// before its memory binds the context DMA to that memory once the batch has it: a channel of the
 /// importing client gets its notifier through the context DMA.
