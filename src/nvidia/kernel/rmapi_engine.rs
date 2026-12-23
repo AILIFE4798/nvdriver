@@ -6098,31 +6098,40 @@ impl LiveEngine {
     /// `TSG_PREEMPT` (disable the runlist in `0x2630`, clear PBDMA/PFIFO interrupts, enable it
     /// again), with checked register access, so a failed cycle is not taken for a stop. Any
     /// failure is INVALID_STATE, also a bus flush that timed out: only the `TSG_PREEMPT` poll
-    /// reports TIMEOUT (see [`Self::evict_ctx_checked`]). Once the runlist was disabled, its
-    /// scheduling is restored and read back (one more try), so a failed restore does not leave
-    /// the other channels on a shared runlist unscheduled without it being reported.
-    fn cycle_runlist_scheduling_checked(&self, runlist: u8) -> NvStatus {
-        let rl_bit = 1u32 << (u32::from(runlist) & 31);
-        let Some(sched) = self.read_pri_register(SCHED_DISABLE_REG as u32) else {
+    /// reports TIMEOUT (see [`Self::evict_ctx_checked`]).
+    ///
+    /// The pause and the restore go through RC's `SCHED_DISABLE` journal
+    /// ([`Self::pause_runlist_for_rc`], [`Self::restore_runlist_after_rc`]): the runlist's
+    /// original state is recorded in `scrub_ce.pending_sched_restore_mask`/`_orig_mask` before
+    /// the disable and cleared only once a readback confirms the restore. A restore that still
+    /// fails after one more try stays journaled and `retry_pending_rc_sched_restores` retries
+    /// it on the reclaim cadence (every GPU, not only NVLink CE topologies), so the other
+    /// channels on a shared runlist are not left unscheduled. A restore handed off to HBM's
+    /// pause or to an in-flight GR0 reset, which re-enable the runlist themselves, completes
+    /// the cycle.
+    fn cycle_runlist_scheduling_checked(&mut self, runlist: u8) -> NvStatus {
+        let rl = u32::from(runlist) & 31;
+        let Some(orig_disabled) = self.pause_runlist_for_rc(rl) else {
+            // Nothing latched, or the journal holds the restore and the reclaim retries it.
             return status::INVALID_STATE;
         };
-        if self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit).is_err() {
-            return status::INVALID_STATE;
-        }
         self.clear_pfifo_pbdma_intrs();
-        let clear = rl_bit & !self.hbm_sched_held();
-        let restore = (sched | rl_bit) & !clear;
-        let restored = || {
-            self.pci_write32_checked(SCHED_DISABLE_REG, restore).is_ok()
-                && self
-                    .read_pri_register(SCHED_DISABLE_REG as u32)
-                    .is_some_and(|now| now & clear == 0)
-        };
-        if !(restored() || restored()) {
+        let restored = self.restore_runlist_after_rc(rl, orig_disabled)
+            || self.restore_runlist_after_rc(rl, orig_disabled)
+            || self.sched_enable_handed_off(rl);
+        if !restored {
             return status::INVALID_STATE;
         }
         self.flush_bus_checked()
             .map_or(status::INVALID_STATE, |_| status::OK)
+    }
+
+    /// Whether re-enabling `runlist` belongs to another owner right now: HBM's pause holds it,
+    /// or (runlist 0) a GR0 reset is in flight. The journaled restore then waits for that owner
+    /// (`defer_sched_enable` in the scrub hooks) instead of failing.
+    fn sched_enable_handed_off(&self, runlist: u32) -> bool {
+        (self.hbm_sched_held() >> (runlist & 31)) & 1 != 0
+            || (runlist == 0 && is_gr_reset_in_flight(self.pci))
     }
 
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
@@ -14082,6 +14091,8 @@ mod tests {
         reg_writes: Vec<(u64, u32)>,
         /// Register offsets whose writes fail.
         fail_reg_writes: Vec<u64>,
+        /// Plain registers that keep what is written to them (a write updates `plain_regs`).
+        latching_regs: Vec<u64>,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
         bar1_block: u32,
@@ -14157,6 +14168,7 @@ mod tests {
                 read_seq: BTreeMap::new(),
                 reg_writes: Vec::new(),
                 fail_reg_writes: Vec::new(),
+                latching_regs: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
                 bar1_block: 0,
@@ -14373,6 +14385,9 @@ mod tests {
             self.reg_writes.push((offset, val));
             if self.fail_reg_writes.contains(&offset) {
                 return Err(status::INVALID_STATE);
+            }
+            if self.latching_regs.contains(&offset) {
+                self.plain_regs.insert(offset, val);
             }
             if offset as u32 == gg::FECS_METHOD_PUSH {
                 self.fecs_last_method = val;
@@ -15425,9 +15440,23 @@ mod tests {
         // A runlist that skips TSG_PREEMPT (GV100 runlists 1..=5) cycles its scheduling with
         // checked accesses: a failed 0x2630 write is reported.
         let mut gv = pascal_engine_with_mmu_fault(&mock, &[(0x2630, 0), (0x2100, 0), (0x259c, 0)]);
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().latching_regs.push(0x2630));
         gv.arch_mode = EngineArchMode::VoltaGv100;
         assert!(gv.tracked_tsgs.push(TsgTrack { tsg_id: 6, runlist: 2 }).is_some());
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
+        let sched = || MOCK_PRAMIN.with(|m| m.borrow().as_ref().unwrap().plain_regs[&0x2630]);
+        assert_eq!(sched(), 0);
+        assert_eq!(gv.scrub_ce.pending_sched_restore_mask, 0);
+        // A runlist another owner had already disabled stays disabled after the cycle.
+        MOCK_PRAMIN.with(|m| {
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(0x2630, 1 << 2);
+        });
+        assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
+        assert_eq!(sched(), 1 << 2);
+        assert_eq!(gv.scrub_ce.pending_sched_restore_mask, 0);
+        MOCK_PRAMIN.with(|m| {
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(0x2630, 0);
+        });
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2630));
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
@@ -15441,14 +15470,29 @@ mod tests {
             m.borrow_mut().as_mut().unwrap().plain_regs.remove(&BUS_FLUSH_REG);
         });
         // A restore that does not stick (the runlist still reads disabled after two tries) is
-        // reported, so the runlist's other channels are not left unscheduled silently.
+        // reported, and the runlist stays journaled with its original state (enabled): the
+        // reclaim retry re-enables it, so the runlist's other channels are not left
+        // unscheduled. Reads: pause (0, latched 1 << 2), then two restores (current, after).
         MOCK_PRAMIN.with(|m| {
-            m.borrow_mut().as_mut().unwrap().plain_regs.insert(0x2630, 1 << 2);
+            m.borrow_mut()
+                .as_mut()
+                .unwrap()
+                .read_seq
+                .insert(0x2630, [0, 1 << 2, 1 << 2, 1 << 2, 1 << 2, 1 << 2].into());
         });
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
-        MOCK_PRAMIN.with(|m| {
-            m.borrow_mut().as_mut().unwrap().plain_regs.insert(0x2630, 0);
-        });
+        assert_eq!(gv.scrub_ce.pending_sched_restore_mask, 1 << 2);
+        assert_eq!(gv.scrub_ce.pending_sched_orig_mask, 0);
+        assert!(!gv.retry_pending_rc_sched_restores());
+        assert_eq!(sched(), 0);
+        assert_eq!(gv.scrub_ce.pending_sched_restore_mask, 0);
+        // A failed disable write leaves the runlist as it was and journals nothing it can't undo.
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2630));
+        assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
+        assert_eq!(sched(), 0);
+        assert!(!gv.retry_pending_rc_sched_restores());
+        assert_eq!(gv.scrub_ce.pending_sched_restore_mask, 0);
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
         gv.clear_and_free();
         // A completed TSG preempt whose bus flush stays pending is no stop either, and the WFI
