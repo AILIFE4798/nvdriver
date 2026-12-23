@@ -762,6 +762,7 @@ impl SysmemPageTree {
         self.vid = None;
         self.vid_lost = false;
         self.channel_tlb_dirty = false;
+        self.closed_owner = 0;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
@@ -908,6 +909,9 @@ impl SysmemPageTree {
         self.active = false;
         self.globals_mapped = false;
         self.hold = TreeHold::Normal;
+        // A range held for this tree can stay pending past it (behind another kept tree), and
+        // the slot's next tree belongs to another file: it must not carry this retirement id.
+        self.closed_owner = 0;
     }
 
     fn semaphore_mapping_index(&self, pool: usize) -> Option<usize> {
@@ -5203,12 +5207,21 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         }
     }
     // 2. Flush GPU TLBs before returning backing host pages to Linux. A range held for a tree
-    //    keeps its pages: no flush now, the drain flushes once the hold is gone.
+    //    keeps its pages until the hold is gone, but every tree whose PTEs were removed above is
+    //    still invalidated now: a cached translation on a healthy GPU must not outlive its PTEs
+    //    because another GPU's tree is held. One that cannot be confirmed sets the global flush
+    //    flag, whose fallback in the drain flushes every tree but a kept one.
     let held = managed_slot_held(slot, trees.as_slice());
     let mut all_flushed = !held;
-    for tree in trees.iter().filter(|_| !held) {
-        if tree.active && tree.owner == owner && !managed_tlb_flushed(tree, rmapi_lock_held) {
+    let mut flush_failed = false;
+    for tree in trees.iter() {
+        if tree.active
+            && tree.owner == owner
+            && !managed_teardown_blocked(tree)
+            && !managed_tlb_flushed(tree, rmapi_lock_held)
+        {
             all_flushed = false;
+            flush_failed = true;
         }
     }
     // 3. Free backing host pages only after GPU PTE removal and TLB invalidation have completed.
@@ -5225,8 +5238,9 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         if all_unmapped {
             slot.base = 0;
         }
-        // A range that waits only for a held tree waits for its retirement, not for a flush.
-        if !held {
+        // A range that waits only for a held tree waits for its retirement, not for a flush
+        // (unless a healthy tree's flush failed).
+        if !held || flush_failed {
             TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
             arm_managed_flush_worker();
             unsafe { nv_rs_uvm_schedule_deferred_drain() };
@@ -7862,6 +7876,48 @@ mod tests {
         }
     }
 
+    /// A range held for one GPU's tree still loses its PTEs in a healthy tree of the same file,
+    /// and that tree is invalidated at once: its cached translations must not outlive the PTEs
+    /// while the backing waits for the hold. A flush that fails sets the global flush flag, and
+    /// the drain retries it although the range itself still waits.
+    #[test]
+    fn a_held_tree_does_not_postpone_the_invalidate_of_a_healthy_one() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        for (gpu_id, hold) in [(3, TreeHold::Kept), (4, TreeHold::Normal)] {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = 1;
+            tree.gpu_id = gpu_id;
+            tree.hold = hold;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            assert!(trees.push(tree).is_some());
+        }
+        let flushed = || TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>());
+        // The healthy tree's flush is confirmed right away: no flush work is left.
+        let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        assert_eq!(flushed(), [4]);
+        assert!(ranges.as_slice()[slot].pending_free);
+        assert_eq!(ranges.as_slice()[slot].cpu_pages, pages);
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        // A failed flush is retried by the drain although the range is held.
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        let (second, _) = push_managed_page(ranges, 1, 0x2_0020_0000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[second], true);
+        assert_eq!(flushed(), [4]);
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        assert_eq!(flushed(), [4]);
+        assert!(ranges.as_slice()[second].pending_free, "still held for GPU 3");
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        release_real_flush_fixture();
+    }
+
     /// The global flush fallback (set by unrelated unmap work) skips a kept tree, which only
     /// holds frozen mappings, so its held range neither gets flushed nor keeps the flag set.
     #[test]
@@ -7911,6 +7967,27 @@ mod tests {
         let freed = ranges.as_slice()[slot];
         assert!(!freed.pending_free && freed.cpu_pages.is_null());
         release_real_flush_fixture();
+    }
+
+    /// A destroyed tree drops its retirement id: a range still pending behind another kept tree of
+    /// the closed file never matches the next tree in that slot, which belongs to another file.
+    #[test]
+    fn a_destroyed_tree_drops_its_retirement_id() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut range = ManagedRange::empty();
+        range.closed_owner = 7;
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.closed_owner = 7;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert!(range.matches_tree(&tree));
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        assert_eq!(tree.closed_owner, 0);
+        // The slot's next tree, of another file.
+        tree.active = true;
+        tree.owner = 2;
+        assert!(!range.matches_tree(&tree));
     }
 
     /// A retirement id still carried by a pending range or a live tree is not handed out
