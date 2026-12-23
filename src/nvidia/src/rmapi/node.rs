@@ -5484,6 +5484,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         if self.classes.insert_entry(sem_entry).is_err() {
@@ -5540,6 +5541,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             };
             if self.classes.insert_entry(max_entry).is_err() {
@@ -6078,6 +6080,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .is_err()
@@ -8339,6 +8342,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -8980,6 +8984,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9038,6 +9043,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9062,6 +9068,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9234,6 +9241,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9313,6 +9321,7 @@ mod version_negotiation_tests {
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
                     is_notifier: false,
                 })
                 .unwrap();
@@ -9337,6 +9346,7 @@ mod version_negotiation_tests {
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
                     is_notifier: false,
                 })
                 .unwrap();

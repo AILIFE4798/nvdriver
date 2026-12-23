@@ -7109,6 +7109,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -7133,6 +7134,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -7172,6 +7174,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -8334,6 +8337,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -8358,6 +8362,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -8419,6 +8424,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -12104,6 +12110,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -12139,6 +12146,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
         .unwrap();
@@ -27354,6 +27362,7 @@ fn host_side_control_resolves_a_classes_only_device_and_subdevice() {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
                 resource_locks: [0; 3],
             })

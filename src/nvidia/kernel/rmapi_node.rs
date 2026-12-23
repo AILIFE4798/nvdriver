@@ -2273,6 +2273,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })?;
         Ok(true)

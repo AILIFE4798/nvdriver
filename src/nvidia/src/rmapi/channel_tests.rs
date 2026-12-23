@@ -2411,6 +2411,37 @@ fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
     assert!(world.node.classes.find(client, ALIAS).is_some());
 }
 
+/// A context DMA is bound to the memory object it named when it was constructed. One created while
+/// its handle named nothing doesn't pick up a memory object later allocated under that handle:
+/// a channel naming it gets no notifier (its writes would land in an unrelated object), and
+/// freeing that object doesn't take the context DMA with it.
+#[test]
+fn a_context_dma_is_bound_to_the_memory_it_named_at_construction() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    let client = world.client;
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    // Only now does PAGE become a memory object.
+    assert_eq!(world.notifier(client, PAGE, 0x1000), 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(channel.notifier, None);
+    world.free(PAGE);
+    assert!(world.node.classes.find(client, CTXDMA).is_some());
+}
+
 #[test]
 fn work_submit_token_writes_the_notifier() {
     let mut world = World::new();
