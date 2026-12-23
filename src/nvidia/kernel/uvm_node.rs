@@ -5133,19 +5133,25 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             }
             let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
             let mut all_unmapped = true;
+            let mut unheld_failed = false;
             for tree in trees.iter_mut() {
-                if tree.active
-                    && slot.matches_tree(tree)
-                    && (managed_teardown_blocked(tree)
-                        || !tree.unmap_range_in(slot.base, total_len, split_tlb))
-                {
+                if !tree.active || !slot.matches_tree(tree) {
+                    continue;
+                }
+                if managed_teardown_blocked(tree) {
                     all_unmapped = false;
+                } else if !tree.unmap_range_in(slot.base, total_len, split_tlb) {
+                    all_unmapped = false;
+                    unheld_failed = true;
                 }
             }
             if all_unmapped {
                 slot.unmap_pending = false;
                 slot.unheld_unmap_pending = false;
                 slot.base = 0;
+            } else {
+                // A hold that appears before the next pass must not postpone this retry.
+                slot.unheld_unmap_pending = unheld_failed;
             }
         }
     }
