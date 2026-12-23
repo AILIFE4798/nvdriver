@@ -6174,9 +6174,10 @@ impl LiveEngine {
     /// status of the checked disable, else of the checked TSG preempt. TIMEOUT (0x65) only
     /// when the `TSG_PREEMPT` poll ran out (the TSG did not leave the engine, e.g. a kernel
     /// that does not end); INVALID_STATE for every failed access, including a scheduling cycle
-    /// or bus flush that timed out. The WFI pointer is cleared only once the preempt completed: a context
-    /// that may still be loaded keeps it, so FECS can still save it and the preempt-timeout
-    /// recovery finds the channel as the hardware has it.
+    /// or bus flush that timed out. The WFI pointer is cleared only once the channel is disabled and
+    /// the preempt completed: a context that may still be loaded, or loaded again by a channel the
+    /// disable did not reach, keeps it, so FECS can still save it and the preempt-timeout recovery
+    /// finds the channel as the hardware has it.
     pub(crate) fn evict_ctx_checked(
         &mut self,
         gpu: u32,
@@ -6189,7 +6190,7 @@ impl LiveEngine {
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
         let disabled = self.disable_checked(channel);
         let mut preempted = self.preempt_group_checked(gpu, group);
-        if preempted == status::OK {
+        if disabled == status::OK && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
             let cleared = self.pramin_write32_checked(instance.address + 0x210, 0x4).is_ok()
                 && self.pramin_write32_checked(instance.address + 0x214, 0).is_ok()
@@ -15518,6 +15519,24 @@ mod tests {
             m.borrow_mut().as_mut().unwrap().plain_regs.insert(ccsr, 0xbadf_5040);
         });
         assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        eng.clear_and_free();
+        // A TSG preempt that completes while the disable failed: a channel the disable did not
+        // reach may be scheduled again, so its WFI pointer stays.
+        let mut eng = pascal_engine_with_mmu_fault(
+            &mock,
+            &[(0x2634, 0), (0x2100, 0), (0x259c, 0), (BUS_FLUSH_REG, 0)],
+        );
+        MOCK_PRAMIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let m = m.as_mut().unwrap();
+            m.plain_regs.remove(&ccsr);
+            m.fail_reg_writes.push(ccsr);
+        });
+        assert_eq!(eng.preempt_group_checked(0x100, 6), status::OK);
+        mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), 0x1234_5000_0000_0005);
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
         eng.clear_and_free();
     }
 

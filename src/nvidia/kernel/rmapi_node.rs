@@ -2826,6 +2826,13 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
+/// Whether the live engine's checked evict leaves a channel stop unconfirmed: a failed register
+/// access does, a TSG preempt that timed out (0x65) does not (see [`stop_channel_context`]).
+#[cfg(not(nv_rs_edu_guest))]
+fn live_stop_unconfirmed(evict: NvStatus) -> bool {
+    evict != nv_rs_core::rmapi::status::OK && evict != NvStatus(0x65)
+}
+
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
 /// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
 /// for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`), and for
@@ -2834,13 +2841,6 @@ pub(crate) unsafe fn bind_channel_context(
 /// stock, whose UVM unmaps whatever RM answered: unmapping makes a channel that still runs fault, and RC stops it.
 /// Keeping its mappings instead let such a kernel run on into the preempt-timeout recovery, which lost a GV100
 /// (#2107: a killed kernel storing to memory).
-/// Whether the live engine's checked evict leaves a channel stop unconfirmed: a failed register
-/// access does, a TSG preempt that timed out (0x65) does not (see [`stop_channel_context`]).
-#[cfg(not(nv_rs_edu_guest))]
-fn live_stop_unconfirmed(evict: NvStatus) -> bool {
-    evict != nv_rs_core::rmapi::status::OK && evict != NvStatus(0x65)
-}
-
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
