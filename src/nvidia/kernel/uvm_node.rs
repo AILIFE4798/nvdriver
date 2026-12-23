@@ -2620,6 +2620,7 @@ fn rollback_managed_map_cpu_gpu(
             active: true,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner,
             closed_owner: 0,
             base,
@@ -4674,6 +4675,7 @@ impl Backend for KernelUvmBackend {
             active: true,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner,
             closed_owner: 0,
             base,
@@ -4921,6 +4923,10 @@ struct ManagedRange {
     active: bool,
     pending_free: bool,
     unmap_pending: bool,
+    /// Held for one tree (`managed_slot_held`), and its PTEs in another, non-blocked tree could
+    /// not be removed yet: the drain retries that removal (and flushes) without waiting for the
+    /// hold, which only keeps the backing.
+    unheld_unmap_pending: bool,
     owner: usize,
     closed_owner: u16,
     base: u64,
@@ -4934,6 +4940,7 @@ impl ManagedRange {
             active: false,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner: 0,
             closed_owner: 0,
             base: 0,
@@ -5093,10 +5100,35 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     } else {
         SplitTlb::TryLock
     };
+    let mut tlb_pending = tlb_pending;
+    let mut unheld_left = false;
     if has_pending_free {
         for slot in ranges.iter_mut() {
-            if !slot.pending_free || !slot.unmap_pending || managed_slot_held(slot, trees.as_slice())
-            {
+            if !slot.pending_free || !slot.unmap_pending {
+                continue;
+            }
+            if managed_slot_held(slot, trees.as_slice()) {
+                // The hold keeps the backing and the held trees' PTEs; a non-blocked tree's
+                // removal that failed before is retried now, and flushed below once it is done.
+                if slot.unheld_unmap_pending {
+                    let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
+                    let mut done = true;
+                    for tree in trees.iter_mut() {
+                        if tree.active
+                            && slot.matches_tree(tree)
+                            && !managed_teardown_blocked(tree)
+                            && !tree.unmap_range_in(slot.base, total_len, split_tlb)
+                        {
+                            done = false;
+                        }
+                    }
+                    if done {
+                        slot.unheld_unmap_pending = false;
+                        tlb_pending = true;
+                    } else {
+                        unheld_left = true;
+                    }
+                }
                 continue;
             }
             let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
@@ -5160,7 +5192,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         }
     }
     TLB_FLUSH_PENDING.store(
-        !all_flushed || any_pending_failed,
+        !all_flushed || any_pending_failed || unheld_left,
         core::sync::atomic::Ordering::Release,
     );
 }
@@ -5198,12 +5230,16 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         SplitTlb::TryLock
     };
     let mut all_unmapped = true;
+    let mut unheld_failed = false;
     for tree in trees.iter_mut() {
-        if tree.active
-            && tree.owner == owner
-            && (managed_teardown_blocked(tree) || !tree.unmap_range_in(base, total_len, split_tlb))
-        {
+        if !tree.active || tree.owner != owner {
+            continue;
+        }
+        if managed_teardown_blocked(tree) {
             all_unmapped = false;
+        } else if !tree.unmap_range_in(base, total_len, split_tlb) {
+            all_unmapped = false;
+            unheld_failed = true;
         }
     }
     // 2. Flush GPU TLBs before returning backing host pages to Linux. A range held for a tree
@@ -5235,12 +5271,14 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         slot.active = false;
         slot.pending_free = true;
         slot.unmap_pending = !all_unmapped;
+        // The drain retries a failed removal from a non-blocked tree although the range is held.
+        slot.unheld_unmap_pending = held && unheld_failed;
         if all_unmapped {
             slot.base = 0;
         }
         // A range that waits only for a held tree waits for its retirement, not for a flush
         // (unless a healthy tree's flush failed).
-        if !held || flush_failed {
+        if !held || flush_failed || slot.unheld_unmap_pending {
             TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
             arm_managed_flush_worker();
             unsafe { nv_rs_uvm_schedule_deferred_drain() };
@@ -7918,6 +7956,48 @@ mod tests {
         release_real_flush_fixture();
     }
 
+    /// A held range whose PTE removal failed in a healthy tree (`unheld_unmap_pending`, as munmap
+    /// leaves it) has that removal retried by the drain without waiting for the hold, and the
+    /// healthy tree flushed; the backing still waits for the held tree.
+    #[test]
+    fn the_drain_retries_a_healthy_trees_unmap_of_a_held_range() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        for (gpu_id, hold) in [(3, TreeHold::Kept), (4, TreeHold::Normal)] {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = 1;
+            tree.gpu_id = gpu_id;
+            tree.hold = hold;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            assert!(trees.push(tree).is_some());
+        }
+        let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        {
+            let range = &mut ranges.as_mut_slice()[slot];
+            range.active = false;
+            range.pending_free = true;
+            range.unmap_pending = true;
+            range.unheld_unmap_pending = true;
+        }
+        // No other flush work: the drain runs for the pending range, and flushes GPU 4 only
+        // because the retry removed its PTEs.
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        let range = ranges.as_slice()[slot];
+        assert!(!range.unheld_unmap_pending);
+        assert!(range.pending_free && range.unmap_pending, "still held for GPU 3");
+        assert_eq!(range.cpu_pages, pages);
+        assert_eq!(
+            TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>()),
+            [4]
+        );
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        release_real_flush_fixture();
+    }
+
     /// The global flush fallback (set by unrelated unmap work) skips a kept tree, which only
     /// holds frozen mappings, so its held range neither gets flushed nor keeps the flag set.
     #[test]
@@ -8030,6 +8110,7 @@ mod tests {
             active: true,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner: 1,
             closed_owner: 0,
             base: 0x2_0000_0000,
@@ -8103,6 +8184,7 @@ mod tests {
             active: true,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner,
             closed_owner: 0,
             base,
@@ -10618,6 +10700,7 @@ mod tests {
                     active: false,
                     pending_free: true,
                     unmap_pending: true,
+                    unheld_unmap_pending: false,
                     owner: OWNER,
                     closed_owner: 0,
                     base,
