@@ -2411,6 +2411,114 @@ fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
     assert!(world.node.classes.find(client, ALIAS).is_some());
 }
 
+/// Freeing a memory object frees the context DMA naming it and, through it, every channel naming
+/// that context DMA as notifier. Channels allocated straight under the device each have a group the
+/// RM allocated for them outside the memory's subtree: every one of those groups goes too, not just
+/// the last channel's.
+#[test]
+fn a_memory_free_frees_the_rm_groups_of_every_channel_it_takes() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let client = world.client;
+    assert_eq!(world.notifier(client, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    let groups = |world: &World| world.node.classes.channels.groups.iter().flatten().count();
+    let before = groups(&world);
+    let mut rm_groups = [0u32; 2];
+    for (i, ch) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams {
+            space: SPACE,
+            ..ChannelParams::workload(i as u64, CTXDMA, 0)
+        };
+        let (result, _) = world.channel(DEVICE, ch, &params);
+        assert_eq!(result, 0, "channel {ch:#x}");
+        let channel = world.node.classes.channels.channel(client, ch).unwrap();
+        assert!(channel.notifier.is_some());
+        assert_ne!(channel.rm_group, 0);
+        rm_groups[i] = channel.rm_group;
+    }
+    assert_ne!(rm_groups[0], rm_groups[1]);
+    assert_eq!(groups(&world), before + 2);
+    world.free(PAGE);
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    assert!(world.node.classes.channels.channel(client, CH1).is_none());
+    for group in rm_groups {
+        assert!(
+            world.node.classes.find(client, group).is_none(),
+            "group {group:#x}"
+        );
+    }
+    assert_eq!(groups(&world), before);
+    assert!(world.node.classes.find(client, CTXDMA).is_none());
+}
+
+/// A context DMA copied into another client (`NV_ESC_RM_DUP_OBJECT`) binds to the memory object its
+/// handle names there, a duplicate of the source's memory: a channel of that client naming the copy
+/// gets its notifier at the context DMA's offset, and freeing that memory takes the copy and the
+/// channel with it, leaving the source client alone.
+#[test]
+fn a_copied_context_dma_binds_to_the_memory_its_handle_names_in_the_copy_client() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let who = world.who;
+    let dup = |world: &mut World, parent: u32, handle: u32| {
+        let mut top = [0u8; 28];
+        put(&mut top, 0, b);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, a);
+        put(&mut top, 16, handle);
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0), "dup {handle:#x}");
+    };
+    dup(&mut world, DEVICE, PAGE);
+    dup(&mut world, b, CTXDMA);
+
+    world.client = b;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(b, CH0)
+        .unwrap()
+        .notifier;
+    assert_eq!(
+        notifier.map(|n| (n.base, n.size)),
+        Some((0x50, 0x1000 - 0x50))
+    );
+    world.free(PAGE);
+    assert!(world.node.classes.find(b, CTXDMA).is_none());
+    assert!(world.node.classes.channels.channel(b, CH0).is_none());
+    assert!(world.node.classes.find(a, CTXDMA).is_some());
+    assert!(world.node.classes.memory.find(a, PAGE).is_some());
+}
+
 /// A context DMA is bound to the memory object it named when it was constructed. One created while
 /// its handle named nothing doesn't pick up a memory object later allocated under that handle:
 /// a channel naming it gets no notifier (its writes would land in an unrelated object), and
@@ -6413,10 +6521,12 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
     assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
     assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 2
 
-    // Bind a ContextDma (class 0x2) alias pointing to USERD and pass the alias to the channel.
+    // Bind a ContextDma (class 0x2) alias covering all of USERD (offset 0, limit 0x3fff) and pass
+    // the alias to the channel.
     const CTX_DMA: u32 = 0x5c00_0077;
-    let mut ctx_params = [0u8; 16];
+    let mut ctx_params = [0u8; 32];
     put(&mut ctx_params, 8, USERD);
+    ctx_params[24..32].copy_from_slice(&0x3fffu64.to_le_bytes());
     assert_eq!(world.alloc(DEVICE, CTX_DMA, 0x2, &ctx_params).0, 0);
 
     world.compute_group(TSG, SHARE);
@@ -6437,6 +6547,45 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
     let ch = world.node.classes.channels.channel(client, CH0).unwrap();
     assert_eq!(ch.userd_memory, USERD);
     assert_eq!(ch.userd, 0x8100_2000);
+
+    // An alias of a window of USERD (offset 0x1000, limit 0x1fff): the USERD offset counts from the
+    // window's start, and the record has to fit the window.
+    const CTX_WIN: u32 = 0x5c00_0078;
+    let mut win_params = [0u8; 32];
+    put(&mut win_params, 8, USERD);
+    win_params[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    win_params[24..32].copy_from_slice(&0x1fffu64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_WIN, 0x2, &win_params).0, 0);
+    let in_window = |userd_offset| {
+        ChannelParams {
+            error: 0,
+            gpfifo: 0x1_0000_0000,
+            flags: 0,
+            share: SHARE,
+            space: 0,
+            userd: CTX_WIN,
+            userd_offset,
+        }
+        .bytes()
+    };
+    // 0x1f00 + 512 bytes passes the window's end (and would fit USERD itself).
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x1f00))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x1200))
+            .0,
+        0
+    );
+    let ch = world.node.classes.channels.channel(client, CH1).unwrap();
+    assert_eq!(ch.userd_memory, USERD);
+    assert_eq!(ch.userd, 0x8100_2200);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CTX_WIN), 0);
 
     // Freeing the underlying USERD object directly (while CTX_DMA and CH0 exist) must retain token 1.
     assert_eq!(world.free(USERD), 0);

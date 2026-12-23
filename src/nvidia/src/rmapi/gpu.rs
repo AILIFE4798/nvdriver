@@ -5621,7 +5621,7 @@ pub enum Kind {
 
 /// A memory object's identity (`memory::Table::object_id`) as `Entry::ctxdma_memory_id` keeps it:
 /// the low 32 bits, never 0 for an object (0 means "no memory object").
-fn memory_id32(id: Option<u64>) -> u32 {
+pub(crate) fn memory_id32(id: Option<u64>) -> u32 {
     id.map_or(0, |id| (id as u32).max(1))
 }
 
@@ -7703,6 +7703,41 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let entry = self.entries[slot].as_ref()?;
         (entry.kind == Kind::ContextDma && entry.instance != 0)
             .then(|| (entry.instance, self.entry_ids.get(slot)))
+    }
+
+    /// The memory handle a `Kind::ContextDma` is bound to: its `instance`, while that still names
+    /// the memory object it named at construction (`ctxdma_memory_id`); `None` for anything else.
+    pub fn context_dma_memory(&self, client: u32, handle: u32) -> Option<u32> {
+        let entry = self.find(client, handle)?;
+        (entry.kind == Kind::ContextDma
+            && entry.instance != 0
+            && entry.ctxdma_memory_id != 0
+            && memory_id32(self.memory.object_id(client, entry.instance)) == entry.ctxdma_memory_id)
+            .then_some(entry.instance)
+    }
+
+    /// A copied (`dup`, import) `Kind::ContextDma` entry of `client`: binds it to the memory object
+    /// its `instance` names in `client`, or to none. The source's binding is to a memory object of
+    /// the source client, which a resolution in `client` never reaches, and a cross-client binding
+    /// would outlive that object (only the owning client's dependency walk frees the channels that
+    /// use it). Stock's copy keeps the source's Memory; here a copy resolves only to memory its own
+    /// client has under that handle, and freeing that memory takes the copy with it.
+    pub fn rebind_copied_context_dma(&mut self, client: u32, handle: u32) {
+        let Some(instance) = self
+            .find(client, handle)
+            .filter(|entry| entry.kind == Kind::ContextDma)
+            .map(|entry| entry.instance)
+        else {
+            return;
+        };
+        let id = if instance != 0 {
+            memory_id32(self.memory.object_id(client, instance))
+        } else {
+            0
+        };
+        if let Some(entry) = self.find_mut(client, handle) {
+            entry.ctxdma_memory_id = id;
+        }
     }
 
     /// Returns the monotonic instance identity of a live `Kind::ContextDma` entry.

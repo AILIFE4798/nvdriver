@@ -1519,6 +1519,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
+        self.classes
+            .rebind_copied_context_dma(obj.client, obj.handle);
         if src_entry.kind == Kind::VaSpace {
             let st = self
                 .classes
@@ -6305,6 +6307,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
+        self.classes
+            .rebind_copied_context_dma(obj.client, obj.handle);
         // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is,
         // reached through the export's own reference (the exported handle may be gone or reused by now)
         let st = match exp.rusd_ref {

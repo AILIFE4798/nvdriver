@@ -3065,17 +3065,28 @@ impl<A: RmAlloc> Table<A> {
                     cleanup_rm_group(self, engine);
                     return status::OBJECT_NOT_FOUND;
                 };
-                let slot_offset = userd_offset & !0x1ff;
+                // A context DMA alias names a window of its memory: `userd_offset` counts from the
+                // window's start, and the USERD record has to fit both the window and the memory.
+                // (For a memory handle the window is the whole object.)
+                let (window_start, window_len) = memory.window;
+                let Some(memory_offset) = window_start.checked_add(userd_offset) else {
+                    cleanup_rm_group(self, engine);
+                    return status::INVALID_ADDRESS;
+                };
+                let slot_offset = memory_offset & !0x1ff;
                 let in_bounds = userd_offset
                     .checked_add(fifo::USERD_BYTES as u64)
-                    .is_some_and(|end| end <= memory.size);
+                    .is_some_and(|end| end <= window_len)
+                    && memory_offset
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= memory.size);
                 match memory.backing {
                     Backing::Video {
                         offset: base,
                         scatter_id: 0,
                         ..
                     } => {
-                        let Some(addr) = base.checked_add(userd_offset) else {
+                        let Some(addr) = base.checked_add(memory_offset) else {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ADDRESS;
                         };
