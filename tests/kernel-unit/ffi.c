@@ -457,6 +457,12 @@ void nv_rs_test_set_gr_reset_seq(unsigned seq, unsigned done_seq, int done_rc)
     test_gr_reset_done_rc = done_rc;
 }
 unsigned nv_rs_runtime_gr_reset_seq(void *pci) { (void)pci; return test_gr_reset_seq; }
+int nv_rs_runtime_wait_gr_reset(void *pci, unsigned seq, unsigned timeout_ms)
+{
+    (void)pci;
+    (void)timeout_ms;
+    return seq != 0 && test_gr_reset_done_seq == seq ? test_gr_reset_done_rc : -115;
+}
 bool nv_rs_runtime_gr_reset_outcome(void *pci, unsigned seq, int *rc, bool *superseded)
 {
     bool done = seq != 0 && test_gr_reset_done_seq == seq;

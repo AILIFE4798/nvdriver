@@ -2608,6 +2608,13 @@ fn park_legacy_runtime(
                     nv_rs_runtime_stop_from_worker(pci);
                 }
             }
+            // The same for a selector a GR reset left with the bootstrap-only PMU session or,
+            // on the SEC2 route, in the runtime's handback.
+            if pmu.as_deref().is_some_and(|pmu| pmu.requires_retirement())
+                || gr_reset.is_some_and(|reset| reset.requires_retirement())
+            {
+                nv_rs_runtime_stop_from_worker(pci);
+            }
         }
     }
 }
@@ -2623,6 +2630,7 @@ fn serve_gp107_runtime(
     clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
     pmu: Option<&mut crate::gp107_firmware::PmuBootstrap<'_>>,
     gr: Option<(&GpuLease, &crate::gp107_gr::NonContextInit)>,
+    handback: Option<&crate::gp107_firmware::ApertureHandback>,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
@@ -2657,7 +2665,9 @@ fn serve_gp107_runtime(
         if events {
             crate::gp102_events::start(pci, resources.decoder_ready);
         }
-        let gr_reset = gr.map(|(lease, init)| crate::gp107_firmware::GrReset::new(lease, init, *resources));
+        let gr_reset = gr.map(|(lease, init)| {
+            crate::gp107_firmware::GrReset::new(lease, init, *resources, handback)
+        });
         let stopped = park_legacy_runtime(pci, clock, None, gr_reset.as_ref(), pmu);
         let abandoned = stopped == Ok(false);
         if events {
@@ -2718,8 +2728,18 @@ fn try_gp107_runtime_pmu(
         fb_bytes,
         graphics,
         board.as_ref(),
-        |resources, golden, clock, pmu| {
-            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, clock, pmu, Some((lease, graphics)))
+        |resources, golden, clock, pmu, handback| {
+            serve_gp107_runtime(
+                pci,
+                profile,
+                fb_bytes,
+                resources,
+                golden,
+                clock,
+                pmu,
+                Some((lease, graphics)),
+                Some(handback),
+            )
         },
     );
     note_gp107_retirement(pci);
@@ -2822,8 +2842,18 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None, None, Some((lease, &graphics)))
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden, handback| {
+        serve_gp107_runtime(
+            pci,
+            profile,
+            fb_bytes,
+            resources,
+            golden,
+            None,
+            None,
+            Some((lease, &graphics)),
+            Some(handback),
+        )
     });
     note_gp107_retirement(pci);
     result.map(|()| true)

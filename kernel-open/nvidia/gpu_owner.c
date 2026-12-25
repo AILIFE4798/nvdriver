@@ -1885,6 +1885,28 @@ bool nv_rs_runtime_gr_reset_outcome(struct nv_rs_pci *pci, u32 seq, int *rc, boo
     return done;
 }
 
+/* Waits, up to `timeout_ms`, for GR reset request `seq` to complete and returns its result;
+ * -EINPROGRESS while it still runs, -EBUSY when a later request superseded it. For a requester
+ * that got -EINPROGRESS and must keep the RM lock until the reset hands the PRAMIN window back. */
+int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci, u32 seq, unsigned int timeout_ms)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+    if (!owner)
+        return -ENODEV;
+    for (;;) {
+        int rc = -EIO;
+        bool superseded;
+        if (nv_rs_runtime_gr_reset_outcome(pci, seq, &rc, &superseded))
+            return rc;
+        if (superseded)
+            return -EBUSY;
+        if (time_after(jiffies, deadline))
+            return -EINPROGRESS;
+        wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(100));
+    }
+}
+
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);

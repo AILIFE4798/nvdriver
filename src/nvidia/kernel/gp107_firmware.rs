@@ -2219,6 +2219,11 @@ pub(crate) fn prepare_runtime_pmu(
     Ok((firmware, board))
 }
 
+/// The PRAMIN selector a runtime without clock control or a PMU session (the SEC2 route) must
+/// restore at its end, when `GrReset` could not close its window; read by `run_runtime_inner`
+/// into the cycle's `restore_selector`, as the other two keep theirs.
+pub(crate) type ApertureHandback = core::cell::Cell<Option<u32>>;
+
 /// The PMU session of a runtime without clock control (the bootstrap-only session), kept attached
 /// until unload so `GrReset` can bootstrap FECS/GPCCS through it again after a GR reset.
 pub(crate) struct PmuBootstrap<'runtime> {
@@ -2226,6 +2231,13 @@ pub(crate) struct PmuBootstrap<'runtime> {
     /// The PRAMIN selector to restore when `GrReset` could not close its window (as in
     /// `RuntimeClockControl`); handed to the cycle's `restore_selector` at the end of the runtime.
     aperture_to_restore: Option<u32>,
+}
+
+impl PmuBootstrap<'_> {
+    /// A selector waits for restoration: the runtime must retire (teardown restores it).
+    pub(crate) fn requires_retirement(&self) -> bool {
+        self.aperture_to_restore.is_some()
+    }
 }
 
 /// `GrReset::run` failed after the GR PMC cycle: FECS/GPCCS are not running again and GR is
@@ -2324,6 +2336,8 @@ pub(crate) struct GrReset<'a> {
     /// that arrives after its timeout stays at the message tail and would be taken for (or
     /// rejected as) the answer to a later request.
     sec2_poisoned: core::cell::Cell<bool>,
+    /// Where the selector goes when neither clock control nor a PMU session can keep it.
+    handback: Option<&'a ApertureHandback>,
 }
 
 impl<'a> GrReset<'a> {
@@ -2331,13 +2345,20 @@ impl<'a> GrReset<'a> {
         lease: &'a GpuLease,
         graphics: &'a NonContextInit,
         resources: Gp107RuntimeResources,
+        handback: Option<&'a ApertureHandback>,
     ) -> Self {
         Self {
             lease,
             graphics,
             resources,
             sec2_poisoned: core::cell::Cell::new(false),
+            handback,
         }
+    }
+
+    /// A selector this reset could not restore waits in the handback: the runtime must retire.
+    pub(crate) fn requires_retirement(&self) -> bool {
+        self.handback.is_some_and(|handback| handback.get().is_some())
     }
 
     /// Runs on the runtime thread while the RC requester holds the node lock and waits, so it
@@ -2365,6 +2386,7 @@ impl<'a> GrReset<'a> {
         }
         if clock.as_ref().is_some_and(|c| c.aperture_to_restore.is_some())
             || pmu.as_ref().is_some_and(|p| p.aperture_to_restore.is_some())
+            || self.requires_retirement()
         {
             return refuse(2, -5);
         }
@@ -2411,6 +2433,8 @@ impl<'a> GrReset<'a> {
                 clock.aperture_to_restore = Some(original);
             } else if let Some(pmu) = pmu {
                 pmu.aperture_to_restore = Some(original);
+            } else if let Some(handback) = self.handback {
+                handback.set(Some(original));
             }
             // Once GR was cycled, a reset that cannot finish cleanly leaves it unusable.
             return if touched { GR_RESET_BROKEN } else { error };
@@ -2493,7 +2517,11 @@ impl PreparedFirmware {
         shadow: u64,
         fb_bytes: u64,
         graphics: &NonContextInit,
-        run: impl FnOnce(&Gp107RuntimeResources, Option<ImageBuffer>) -> Result<(), Gp107RuntimeError>,
+        run: impl FnOnce(
+            &Gp107RuntimeResources,
+            Option<ImageBuffer>,
+            &ApertureHandback,
+        ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
         self.run_runtime_inner(
             lease,
@@ -2501,7 +2529,7 @@ impl PreparedFirmware {
             fb_bytes,
             graphics,
             None,
-            |resources, golden, _, _| run(resources, golden),
+            |resources, golden, _, _, handback| run(resources, golden, handback),
         )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
@@ -2521,6 +2549,7 @@ impl PreparedFirmware {
             Option<ImageBuffer>,
             Option<&mut RuntimeClockControl<'_, '_>>,
             Option<&mut PmuBootstrap<'_>>,
+            &ApertureHandback,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
         use Gp107ClockRunError::{Fallback, Fatal};
@@ -2602,6 +2631,7 @@ impl PreparedFirmware {
         }
 
         let mut aperture_to_restore = None;
+        let handback = ApertureHandback::new(None);
         let result = cycle
             .resources()
             .map_err(Gp107RuntimeError::Clean)
@@ -2629,10 +2659,12 @@ impl PreparedFirmware {
                     ),
                     _ => (None, None),
                 };
-                let result = run(&resources, golden, control.as_mut(), bootstrap.as_mut());
+                let result =
+                    run(&resources, golden, control.as_mut(), bootstrap.as_mut(), &handback);
                 aperture_to_restore = control
                     .and_then(|control| control.aperture_to_restore)
-                    .or_else(|| bootstrap.and_then(|bootstrap| bootstrap.aperture_to_restore));
+                    .or_else(|| bootstrap.and_then(|bootstrap| bootstrap.aperture_to_restore))
+                    .or_else(|| handback.get());
                 result
             });
         cycle.restore_selector = aperture_to_restore;

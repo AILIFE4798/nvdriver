@@ -108,6 +108,7 @@ unsafe extern "C" {
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_gr_reset_seq(pci: *mut c_void) -> u32;
+    fn nv_rs_runtime_wait_gr_reset(pci: *mut c_void, seq: u32, timeout_ms: u32) -> i32;
     fn nv_rs_runtime_gr_reset_outcome(
         pci: *mut c_void,
         seq: u32,
@@ -758,6 +759,14 @@ struct GrResetOutcome {
     /// runtime is still resetting it after the request's deadline (`-EINPROGRESS`).
     keep_fenced: bool,
 }
+
+/// How long RC keeps waiting, holding the node lock, for a GP107 runtime GR reset that is still
+/// running after the request's own deadline (`nv_rs_runtime_request_gr_reset`, 2 x 5 s).
+const GR_RESET_OVERDUE_WAIT_MS: u32 = 30_000;
+
+/// How often a failed scheduling restore of a successfully reset GR asks for another service pass
+/// before it waits for the next poll (a register that keeps failing means the device is gone).
+const GR_FENCE_RESTORE_RETRIES: u8 = 16;
 
 impl GrResetOutcome {
     const ERR_EBUSY: i32 = -16;
@@ -1748,6 +1757,8 @@ pub struct LiveEngine {
     /// (`nv_rs_runtime_gr_reset_seq`); 0 when the fence waits for no reset (GR broken, or the
     /// reset it waited for failed or was superseded).
     gr_fence_seq: u32,
+    /// Service passes a failed restore of a lifted fence has requested so far.
+    gr_fence_restore_retries: u8,
     /// Video runlists (`NV_PFIFO_SCHED_DISABLE` bits) left disabled by a context setup that may
     /// have stored its pointer (`decide_restore`): no later video object is set up on them, and
     /// only the engine's teardown re-enables them.
@@ -2021,6 +2032,7 @@ impl LiveEngine {
             golden_shadow: GoldenShadow::empty(),
             gr_sched_fence: 0,
             gr_fence_seq: 0,
+            gr_fence_restore_retries: 0,
             video_sched_hold: 0,
             gp107_graphics: None,
             tsg_gr_ctxs: KernelVec::new(),
@@ -2565,7 +2577,7 @@ impl LiveEngine {
 
     /// Scheduling-disable bits a runlist restore must leave set: HBM's and the GR reset fence.
     fn sched_held(&self) -> u32 {
-        self.hbm_sched_held() | self.gr_sched_fence
+        self.hbm_sched_held() | self.gr_sched_fence | self.video_sched_hold
     }
 
     /// Re-enables scheduling of `rl_bit` (`NV_PFIFO_SCHED_DISABLE`), leaving held bits set.
@@ -2593,6 +2605,17 @@ impl LiveEngine {
                 self.settle_gr_reset_fence();
             }
         } else if reset_rc == 0 {
+            // A completed reset lifts the fence through the same checked restore as an overdue
+            // one, so a restore that fails keeps it for a retry.
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gr_sched_fence & rl_bit != 0 {
+                let seq = unsafe { nv_rs_runtime_gr_reset_seq(self.pci) };
+                if seq != 0 {
+                    self.gr_fence_seq = seq;
+                    self.settle_gr_reset_fence();
+                    return;
+                }
+            }
             self.gr_sched_fence &= !rl_bit;
             if self.gr_sched_fence == 0 {
                 self.gr_fence_seq = 0;
@@ -2622,6 +2645,11 @@ impl LiveEngine {
                 if self.restore_fenced_runlists_checked(self.gr_sched_fence) {
                     self.gr_sched_fence = 0;
                     self.gr_fence_seq = 0;
+                    self.gr_fence_restore_retries = 0;
+                } else if self.gr_fence_restore_retries < GR_FENCE_RESTORE_RETRIES {
+                    // Nothing else may wake the worker: ask for another pass.
+                    self.gr_fence_restore_retries += 1;
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
                 }
             } else if done || superseded {
                 self.gr_fence_seq = 0;
@@ -7617,6 +7645,7 @@ impl LiveEngine {
         // The GR the fence guarded is gone with this runtime; a reused slot starts unfenced.
         self.gr_sched_fence = 0;
         self.gr_fence_seq = 0;
+        self.gr_fence_restore_retries = 0;
         self.video_sched_hold = 0;
     }
 
@@ -8973,6 +9002,7 @@ impl LiveEngine {
         // A fresh runtime brings GR up again: no fence or hold of an earlier one applies.
         self.gr_sched_fence = 0;
         self.gr_fence_seq = 0;
+        self.gr_fence_restore_retries = 0;
         self.video_sched_hold = 0;
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -9591,7 +9621,20 @@ impl LiveEngine {
                 || (fecs_ctx & 0x8000_0000) != 0
                 || (self.rd32(0x2640) & 0x8000_0000) != 0)
         {
-            let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+            let mut reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+            // The GP107 runtime's reset borrows the PRAMIN window on the assumption that RC holds
+            // the node lock until it ends: a reset past the request's deadline is waited for here
+            // (bounded; every step of `GrReset` has its own timeout), so RM never uses the window
+            // while the runtime still does. Only a reset that outlasts this too stays fenced.
+            if reset_rc == GrResetOutcome::ERR_EINPROGRESS && self.gp107_gr_reset_available() {
+                reset_rc = unsafe {
+                    nv_rs_runtime_wait_gr_reset(
+                        self.pci,
+                        nv_rs_runtime_gr_reset_seq(self.pci),
+                        GR_RESET_OVERDUE_WAIT_MS,
+                    )
+                };
+            }
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01df, reset_rc as u32) };
             let outcome = GrResetOutcome::of(reset_rc, allow_gr0_reset);
             if outcome.discard_golden {
@@ -14807,8 +14850,14 @@ mod tests {
     ) {
     }
 
+    std::thread_local! {
+        static PGRAPH_POLL_REQUESTS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(_gpu_id: u32) {}
+    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(_gpu_id: u32) {
+        PGRAPH_POLL_REQUESTS.with(|n| n.set(n.get() + 1));
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(
@@ -16800,6 +16849,85 @@ mod tests {
         }
         eng.clear_and_free();
         drop(mock);
+    }
+
+    /// A reset that completes synchronously lifts the fence only through the checked restore: a
+    /// restore that fails keeps the fence and asks for another service pass, which retries it.
+    #[test]
+    fn a_completed_reset_keeps_the_fence_until_the_restore_succeeds() {
+        unsafe extern "C" {
+            fn nv_rs_test_set_gr_reset(rc: i32, in_flight: bool);
+            fn nv_rs_test_set_gr_reset_seq(seq: u32, done_seq: u32, done_rc: i32);
+        }
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(SCHED_DISABLE_REG, 0x1)]);
+        eng.apply_gr_reset_fence(GrResetOutcome::of(-131, false), -131, 1);
+        unsafe {
+            nv_rs_test_set_gr_reset(-95, false);
+            nv_rs_test_set_gr_reset_seq(3, 3, 0);
+        }
+        let polls = PGRAPH_POLL_REQUESTS.with(core::cell::Cell::get);
+        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        eng.apply_gr_reset_fence(GrResetOutcome::of(0, false), 0, 1);
+        assert_eq!((eng.gr_sched_fence, eng.gr_fence_seq), (1, 3));
+        assert_eq!(PGRAPH_POLL_REQUESTS.with(core::cell::Cell::get), polls + 1);
+        mock.with(|m| {
+            m.fail_bus_flush_after = None;
+            m.read_seq.insert(SCHED_DISABLE_REG, [0x1, 0x0].into_iter().collect());
+        });
+        eng.settle_gr_reset_fence();
+        assert_eq!((eng.gr_sched_fence, eng.gr_fence_seq), (0, 0));
+        unsafe { nv_rs_test_set_gr_reset_seq(0, 0, 0) };
+        eng.clear_and_free();
+    }
+
+    /// On GP107, a reset still running past the request's deadline is waited for while RC holds the
+    /// node lock (the runtime borrows the PRAMIN window): one that then succeeds sets no fence,
+    /// one that outlasts the wait stays fenced.
+    #[test]
+    fn rc_waits_for_an_overdue_gp107_reset() {
+        unsafe extern "C" {
+            fn nv_rs_test_set_gr_reset(rc: i32, in_flight: bool);
+            fn nv_rs_test_set_gr_reset_seq(seq: u32, done_seq: u32, done_rc: i32);
+        }
+        for (done_seq, fenced) in [(4, 0), (3, 1)] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            arm_verified_gp107(&mut eng, mock.pci(), 76, 9, 6, 44);
+            mock.with(|m| {
+                m.plain_regs.insert(SCHED_DISABLE_REG, 0);
+                m.plain_regs.insert(0x40_0700, 1);
+                m.plain_regs.insert(0x40_9b00, 0);
+            });
+            unsafe {
+                nv_rs_test_set_gr_reset(-115, false);
+                nv_rs_test_set_gr_reset_seq(4, done_seq, 0);
+            }
+            eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| true, None);
+            assert_eq!(eng.gr_sched_fence, fenced, "done {done_seq}");
+            // Only a reset that ended hands GR back to RC, which then preempts the runlist.
+            assert_eq!(
+                !mock_writes_to(RUNLIST_PREEMPT_REG).is_empty(),
+                fenced == 0,
+                "done {done_seq}"
+            );
+            unsafe {
+                nv_rs_test_set_gr_reset(-95, false);
+                nv_rs_test_set_gr_reset_seq(0, 0, 0);
+            }
+            eng.clear_and_free();
+        }
+    }
+
+    /// RC's scheduling restore leaves a held video runlist disabled, like HBM's and the GR fence.
+    #[test]
+    fn rc_restore_keeps_a_video_hold() {
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(SCHED_DISABLE_REG, 0x2)]);
+        eng.video_sched_hold = 1 << 1;
+        eng.restore_runlist_scheduling(1 << 1);
+        assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [0x2]);
+        eng.clear_and_free();
     }
 
     /// A video context setup that may have stored its pointer leaves its runlist disabled until

@@ -168,6 +168,7 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci);
 bool nv_rs_runtime_gr_reset_in_flight(struct nv_rs_pci *pci);
 u32 nv_rs_runtime_gr_reset_seq(struct nv_rs_pci *pci);
 bool nv_rs_runtime_gr_reset_outcome(struct nv_rs_pci *pci, u32 seq, int *rc, bool *superseded);
+int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci, u32 seq, unsigned int timeout_ms);
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4);
 void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6);
