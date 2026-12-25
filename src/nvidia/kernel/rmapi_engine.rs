@@ -7,7 +7,7 @@
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
-use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 pub use nv_rs_core::gpu::chip_arch::EngineArchMode;
@@ -662,6 +662,48 @@ const GR_RESET_DEFER_POLL: u32 = 1 << 0;
 const GR_RESET_DEFER_IRQ_REARM: u32 = 1 << 1;
 /// A GR reset that was still running when RC's request returned completed successfully.
 const GR_RESET_DEFER_LATE_OK: u32 = 1 << 2;
+/// No GR reset result recorded (`GR_RESET_RESULT_RC`).
+const GR_RESET_NO_RESULT: i32 = i32::MIN;
+/// The latest GR reset completion per runtime (`pci`), whether or not a deferral waited on it:
+/// a reset can complete between RC's `-EINPROGRESS` and the registration of its deferral.
+static GR_RESET_RESULT_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+static GR_RESET_RESULT_RC: [AtomicI32; MAX_LIVE_GPUS] =
+    [const { AtomicI32::new(GR_RESET_NO_RESULT) }; MAX_LIVE_GPUS];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn record_gr_reset_result(pci: *mut c_void, rc: i32) {
+    let mut free = None;
+    for i in 0..MAX_LIVE_GPUS {
+        let slot = GR_RESET_RESULT_PCI[i].load(Ordering::Acquire);
+        if slot == pci {
+            GR_RESET_RESULT_RC[i].store(rc, Ordering::Release);
+            return;
+        }
+        if slot.is_null() && free.is_none() {
+            free = Some(i);
+        }
+    }
+    if let Some(i) = free
+        && GR_RESET_RESULT_PCI[i]
+            .compare_exchange(core::ptr::null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        GR_RESET_RESULT_RC[i].store(rc, Ordering::Release);
+    }
+}
+
+/// Takes the latest recorded GR reset result of `pci` (`None` when none is recorded).
+#[cfg(not(nv_rs_edu_guest))]
+fn take_gr_reset_result(pci: *mut c_void) -> Option<i32> {
+    for i in 0..MAX_LIVE_GPUS {
+        if !pci.is_null() && GR_RESET_RESULT_PCI[i].load(Ordering::Acquire) == pci {
+            let rc = GR_RESET_RESULT_RC[i].swap(GR_RESET_NO_RESULT, Ordering::AcqRel);
+            return (rc != GR_RESET_NO_RESULT).then_some(rc);
+        }
+    }
+    None
+}
 static GR_RESET_DEFER_GPU: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
 static GR_RESET_DEFER_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
@@ -744,6 +786,7 @@ pub(crate) fn note_gr_reset_result(pci: *mut c_void, rc: i32) {
     if pci.is_null() {
         return;
     }
+    record_gr_reset_result(pci, rc);
     for i in 0..MAX_LIVE_GPUS {
         if GR_RESET_DEFER_PCI[i].load(Ordering::Acquire) == pci {
             if rc != 0 {
@@ -759,7 +802,8 @@ pub(crate) fn note_gr_reset_result(pci: *mut c_void, rc: i32) {
 /// RC is about to request a GR reset: a recorded success of an earlier one says nothing
 /// about the new request.
 #[cfg(not(nv_rs_edu_guest))]
-fn withdraw_late_gr_reset_result(gpu_id: u32) {
+fn withdraw_late_gr_reset_result(gpu_id: u32, pci: *mut c_void) {
+    let _ = take_gr_reset_result(pci);
     for i in 0..MAX_LIVE_GPUS {
         if gpu_id != 0 && GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
             GR_RESET_DEFER_FLAGS[i].fetch_and(!GR_RESET_DEFER_LATE_OK, Ordering::SeqCst);
@@ -2613,10 +2657,14 @@ impl LiveEngine {
         if outcome.keep_fenced {
             self.gr_sched_fence |= rl_bit;
             // A reset still running past the deadline reports its end through the deferred
-            // flags (`note_gr_reset_result`), which lifts the fence once it succeeded.
+            // flags (`note_gr_reset_result`), which lifts the fence once it succeeded. One that
+            // completed before the deferral was registered left its result behind instead.
             #[cfg(not(nv_rs_edu_guest))]
             if reset_rc == GrResetOutcome::ERR_EINPROGRESS {
                 mark_poll_after_gr_reset(self.gpu_id, self.pci);
+                if !is_gr_reset_in_flight(self.pci) && take_gr_reset_result(self.pci) == Some(0) {
+                    self.gr_sched_fence &= !rl_bit;
+                }
             }
         } else if reset_rc == 0 {
             self.gr_sched_fence &= !rl_bit;
@@ -9571,7 +9619,7 @@ impl LiveEngine {
                 || (self.rd32(0x2640) & 0x8000_0000) != 0)
         {
             #[cfg(not(nv_rs_edu_guest))]
-            withdraw_late_gr_reset_result(self.gpu_id);
+            withdraw_late_gr_reset_result(self.gpu_id, self.pci);
             let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01df, reset_rc as u32) };
             let outcome = GrResetOutcome::of(reset_rc, allow_gr0_reset);
@@ -16717,10 +16765,32 @@ mod tests {
         // A success recorded before a new request does not count for it.
         eng.apply_gr_reset_fence(GrResetOutcome::of(-115, false), -115, 1);
         note_gr_reset_result(pci, 0);
-        withdraw_late_gr_reset_result(gpu);
+        withdraw_late_gr_reset_result(gpu, pci);
         assert!(!take_gr_reset_deferred(gpu).late_ok);
         clear_gr_reset_deferred(gpu);
         eng.clear_and_free();
+    }
+
+    /// The overdue reset completes between RC's `-EINPROGRESS` and the registration of its
+    /// deferral: the success is not lost, and no fence is set. A failed completion in the same
+    /// window keeps the fence.
+    #[test]
+    fn an_overdue_gr_reset_that_completes_before_its_deferral_sets_no_fence() {
+        for (rc, fenced) in [(0, 0), (-131, 1)] {
+            let mock = MockPraminGuard::install();
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[(SCHED_DISABLE_REG, 0x1)]);
+            let (gpu, pci) = (eng.gpu_id, eng.pci);
+            clear_gr_reset_deferred(gpu);
+            withdraw_late_gr_reset_result(gpu, pci);
+            // The request returned -EINPROGRESS; the runtime then completed (no reset is in
+            // flight any more) before RC registered its deferral.
+            note_gr_reset_result(pci, rc);
+            eng.apply_gr_reset_fence(GrResetOutcome::of(-115, false), -115, 1);
+            assert_eq!(eng.gr_sched_fence, fenced, "completed with {rc}");
+            clear_gr_reset_deferred(gpu);
+            let _ = take_gr_reset_result(pci);
+            eng.clear_and_free();
+        }
     }
 
     /// Recovery of a channel outside the graphics runlist (a copy engine's) never asks the
