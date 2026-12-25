@@ -5797,7 +5797,15 @@ unsafe fn rc_recover_fault_inner(
             } else {
                 let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
-                if let Some(gpu) = node.gpus.facts_mut(gpu_id) {
+                // For deferred PGRAPH faults, resolve whether the faulting channel is still
+                // live BEFORE force-clearing PGRAPH ESRs or touching runlist scheduling, so
+                // a late worker for an already-closed or retiring channel never swallows
+                // another live channel's exception or disrupts shared runlist 0.
+                let deferred_miss =
+                    deferred && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
+                // Only a fault that is recovered here is recorded: a late deferred fault of a
+                // channel that is gone would overwrite another context's saved error state.
+                if !deferred_miss && let Some(gpu) = node.gpus.facts_mut(gpu_id) {
                     // Only GP10x: elsewhere the value is not known to match stock's hwwWarpEsr.
                     let gp10x =
                         nv_rs_core::gpu::chip_arch::BootId::decode(gpu.boot0, 0).is_gp10x();
@@ -5829,12 +5837,6 @@ unsafe fn rc_recover_fault_inner(
                         inst_ptr,
                     );
                 }
-                // For deferred PGRAPH faults, resolve whether the faulting channel is still
-                // live BEFORE force-clearing PGRAPH ESRs or touching runlist scheduling, so
-                // a late worker for an already-closed or retiring channel never swallows
-                // another live channel's exception or disrupts shared runlist 0.
-                let deferred_miss =
-                    deferred && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
                 let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if deferred_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
                     if !pre_reset_in_flight && irq_quiesced {
@@ -6087,11 +6089,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
-            if deferred_rearm
-                && let Some(eng) = engines.by_gpu_mut(gpu_id)
-            {
-                eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+            let deferred = crate::rmapi_engine::take_gr_reset_deferred(gpu_id);
+            if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+                // An overdue reset that completed lifts its fence (no reset is in flight here:
+                // checked above).
+                if deferred.late_ok && !crate::rmapi_engine::is_gr_reset_in_flight(eng.pci) {
+                    eng.lift_gr_reset_fence();
+                }
+                if deferred.irq_rearm {
+                    eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+                }
             }
             engines.service_interrupts_for_gpu(gpu_id);
             engines

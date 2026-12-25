@@ -147,6 +147,9 @@ impl Engine for RecordingEngine {
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
     }
+    fn video_object_alloc(&mut self, _: u32, _: u32, _: u32, _: Instance, _: u32) -> NvStatus {
+        self.result("video_object_alloc")
+    }
     fn uses_gp107_ramfc(&self, _: u32) -> bool {
         self.gp107_ramfc
     }
@@ -5015,6 +5018,61 @@ fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
             .0,
         0
     );
+}
+
+/// A GP107 video object (NVDEC or NVENC; the test fixture offers NVENC) whose context allocation
+/// fails with NO_MEMORY, before anything names the context, leaves the channel's engine
+/// assignment as it was, so another engine can still be bound. A failure that may follow an
+/// installed context keeps the video runlist.
+#[test]
+fn a_failed_video_context_allocation_keeps_the_channels_runlist() {
+    for (failure, keeps_decoder) in [(status::NO_MEMORY, false), (status::INVALID_STATE, true)] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.engine.gp107_ramfc = true;
+        world.engine.encoder_runlist = Some(2);
+        world.populate(world.client);
+        assert_eq!(
+            world
+                .alloc(
+                    DEVICE,
+                    TSG,
+                    channel::CLASS_GROUP,
+                    &group_params(0, SPACE, 1)
+                )
+                .0,
+            0
+        );
+        let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+                .0,
+            0
+        );
+        world.engine.fail = Some(("video_object_alloc", failure));
+        let params = [0u8; 12];
+        assert_eq!(
+            world
+                .alloc(CH0, 0x5c00_0050, channel::CLASS_NVENC_GP104, &params)
+                .0,
+            failure.0
+        );
+        let table = &world.node.classes.channels;
+        assert!(table.object(world.client, 0x5c00_0050).is_none());
+        assert_eq!(
+            table.channel(world.client, CH0).unwrap().runlist_set,
+            keeps_decoder,
+            "{failure:?}"
+        );
+        assert_eq!(
+            table.group(world.client, TSG).unwrap().runlist_assigned,
+            keeps_decoder,
+            "{failure:?}"
+        );
+    }
 }
 
 #[test]

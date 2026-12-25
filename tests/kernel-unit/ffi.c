@@ -428,12 +428,25 @@ void nv_rs_gsp_log(void *, u32, u32, u32) {}
  * (no reset available) and not in flight. */
 static _Thread_local int test_gr_reset_rc = -95;
 static _Thread_local bool test_gr_reset_in_flight;
+static _Thread_local unsigned test_gr_reset_requests;
 void nv_rs_test_set_gr_reset(int rc, bool in_flight)
 {
     test_gr_reset_rc = rc;
     test_gr_reset_in_flight = in_flight;
 }
-int nv_rs_runtime_request_gr_reset(void *pci) { (void)pci; return test_gr_reset_rc; }
+/* How many GR resets RC requested since the last call. */
+unsigned nv_rs_test_take_gr_reset_requests(void)
+{
+    unsigned n = test_gr_reset_requests;
+    test_gr_reset_requests = 0;
+    return n;
+}
+int nv_rs_runtime_request_gr_reset(void *pci)
+{
+    (void)pci;
+    test_gr_reset_requests++;
+    return test_gr_reset_rc;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
