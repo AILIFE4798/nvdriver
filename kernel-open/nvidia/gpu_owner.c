@@ -81,6 +81,11 @@ struct nv_rs_gpu_owner {
     spinlock_t runtime_gr_reset_spin;
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
+    /* Under runtime_gr_reset_spin: the number of the latest request, and the number and
+     * result of the latest completion (set in the same section that marks the slot idle). */
+    u32 runtime_gr_reset_seq;
+    u32 runtime_gr_reset_done_seq;
+    int runtime_gr_reset_done_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
@@ -1840,10 +1845,44 @@ void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
      * requester's sleeping mutex. */
     spin_lock(&owner->runtime_gr_reset_spin);
     owner->runtime_gr_reset_rc = rc;
+    owner->runtime_gr_reset_done_seq = owner->runtime_gr_reset_seq;
+    owner->runtime_gr_reset_done_rc = rc;
     atomic_set_release(&owner->runtime_gr_reset_state, 0);
     complete(&owner->runtime_gr_reset_done);
     atomic_set_release(&owner->runtime_gr_reset_state, 0);
     spin_unlock(&owner->runtime_gr_reset_spin);
+}
+
+/* The number of the latest GR reset request (0: none yet). */
+u32 nv_rs_runtime_gr_reset_seq(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    u32 seq;
+    if (!owner)
+        return 0;
+    spin_lock(&owner->runtime_gr_reset_spin);
+    seq = owner->runtime_gr_reset_seq;
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    return seq;
+}
+
+/* Whether GR reset request `seq` has completed, with its result in *rc. A later request
+ * supersedes it: then *superseded is set and false is returned. */
+bool nv_rs_runtime_gr_reset_outcome(struct nv_rs_pci *pci, u32 seq, int *rc, bool *superseded)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    bool done;
+    *superseded = false;
+    if (!owner || seq == 0)
+        return false;
+    spin_lock(&owner->runtime_gr_reset_spin);
+    done = owner->runtime_gr_reset_done_seq == seq;
+    if (done)
+        *rc = owner->runtime_gr_reset_done_rc;
+    else
+        *superseded = owner->runtime_gr_reset_seq != seq;
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    return done;
 }
 
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
@@ -1866,6 +1905,7 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     }
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
+    owner->runtime_gr_reset_seq = owner->runtime_gr_reset_seq + 1 ?: 1;
     atomic_set_release(&owner->runtime_gr_reset_state, 1);
     spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
@@ -1999,6 +2039,9 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
+    owner->runtime_gr_reset_seq = 0;
+    owner->runtime_gr_reset_done_seq = 0;
+    owner->runtime_gr_reset_done_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;

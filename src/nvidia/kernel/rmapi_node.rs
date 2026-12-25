@@ -6089,14 +6089,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let deferred = crate::rmapi_engine::take_gr_reset_deferred(gpu_id);
+            let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
             if let Some(eng) = engines.by_gpu_mut(gpu_id) {
-                // An overdue reset that completed lifts its fence (no reset is in flight here:
-                // checked above).
-                if deferred.late_ok && !crate::rmapi_engine::is_gr_reset_in_flight(eng.pci) {
-                    eng.lift_gr_reset_fence();
-                }
-                if deferred.irq_rearm {
+                // An overdue reset that completed successfully lifts its fence.
+                eng.settle_gr_reset_fence();
+                if deferred_rearm {
                     eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
                 }
             }

@@ -447,6 +447,25 @@ int nv_rs_runtime_request_gr_reset(void *pci)
     test_gr_reset_requests++;
     return test_gr_reset_rc;
 }
+/* The runtime's reset numbering: the latest request, and the latest completion and its result. */
+static _Thread_local unsigned test_gr_reset_seq, test_gr_reset_done_seq;
+static _Thread_local int test_gr_reset_done_rc;
+void nv_rs_test_set_gr_reset_seq(unsigned seq, unsigned done_seq, int done_rc)
+{
+    test_gr_reset_seq = seq;
+    test_gr_reset_done_seq = done_seq;
+    test_gr_reset_done_rc = done_rc;
+}
+unsigned nv_rs_runtime_gr_reset_seq(void *pci) { (void)pci; return test_gr_reset_seq; }
+bool nv_rs_runtime_gr_reset_outcome(void *pci, unsigned seq, int *rc, bool *superseded)
+{
+    bool done = seq != 0 && test_gr_reset_done_seq == seq;
+    (void)pci;
+    *superseded = !done && test_gr_reset_seq != seq;
+    if (done)
+        *rc = test_gr_reset_done_rc;
+    return done;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)

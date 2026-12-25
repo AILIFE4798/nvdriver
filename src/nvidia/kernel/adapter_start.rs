@@ -2555,7 +2555,6 @@ fn park_legacy_runtime(
                         crate::gp102_events::rearm_after_gr_reset(pci);
                     }
                     nv_rs_runtime_gr_reset_complete(pci, rc);
-                    crate::rmapi_engine::note_gr_reset_result(pci, rc);
                     crate::rmapi_engine::notify_gr_reset_complete(pci);
                 }
                 2 => {
