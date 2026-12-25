@@ -2596,23 +2596,23 @@ impl LiveEngine {
             self.gr_sched_fence |= rl_bit;
             self.gr_fence_seq = 0;
             // A reset still running past the deadline: the fence waits for that request's
-            // completion (`settle_gr_reset_fence`, also run by every interrupt service pass,
-            // which the completion wakes). It may already have completed.
+            // completion (`settle_gr_reset_fence`, run at the end of RC's cleanup and by every
+            // interrupt service pass, which the completion wakes). It may already have completed.
             #[cfg(not(nv_rs_edu_guest))]
             if reset_rc == GrResetOutcome::ERR_EINPROGRESS {
                 self.gr_fence_seq = unsafe { nv_rs_runtime_gr_reset_seq(self.pci) };
                 mark_poll_after_gr_reset(self.gpu_id, self.pci);
-                self.settle_gr_reset_fence();
             }
         } else if reset_rc == 0 {
             // A completed reset lifts the fence through the same checked restore as an overdue
-            // one, so a restore that fails keeps it for a retry.
+            // one, so a restore that fails keeps it for a retry. Only recorded here: the lift
+            // waits for the end of RC's cleanup (FECS's current context, PFIFO state), so no
+            // healthy group becomes resident before that.
             #[cfg(not(nv_rs_edu_guest))]
             if self.gr_sched_fence & rl_bit != 0 {
                 let seq = unsafe { nv_rs_runtime_gr_reset_seq(self.pci) };
                 if seq != 0 {
                     self.gr_fence_seq = seq;
-                    self.settle_gr_reset_fence();
                     return;
                 }
             }
@@ -9721,6 +9721,8 @@ impl LiveEngine {
         //    Not after a GR reset that broke GR or is still running past the request's
         //    deadline (`gr_sched_fence`, kept across later recoveries): no admitted work reaches
         //    a GR being reset or left without FECS/GPCCS.
+        //    A fence whose reset completed is lifted here, after the cleanup above.
+        self.settle_gr_reset_fence();
         self.restore_runlist_scheduling(rl_bit);
 
         // 7. Acknowledge PFIFO runlist and top-level PFIFO interrupts.
@@ -16815,13 +16817,16 @@ mod tests {
         assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [0x10]);
         eng.clear_and_free();
         drop(mock);
-        // Completed before the fence was set: no fence left.
+        // Completed before the fence was set: lifted by the next settle (RC's last step).
         let (mock, mut eng) = fence(6, 6, 0, false);
+        assert_eq!((eng.gr_sched_fence, eng.gr_fence_seq), (1, 6));
+        eng.settle_gr_reset_fence();
         assert_eq!(eng.gr_sched_fence, 0);
         eng.clear_and_free();
         drop(mock);
         // Completed broken: fenced, with nothing to wait for.
         let (mock, mut eng) = fence(7, 7, -131, false);
+        eng.settle_gr_reset_fence();
         assert_eq!((eng.gr_sched_fence, eng.gr_fence_seq), (1, 0));
         eng.clear_and_free();
         drop(mock);
@@ -16867,8 +16872,12 @@ mod tests {
             nv_rs_test_set_gr_reset_seq(3, 3, 0);
         }
         let polls = PGRAPH_POLL_REQUESTS.with(core::cell::Cell::get);
-        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        // Recorded only: the lift waits for the end of RC's cleanup.
         eng.apply_gr_reset_fence(GrResetOutcome::of(0, false), 0, 1);
+        assert_eq!((eng.gr_sched_fence, eng.gr_fence_seq), (1, 3));
+        assert!(mock_writes_to(SCHED_DISABLE_REG).is_empty());
+        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        eng.settle_gr_reset_fence();
         assert_eq!((eng.gr_sched_fence, eng.gr_fence_seq), (1, 3));
         assert_eq!(PGRAPH_POLL_REQUESTS.with(core::cell::Cell::get), polls + 1);
         mock.with(|m| {
@@ -16917,6 +16926,44 @@ mod tests {
             }
             eng.clear_and_free();
         }
+    }
+
+    /// A fence met by a successful reset is lifted only at the end of RC's cleanup: the write that
+    /// re-enables the graphics runlist comes after FECS's current-context clear.
+    #[test]
+    fn a_lifted_fence_resumes_graphics_after_rc_cleanup() {
+        unsafe extern "C" {
+            fn nv_rs_test_set_gr_reset(rc: i32, in_flight: bool);
+            fn nv_rs_test_set_gr_reset_seq(seq: u32, done_seq: u32, done_rc: i32);
+        }
+        const FAULT_INST: u64 = 0x7_7900_0000;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 76, 9, 6, 44);
+        mock.with(|m| {
+            m.plain_regs.insert(0x40_0700, 1);
+            m.plain_regs.insert(0x40_9b00, 0x8000_0000 | (FAULT_INST >> 12) as u32);
+            m.plain_regs.insert(SCHED_DISABLE_REG, 0);
+        });
+        eng.apply_gr_reset_fence(GrResetOutcome::of(-131, false), -131, 1);
+        unsafe {
+            nv_rs_test_set_gr_reset(0, false);
+            nv_rs_test_set_gr_reset_seq(5, 5, 0);
+        }
+        eng.rc_clear_engine_faults(0, false, false, 0, &|inst| inst == FAULT_INST, &|_| true, None);
+        assert_eq!(eng.gr_sched_fence, 0);
+        let writes = mock.with(|m| m.reg_writes.clone());
+        let fecs_clear = writes.iter().rposition(|&(off, _)| off == 0x40_9b00).unwrap();
+        let resume = writes
+            .iter()
+            .position(|&(off, v)| off == SCHED_DISABLE_REG && v & 1 == 0)
+            .unwrap();
+        assert!(fecs_clear < resume, "{writes:x?}");
+        unsafe {
+            nv_rs_test_set_gr_reset(-95, false);
+            nv_rs_test_set_gr_reset_seq(0, 0, 0);
+        }
+        eng.clear_and_free();
     }
 
     /// RC's scheduling restore leaves a held video runlist disabled, like HBM's and the GR fence.
