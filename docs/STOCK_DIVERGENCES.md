@@ -5971,6 +5971,30 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
 
+### SD-332 — GP107 mobile boost under sustained CUDA load
+
+- **Stock** — On the Quadro P2000 Mobile, NVIDIA 580.196.07 held 1215 MHz
+  on CUDA acquisition and reached about 1544 MHz under sustained work.
+  [PR #332 validation](https://github.com/nvdriver/nvdriver/pull/332#user-content-current-validation)
+  reports a mean active SM clock of 1523 MHz over 100 rounds, compared with
+  1360 MHz for nvdriver.
+- **nvdriver** — The worker samples GR activity and die temperature on the
+  one-second CUDA tick. It selects up to three increasing points from the
+  signed PMU curve within P0 and the minimum reliability voltage ceiling.
+  It steps up at 63 °C or cooler and returns to the rated point at 65 °C,
+  on idle or on an invalid reading.
+- **Why** — NVML reports no power draw and the VBIOS selects no TGP policy
+  on this board. The driver avoids assuming a desktop INA3221 configuration.
+  Boards with a selected TGP policy or software thermal target keep the rated
+  CUDA point until their policies are supported.
+- **Stock's likely reason** — NVIDIA may sample more frequently to use
+  short periods of thermal headroom. The firmware control loop is unknown.
+- **Suspect it when** — Short work finishes before the first sample or
+  sustained work drops back sooner than with NVIDIA's driver.
+- **Code** — [`dynamic_level`](../src/nvidia/src/gpu/gp107_boost.rs) and
+  its [PMU caller](../src/nvidia/kernel/gp107_pmu.rs).
+- **Status** — Open pending equivalent power feedback and timing evidence.
+
 ---
 
 ## Interrupts and MMU Faults

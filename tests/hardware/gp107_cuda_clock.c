@@ -2,6 +2,7 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #define CHECK(operation) do { \
     CUresult status = (operation); \
@@ -22,10 +23,10 @@ static const char program[] =
     ".address_size 64\n"
     ".visible .entry measure_clock(.param .u64 destination) {\n"
     "  .reg .u64 addr, time_start, cycles_start, elapsed, cycles, answer;\n"
-    "  .reg .u32 remaining;\n"
+    "  .reg .u32 remaining, index;\n"
     "  .reg .pred done;\n"
     "  ld.param.u64 addr, [destination];\n"
-    "  mov.u32 remaining, 1048576;\n"
+    "  mov.u32 remaining, 8388608;\n"
     "  mov.u64 time_start, %globaltimer;\n"
     "  mov.u64 cycles_start, %clock64;\n"
     "sample:\n"
@@ -39,6 +40,11 @@ static const char program[] =
     "finish:\n"
     "  mov.u64 cycles, %clock64;\n"
     "  sub.u64 cycles, cycles, cycles_start;\n"
+    "  mov.u32 index, %tid.x;\n"
+    "  setp.ne.u32 done, index, 0;\n"
+    "  @done ret;\n"
+    "  mov.u32 index, %ctaid.x;\n"
+    "  mad.wide.u32 addr, index, 24, addr;\n"
     "  mov.u64 answer, 42;\n"
     "  st.global.u64 [addr], cycles;\n"
     "  st.global.u64 [addr+8], elapsed;\n"
@@ -55,10 +61,14 @@ int main(int argc, char **argv)
     CUdeviceptr destination;
     int major, minor;
     char address[32];
-    uint64_t sample[3];
+    enum { LOAD_BLOCKS = 1024 };
+    uint64_t sample[LOAD_BLOCKS][3];
+    const int sustained = argc == 3 && strcmp(argv[2], "--sustained") == 0;
+    const unsigned blocks = sustained ? LOAD_BLOCKS : 1;
+    const size_t bytes = blocks * sizeof(sample[0]);
 
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s PCI_BUS_ID\n", argv[0]);
+    if (argc != 2 && !sustained) {
+        fprintf(stderr, "Usage: %s PCI_BUS_ID [--sustained]\n", argv[0]);
         return 1;
     }
     CHECK(cuInit(0));
@@ -75,21 +85,29 @@ int main(int argc, char **argv)
     CHECK(cuCtxSetCurrent(context));
     CHECK(cuModuleLoadData(&module, program));
     CHECK(cuModuleGetFunction(&function, module, "measure_clock"));
-    CHECK(cuMemAlloc(&destination, sizeof(sample)));
+    CHECK(cuMemAlloc(&destination, bytes));
     void *args[] = { &destination };
 
     for (unsigned int index = 0; index < 5; index++) {
-        CHECK(cuMemsetD8(destination, 0, sizeof(sample)));
-        CHECK(cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
-        CHECK(cuCtxSynchronize());
-        CHECK(cuMemcpyDtoH(sample, destination, sizeof(sample)));
-        if (!sample[0] || sample[1] < UINT64_C(4000000) || sample[2] != 42) {
-            fprintf(stderr, "Invalid GPU clock sample %" PRIu64 " cycles in %" PRIu64
-                    " ns with result %" PRIu64 "\n", sample[0], sample[1], sample[2]);
-            return 1;
+        uint64_t cycles = 0, ns = 0;
+        for (unsigned round = 0; round < (sustained ? 25u : 1u); round++) {
+            CHECK(cuMemsetD8(destination, 0, bytes));
+            CHECK(cuLaunchKernel(function, blocks, 1, 1, sustained ? 128 : 1, 1, 1,
+                                 0, NULL, args, NULL));
+            CHECK(cuCtxSynchronize());
+            CHECK(cuMemcpyDtoH(sample, destination, bytes));
+            for (unsigned block = 0; block < blocks; block++) {
+                if (!sample[block][0] || sample[block][1] < 4000000 || sample[block][2] != 42) {
+                    fprintf(stderr, "Invalid GPU clock sample %u round %u block %u\n",
+                            index + 1, round, block);
+                    return 1;
+                }
+                cycles += sample[block][0];
+                ns += sample[block][1];
+            }
         }
         printf("GPU clock sample %u cycles=%" PRIu64 " ns=%" PRIu64 " MHz=%.3f\n",
-               index + 1, sample[0], sample[1], (double)sample[0] * 1000 / (double)sample[1]);
+               index + 1, cycles, ns, (double)cycles * 1000 / (double)ns);
     }
 
     CHECK(cuMemFree(destination));

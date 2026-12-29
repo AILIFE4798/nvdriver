@@ -58,3 +58,9 @@ The workload verifies a device-to-host result and measures five active SM
 clock intervals. The trace compares the request and reply for CUDA boost,
 debugger mask and compute preemption. It measures ioctl compatibility.
 Hardware exception delivery and interruption of a running kernel need separate tests.
+
+To exercise boost over several timer ticks, append --sustained to the clock
+program on both drivers. Each of five samples aggregates cycles and elapsed
+GPU nanoseconds over 25 launches of 1,024 blocks. Each block must return 42.
+The ratio measures active SM frequency. Summed intervals overlap, so their
+total does not measure wall time. Compare like modes and starting temperatures.

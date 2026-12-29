@@ -177,6 +177,25 @@ impl<'a> ClockVfe<'a> {
             .is_some_and(equation_active)
     }
 
+    /// Lower clamp of the rail's reliability ceiling. Restrict this to a
+    /// single voltage equation, so no following equation can lower it.
+    pub(super) fn reliability_floor_uv(&self, index: u8) -> Option<u32> {
+        let row = self.equations.get(usize::from(index))?;
+        if row[0] != QUADRATIC || row[2] != INVALID_INDEX || row[0x17] & 0xf != 2 {
+            return None;
+        }
+        // The two positive IEEE-754 bounds are in microvolts. Decode with
+        // integer operations only and round the lower bound down.
+        let clamp = |offset| {
+            let word = crate::le::get::u32(row, offset)?;
+            let exponent = (word >> 23).checked_sub(127)?;
+            let mantissa = (word & 0x7f_ffff) | 0x80_0000;
+            Some(mantissa >> 23u32.checked_sub(exponent)?)
+        };
+        let low = clamp(3)?;
+        (low <= clamp(7)?).then_some(low)
+    }
+
     pub fn serialize_equations(&self, out: &mut [u8]) -> Result<(), NvStatus> {
         if out.len() != EQUATION_GROUP_BYTES {
             return Err(invalid());

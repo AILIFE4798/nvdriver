@@ -38,6 +38,30 @@ pub struct Demand {
     /// The real policy also accounts for its other active constraints.
     pub highest_target: Option<u32>,
     pub slot_zero_active: bool,
+    /// The final countdown tick after a clear is not fresh work.
+    pub has_references: bool,
+}
+
+/// Sampled thermal policy for GP107 mobile firmware without a TGP policy
+/// (stock divergence SD-332). Level zero is the rated CUDA point.
+pub fn dynamic_level(
+    current: usize,
+    available: usize,
+    busy: bool,
+    temperature: Option<i32>,
+) -> usize {
+    let limit = super::gp10x_boost3_governor::MIN_THERMAL_TARGET_C as i32;
+    match temperature {
+        Some(t) if busy && (1..limit).contains(&t) => {
+            // Keep a two-degree hysteresis band after a thermal retreat.
+            if t <= limit - 2 {
+                current.saturating_add(1).min(available)
+            } else {
+                current.min(available)
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// The real board policy and its transition or timer integration.
@@ -174,6 +198,7 @@ impl State {
         let demand = Demand {
             highest_target,
             slot_zero_active: self.slots[0].countdown != 0,
+            has_references: self.slots.iter().any(|slot| slot.references != 0),
         };
         policy.update_demand(demand)?;
         for slot in &mut self.slots {
@@ -246,6 +271,19 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_boost_requires_load_and_valid_thermal_headroom() {
+        assert_eq!(dynamic_level(0, 0, true, Some(50)), 0);
+        for (current, next) in [(0, 1), (1, 2), (2, 3), (3, 3)] {
+            assert_eq!(dynamic_level(current, 3, true, Some(63)), next);
+            assert_eq!(dynamic_level(current, 3, true, Some(64)), current);
+            assert_eq!(dynamic_level(current, 3, false, Some(50)), 0);
+            for bad in [None, Some(0), Some(-1), Some(65), Some(110)] {
+                assert_eq!(dynamic_level(current, 3, true, bad), 0);
+            }
+        }
+    }
+
+    #[test]
     fn stock_acquire_clear_and_final_tick() {
         let mut state = State::default();
         let mut subdevice = Owner::default();
@@ -256,13 +294,17 @@ mod tests {
             .unwrap();
         assert_eq!(policy.applied, Some(4));
         assert_eq!(state.slots[0].countdown, PERMANENT);
-        assert_eq!(state.tick(&mut policy).unwrap().highest_target, Some(4));
+        let demand = state.tick(&mut policy).unwrap();
+        assert_eq!(demand.highest_target, Some(4));
+        assert!(demand.has_references);
         state
             .control(&mut subdevice, &mut policy, CLEAR_CUDA, 0)
             .unwrap();
         assert!(!state.slots[0].permanent);
         assert_eq!(state.slots[0].countdown, 1);
-        assert_eq!(state.tick(&mut policy).unwrap().highest_target, Some(4));
+        let demand = state.tick(&mut policy).unwrap();
+        assert_eq!(demand.highest_target, Some(4));
+        assert!(!demand.has_references);
         assert_eq!(state.tick(&mut policy).unwrap().highest_target, None);
         assert_eq!(
             state.control(&mut subdevice, &mut policy, CLEAR_CUDA, 0),

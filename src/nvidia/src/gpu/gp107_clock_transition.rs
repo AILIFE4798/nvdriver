@@ -6,6 +6,8 @@ use super::{
     gp107_clock_points::{evaluated_point, VfPair},
     gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::{ClockBounds, ClockPstates},
+    gp107_clock_vfe::ClockVfe,
+    gp107_voltage, gp10x_boost3_governor, rom_bit,
 };
 use nv_rs_abi::NvStatus;
 
@@ -61,6 +63,13 @@ fn initialize(out: &mut [u8; REQUEST_BYTES], unit: u8, function: u8) {
 }
 
 impl LogicRail {
+    /// The memory and video floor belongs to the destination state. The
+    /// verified idle PWM can be lower while the idle clocks are still in use.
+    /// The caller must settle the new rail before requesting higher clocks.
+    pub fn can_raise_from(self, idle_uv: u32) -> bool {
+        idle_uv != 0 && idle_uv < self.target_uv && self.validate().is_ok()
+    }
+
     fn validate(self) -> Result<(), NvStatus> {
         if self.minimum_uv == 0 || self.target_uv < self.minimum_uv {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -183,6 +192,16 @@ pub fn boost_operating_point(
     fll: &[u8],
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
+    operating_point(rom, fll, status, None)
+}
+
+#[inline(never)]
+fn operating_point(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    request: Option<u16>,
+) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
     let boost = pstates.boost_clock(0).ok_or(NvStatus::NOT_SUPPORTED)?;
     let active = pstates
@@ -191,13 +210,25 @@ pub fn boost_operating_point(
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     let gpc = active.clocks[usize::from(GPC_DOMAIN)];
-    let requested_mhz = u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
+    let requested_mhz =
+        request.unwrap_or(u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?);
     if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let gpc_point = point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
     if gpc_point.1.frequency_mhz > gpc.max_mhz {
         return Err(NvStatus::NOT_SUPPORTED);
+    }
+    // Both GPC readbacks must match the evaluated frequency exactly.
+    // Rounding the request would select a different voltage/frequency point.
+    for (domain, controller) in gp107_clock_fll::FLL_READBACK {
+        if domain == GPC2CLK {
+            let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(controller))?;
+            let mhz = gpc_point.1.frequency_mhz;
+            if scale.round_down(mhz) != u32::from(mhz) {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+        }
     }
     // The logic-rail floor also covers the independent video and memory
     // clock programs in NVIDIA's GP107 active descriptor.
@@ -241,12 +272,189 @@ pub fn boost_operating_point(
     Ok(OperatingPoint { clocks, rail })
 }
 
+/// Use temperature feedback alone on boards explicitly lacking a PMGR
+/// TGP policy and a software target. A board with a power budget needs
+/// a measured power loop. Missing or unfamiliar tables are not opt-outs.
+fn mobile_voltage_ceiling(rom: &[u8]) -> Option<u32> {
+    let bit = rom_bit::locate(rom, 0).ok()?;
+    let perf = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Perf).ok()?;
+    let power = crate::le::get::u32(perf, 0x2c)? as usize;
+    let power = rom.get(power..).filter(|_| power != 0)?;
+    let &[0x30, header, stride, count, ..] = power else {
+        return None;
+    };
+    if header <= 10 || stride < 14 || !(1..=32).contains(&count) || *power.get(10)? != u8::MAX {
+        return None;
+    }
+    power.get(..usize::from(header) + usize::from(stride) * usize::from(count))?;
+    let (header, rows, _) = gp107_voltage::table_v10(rom, perf, 0x50, 6, 28).ok()?;
+    // Thermal policy 1, GPU channel zero, UFXP11.5 limit.
+    if header[4] != u8::MAX
+        || rows[..2] != [1, 0]
+        || u32::from(crate::le::get::u16(rows, 2)? >> 5)
+            < gp10x_boost3_governor::MIN_THERMAL_TARGET_C
+    {
+        return None;
+    }
+    let (_, rail, _) = gp107_voltage::table_v10(rom, perf, 0x68, 5, 11).ok()?;
+    ClockVfe::from_rom(rom).ok()?.reliability_floor_uv(rail[4])
+}
+
+/// Select three progressively higher P0 requests from the same signed PMU
+/// curve as the rated CUDA point. Stop at the first unverifiable transition.
+/// The P2000 Mobile trace reaches the P0 ceiling under sustained GR load.
+/// The spacing and sampling cadence are a driver policy (SD-332).
+#[inline(never)]
+pub fn dynamic_points(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    rated: OperatingPoint,
+    mut accept: impl FnMut(OperatingPoint) -> bool,
+) {
+    let Some(ceiling) = mobile_voltage_ceiling(rom) else {
+        return;
+    };
+    let Ok(states) = ClockPstates::from_rom(rom) else {
+        return;
+    };
+    let Some(p0) = states.state_by_id(0) else {
+        return;
+    };
+    if states
+        .boost_clock(0)
+        .is_none_or(|clock| clock.pstate_id != 0)
+    {
+        return;
+    }
+    let Ok(scale) = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None) else {
+        return;
+    };
+    let start = rated.clocks.gpc_khz / 1000;
+    let end = u32::from(p0.clocks[usize::from(GPC_DOMAIN)].max_mhz);
+    if end <= start {
+        return;
+    }
+    let mut previous = rated;
+    for step in 1..=3 {
+        let request = start + ((end - start) * step).div_ceil(3);
+        let Ok(point) = operating_point(rom, fll, status, Some(request as u16)) else {
+            break;
+        };
+        if point.clocks.gpc_khz == previous.clocks.gpc_khz {
+            continue;
+        }
+        if point.clocks.gpc_khz < previous.clocks.gpc_khz
+            || point.clocks.xbar_khz < previous.clocks.xbar_khz
+            || point.clocks.sys_khz < previous.clocks.sys_khz
+            || point.rail.target_uv < previous.rail.target_uv
+            || point.rail.target_uv > ceiling
+            || point.rail.minimum_uv != rated.rail.minimum_uv
+            || scale.round_down((point.clocks.gpc_khz / 1000) as u16) * 1000 != point.clocks.gpc_khz
+            || !accept(point)
+        {
+            break;
+        }
+        previous = point;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
 
     use super::*;
-    use crate::gpu::rom_bit;
+
+    #[test]
+    fn active_floor_applies_to_destination_only() {
+        let active = LogicRail {
+            target_uv: 743_750,
+            minimum_uv: 706_250,
+        };
+        for idle in [700_000, 706_250, 712_500] {
+            assert!(active.can_raise_from(idle));
+        }
+        for idle in [0, 743_750, 750_000] {
+            assert!(!active.can_raise_from(idle));
+        }
+        let below_floor = LogicRail {
+            target_uv: 700_000,
+            ..active
+        };
+        assert!(!below_floor.can_raise_from(668_750));
+        let mut packet = [0; REQUEST_BYTES];
+        assert_eq!(
+            below_floor.voltage_request(VoltageAction::Set, &mut packet),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the P2000 Mobile ROM, NVIDIA FLL group and evaluated curve"]
+    fn gp107_dynamic_points_respect_p0_and_rail_limits() {
+        let file = |name| std::fs::read(std::env::var_os(name).unwrap()).unwrap();
+        let mut rom = file("GP107_BOARD_ROM");
+        let status = file("GP107_STOCK_VF_STATUS");
+        let groups =
+            std::path::PathBuf::from(std::env::var_os("GP107_STOCK_BOARD_GROUPS").unwrap());
+        let fll = std::fs::read(groups.join("group_0d_04_07ebc0.bin")).unwrap();
+        let rated = boost_operating_point(&rom, &fll, &status).unwrap();
+        // Both GPC controllers must be able to read back the rated point.
+        for id in [3, 4] {
+            let mut off_grid = fll.clone();
+            let row = off_grid[0x30..]
+                .as_chunks_mut::<0x40>()
+                .0
+                .iter_mut()
+                .find(|row| row[4] == id)
+                .unwrap();
+            row[5] = 1;
+            row[0xa..0xc].copy_from_slice(&1000u16.to_le_bytes());
+            row[0xc..0xe].copy_from_slice(&1u16.to_le_bytes());
+            assert_eq!(
+                boost_operating_point(&rom, &off_grid, &status),
+                Err(NvStatus::NOT_SUPPORTED),
+                "controller {id}"
+            );
+        }
+        assert_eq!(mobile_voltage_ceiling(&rom), Some(973_750));
+        let mut points = std::vec::Vec::new();
+        dynamic_points(&rom, &fll, &status, rated, |point| {
+            points.push((point.clocks.gpc_khz, point.rail.target_uv));
+            true
+        });
+        assert_eq!(
+            points,
+            [
+                (2_708_000, 793_750),
+                (2_885_000, 831_250),
+                (3_088_000, 881_250)
+            ]
+        );
+        let bit = rom_bit::locate(&rom, 0).unwrap();
+        let perf = gp107_voltage::token_v2(&rom, bit.offset, rom_bit::BitTokenId::Perf).unwrap();
+        let policy = crate::le::get::u32(perf, 0x2c).unwrap() as usize;
+        let thermal = crate::le::get::u32(perf, 0x50).unwrap() as usize;
+        let cvb = crate::le::get::u32(perf, 0x20).unwrap() as usize;
+        let equation = cvb + 7 + usize::from(rom[cvb + 3]) * 25;
+        // A lower reliability ceiling must exclude higher evaluated rows.
+        let old = rom[equation + 3..equation + 7].to_vec();
+        rom[equation + 3..equation + 7].copy_from_slice(&800_000f32.to_le_bytes());
+        let mut accepted = 0;
+        dynamic_points(&rom, &fll, &status, rated, |point| {
+            assert!(point.rail.target_uv <= 800_000);
+            accepted += 1;
+            true
+        });
+        assert_eq!(accepted, 1);
+        rom[equation + 3..equation + 7].copy_from_slice(&old);
+        rom[thermal + 4] = 0;
+        assert_eq!(mobile_voltage_ceiling(&rom), None);
+        rom[thermal + 4] = u8::MAX;
+        rom[policy + 10] = 0; // A TGP policy requires actual power feedback.
+        dynamic_points(&rom, &fll, &status, rated, |_| panic!("ignored TGP"));
+        assert_eq!(boost_operating_point(&rom, &fll, &status), Ok(rated));
+    }
 
     #[test]
     fn gpc_slave_rejects_unrepresentable_pstate_limits() {

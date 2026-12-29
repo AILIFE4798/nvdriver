@@ -205,6 +205,8 @@ struct ClockHardware {
     vid: gp107_voltage::ThermalVid,
     baseline: OperatingPoint,
     peak: OperatingPoint,
+    dynamic: KernelVec<OperatingPoint>,
+    level: usize,
     highest_target: u32,
     voltage_changed: bool,
     clock_changed: bool,
@@ -1071,8 +1073,7 @@ impl Session {
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
         let initial = BoardGroups::read_fll_requests(io, tables.fll)?;
         if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || initial_uv < point.rail.minimum_uv
-            || initial_uv >= point.rail.target_uv
+            || !point.rail.can_raise_from(initial_uv)
             || initial.gpc_khz >= point.clocks.gpc_khz
             || initial.xbar_khz > point.clocks.xbar_khz
             || initial.sys_khz > point.clocks.sys_khz
@@ -1090,7 +1091,14 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target())
+        let mut clock =
+            RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target())?;
+        let hardware = &mut clock.data().hardware;
+        gp107_clock_transition::dynamic_points(tables.rom, tables.fll, status, point, |next| {
+            hardware.vid.expected_duty(next.rail.target_uv).is_ok()
+                && hardware.dynamic.push(next).is_some()
+        });
+        Ok(clock)
     }
 
     #[inline(never)]
@@ -1297,7 +1305,7 @@ impl RuntimeClock {
         }
         let storage = allocation(core::mem::size_of::<RuntimeClockData>())?;
         let data = storage.ptr.as_ptr().cast::<RuntimeClockData>();
-        // The zeroed kernel allocation provides the alignment of all fields.
+        // SAFETY: The zeroed kernel allocation provides the alignment of all fields.
         // Initialize in place to avoid copying the aggregate in kernel code.
         unsafe {
             let hardware = core::ptr::addr_of_mut!((*data).hardware);
@@ -1305,6 +1313,8 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).vid).write(vid);
             core::ptr::addr_of_mut!((*hardware).baseline).write(baseline);
             core::ptr::addr_of_mut!((*hardware).peak).write(peak);
+            core::ptr::addr_of_mut!((*hardware).dynamic).write(KernelVec::new());
+            core::ptr::addr_of_mut!((*hardware).level).write(0);
             core::ptr::addr_of_mut!((*hardware).highest_target).write(highest_target);
             core::ptr::addr_of_mut!((*hardware).voltage_changed).write(false);
             core::ptr::addr_of_mut!((*hardware).clock_changed).write(false);
@@ -1328,6 +1338,7 @@ impl Drop for RuntimeClock {
     fn drop(&mut self) {
         let data = self.data();
         data.owners.clear_and_free();
+        data.hardware.dynamic.clear_and_free();
         unsafe { core::ptr::drop_in_place(data) }
     }
 }
@@ -1354,8 +1365,7 @@ impl ClockHardware {
         let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes())?;
         if self.vid.expected_duty(actual_uv)? != duty
             || actual_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || actual_uv < self.peak.rail.minimum_uv
-            || actual_uv >= self.peak.rail.target_uv
+            || !self.peak.rail.can_raise_from(actual_uv)
             || clocks.gpc_khz >= self.peak.clocks.gpc_khz
             || clocks.xbar_khz > self.peak.clocks.xbar_khz
             || clocks.sys_khz > self.peak.clocks.sys_khz
@@ -1395,6 +1405,101 @@ impl ClockHardware {
         }
         self.raised = true;
         io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
+        Ok(())
+    }
+
+    fn active_point(&self, level: usize) -> Result<OperatingPoint, NvStatus> {
+        if level == 0 {
+            return Ok(self.peak);
+        }
+        self.dynamic
+            .as_slice()
+            .get(level - 1)
+            .copied()
+            .ok_or(INVALID_STATE)
+    }
+
+    #[inline(never)]
+    fn adjust(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        has_references: bool,
+    ) -> Result<(), NvStatus> {
+        use nv_rs_core::gpu::{gr_golden, thermal_power};
+        if self.dynamic.is_empty() {
+            return Ok(());
+        }
+        // Sample the same busy indicators as RM telemetry. No PMGR wattage
+        // is assumed on a board without a TGP policy (SD-332).
+        let mut read = |reg| io.register(reg).unwrap_or(u32::MAX);
+        let busy = has_references
+            && thermal_power::gr_fallback_busy(
+                read(gr_golden::PMC_ENABLE),
+                read(gr_golden::GR_CUR_CTX),
+                read(gr_golden::GR_STATUS),
+                read(0x2640),
+            );
+        let temp =
+            thermal_power::die_temperature_celsius(Some(thermal_power::DieSensor::Indexed), read);
+        let next = gp107_boost::dynamic_level(self.level, self.dynamic.len(), busy, temp);
+        if next == self.level {
+            return Ok(());
+        }
+        let point = self.active_point(next)?;
+        if let Err(error) = self.change_active_point(io, transport, point, next > self.level) {
+            // Retire all higher points after a failed transition. A verified
+            // rollback allows the next live tick to resume rated operation.
+            self.dynamic.clear();
+            self.restore_with_retries(io, transport)
+                .map_err(|_| gp107_boost::RESET_REQUIRED)?;
+            return Err(error);
+        }
+        self.level = next;
+        io.note(0x4c47_01b3, point.clocks.gpc_khz);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn change_active_point(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        point: OperatingPoint,
+        ascending: bool,
+    ) -> Result<(), NvStatus> {
+        // The verified original baseline and both restore obligations
+        // survive every change between CUDA points.
+        let current = self.active_point(self.level)?;
+        BoardGroups::verify_fll(io, self.fll.bytes(), current.clocks)?;
+        let uv = current.rail.target_uv;
+        BoardGroups::verify_voltage(io, transport, &self.vid, self.vid.expected_duty(uv)?, uv)?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] = self
+            .packet
+            .bytes_mut()
+            .try_into()
+            .map_err(|_| INVALID_STATE)?;
+        let mut change_voltage =
+            |io: &mut PmuIo<'_, '_>,
+             transport: &mut pmu_fbq::Transport,
+             packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES]| {
+                BoardGroups::set_verified_voltage(
+                    io,
+                    transport,
+                    &self.vid,
+                    point.rail,
+                    packet,
+                    &mut self.voltage_changed,
+                )
+            };
+        if ascending && point.rail.target_uv != uv {
+            change_voltage(io, transport, packet)?;
+        }
+        BoardGroups::request_fll(io, transport, point, ascending, packet)?;
+        BoardGroups::verify_fll(io, self.fll.bytes(), point.clocks)?;
+        if !ascending && point.rail.target_uv != uv {
+            change_voltage(io, transport, packet)?;
+        }
         Ok(())
     }
 
@@ -1443,6 +1548,7 @@ impl ClockHardware {
             return Ok(());
         }
         self.raised = false;
+        self.level = 0;
         if transport.has_failed() {
             io.note(0x4c47_01be, INVALID_STATE.0);
             return Err(INVALID_STATE);
@@ -1504,7 +1610,8 @@ struct RuntimeClockPolicy<'a, 'io, 'regs> {
 
 impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
     fn admit_cuda(&mut self) -> Result<gp107_boost::Admission, NvStatus> {
-        // The supported GP107 policy exposes one board-derived boost point.
+        // The CUDA request selects the performance state. The timer then
+        // adjusts the operating point within that state.
         Ok(gp107_boost::Admission {
             cuda_selector: 0x13,
             highest_target: self.hardware.highest_target,
@@ -1522,7 +1629,9 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
 
     fn update_demand(&mut self, demand: gp107_boost::Demand) -> Result<(), NvStatus> {
         if demand.highest_target.is_some() {
-            self.hardware.raise(self.io, self.transport)
+            self.hardware.raise(self.io, self.transport)?;
+            self.hardware
+                .adjust(self.io, self.transport, demand.has_references)
         } else {
             self.hardware.restore(self.io, self.transport).map_err(|status| {
                 if self.hardware.has_pending_rollback() && !self.hardware.can_retry_rollback(self.transport) {
