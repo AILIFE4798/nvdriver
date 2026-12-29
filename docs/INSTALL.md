@@ -663,12 +663,27 @@ echo efi-framebuffer.0 | sudo tee /sys/bus/platform/drivers/efi-framebuffer/unbi
 
 The device and driver names differ with `simpledrm` (see `/sys/bus/platform/drivers/`).
 
-GP107 CUDA bring-up does not initialize NVENC. Encoder allocations are
-rejected before scheduling work.
+On GP107, the optional `gp107-nvenc.fw` pack enables the first hardware
+encoder. The extraction command above includes it. Without the pack, CUDA
+remains available and encoder allocations are rejected. The installer
+extracts and installs this pack by default when the matching RM object is
+available. H.264 encoding has been verified only on the Quadro P2000 Mobile.
+A [Quadro P620 report](https://github.com/nvdriver/nvdriver/pull/332#issuecomment-7487612224)
+describes an encoder hang followed by CUDA context creation failures; the
+cause is unresolved. To use CUDA without the optional encoder firmware,
+set `EXTRACT_FIRMWARE=0` when running the installer, supply the other
+required firmware separately, and omit `gp107-nvenc.fw` from both the
+staged `target/firmware/nvidia-rs/` tree and the installed firmware search
+paths. Disabling automatic extraction alone does not prevent the installer
+from copying an already staged pack.
 
-A GP107 bring-up note `4c470026` reports the usable VRAM in MiB when
-initialization stops for insufficient memory. A zero value can indicate that
-the platform firmware did not initialize the GPU.
+If GP107 initialization stops for insufficient memory, look in the kernel
+log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit
+hexadecimal value is usable VRAM in MiB after the driver's VRAM cap. For
+example, a 512 MiB cap reports `00000200` even when the GPU has more memory.
+Check the `vram_limit_mb` setting and any per-device `vram_limit_mb_map` override
+before investigating platform firmware. A zero value without a cap can
+indicate that the platform firmware did not initialize the GPU.
 
 ### GP104 recovery after a Devinit DMA timeout
 

@@ -2231,6 +2231,21 @@ pub struct TsgGrCtx {
     pub vram: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EncoderOwner {
+    Instance(u64),
+    ClearPending,
+    InvalidatePending,
+}
+
+/// NVENC WFI backing belongs to the channel until confirmed unbind.
+#[derive(Clone, Copy)]
+struct EncoderContext {
+    owner: EncoderOwner,
+    phys: u64,
+    mapping: Option<(u64, u64)>, // page directory and virtual address
+}
+
 /// Tracks each hardware V2 page directory (`pde3`) into which a TSG's RM-managed
 /// GR MAIN context buffer was mapped so multi-PDB TSGs unmap every directory and
 /// retain the context slot until all mappings confirm removal.
@@ -2734,6 +2749,7 @@ pub struct LiveEngine {
     pub bound_gr_instances: KernelVec<BoundGrInstance>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
+    encoder_contexts: KernelVec<EncoderContext>,
     /// Backing VRAM physical addresses of the global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) mapped into every GR channel VA space.
     pub bundle_cb_phys: u64,
@@ -3083,6 +3099,7 @@ impl LiveEngine {
             tsg_gr_mappings: KernelVec::new(),
             bound_gr_instances: KernelVec::new(),
             free_blocks: KernelVec::new(),
+            encoder_contexts: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
@@ -3256,6 +3273,7 @@ impl LiveEngine {
         if runlist_clean {
             self.tracked_tsgs.clear_and_free();
             self.tracked_channels.clear_and_free();
+            self.encoder_contexts.clear_and_free();
             self.free_blocks.clear_and_free();
         }
         if clear_method_bufs {
@@ -4144,6 +4162,66 @@ impl LiveEngine {
         ) {
             // ponytail: on a heap failure the block leaks, as before.
             let _ = self.free_blocks.push(addr);
+        }
+    }
+
+    fn encoder_pte(&self, root: u64, va: u64, phys: u64) -> Option<u64> {
+        let (_, table) = self.walk_v2_pte4k_with_slot_checked(root, va).ok()??;
+        let pte = table + ((va >> 12) & 0x1ff) * 8;
+        (self.pramin_read64_checked(pte) == Ok(((phys >> 12) << 8) | 1)).then_some(pte)
+    }
+
+    fn retire_encoder_context(&mut self, instance: u64) {
+        // The instance block can be reused immediately after this call.
+        // Detach its identity even when the context page must stay pinned.
+        if let Some(ctx) = self.encoder_contexts.iter_mut()
+            .find(|c| c.owner == EncoderOwner::Instance(instance))
+        {
+            ctx.owner = EncoderOwner::ClearPending;
+        }
+        self.retry_encoder_retirements();
+    }
+
+    #[inline(never)]
+    fn retry_encoder_retirements(&mut self) {
+        for i in (0..self.encoder_contexts.len()).rev() {
+            let ctx = self.encoder_contexts.as_slice()[i];
+            if matches!(ctx.owner, EncoderOwner::Instance(_)) {
+                continue;
+            }
+            if let Some((root, va)) = ctx.mapping {
+                if ctx.owner == EncoderOwner::ClearPending {
+                    let Ok(Some((_, table))) = self.walk_v2_pte4k_with_slot_checked(root, va) else {
+                        continue;
+                    };
+                    let pte = table + ((va >> 12) & 0x1ff) * 8;
+                    match self.pramin_read64_checked(pte) {
+                        Ok(0) => {} // A previous clear may have reached VRAM.
+                        Ok(word) if word == ((ctx.phys >> 12) << 8) | 1 => {
+                            if self.pramin_write64_checked(pte, 0).is_err() {
+                                continue;
+                            }
+                        }
+                        _ => continue, // Never clear a replacement mapping.
+                    }
+                    if self.flush_bus_checked().is_err() || self.pramin_read64_checked(pte) != Ok(0) {
+                        continue;
+                    }
+                    // The VA may be remapped before the next attempt. Retry
+                    // only the invalidation after a confirmed clear.
+                    self.encoder_contexts.as_mut_slice()[i].owner = EncoderOwner::InvalidatePending;
+                }
+                if self.flush_tlb_checked(root).is_err() {
+                    continue;
+                }
+            }
+            if !self.free_blocks.reserve_one() {
+                continue;
+            }
+            self.release_block(ctx.phys);
+            let last = self.encoder_contexts.len() - 1;
+            self.encoder_contexts.as_mut_slice().swap(i, last);
+            let _ = self.encoder_contexts.pop();
         }
     }
 
@@ -5246,7 +5324,10 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || root == 0 || !self.uses_mmu_v2() {
             return false;
         }
-        if self.pdb_has_unresolved_migration(root)
+        // Do not recycle a root while a deferred encoder clear can still walk it.
+        self.retry_encoder_retirements();
+        if self.encoder_contexts.iter().any(|c| c.mapping.is_some_and(|(pdb, _)| pdb == root))
+            || self.pdb_has_unresolved_migration(root)
             || self
                 .failed_pte_restores
                 .as_slice()
@@ -8855,6 +8936,7 @@ impl LiveEngine {
         self.golden_shadow.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.encoder_contexts.clear_and_free();
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
         self.owned_pt_4k.clear_and_free();
@@ -11273,6 +11355,17 @@ impl LiveEngine {
         ]
     }
 
+    fn set_encoder_scheduler_mask(&self, mask: u32) -> Result<(), NvStatus> {
+        let mask = mask | self.rc_stop_mask;
+        self.pci_write32_checked(SCHED_DISABLE_REG, mask)?;
+        self.flush_bus_checked()?;
+        if self.read_pri_register(SCHED_DISABLE_REG as u32) == Some(mask) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn install_rm_gr_instance_binding(
@@ -12520,6 +12613,48 @@ impl LiveEngine {
         (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
     }
 
+    fn program_gp107_instance(&self, inst: u64, program: impl Fn(&mut dyn FnMut(u64, u32))) -> bool {
+        let Some(saved) = self.read_pri_register(PRAMIN_WIN_REG as u32) else {
+            return false;
+        };
+        let window = (inst >> 16) as u32;
+        let base = PRAMIN_BASE + (inst & 0xffff);
+        let mut valid = self.write_pascal_register(PRAMIN_WIN_REG, window).is_ok()
+            && self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window);
+        program(&mut |offset, value| {
+            valid = valid && self.write_pascal_register(base + offset, value).is_ok();
+        });
+        valid = valid && self.flush_pascal_bar1().is_ok()
+            && self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window);
+        program(&mut |offset, value| {
+            valid = valid && self.read_pci_checked(base + offset) == Some(value);
+        });
+        let restored = self.write_pascal_register(PRAMIN_WIN_REG, saved).is_ok()
+            && self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved);
+        valid && restored
+    }
+
+    fn program_gp107_wfi(&self, instance: u64, lo: u32, hi: u32) -> bool {
+        let Some(ramfc_ac) = self.pramin_read32_checked(instance + 0xac)
+            .filter(|&word| word != u32::MAX && word >> 20 != 0xbad)
+        else {
+            return false;
+        };
+        [(0x210, lo), (0x214, hi), (0xac, ramfc_ac | 0x1_0000)]
+            .into_iter()
+            .all(|(offset, word)| self.write_gp107_instance_word(instance + offset, word))
+    }
+
+    fn write_gp107_instance_word(&self, address: u64, value: u32) -> bool {
+        write_pramin_word_verified(
+            address,
+            value,
+            |reg| self.read_pci_checked(reg),
+            |reg, word| self.write_pascal_register(reg, word).is_ok(),
+            || self.flush_pascal_bar1().is_ok(),
+        )
+    }
+
     fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
         let effective = match mode {
             ComputePreemptMode::Cilp => ComputePreemptMode::Cta,
@@ -13026,6 +13161,7 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.encoder_contexts.clear_and_free();
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
         self.owned_pt_4k.clear_and_free();
@@ -15007,9 +15143,9 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
-            // The signed GP107 CUDA path has no verified encoder runlist or
-            // firmware setup. Reject encoder allocation before submitting DMA.
-            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => None,
+            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => {
+                (engine == 0x1b && self.gp107_graphics.as_ref()?.encoder_ready).then_some(2)
+            }
             0x1b => Some(2),
             0x26 => Some(3),
             0x1c => Some(4),
@@ -15478,6 +15614,7 @@ impl Engine for LiveEngine {
                 true
             };
             if retired {
+                self.retire_encoder_context(instance.address);
                 self.release_block(instance.address);
             }
         }
@@ -15977,6 +16114,14 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        let chid = entry[2] & 0xfff;
+        if !self.stage_tsg(group, self.runlist_active as u8, chid) {
+            return status::NO_MEMORY;
+        }
+        self.runlist_channel(gpu, entry)
+    }
+
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
         if self.arch_mode.is_legacy_8b_runlist() {
             // `_nv006009rm` gives GP100 Maxwell's channel entry; the runqueue comes with GP102.
@@ -16336,7 +16481,7 @@ impl Engine for LiveEngine {
         channel: u32,
         runlist: u32,
         instance: Instance,
-        _class: u32,
+        class: u32,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
@@ -16346,29 +16491,123 @@ impl Engine for LiveEngine {
         //    page tables / `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) / `NV_RAMFC_TARGET`
         //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
         //    or leaves orphaned page-table entries.
-        let sched = match self.preempt_and_disable_runlist(runlist) {
-            Ok(s) => s,
-            Err(st) => return st,
+        let rl_bit = 1u32 << (runlist & 31);
+        let nvenc0 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_GP104
+            && runlist == 2;
+        // NVENC must restore the exact saved mask on allocation failure and
+        // keep the runlist disabled after an ambiguous WFI write.
+        let (sched, we_disabled) = if nvenc0 {
+            let sched = match self.pci_read32_checked(SCHED_DISABLE_REG) {
+                Ok(mask) if mask != u32::MAX && mask >> 20 != 0xbad => mask,
+                Ok(_) => return status::INVALID_STATE,
+                Err(st) => return st,
+            };
+            self.used_runlists |= rl_bit;
+            if let Err(st) = self.set_encoder_scheduler_mask(sched | rl_bit)
+                .and_then(|()| self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit))
+            {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(st);
+            }
+            if !self.wait_pascal_mask_clear(RUNLIST_PREEMPT_REG, rl_bit) {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(NvStatus(0x65));
+            }
+            (sched, false)
+        } else {
+            match self.preempt_and_disable_runlist(runlist) {
+                Ok(disabled) => (0, disabled),
+                Err(st) => return st,
+            }
         };
-        let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
-            self.reenable_runlist(runlist, sched);
+        // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
+        //    channel's VA space (`PDE3` at instance + 0x200).
+        // The instance remains bound across object recreation. Reuse its
+        // context only after the checked runlist preemption above.
+        if nvenc0 {
+            self.retry_encoder_retirements();
+            let existing = self.encoder_contexts.iter()
+                .find(|c| c.owner == EncoderOwner::Instance(instance.address)).copied();
+            if let Some(ctx) = existing {
+                let pointer = if let Some((root, va)) = ctx.mapping {
+                    if self.encoder_pte(root, va, ctx.phys).is_none() {
+                        return status::INVALID_STATE;
+                    }
+                    va | 4
+                } else {
+                    ctx.phys
+                };
+                if self.pramin_read64_checked(instance.address + 0x290) != Ok(pointer) {
+                    return status::INVALID_STATE;
+                }
+                if let Err(st) = self.pramin_zero_checked(ctx.phys, 0x1000)
+                    .and_then(|()| self.flush_bus_checked())
+                {
+                    return st;
+                }
+                if !self.program_gp107_wfi(instance.address, pointer as u32, (pointer >> 32) as u32) {
+                    return status::INVALID_STATE;
+                }
+                return self.set_encoder_scheduler_mask(sched & !rl_bit).err().unwrap_or(status::OK);
+            }
+            if !self.encoder_contexts.reserve_one() {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
+            }
+        }
+        let saved_cursor = self.vram_cursor;
+        let page = if nvenc0 { self.alloc_block() } else { self.alloc_vram(0x1000, 0x1000) };
+        let Some(ctx_phys) = page else {
+            if nvenc0 {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
+            }
+            self.reenable_runlist(runlist, we_disabled);
             return status::NO_MEMORY;
         };
-        self.pramin_zero(ctx_phys, 0x1000);
+        if nvenc0 {
+            if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
+                // Nothing else was allocated or pointed at this page yet.
+                if self.vram_cursor == saved_cursor {
+                    self.release_block(ctx_phys);
+                } else {
+                    self.vram_cursor = saved_cursor;
+                }
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(st);
+            }
+        } else {
+            self.pramin_zero(ctx_phys, 0x1000);
+        }
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+        let mut mapping = None;
         let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
                 let pte_idx = (va >> 12) & 0x1ff;
-                self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
-                self.flush_bus();
-                if self.flush_tlb(pde3) {
+                let pte = pte4k + pte_idx * 8;
+                let entry = ((ctx_phys >> 12) << 8) | 0x01;
+                let mapped = if nvenc0 {
+                    if let Err(st) = self
+                        .pramin_write64_checked(pte, entry)
+                        .map_err(|(status, _)| status)
+                        .and_then(|()| self.flush_bus_checked())
+                        .and_then(|()| self.flush_tlb_checked(pde3))
+                    {
+                        // The PTE might be visible. Keep its backing reserved and
+                        // leave scheduling disabled until channel teardown.
+                        return st;
+                    }
+                    mapping = Some((pde3, va));
+                    true
+                } else {
+                    self.pramin_write64(pte, entry);
+                    self.flush_bus();
+                    self.flush_tlb(pde3)
+                };
+                if mapped {
                     (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                 } else {
-                    self.pramin_write64(pte4k + pte_idx * 8, 0);
+                    self.pramin_write64(pte, 0);
                     self.retire_created_pt_links(pde3, &mut created_links.0);
                     ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
                 }
@@ -16379,12 +16618,42 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
+        if nvenc0 {
+            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
+            // Keep scheduling disabled on an ambiguous write to either half.
+            let slot = instance.address + 0x290;
+            let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
+            if let Err((st, _)) = self.pramin_write64_checked(slot, pointer) {
+                return st;
+            }
+            if let Err(st) = self.flush_bus_checked() {
+                return st;
+            }
+            match self.pramin_read64_checked(slot) {
+                Ok(value) if value == pointer => {}
+                Ok(_) => return status::INVALID_STATE,
+                Err(st) => return st,
+            }
+            if !self.program_gp107_wfi(instance.address, wfi_lo, wfi_hi) {
+                return status::INVALID_STATE;
+            }
+            // Capacity was reserved before allocating the context page.
+            let _ = self.encoder_contexts.push(EncoderContext {
+                owner: EncoderOwner::Instance(instance.address),
+                phys: ctx_phys,
+                mapping,
+            });
+            return match self.set_encoder_scheduler_mask(sched & !rl_bit) {
+                Ok(()) => status::OK,
+                Err(st) => st,
+            };
+        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
         self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
         self.flush_bus();
-        self.reenable_runlist(runlist, sched);
+        self.reenable_runlist(runlist, we_disabled);
         status::OK
     }
 
@@ -16744,6 +17013,12 @@ impl Engine for LiveEngine {
                 let va = entry.gpu_virt_addr;
                 let lo = ((va as u32) & !0xfff) | 0x4;
                 let hi = ((va >> 32) as u32) & 0xff;
+                if self.has_gp107_graphics() {
+                    if !self.program_gp107_wfi(instance.address, lo, hi) {
+                        return status::INVALID_STATE;
+                    }
+                    continue;
+                }
                 self.pramin_write32(instance.address + 0x210, lo);
                 self.pramin_write32(instance.address + 0x214, hi);
                 let ramfc_ac = self.pramin_read32(instance.address + 0xac);
@@ -19750,6 +20025,13 @@ impl Engine for LiveEnginePool {
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.runlist_standalone(gpu, group, entry),
             None => status::INVALID_STATE,
         }
     }
@@ -24658,6 +24940,43 @@ mod tests {
         assert!(table.channel(1, 0x101).unwrap().enabled);
         pool.engines[0].gp107_graphics = None;
         pool.clear_and_free();
+    }
+
+    #[test]
+    fn gp107_encoder_retirement_retries_without_clearing_a_replacement() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp107, 0x1_0000_0000);
+        eng.vram_cursor = cursor;
+        eng.vram_floor = floor;
+        let root = eng.alloc_block().unwrap();
+        let phys = eng.alloc_block().unwrap();
+        let va = 0x2000_0000;
+        let mut links = AutoKernelVec::<CreatedPtLink>::new();
+        let pte = eng.walk_or_alloc_v2_pte4k_checked(root, va, &mut links.0).unwrap();
+        eng.pramin_write64_checked(pte, ((phys >> 12) << 8) | 1).unwrap();
+        assert!(eng.encoder_contexts.push(EncoderContext {
+            owner: EncoderOwner::Instance(0x2000), phys, mapping: Some((root, va)),
+        }).is_some());
+        let good = mock.with(|m| {
+            let ctrl = m.mmu_ctrl_val;
+            m.mmu_ctrl_val = 0xbadf_1000;
+            ctrl
+        });
+        eng.retire_encoder_context(0x2000);
+        assert_eq!(eng.pramin_read64_checked(pte), Ok(0));
+        assert!(!eng.free_blocks.as_slice().contains(&phys));
+        assert_eq!(eng.encoder_contexts.len(), 1);
+        eng.pramin_write64_checked(pte, 0x40001).unwrap();
+        mock.with(|m| m.mmu_ctrl_val = good);
+        eng.retire_encoder_context(0x2000);
+        assert_eq!(eng.pramin_read64_checked(pte), Ok(0x40001));
+        assert_eq!(eng.encoder_contexts.len(), 0);
+        assert!(eng.free_blocks.as_slice().contains(&phys));
+        eng.clear_and_free();
     }
 
     #[test]
