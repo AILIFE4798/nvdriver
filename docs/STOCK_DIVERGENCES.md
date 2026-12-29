@@ -5995,6 +5995,30 @@ Existing entries keep their original numbers.
   its [PMU caller](../src/nvidia/kernel/gp107_pmu.rs).
 - **Status** — Open pending equivalent power feedback and timing evidence.
 
+### SD-332b — GP107 memory clock transitions on a warm P2000 Mobile
+
+- **Stock** — NVIDIA 580.196.07 retrains GDDR5 at 405 MHz, switches to
+  3004 MHz for CUDA and restores 405 MHz on close. The five matching
+  [captures reported in PR #332](https://github.com/nvdriver/nvdriver/pull/332#user-content-current-validation)
+  at `_nv016037rm` showed idle FLL requests during retraining and elevated
+  values in all four request registers at both frequency switches.
+- **nvdriver** — The driver uses synchronous completion (SD-193) and holds
+  the P0 logic voltage until it verifies the PLL, timings and host settings.
+  If the core raise fails after retraining, it verifies P8 and restores the
+  saved host divider directly. A lost reply after a memory change prevents
+  replay and normal teardown.
+- **Why** — The captured sequences cover only the tested VBIOS and trained
+  memory configuration with inactive display heads.
+- **Stock's likely reason** — Retraining at the known idle frequency may
+  establish stable timings before the higher clock requires more voltage.
+  The captures establish the order only.
+- **Suspect it when** — Memory stays at its existing clock with a different
+  VBIOS, cold memory or an active display.
+- **Code** — [`MemoryClock::from_rom`, `retrain`, `raise` and `restore`](../src/nvidia/src/gpu/gp107_mclk.rs)
+  and the [PMU transition sequence](../src/nvidia/kernel/gp107_pmu.rs).
+- **Status** — Open for cold initialization, display coordination and
+  generation of sequences from other boards' tables.
+
 ---
 
 ## Interrupts and MMU Faults

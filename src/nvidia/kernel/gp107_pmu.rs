@@ -13,6 +13,7 @@ use nv_rs_core::gpu::gp107_boost;
 use nv_rs_core::gpu::gp107_clock_transition::{
     FllClocks, LogicRail, OperatingPoint, VoltageAction,
 };
+use nv_rs_core::gpu::gp107_mclk::MemoryClock;
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
@@ -201,6 +202,7 @@ struct BoostOwner {
 }
 
 struct ClockHardware {
+    memory: MemoryClock,
     fll: ImageBuffer,
     vid: gp107_voltage::ThermalVid,
     baseline: OperatingPoint,
@@ -1091,8 +1093,14 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        let mut clock =
-            RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target())?;
+        let mut clock = RuntimeClock::allocate(
+            tables.fll,
+            vid,
+            baseline,
+            point,
+            levels.highest_target(),
+            MemoryClock::from_rom(tables.rom),
+        )?;
         let hardware = &mut clock.data().hardware;
         gp107_clock_transition::dynamic_points(tables.rom, tables.fll, status, point, |next| {
             hardware.vid.expected_duty(next.rail.target_uv).is_ok()
@@ -1116,7 +1124,11 @@ impl Session {
         };
         let hardware = &mut clock.data().hardware;
         if let Err(status) = hardware.restore_with_retries(&mut io, &mut self.transport) {
-            if !self.transport.has_failed() && !self.transport.has_unretired_reply() {
+            // FLL and regulator readback cannot prove the end of a memory
+            // transition. Keep the session until memory recovery is certain.
+            if hardware.memory.is_dirty()
+                || (!self.transport.has_failed() && !self.transport.has_unretired_reply())
+            {
                 return Err(errno(status));
             }
             // A lost reply may follow a completed transition. Confirm the
@@ -1141,7 +1153,7 @@ impl Session {
 
     pub(super) fn failed_at_default_clocks(&self, clock: &mut RuntimeClock) -> bool {
         let hardware = &clock.data().hardware;
-        self.transport.has_failed() && !hardware.clock_changed && !hardware.voltage_changed
+        self.transport.has_failed() && !hardware.changed()
     }
 
     pub(super) fn rollback_requires_retirement(&self, clock: &mut RuntimeClock) -> bool {
@@ -1295,6 +1307,7 @@ impl RuntimeClock {
         baseline: OperatingPoint,
         peak: OperatingPoint,
         highest_target: u32,
+        memory: MemoryClock,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -1309,6 +1322,7 @@ impl RuntimeClock {
         // Initialize in place to avoid copying the aggregate in kernel code.
         unsafe {
             let hardware = core::ptr::addr_of_mut!((*data).hardware);
+            core::ptr::addr_of_mut!((*hardware).memory).write(memory);
             core::ptr::addr_of_mut!((*hardware).fll).write(fll_group);
             core::ptr::addr_of_mut!((*hardware).vid).write(vid);
             core::ptr::addr_of_mut!((*hardware).baseline).write(baseline);
@@ -1381,6 +1395,9 @@ impl ClockHardware {
         };
         io.note(0x4c47_01a6, duty);
         let result = (|| {
+            // NVIDIA retrains at idle on the P2000. The next SEQ request
+            // only follows the verified P0 rail and FLL requests.
+            self.memory.retrain(io, transport)?;
             let raised = BoardGroups::set_verified_voltage(
                 io,
                 transport,
@@ -1394,7 +1411,9 @@ impl ClockHardware {
             self.clock_changed = true;
             BoardGroups::request_fll(io, transport, self.peak, true, packet)?;
             BoardGroups::verify_fll(io, self.fll.bytes(), self.peak.clocks)?;
-            Ok(())
+            // The P0 logic rail already covers the memory domain. Hold it
+            // until the sequencer has restored the original memory timings.
+            self.memory.raise(io, transport)
         })();
         if let Err(error) = result {
             // An exhausted rollback belongs to the runtime, even when the
@@ -1503,8 +1522,12 @@ impl ClockHardware {
         Ok(())
     }
 
+    fn changed(&self) -> bool {
+        self.clock_changed || self.voltage_changed || self.memory.is_dirty()
+    }
+
     fn has_pending_rollback(&self) -> bool {
-        !self.raised && (self.clock_changed || self.voltage_changed)
+        !self.raised && self.changed()
     }
 
     fn can_retry_rollback(&self, transport: &pmu_fbq::Transport) -> bool {
@@ -1544,7 +1567,7 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
-        if !self.voltage_changed && !self.clock_changed {
+        if !self.changed() {
             return Ok(());
         }
         self.raised = false;
@@ -1558,6 +1581,7 @@ impl ClockHardware {
             .bytes_mut()
             .try_into()
             .map_err(|_| INVALID_STATE)?;
+        self.memory.restore(io, transport)?;
         let fll_needed_restore = self.clock_changed;
         if fll_needed_restore {
             if !self.fll_restore_accepted {
