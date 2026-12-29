@@ -53,6 +53,8 @@ MOCK_TYPES_H = """\
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+/* Host pthread headers can include Linux scheduler UAPI headers. */
+#include_next <linux/types.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;

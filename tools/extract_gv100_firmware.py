@@ -448,23 +448,28 @@ def main(argv=None) -> int:
                 raise SystemExit(f"output path conflict: {name} ({path}) and {previous} ({other})")
         destinations[name] = destination
 
+    # The installer retries other object candidates on an input error only.
     if not arguments.rm_object.is_file():
-        raise SystemExit(
-            f"kernel object not found: {arguments.rm_object}\n"
-            f"Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary\n{FETCH_HINT}"
-        )
-    if not arguments.check:
+        print(f"kernel object not found: {arguments.rm_object}\n{FETCH_HINT}", file=sys.stderr)
+        return 3
+    try:
         source_path = arguments.rm_object.resolve()
-        for name, destination in destinations.items():
-            if (source_path in destination.parents or destination in source_path.parents
-                    or (destination.exists() and destination.samefile(source_path))):
-                raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
-    source = arguments.rm_object.read_bytes()
+        if not arguments.check:
+            for name, destination in destinations.items():
+                if (source_path in destination.parents or destination in source_path.parents
+                        or (destination.exists() and destination.samefile(source_path))):
+                    raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
+        source = arguments.rm_object.read_bytes()
+    except (OSError, RuntimeError) as error:
+        print(f"cannot read kernel object: {error}\n{FETCH_HINT}", file=sys.stderr)
+        return 3
     if hashlib.sha256(source).hexdigest() != DIGEST:
-        raise SystemExit(
+        print(
             "the kernel object is not the 580.178.04 build this list was recovered from: "
-            f"{arguments.rm_object}\n{FETCH_HINT}"
+            f"{arguments.rm_object}\n{FETCH_HINT}",
+            file=sys.stderr,
         )
+        return 3
     regions, pointers = _parse_elf_regions(source)
 
     def read(address, length):

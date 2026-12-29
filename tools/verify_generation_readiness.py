@@ -182,10 +182,16 @@ fn main() {
     for p in PROFILES {
         for a in 0..64u32 {
             for i in 0..16u32 {
-                let old = if a == 0x19 {
-                    p.class_db.iter().find(|r| r.chip_id == 0x190 | i).map(|r| r.classes)
-                } else { None };
-                assert_eq!(local_class_db(p, a << 4, i), old);
+                // Keep the expected routing independent of LOCAL_CLASS_CHIPS.
+                // A profile may lack a database even for an admitted chip.
+                let chip = (a << 4) | i;
+                let expected = match chip {
+                    0x192 | 0x193 | 0x194 | 0x196 | 0x197 |
+                    0x1b2 | 0x1b3 | 0x1b5 | 0x1b6 | 0x1b7 =>
+                        p.class_db.iter().find(|r| r.chip_id == chip).map(|r| r.classes),
+                    _ => None,
+                };
+                assert_eq!(local_class_db(p, a << 4, i), expected, "chip {chip:#x}");
                 baseline_cases += 1;
             }
         }

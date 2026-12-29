@@ -112,6 +112,11 @@ MOCK_HEADERS: dict[str, str] = {
         #define NV_RS_HAVE_LINUX_IOSYS_MAP_H 1
         #define NV_RS_HAVE_DRM_IOSYS_MAP 1
         #define NV_RS_HAVE_LINUX_APERTURE_H 1
+        #define CONFIG_DRM_FBDEV_EMULATION 1
+        #define CONFIG_DRM_TTM_HELPER 1
+        /* This fixture exposes built-in fbdev and TTM helpers. */
+        #define IS_ENABLED(option) (option)
+        #define IS_REACHABLE(option) IS_ENABLED(option)
         #define NV_RS_HAVE_DRM_FBDEV_TTM_H 1
         #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
         #define NV_RS_HAVE_DRM_EDID_READ_CUSTOM 1
