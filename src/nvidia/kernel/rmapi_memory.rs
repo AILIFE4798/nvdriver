@@ -1843,9 +1843,17 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(
+    dev_ptr: *mut c_void,
+    cursor: *mut usize,
+) -> *mut c_void {
+    // SAFETY: The C caller holds the allocation lock for exclusive ledger access.
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
+    let mut start = 0;
+    // SAFETY: A non-null cursor points to the caller's exclusive stack slot
+    // and is reused only while the allocation lock stays held.
+    let cursor = unsafe { cursor.as_mut() }.unwrap_or(&mut start);
+    retire_dma_record(DmaMapLedger::pop_for_retirement(slots.as_mut_slice(), dev_ptr as usize, cursor))
 }
 
 #[unsafe(no_mangle)]

@@ -697,6 +697,7 @@ def _write_mock_headers(inc_dir: Path) -> None:
     linux_dir.mkdir(parents=True)
     asm_dir.mkdir(parents=True)
     linux_headers = {
+        "acpi.h": "/* CONFIG_ACPI is disabled in this fixture. */\n",
         "device.h": MOCK_DEVICE_H,
         "dma-mapping.h": MOCK_DMA_MAPPING_H,
         "errno.h": MOCK_ERRNO_H,

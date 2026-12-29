@@ -146,6 +146,12 @@ u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id);
 void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
 void nv_rs_rmapi_rollback_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
 void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id);
+#ifdef NV_RS_PCI_TEST_EDU
+/* The EDU module does not link the UVM interface registry. */
+static inline void nv_rs_uvm_gpu_dma_retired(u32 gpu_id) { }
+#else
+void nv_rs_uvm_gpu_dma_retired(u32 gpu_id);
+#endif
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 void nv_rs_rmapi_runtime_userd_ready_seq(u32 gpu_id, u64 expected_seq);
 u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id);
@@ -161,6 +167,11 @@ bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id);
 bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
 void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
+bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev);
+bool nv_rs_rmapi_gpu_requires_dma_device(u32 gpu_id);
+#ifdef NV_RS_PCI_TEST_EDU
+int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id);
+#endif
 void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);

@@ -224,6 +224,11 @@ static inline void mutex_lock(struct mutex *m) {
     m->locked = 1;
     mock_active_mutex_locks++;
 }
+static inline int mutex_trylock(struct mutex *m) {
+    if (m->locked) return 0;
+    mutex_lock(m);
+    return 1;
+}
 static inline void mutex_unlock(struct mutex *m) {
     assert(m->locked == 1);
     assert(mock_active_mutex_locks > 0);
@@ -255,6 +260,10 @@ struct task_struct { int id; };
 extern struct task_struct *mock_current;
 #define current (mock_current)
 static inline void cond_resched(void) {}
+extern unsigned long jiffies;
+extern int interrupted;
+#define signal_pending(task) interrupted
+#define schedule_timeout_interruptible(ticks) (jiffies += (ticks))
 #endif
 """
 
@@ -286,7 +295,8 @@ MOCK_DELAY_H = """\
 #ifndef _MOCK_LINUX_DELAY_H
 #define _MOCK_LINUX_DELAY_H
 static inline void udelay(unsigned long us) { (void)us; }
-static inline void msleep(unsigned int ms) { (void)ms; }
+extern unsigned long jiffies;
+static inline void msleep(unsigned int ms) { jiffies += ms; }
 #endif
 """
 
@@ -497,6 +507,8 @@ int pci_request_region(struct pci_dev *p, int bar, const char *res_name);
 void pci_release_region(struct pci_dev *p, int bar);
 void __iomem *pci_iomap(struct pci_dev *p, int bar, unsigned long maxlen);
 void __iomem *pci_iomap_range(struct pci_dev *p, int bar, unsigned long offset, unsigned long maxlen);
+void __iomem *pci_map_rom(struct pci_dev *p, size_t *size);
+void pci_unmap_rom(struct pci_dev *p, void __iomem *rom);
 void pci_iounmap(struct pci_dev *p, void __iomem *addr);
 void pci_set_master(struct pci_dev *p);
 void pci_clear_master(struct pci_dev *p);
@@ -578,6 +590,8 @@ static u8 g_bar1_mem[0x4000] __attribute__((aligned(64)));
 static u8 g_bar2_mem[0x4000] __attribute__((aligned(64)));
 static struct resource g_parent_res = { .start = 0x10000000ULL, .end = 0xffffffffULL, .flags = IORESOURCE_MEM };
 
+unsigned long jiffies;
+int interrupted;
 int mock_active_mutex_locks = 0;
 
 static struct {
@@ -839,7 +853,24 @@ void writel_relaxed(u32 val, volatile void __iomem *addr) { M.writel_relaxed_cal
 u64 readq(const volatile void __iomem *addr) { M.readq_calls++; return *(const volatile u64 *)addr; }
 void writeq(u64 val, volatile void __iomem *addr) { M.writeq_calls++; *(volatile u64 *)addr = val; }
 void writeq_relaxed(u64 val, volatile void __iomem *addr) { M.writeq_relaxed_calls++; *(volatile u64 *)addr = val; }
+static u8 rom_image[] = { 0x55, 0xaa, 1 };
+static int rom_maps, rom_unmaps;
+static bool rom_missing;
+void __iomem *pci_map_rom(struct pci_dev *p, size_t *size) {
+    (void)p;
+    assert(mock_active_mutex_locks == 1);
+    rom_maps++;
+    *size = sizeof(rom_image);
+    return rom_missing ? NULL : rom_image;
+}
+void pci_unmap_rom(struct pci_dev *p, void __iomem *rom) {
+    (void)p;
+    assert(mock_active_mutex_locks == 1 && rom == rom_image);
+    rom_unmaps++;
+}
 void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count) {
+    if (src == rom_image)
+        assert(mock_active_mutex_locks == 1);
     M.memcpy_fromio_calls++;
     memcpy(dst, (const void *)src, count);
 }
@@ -1088,6 +1119,16 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
     assert(nv_rs_pci_bus_master_disable_for_gen(p, gen0 + 99) == -ESTALE);
     assert(nv_rs_pci_bus_master_disable_for_gen(p, gen0) == 0);
 
+    pdev.pcie_devsta = PCI_EXP_DEVSTA_TRPND;
+    unsigned long deadline = jiffies + 3;
+    assert(nv_rs_pci_quiesce_dma_until(p, deadline) == -ETIMEDOUT && jiffies == deadline);
+    interrupted = 1;
+    assert(nv_rs_pci_quiesce_dma_until(p, jiffies + 1) == -EINTR);
+    interrupted = 0;
+    pdev.pcie_devsta = U16_MAX;
+    assert(nv_rs_pci_quiesce_dma_until(p, jiffies + 1) == -EIO);
+    pdev.pcie_devsta = 0;
+    assert(!nv_rs_pci_quiesce_dma_until(p, jiffies + 1) && !mock_active_mutex_locks);
     nv_rs_pci_revoke_bus_master_for_suspend(p);
     assert(M.retired_hwmon_dev == &pdev.dev);
     assert(nv_rs_pci_is_suspend_dma_revoked(p));
@@ -1177,6 +1218,22 @@ static void test_bar_mmio_and_config_access(void)
     reset_mock();
     init_pdev(&pdev, &bus, true); /* 64-bit BAR0 */
     assert(nv_rs_pci_open(&pdev, &p) == 0);
+
+    u8 rom[2] = {0};
+    size_t copied = 0;
+    assert(!nv_rs_pci_freeze_bar0_until(p, jiffies));
+    assert(!mock_active_mutex_locks);
+    assert(nv_rs_board_pci_rom(p, rom, sizeof(rom), &copied) == -ENODEV);
+    assert(nv_rs_pci_freeze_bar0_until(p, jiffies + 1));
+    assert(nv_rs_board_pci_rom(p, rom, sizeof(rom), &copied) == -ENODEV);
+    assert(!rom_maps && !rom_unmaps && !copied);
+    nv_rs_pci_set_bar0_frozen(p, false);
+    rom_missing = true;
+    assert(nv_rs_board_pci_rom(p, rom, sizeof(rom), &copied) == -ENOENT);
+    rom_missing = false;
+    assert(!nv_rs_board_pci_rom(p, rom, sizeof(rom), &copied));
+    assert(copied == sizeof(rom) && !memcmp(rom, rom_image, copied));
+    assert(rom_maps == 2 && rom_unmaps == 1 && !mock_active_mutex_locks);
 
     /* BAR0 64-bit read/write/is_zero64/fill32/PTE helpers */
     assert(nv_rs_pci_bar0_write64(p, 0x100, 0x1122334455667788ULL) == 0);
@@ -1325,6 +1382,7 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 "workqueue.h": MOCK_WORKQUEUE_H,
                 "slab.h": MOCK_SLAB_H,
                 "delay.h": MOCK_DELAY_H,
+                "jiffies.h": "#define time_after_eq(a,b) ((long)((a)-(b))>=0)",
                 "io.h": MOCK_IO_H,
                 "io-64-nonatomic-lo-hi.h": MOCK_EMPTY_H,
                 "string.h": MOCK_EMPTY_H,
@@ -1338,6 +1396,8 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 "dma-map-ops.h": MOCK_DMA_MAP_OPS_H,
                 "ktime.h": MOCK_KTIME_H,
             }
+            (linux_dir / "sched").mkdir(exist_ok=True)
+            (linux_dir / "sched/signal.h").touch()
             for name, content in linux_headers.items():
                 (linux_dir / name).write_text(content, encoding="utf-8")
             (linux_dir / "device").mkdir(parents=True)

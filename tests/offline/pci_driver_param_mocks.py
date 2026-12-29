@@ -17,6 +17,9 @@ struct attribute_group {
 struct device;
 #define kobj_to_dev(kobj) container_of(kobj, struct device, kobj)
 struct device_driver;
+#define DEVICE_ATTR_WO(n) struct device_attribute dev_attr_##n = { .attr = { #n, 0200 }, .store = n##_store }
+#define dev_get_drvdata(dev) pci_get_drvdata(to_pci_dev(dev))
+#define sysfs_streq(a,b) (!strcmp((a), (b)) || !strcmp((a), b "\n"))
 struct device_attribute {
     struct attribute attr;
     ssize_t (*show)(struct device *dev, struct device_attribute *attr, char *buf);
@@ -84,15 +87,16 @@ static void assert_binding_attr_result(struct pci_dev *pdev, const struct pci_dr
     char buf[4096];
     int index = 0;
 
-    assert(groups && groups[0] && !groups[1]);
-    assert(strcmp(groups[0]->name, "nvdriver") == 0);
-    for (struct attribute **entry = groups[0]->attrs; *entry; entry++, index++) {
+    assert(groups && groups[0] && groups[1] && !groups[2]);
+    const struct attribute_group *binding = groups[1];
+    assert(strcmp(binding->name, "nvdriver") == 0);
+    for (struct attribute **entry = binding->attrs; *entry; entry++, index++) {
         if (strcmp((*entry)->name, name) != 0)
             continue;
         struct device_attribute *attr = container_of(*entry, struct device_attribute, attr);
 
-        assert(groups[0]->is_visible);
-        umode_t mode = groups[0]->is_visible(&pdev->dev.kobj, *entry, index);
+        assert(binding->is_visible);
+        umode_t mode = binding->is_visible(&pdev->dev.kobj, *entry, index);
         if (expected == -ENOENT) {
             assert(mode == 0);
             return;

@@ -53,8 +53,6 @@ MOCK_TYPES_H = """\
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-/* Host pthread headers can include Linux scheduler UAPI headers. */
-#include_next <linux/types.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -187,6 +185,7 @@ static inline bool mutex_trylock(struct mutex *lock) {
     return pthread_mutex_trylock(&lock->m) == 0;
 }
 static inline void mutex_unlock(struct mutex *lock) { pthread_mutex_unlock(&lock->m); }
+#define lockdep_assert_held(lock) ((void)(lock))
 #endif
 """
 
@@ -286,6 +285,9 @@ void complete(struct completion *x);
 void complete_all(struct completion *x);
 void wait_for_completion(struct completion *x);
 unsigned long wait_for_completion_timeout(struct completion *x, unsigned long timeout);
+static inline long wait_for_completion_interruptible_timeout(struct completion *x, unsigned long timeout) {
+    return wait_for_completion_timeout(x, timeout);
+}
 bool try_wait_for_completion(struct completion *x);
 bool completion_done(struct completion *x);
 #endif
@@ -712,6 +714,10 @@ static struct {
     int first_open_calls;
     int first_open_ret;
     bool first_open_runs_runtime_loop;
+    struct nv_rs_gpu_owner *remove_before_ready;
+    struct nv_rs_gpu_owner *remove_during_wait;
+    bool try_tick;
+    struct completion tick_done;
     bool first_open_hang_gr_reset;
     bool first_open_ignore_stop_once;
     bool wait_gr_claimed_on_timeout;
@@ -775,6 +781,9 @@ static void reset_mock(void)
     M.first_open_calls = 0;
     M.first_open_ret = 0;
     M.first_open_runs_runtime_loop = false;
+    M.try_tick = false;
+    M.remove_before_ready = NULL;
+    M.remove_during_wait = NULL;
     __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.first_open_ignore_stop_once, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.wait_gr_claimed_on_timeout, false, __ATOMIC_RELEASE);
@@ -805,10 +814,11 @@ static void reset_mock(void)
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
+static _Thread_local unsigned long clock_elapsed;
 unsigned long mock_jiffies(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long)ts.tv_sec * 1000UL + (unsigned long)(ts.tv_nsec / 1000000L);
+    return clock_elapsed + (unsigned long)ts.tv_sec * 1000UL + (unsigned long)(ts.tv_nsec / 1000000L);
 }
 
 unsigned long mock_effective_timeout_ms(unsigned long jiffies_timeout) {
@@ -863,6 +873,11 @@ void wait_for_completion(struct completion *x) {
     pthread_mutex_unlock(&x->m);
 }
 unsigned long wait_for_completion_timeout(struct completion *x, unsigned long timeout) {
+    if (M.remove_during_wait) {
+        nv_rs_gpu_owner_begin_remove(M.remove_during_wait);
+        M.remove_during_wait = NULL;
+        assert(completion_done(x));
+    }
     if (__atomic_exchange_n(&M.wait_gr_claimed_on_timeout, false, __ATOMIC_ACQ_REL))
         wait_for_completion(&M.worker_gr_claimed);
     struct timespec ts;
@@ -1179,6 +1194,14 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { pci->removed = true; }
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci) { return pci->suspended; }
 bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci) { return pci->pm_resume_caller; }
 bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci) { return pci->pm_resuming_current; }
+bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id) { (void)gpu_id; return false; }
+bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci) { return pci->suspend_revoked; }
+bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci) { (void)pci; return false; }
+bool nv_rs_pci_freeze_bar0_until(struct nv_rs_pci *pci, unsigned long deadline) { return true; }
+void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *pci, bool frozen) { (void)pci; (void)frozen; }
+void nv_rs_uvm_gpu_dma_retired(u32 gpu_id) { (void)gpu_id; }
+int nv_rs_pci_quiesce_dma_until(struct nv_rs_pci *pci, unsigned long deadline) { return 0; }
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci) { (void)pci; return 0; }
 void nv_rs_pci_pm_resume_set_rt_task(struct nv_rs_pci *pci, struct task_struct *task) { (void)pci; (void)task; }
 int nv_rs_pci_power_get(struct nv_rs_pci *pci) {
     __atomic_add_fetch(&pci->power_refs, 1, __ATOMIC_SEQ_CST);
@@ -1358,6 +1381,11 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     assert(ticket == 7);
     nv_rs_runtime_bar1_sample_publish(ticket, 0);
     nv_rs_runtime_set_short_wait(M.active_pci, true);
+    if (M.remove_before_ready) {
+        assert(nv_rs_runtime_work_allowed(M.active_pci));
+        nv_rs_gpu_owner_begin_remove(M.remove_before_ready);
+        assert(!nv_rs_runtime_work_allowed(M.active_pci));
+    }
     for (;;) {
         int ev = nv_rs_runtime_park_wait(M.active_pci);
         if (ev <= 0) {
@@ -1375,6 +1403,34 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
                 wait_for_completion(&M.worker_allow_gr_done);
             }
             nv_rs_runtime_gr_reset_complete(M.active_pci, 0);
+        } else if (ev == 2 && __atomic_exchange_n(&M.try_tick, false, __ATOMIC_ACQ_REL)) {
+            assert(M.saved_lock(M.saved_owner_ctx) == -EBUSY);
+            complete(&M.tick_done);
+        } else if (ev == 4) {
+            u32 args[5];
+            assert(nv_rs_runtime_get_clock_request(M.active_pci, args));
+            assert(args[1] != 2); /* cancelled before dispatch */
+            if (args[1] == 6) {
+                /* Hold the dispatched request before register admission.
+                 * The bounded fallback also lets a broken caller return. */
+                complete(&M.worker_gr_claimed);
+                for (int i = 0; i < 250 && !completion_done(&M.worker_allow_gr_done); i++)
+                    usleep(1000);
+            }
+            /* Advance this worker to the last 10ms of the admission budget. */
+            clock_elapsed = args[1] == 4 ? 4990 : 0;
+            int rc = M.saved_lock(M.saved_owner_ctx);
+            clock_elapsed = 0;
+            if (args[1] == 6 && completion_done(&M.worker_allow_gr_done))
+                assert(rc == -ETIMEDOUT);
+            if (args[1] == 9) {
+                assert(!rc);
+                complete(&M.worker_gr_claimed);
+                usleep(50000); /* admitted, node lock still protects PRAMIN */
+            }
+            if (!rc)
+                M.saved_unlock(M.saved_owner_ctx);
+            nv_rs_runtime_complete_clock_request(M.active_pci, rc ? 0x40 : args[1]);
         } else if (ev == 3) {
             u32 args[4] = {0};
             nv_rs_runtime_hshub_get_args(M.active_pci, args);
@@ -1770,11 +1826,38 @@ static void test_runtime_kthread_and_requests(void)
     __atomic_store_n(&M.wait_gr_claimed_on_timeout, true, __ATOMIC_RELEASE);
     assert(nv_rs_runtime_request_gr_reset(&pci) == -EINPROGRESS);
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == true);
+    /* While the worker is busy with GR, a queued clock request can be
+     * cancelled. Its wake must not be answered after the slot is reused. */
+    nv_rs_runtime_set_clock_available(&pci, true);
+    assert(nv_rs_runtime_request_clock(&pci, 1, 2, 0, 0, false) == 0x65);
     complete(&M.worker_allow_gr_done);
     for (int i = 0; i < 100 && nv_rs_runtime_gr_reset_in_flight(&pci); i++)
         usleep(5000);
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == false);
     __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
+
+    assert(nv_rs_runtime_request_clock(&pci, 1, 3, 0, 0, false) == 3);
+
+    /* The clock worker cannot take the register guard while we hold it. */
+    assert(!M.saved_lock(M.saved_owner_ctx));
+    assert(nv_rs_runtime_request_clock(&pci, 1, 4, 0, 0, false) == 0x40);
+    M.saved_unlock(M.saved_owner_ctx);
+    assert(nv_rs_runtime_request_clock(&pci, 1, 5, 0, 0, false) == 5);
+
+    /* A dispatched timeout revokes admission and leaves the slot with
+     * the worker. A subsequent destroy must wait for its own completion. */
+    reinit_completion(&M.worker_gr_claimed);
+    reinit_completion(&M.worker_allow_gr_done);
+    __atomic_store_n(&M.timeout_cap_ms, 20UL, __ATOMIC_RELEASE);
+    __atomic_store_n(&M.wait_gr_claimed_on_timeout, true, __ATOMIC_RELEASE);
+    assert(nv_rs_runtime_request_clock(&pci, 1, 6, 0, 0, false) == 0x65);
+    assert(nv_rs_runtime_request_clock(&pci, 1, 7, 0, 0, false) == 0x56);
+    complete(&M.worker_allow_gr_done);
+    assert(nv_rs_runtime_request_clock(&pci, 1, 8, 0, 0, true) == 8);
+    reinit_completion(&M.worker_gr_claimed);
+    __atomic_store_n(&M.wait_gr_claimed_on_timeout, true, __ATOMIC_RELEASE);
+    assert(nv_rs_runtime_request_clock(&pci, 1, 9, 0, 0, false) == 9);
     __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
 
     /* Bounded stop timeout defers join; subsequent runtime_start returns -EBUSY
@@ -1867,6 +1950,55 @@ static void test_runtime_kthread_and_requests(void)
     nv_rs_gpu_owner_queue_destroy();
 }
 
+static void test_gp107_remove(bool before_ready)
+{
+    struct pci_bus bus = { .domain = 0, .number = 0x20 };
+    struct pci_dev pdev = { .dev = { .init_name = "0000:20:00.0" }, .bus = &bus };
+    struct nv_rs_pci pci = { .dev = &pdev.dev, .refcount = 1 };
+    struct nv_rs_probe_info info = { .vendor = 0x10de, .device = 0x1cba, .boot0 = 0x137000a1u };
+    struct nv_rs_gpu_owner *owner = NULL;
+
+    reset_mock();
+    assert(nv_rs_gpu_owner_queue_init() == 0);
+    assert(nv_rs_gpu_owner_create(&pci, &info, &owner) == 0);
+    M.active_pci = &pci;
+    M.worker_state_owner = owner;
+    M.first_open_runs_runtime_loop = true;
+    if (before_ready) {
+        M.remove_before_ready = owner;
+        assert(nv_rs_gpu_owner_runtime_start(owner) == -ENODEV);
+        assert(!nv_rs_gpu_owner_runtime_active(owner));
+    } else {
+        /* Keep the worker busy while removal overtakes a queued destroy.
+         * The waiting caller holds the node lock needed by removal. */
+        init_completion(&M.worker_gr_claimed);
+        init_completion(&M.worker_allow_gr_done);
+        assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+        /* An idle clock tick cannot queue behind the held register lock. */
+        init_completion(&M.tick_done);
+        assert(!M.saved_lock(M.saved_owner_ctx));
+        __atomic_store_n(&M.try_tick, true, __ATOMIC_RELEASE);
+        assert(wait_for_completion_timeout(&M.tick_done, 1000));
+        M.saved_unlock(M.saved_owner_ctx);
+        M.first_open_hang_gr_reset = M.wait_gr_claimed_on_timeout = true;
+        __atomic_store_n(&M.timeout_cap_ms, 20UL, __ATOMIC_RELEASE);
+        assert(nv_rs_runtime_request_gr_reset(&pci) == -EINPROGRESS);
+        nv_rs_runtime_set_clock_available(&pci, true);
+        M.remove_during_wait = owner;
+        assert(nv_rs_runtime_request_clock(&pci, 1, 2, 0, 0, true) == 0x56);
+        assert(!M.remove_during_wait);
+        assert(nv_rs_runtime_request_clock(&pci, 1, 2, 0, 0, false) == 0x56);
+        assert(!nv_rs_gpu_owner_gp107_runtime_retired(owner));
+        complete(&M.worker_allow_gr_done);
+    }
+    assert(nv_rs_gpu_owner_runtime_start(owner) == -EBUSY);
+    assert(nv_rs_gpu_owner_runtime_stop_for_remove(owner));
+    assert(pci.power_refs == 0);
+    nv_rs_gpu_owner_remove(owner);
+    assert(pci.refcount == 0);
+    nv_rs_gpu_owner_queue_destroy();
+}
+
 int main(void)
 {
     test_gsp_clk_overrides();
@@ -1874,6 +2006,8 @@ int main(void)
     test_metadata_clamps_and_sha256();
     test_owner_lifecycle_and_diag_open();
     test_runtime_kthread_and_requests();
+    test_gp107_remove(true);
+    test_gp107_remove(false);
     printf("gpu_owner_host: PASS\n");
     return 0;
 }
@@ -1917,6 +2051,11 @@ class GpuOwnerHostTests(unittest.TestCase):
             for name, content in linux_headers.items():
                 (linux_dir / name).write_text(content, encoding="utf-8")
             (sched_dir / "task.h").write_text(MOCK_EMPTY_H, encoding="utf-8")
+            (sched_dir / "debug.h").write_text(
+                "struct task_struct;\n"
+                "static inline void sched_show_task(struct task_struct *task) { (void)task; }\n",
+                encoding="utf-8",
+            )
             (crypto_dir / "hash.h").write_text(MOCK_CRYPTO_HASH_H, encoding="utf-8")
 
             harness = root / "harness.c"

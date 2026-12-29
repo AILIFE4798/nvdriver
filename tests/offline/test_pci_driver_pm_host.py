@@ -44,6 +44,7 @@ from pci_driver_param_mocks import (
     MOCK_PARAM_CB,
     MOCK_SYSFS_H,
 )
+from test_pci_driver_host import MOCK_PID_H, GP107_STUBS
 
 MOCK_TYPES_H = """\
 #ifndef _MOCK_LINUX_TYPES_H
@@ -480,6 +481,8 @@ HARNESS_C = r"""
 #include "acpi_power_adapter.h"
 #include "modeset_iface_exports.h"
 #include "uvm_node.h"
+""" + GP107_STUBS + r"""
+#include <linux/mutex.h>
 
 extern void *mock_param_rtd3_enable(void);
 extern void *mock_param_rtd3_delay_ms(void);
@@ -501,6 +504,13 @@ struct nv_rs_gpu_owner {
     int gpu_state_token;
     int rm_minor;
     bool aer_recovering;
+    struct mutex runtime_lock;
+    unsigned long pm_verify_deadline;
+    struct pid *pm_verify_task;
+    void *gpu;
+    struct nv_rs_pci *pci;
+    bool runtime_abandon, runtime_draining, runtime_lost, runtime_stopping;
+    void *runtime_task;
 };
 
 #include "binding_status.h"
@@ -645,6 +655,9 @@ struct mock_state {
     /* RMAPI / modeset mocks */
     int modeset_suspend_calls;
     int modeset_resume_calls;
+    int userd_error, native_error;
+    int native_commits, bar1_commits;
+    bool restored_runtime;
     int revoke_userd_calls;
     bool revoke_userd_last_lost;
     int userd_ready_calls;
@@ -677,6 +690,7 @@ static void reset_mock(void)
     M.registered_pm_nb = nb;
     M.iter_dev = iter;
     M.last_dwork = last_dw;
+    mock_gp107 = false;
     M.power_supplied = 1;
     M.runtime_engines_on = true;
     M.runtime_active = true;
@@ -1098,8 +1112,8 @@ int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 
 void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
 u64 nv_rs_dmabuf_block_pdev_pm(struct pci_dev *pdev) { (void)pdev; return 1; }
 void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason, bool blocked) { (void)pdev; (void)reason; (void)blocked; }
-int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long dl, bool perm) { (void)pdev; (void)dl; (void)perm; return 0; }
-void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long dl, bool perm) { (void)pdev; (void)dl; (void)perm; return M.native_error; }
+void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev) { M.native_commits++; }
 int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long dl) { (void)pdev; (void)dl; return 0; }
 void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long dl, u64 gen) { (void)pdev; (void)dl; (void)gen; }
@@ -1112,9 +1126,9 @@ bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (v
 u64 nv_rs_rmapi_pm_bar1_begin(u32 gpu_id, u64 *runtime_seq_out) { (void)gpu_id; if (runtime_seq_out) *runtime_seq_out = 0; return 1; }
 void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
-void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id) { M.bar1_commits++; }
 int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long dl) { (void)gpu_id; (void)dl; return 0; }
-void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long dl, bool restore_runtime, u64 expected_pm_gen, u64 expected_runtime_seq) { (void)gpu_id; (void)dl; (void)restore_runtime; (void)expected_pm_gen; (void)expected_runtime_seq; }
+void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long dl, bool restore_runtime, u64 expected_pm_gen, u64 expected_runtime_seq) { (void)gpu_id; (void)dl; M.restored_runtime = restore_runtime; (void)expected_pm_gen; (void)expected_runtime_seq; }
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id) { (void)gpu_id; return false; }
 int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long dl) {
@@ -1122,7 +1136,7 @@ int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned 
     (void)dl;
     M.revoke_userd_calls++;
     M.revoke_userd_last_lost = pm_lost;
-    return 0;
+    return M.userd_error;
 }
 
 /* Rust GPU PM exports */
@@ -1798,6 +1812,82 @@ static void test_runtime_pm_suspend_resume(void)
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
 }
 
+#include <linux/jiffies.h>
+#define lockdep_assert_held(lock) assert(M.diag_unlock_calls == 0)
+#define smp_store_release(ptr, val) (*(ptr) = (val))
+static unsigned long suspend_deadline;
+static int freeze_calls, fence_calls;
+static bool freeze_ok, fence_ok;
+bool nv_rs_pci_freeze_bar0_until(struct nv_rs_pci *pci, unsigned long deadline)
+{
+    assert(deadline == suspend_deadline);
+    freeze_calls++;
+    return freeze_ok;
+}
+int nv_rs_pci_quiesce_dma_until(struct nv_rs_pci *pci, unsigned long deadline)
+{
+    assert(deadline == suspend_deadline);
+    fence_calls++;
+    return fence_ok ? 0 : -ETIMEDOUT;
+}
+static bool lock_until(struct mutex *lock, unsigned long deadline)
+{
+    suspend_deadline = deadline;
+    mutex_lock(lock);
+    return true;
+}
+static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long deadline,
+                               bool wait_forever, bool interruptible)
+{
+    assert(owner->runtime_lock.locked);
+    return nv_rs_gpu_owner_runtime_stop_bounded(owner, deadline - jiffies) ? 0 : -ETIMEDOUT;
+}
+bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner) { return true; }
+void nv_rs_uvm_gpu_dma_retired(u32 gpu_id) {}
+#include "gp107_suspend.inc"
+
+static void test_gp107_suspend(bool runtime)
+{
+    const struct dev_pm_ops *pm = M.registered_drv->driver.pm;
+    enum { USERD, NATIVE, STOP, TIMEOUT, SUCCESS, FREEZE, FENCE, LOST };
+    for (int scenario = USERD; scenario <= LOST; scenario++) {
+        struct pci_dev pdev;
+        struct pci_bus bus;
+        reset_mock();
+        init_test_pdev(&pdev, &bus);
+        pci_set_drvdata(&pdev, &M.owner_obj);
+        mock_gp107 = true;
+        M.userd_error = scenario == USERD ? -EBUSY : 0;
+        M.native_error = scenario == NATIVE ? -EBUSY : 0;
+        M.runtime_stop_bounded_ok = scenario != STOP;
+        freeze_calls = fence_calls = 0;
+        freeze_ok = scenario != FREEZE;
+        fence_ok = scenario != FENCE;
+        M.verify_alive_ret = scenario == TIMEOUT ? -ETIMEDOUT : scenario >= FREEZE ? -EIO : 0;
+        int rc = runtime ? pm->runtime_suspend(&pdev.dev) : pm->suspend(&pdev.dev);
+        assert(M.verify_alive_calls == 1 && M.diag_unlock_calls == 1);
+        assert(!M.owner_obj.runtime_lock.locked && !M.runtime_stop_calls);
+        assert(M.native_commits == (scenario == SUCCESS));
+        assert(M.bar1_commits == (scenario == SUCCESS));
+        assert(freeze_calls == (scenario >= FREEZE));
+        assert(fence_calls == (scenario >= FENCE));
+        if (scenario == FREEZE || scenario == FENCE) {
+            assert(rc == -EBUSY && M.owner_obj.runtime_lost && M.owner_obj.runtime_draining);
+            assert(M.runtime_stop_bounded_calls == (scenario == FENCE));
+            assert(!M.is_suspended && !M.is_runtime_suspended);
+        } else if (scenario == SUCCESS || scenario == LOST) {
+            assert(!rc && !M.runtime_active && M.runtime_stop_bounded_calls == 1);
+            assert(M.revoke_userd_last_lost == (scenario == LOST));
+        } else {
+            assert(rc == -EBUSY && M.runtime_active);
+            assert(!M.is_suspended && !M.is_runtime_suspended);
+            assert(M.runtime_stop_bounded_calls == (scenario == STOP));
+            assert(M.restored_runtime == (scenario != TIMEOUT));
+            assert(pdev.current_state == PCI_D0);
+        }
+    }
+}
+
 int main(void)
 {
     reset_mock();
@@ -1815,6 +1905,8 @@ int main(void)
     test_sleep_save_vram_modes();
     test_sleep_save_vram_and_hibernate();
     test_runtime_pm_suspend_resume();
+    test_gp107_suspend(false);
+    test_gp107_suspend(true);
 
     struct notifier_block *saved_nb = M.registered_pm_nb;
     struct delayed_work *saved_dw = M.last_dwork;
@@ -1884,6 +1976,8 @@ class PciDriverPmHostTests(unittest.TestCase):
                 "list.h": MOCK_LIST_H,
                 "mutex.h": MOCK_MUTEX_H,
                 "spinlock.h": MOCK_SPINLOCK_H,
+                "pid.h": MOCK_PID_H,
+                "rcupdate.h": "",
                 "wait.h": MOCK_WAIT_H,
                 "workqueue.h": MOCK_WORKQUEUE_H,
                 "jiffies.h": MOCK_JIFFIES_H,
@@ -1909,6 +2003,11 @@ class PciDriverPmHostTests(unittest.TestCase):
             (root / "inc" / "binding_status.h").write_text(MOCK_BINDING_STATUS_H, encoding="utf-8")
 
             harness = root / "harness.c"
+            # Exercise the real owner helper, including any early worker stop.
+            owner = (NVIDIA_INC / "gpu_owner.c").read_text(encoding="utf-8")
+            start = owner.index("bool nv_rs_gpu_owner_gp107_suspend_runtime(")
+            end = owner.index("\n}", start) + 2
+            (root / "gp107_suspend.inc").write_text(owner[start:end], encoding="utf-8")
             harness.write_text(HARNESS_C, encoding="utf-8")
             binary = root / "pci_driver_pm_test"
 

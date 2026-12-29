@@ -102,8 +102,9 @@ fn engine_reset<S: Io>(io: &mut S, hold: bool) -> Result<(), NvStatus> {
     Ok(())
 }
 
-fn detach<S: Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus> {
-    io.memory_system_quiesce()?;
+/// Ask an initialized PMU to release its mappings. The caller must first
+/// quiesce its own users of GPU memory.
+pub fn detach<S: pmu_fbq::Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus> {
     transport.detach_pending = true;
     let mut request = detach_request();
     let outcome = transport.execute_with_scratch_outcome(io, Queue::High, &mut request, 0, None);
@@ -141,7 +142,14 @@ pub fn unload<S: Io>(
     if !inputs.pmu_9a2 {
         match inputs.kernel_state {
             STATE_INIT_DONE if transport.is_ready() => {
-                outcome.detached = detach(io, transport)?;
+                io.memory_system_quiesce()?;
+                if !transport.has_failed() {
+                    match detach(io, transport) {
+                        Ok(detached) => outcome.detached = detached,
+                        Err(_) if transport.has_failed() => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 if outcome.detached {
                     io.write32(IRQMCLR, MESSAGE_INTERRUPT)?;
                 }
@@ -154,10 +162,11 @@ pub fn unload<S: Io>(
             _ => return Err(NOT_SUPPORTED),
         }
         outcome.kernel_state = STATE_NONE;
-        transport.shut_down();
         if outcome.reset {
             io.reset_after_failure()?;
         }
+        // A failed reset must leave enough state for another unload attempt.
+        transport.shut_down();
     }
     io.surface_cpu_unmap()?;
     io.surface_unmap()?;

@@ -4628,6 +4628,37 @@ fn check_gp107_copy_controls(pci: u32) {
     assert_eq!(word(&caps, 4), 0x03e0_03e0);
     assert_eq!(word(&caps, 0x80), 0x0f);
     let engines = control(&mut node, CMD_ENGINES, kernel_ce::ENGINES_BYTES, 0);
+    let mut legacy = control(&mut node, super::ctrl_ext3::CMD_GPU_0123, 16, 0);
+    assert_eq!(word(&legacy, 0), word(&engines, 0));
+    legacy[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+    let mut nested = [0xa5; 8 * 4];
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, subdevice],
+            super::ctrl_ext3::CMD_GPU_0123,
+            &mut legacy,
+            &mut nested,
+        ),
+        0
+    );
+    assert_eq!(nested, engines[4..4 + nested.len()]);
+    // The software-only node has no encoder firmware or usable encoder runlist.
+    assert_eq!(word(&engines, 0), 8);
+    let ids: Vec<_> = (0..8).map(|index| word(&engines, 4 + index * 4)).collect();
+    assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x22, 0x26]);
+    let mut engines = [0; kernel_ce::ENGINES_BYTES];
+    assert_eq!(
+        kernel_ce::gp107_four_copy_engine_list(&mut engines, true),
+        status::OK
+    );
     assert_eq!(word(&engines, 0), 9);
     let ids: Vec<_> = (0..9).map(|index| word(&engines, 4 + index * 4)).collect();
     assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]);

@@ -357,38 +357,689 @@ if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" = "0" ]; then
   nvdriver_configure_udev 0 /etc/udev/rules.d/70-nvdriver.rules retain
 fi
 
-echo "== unload =="
-sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
-nvdriver_stop_persistenced "$UNLOAD_STOCK"
-nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
-if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
+finish_install_policy_on_error() {
+  if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then
+    nvdriver_finish_udev rollback || echo "WARN: policy rollback incomplete" >&2
+  fi
+  release_policy_lock
+}
+
+rollback_dir=$(mktemp -d) || exit 1
+clear_rollback_images() {
+  rm -rf -- "$rollback_dir"
+}
+trap 'clear_rollback_images; finish_install_policy_on_error' EXIT
+PERSISTENCED_WAS_ACTIVE=0
+# A live GP107 runtime holds a module reference until its verified teardown.
+bound=(/sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*)
+prepared=()
+legacy_unbind_attempts=()
+module_unload_attempts=()
+stock_unload_attempts=()
+stock_unload_images=()
+alias_unmount_attempts=()
+declare -A alias_bdfs=()
+declare -A native_bdfs=()
+declare -A saved_drm_cards=()
+declare -A saved_minors=()
+declare -A saved_vf_counts=()
+declare -A stock_images=()
+declare -A replacement_images=()
+declare -A saved_module_args=()
+preparing=
+core_removal_pending=0
+registered_minor() {
+  local bdf=${1##*/} minor
+  if grep -Fq '(nvdriver clean-room Rust)' /proc/driver/nvidia/version 2>/dev/null &&
+     minor=$(awk '/^Device Minor:[[:space:]]/ { print $3 }' "/proc/driver/nvidia/gpus/$bdf/information" 2>/dev/null) &&
+     [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    printf '%s\n' "$minor"
+    return
+  fi
+  if [ -r /dev/nvidia-rs-rmapi-ctl ] && [ -w /dev/nvidia-rs-rmapi-ctl ]; then
+    timeout -k 1 5 python3 tools/nvdriver_gpu_minor.py "$bdf"
+  else
+    timeout -k 1 5 sudo -- /usr/bin/python3 -I -B "$PWD/tools/nvdriver_gpu_minor.py" "$bdf"
+  fi
+}
+next_gpu_minor() {
+  local dev minor
+  local -A occupied=()
   for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    minor=$(registered_minor "$dev" 2>/dev/null) || return 1
+    [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+    occupied[$minor]=1
   done
-fi
-if [ "$UNLOAD_STOCK" = "1" ]; then
-  for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
-    # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
-    # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
-    module_list=$(lsmod)
-    if grep -q "^$m " <<<"$module_list"; then
-      if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$AUTOLOAD" = "1" ]; then
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; the modprobe blacklist will keep it out after reboot." >&2
-      elif [ "$CONFIGURE_MODPROBE" = "1" ]; then
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; AUTOLOAD=0 writes no blacklist, so stock takes the card back on the next boot." >&2
-      else
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
+  minor=0
+  while [ -n "${occupied[$minor]:-}" ]; do
+    minor=$((minor + 1))
+  done
+  printf '%s\n' "$minor"
+}
+is_native_gpu_node() {
+  local name=$1 node=/dev/$1 hex_minor
+  hex_minor=$(printf '%x' "${name#nvidia}")
+  [ -c "$node" ] && [ "$(stat -Lc '%t:%T' "$node" 2>/dev/null)" = "c3:$hex_minor" ]
+}
+has_drm_card() {
+  local card
+  for card in "$1"/drm/card[0-9]*; do
+    if [[ ${card##*/} =~ ^card[0-9]+$ ]] && [ -r "$card/dev" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+snapshot_module_args() {
+  local module=$1 param value
+  saved_module_args[$module]=''
+  for param in "/sys/module/$module/parameters/"*; do
+    [ -e "$param" ] || continue
+    # Keep the sysfs line ending through command substitution so we can
+    # distinguish it from a newline in the parameter itself.
+    if ! value=$(sudo cat "$param" && printf '.'); then
+      echo "could not read $module parameter ${param##*/} for rollback." >&2
+      return 1
+    fi
+    value=${value%.}
+    value=${value%$'\n'}
+    if [[ "$value" == *$'\n'* || "$value" == *'"'* ]]; then
+      echo "could not represent $module parameter ${param##*/} for rollback." >&2
+      return 1
+    fi
+    # insmod joins argv into the kernel's parameter string.
+    if [[ "$value" == *[[:space:]]* ]]; then
+      value=\"$value\"
+    fi
+    saved_module_args[$module]+="${param##*/}=$value"$'\n'
+  done
+}
+module_build_id_matches() (
+  local image=$1 loaded_note=$2 scratch
+  scratch=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  # An appended signature is verified separately from module policy and the ELF.
+  # A malformed signature can prevent loading even under a permissive policy.
+  tail -c 28 -- "$image" > "$scratch/module-tail" || return 1
+  if printf '~Module signature appended~\n' | cmp -s - "$scratch/module-tail"; then
+    echo "Cannot verify rollback image $image: the kernel must validate its appended signature. Leaving the module loaded." >&2
+    return 1
+  fi
+  if ! objcopy --dump-section ".note.gnu.build-id=$scratch/build-id" \
+    --dump-section ".gnu.linkonce.this_module=$scratch/this-module" \
+    "$image" /dev/null 2>/dev/null || [ ! -s "$scratch/this-module" ]; then
+    echo "Cannot verify rollback image $image: no readable .gnu.linkonce.this_module section. Leaving the module loaded." >&2
+    return 1
+  fi
+  if ! LC_ALL=C readelf -WS "$image" |
+    awk '/^ *\[ *[0-9]+\] +[^ ]+ +SYMTAB +/ { found = 1 } END { exit !found }'; then
+    echo "Cannot verify rollback image $image: no ELF symbol table. Leaving the module loaded." >&2
+    return 1
+  fi
+  [ -s "$scratch/build-id" ] && cmp -s "$loaded_note" "$scratch/build-id"
+)
+rollback_signature_policy() {
+  if grep -qx Y /sys/module/module/parameters/sig_enforce 2>/dev/null ||
+     grep -Eq '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null; then
+    printf '%s\n' enforced
+  elif grep -qx N /sys/module/module/parameters/sig_enforce 2>/dev/null &&
+       { grep -Fq '[none]' /sys/kernel/security/lockdown 2>/dev/null ||
+         # Only the running kernel can confirm lockdown was compiled out.
+         { [ ! -e /sys/kernel/security/lockdown ] &&
+           (set -o pipefail; gzip -dc /proc/config.gz 2>/dev/null |
+             grep -Fx '# CONFIG_SECURITY_LOCKDOWN_LSM is not set' >/dev/null); }; }; then
+    printf '%s\n' permissive
+  else
+    printf '%s\n' unknown
+  fi
+}
+matching_module_image() {
+  local module=$1 image saved loaded_note
+  image=$(modinfo -n "$module" 2>/dev/null) || return 1
+  [ -f "$image" ] && [ -r "$image" ] || return 1
+  # The loaded build ID identifies the ELF, while the signature is appended.
+  # Checking the signer name cannot establish the running kernel's trust.
+  case "$(rollback_signature_policy)" in
+    enforced)
+      echo "Cannot verify rollback image $image against the running kernel's module signature policy. Leaving $module loaded." >&2
+      return 1 ;;
+    unknown)
+      echo "Cannot verify rollback image $image: module signature or lockdown policy is unreadable. Leaving $module loaded." >&2
+      echo "Make the running kernel's policy readable (including securityfs lockdown status), or use a maintenance boot with $module unloaded." >&2
+      return 1 ;;
+  esac
+  loaded_note="/sys/module/$module/notes/.note.gnu.build-id"
+  if [ ! -r "$loaded_note" ]; then
+    echo "Cannot verify loaded $module: no readable build ID is available for rollback." >&2
+    return 1
+  fi
+  # Verify the same uncompressed bytes that rollback will give to insmod.
+  saved="$rollback_dir/$module.ko"
+  case "$image" in
+    *.gz) gzip -dc -- "$image" ;;
+    *.xz)
+      if ! command -v xz >/dev/null; then
+        echo "Cannot save rollback image $image: the xz executable is missing." >&2
+        return 1
+      fi
+      xz -dc -- "$image" ;;
+    *.zst) zstd -dc -- "$image" ;;
+    *) cat -- "$image" ;;
+  esac > "$saved" || return 1
+  module_build_id_matches "$saved" "$loaded_note" || return 1
+  printf '%s\n' "$saved"
+}
+reload_module() {
+  local module=$1 image=$2
+  local args=()
+  if [ -n "${saved_module_args[$module]:-}" ]; then
+    mapfile -t args < <(printf '%s' "${saved_module_args[$module]}")
+  fi
+  sudo insmod "$image" "${args[@]}"
+}
+report_saved_gpu_alias() {
+  local alias=$1 bdf=$2
+  if [ -n "$bdf" ]; then
+    echo "Save this command for after a successful retry, once nvidia_rs reports GPU minor ${alias#nvidia} for $bdf and no conflicting stock NVIDIA modules are loaded. Run it in the host mount namespace:" >&2
+  else
+    echo "Save this command for after a successful retry with no conflicting stock NVIDIA modules loaded. Run it in the host mount namespace:" >&2
+  fi
+  printf '  sudo bash tools/bind_dev_nodes.sh --bind --only %s\n' "$alias" >&2
+}
+
+restore_gpu_binding() {
+  local dev=$1 minor=$2 bdf=${1##*/} driver=${1%/*}
+  local attempt attempts=5 next_minor actual_minor
+  # Legacy PF probe can be rejected while deferred teardown drains.
+  for ((attempt=1; attempt<=attempts; attempt++)); do
+    if [ -e "$dev" ]; then
+      echo "Could not verify the new binding for $bdf. It may be draining." >&2
+      return 2
+    fi
+    if [ -L "/sys/bus/pci/devices/$bdf/driver" ]; then
+      echo "Could not restore $bdf: another PCI driver is bound." >&2
+      return 1
+    fi
+    if ! next_minor=$(next_gpu_minor) || [ "$next_minor" != "$minor" ]; then
+      echo "Leaving $bdf unbound: its original GPU minor $minor is not the next free minor." >&2
+      return 1
+    fi
+    if printf '%s\n' "$bdf" | sudo tee "$driver/bind" >/dev/null; then
+      if [ ! -e "$dev" ]; then
+        echo "Could not restore $bdf: PCI bind returned success but the device is no longer bound." >&2
+        return 1
+      fi
+      break
+    fi
+    if [ -e "$dev" ]; then
+      echo "Could not verify the new binding for $bdf. It may be draining." >&2
+      return 2
+    fi
+    if ((attempt < attempts)); then
+      sleep 1
+    fi
+  done
+  if ((attempt > attempts)) && [ -e "$dev" ]; then
+    echo "Could not verify the new binding for $bdf. It may be draining." >&2
+    return 2
+  fi
+  if ((attempt > attempts)) || [ ! -e "$dev" ]; then
+    echo "Could not restore $bdf. Check its driver binding before restarting workloads." >&2
+    return 1
+  fi
+  if ! actual_minor=$(registered_minor "$bdf" 2>/dev/null); then
+    echo "PCI bind completed for $bdf, but its RMAPI GPU minor could not be verified." >&2
+    echo "Check the kernel log for the registration error before retrying installation." >&2
+    echo "After correcting the error, close GPU clients, then unbind and rebind $bdf on nvidia_rs." >&2
+    echo "For GP107, write 1 to $dev/prepare_remove and proceed with unbind only if that write succeeds." >&2
+    return 1
+  fi
+  if [ "$actual_minor" != "$minor" ]; then
+    echo "PCI bind assigned GPU minor $actual_minor to $bdf, expected $minor. Check the bindings before restarting workloads." >&2
+    return 1
+  fi
+  echo "Rebound device $bdf." >&2
+}
+restore_prepared_devices() {
+  local i dev bdf alias name loaded minor mounted_alias expected_vfs actual_vfs
+  local nodes_ok=1 restore_drm=0 have_registered_gpu=0 bind_status unverified_binding=0
+  local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
+  local -A restore_by_minor=() draining_prepared=()
+  if ! loaded=$(lsmod); then
+    echo "Could not check which modules remain loaded. Verify driver state before restarting workloads." >&2
+    return
+  fi
+  # The core may already be gone if a signal arrived just after rmmod.
+  if [ "$core_removal_pending" = "1" ] && ! grep -q '^nvidia_rs ' <<<"$loaded"; then
+    return
+  fi
+  if [ -n "$preparing" ]; then
+    echo "Could not confirm removal preparation for $preparing. It may be draining; retry installation." >&2
+    if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+      echo "Keep nvidia-persistenced stopped while removal preparation is unconfirmed." >&2
+      echo "Start nvidia-persistenced and verify it is active after a successful retry." >&2
+    fi
+    nodes_ok=0
+  fi
+  # The previous core driver is still registered. Reload removed companion
+  # modules in dependency order before restoring the prepared devices.
+  for ((i=${#module_unload_attempts[@]}-1; i>=0; i--)); do
+    name=${module_unload_attempts[i]}
+    grep -q "^$name " <<<"$loaded" && continue
+    if [ "$name" = nvidia_rs_drm ]; then
+      restore_drm=1
+    elif ! reload_module "$name" "${replacement_images[$name]}"; then
+      echo "Could not reload $name while restoring the old driver." >&2
+      nodes_ok=0
+    fi
+  done
+  for dev in "${legacy_unbind_attempts[@]}"; do
+    if [ ! -e "$dev" ]; then
+      devices_to_restore+=("$dev")
+    fi
+  done
+  for dev in "${devices_to_restore[@]}"; do
+    minor=${saved_minors[$dev]:-}
+    if [ -z "$minor" ]; then
+      echo "Could not restore ${dev##*/}: its original GPU minor is unknown." >&2
+      nodes_ok=0
+      continue
+    fi
+    if [ -n "${restore_by_minor[$minor]:-}" ]; then
+      echo "Could not establish a unique original GPU for minor $minor. Leaving rollback incomplete." >&2
+      restore_by_minor=()
+      nodes_ok=0
+      break
+    fi
+    restore_by_minor[$minor]=$dev
+  done
+  for dev in "${prepared[@]}"; do
+    [ ! -e "$dev" ] || draining_prepared[$dev]=1
+  done
+  # The old driver assigns the lowest free minor on each bind. Restore that
+  # order and avoid assigning a missing or failed GPU's minor to another GPU.
+  while IFS= read -r minor; do
+    [ -n "$minor" ] || continue
+    dev=${restore_by_minor[$minor]}
+    if [ -e "$dev" ]; then
+      # A preparation result applies to one binding, not to a PCI address.
+      draining_prepared[$dev]=1
+      nodes_ok=0
+      continue
+    fi
+    unset 'draining_prepared[$dev]'
+    bind_status=0
+    restore_gpu_binding "$dev" "$minor" || bind_status=$?
+    if [ "$bind_status" != 0 ]; then
+      if [ "$bind_status" = 2 ]; then unverified_binding=1; fi
+      nodes_ok=0
+      break
+    fi
+  done < <(printf '%s\n' "${!restore_by_minor[@]}" | sort -n)
+  for dev in "${!draining_prepared[@]}"; do
+    [ -e "$dev" ] || continue
+    echo "Prepared device ${dev##*/} remains bound or has a new binding. Its preparation could not be verified." >&2
+    echo "The current binding may still be draining." >&2
+    echo "Correct the rollback errors, stop GPU clients, and retry installation before using this device." >&2
+    nodes_ok=0
+  done
+  # Report changes to a PF's VF count without altering surviving VFs.
+  for dev in "${!saved_vf_counts[@]}"; do
+    expected_vfs=${saved_vf_counts[$dev]}
+    if ! actual_vfs=$(cat "$dev/sriov_numvfs" 2>/dev/null) || [ "$actual_vfs" != "$expected_vfs" ]; then
+      echo "Incomplete rollback for ${dev##*/}: expected $expected_vfs enabled VFs. Verify its binding and VF configuration." >&2
+      nodes_ok=0
+    fi
+  done
+  # Initializing DRM with an empty hardware inventory can publish a fallback
+  # device with the same GPU ID the PCI probe will use.
+  if [ "$restore_drm" = "1" ]; then
+    for dev in "${bound[@]}"; do
+      [ -e "$dev" ] || continue
+      minor=$(registered_minor "$dev" 2>/dev/null) || continue
+      if [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        have_registered_gpu=1
+        break
+      fi
+    done
+    if [ "$unverified_binding" = 1 ] ||
+       { [ "${#saved_minors[@]}" -gt 0 ] && [ "$have_registered_gpu" = "0" ]; }; then
+      echo "Leaving nvidia_rs_drm unloaded until a GPU binding is restored." >&2
+      nodes_ok=0
+    elif ! reload_module nvidia_rs_drm "${replacement_images[nvidia_rs_drm]}"; then
+      echo "Could not reload nvidia_rs_drm while restoring the old driver." >&2
+      nodes_ok=0
+    fi
+  fi
+  # Direct insertion restores the saved module without pulling in another
+  # PCI driver through modprobe dependency resolution.
+  for ((i=${#stock_unload_attempts[@]}-1; i>=0; i--)); do
+    grep -q "^${stock_unload_attempts[i]} " <<<"$loaded" && continue
+    if [ -z "${stock_unload_images[i]}" ] ||
+       ! reload_module "${stock_unload_attempts[i]}" "${stock_unload_images[i]}"; then
+      echo "Could not reload ${stock_unload_attempts[i]} while restoring the old driver." >&2
+      nodes_ok=0
+    fi
+  done
+  for alias in "${alias_unmount_attempts[@]}"; do
+    bdf=${alias_bdfs[$alias]:-}
+    if [ -n "$bdf" ]; then
+      dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+      if [ "$dev" = "$preparing" ] || [ -n "${draining_prepared[$dev]:-}" ]; then
+        echo "Leaving /dev/$alias unmounted until you verify a usable binding for $bdf." >&2
+        report_saved_gpu_alias "$alias" "$bdf"
+        nodes_ok=0
+        continue
+      fi
+      if [ "$(registered_minor "$bdf" 2>/dev/null)" != "${alias#nvidia}" ]; then
+        echo "Could not restore /dev/$alias: $bdf no longer has its original GPU minor." >&2
+        report_saved_gpu_alias "$alias" "$bdf"
+        nodes_ok=0
+        continue
       fi
     fi
+    if ! mounted_alias=$(sudo bash tools/bind_dev_nodes.sh --list-bound --only "$alias"); then
+      echo "Could not verify the surviving mount at /dev/$alias. Rollback is incomplete." >&2
+      nodes_ok=0
+    elif [ -z "$mounted_alias" ]; then
+      aliases_to_restore+=("$alias")
+    fi
+  done
+  if [ "${#aliases_to_restore[@]}" -ne 0 ]; then
+    if [ "$unverified_binding" = 1 ]; then
+      echo "Leaving device aliases unmounted until the PCI binding is verified." >&2
+      for alias in "${aliases_to_restore[@]}"; do
+        report_saved_gpu_alias "$alias" "${alias_bdfs[$alias]:-}"
+      done
+    elif ! sudo bash tools/bind_dev_nodes.sh --bind --only "${aliases_to_restore[@]}"; then
+      echo "Could not restore the previous /dev/nvidia device aliases." >&2
+      nodes_ok=0
+      for alias in "${aliases_to_restore[@]}"; do
+        bdf=${alias_bdfs[$alias]:-}
+        if mounted_alias=$(sudo bash tools/bind_dev_nodes.sh --list-bound --only "$alias") &&
+           [ -z "$mounted_alias" ]; then
+          report_saved_gpu_alias "$alias" "$bdf"
+        fi
+      done
+    fi
+  fi
+  for name in "${!native_bdfs[@]}"; do
+    bdf=${native_bdfs[$name]}
+    if ! is_native_gpu_node "$name" || [ "$(registered_minor "$bdf" 2>/dev/null)" != "${name#nvidia}" ]; then
+      echo "Could not verify /dev/$name: $bdf no longer has its original GPU minor or device node." >&2
+      nodes_ok=0
+    fi
+  done
+  for dev in "${!saved_drm_cards[@]}"; do
+    if ! has_drm_card "$dev"; then
+      echo "Could not restore the DRM device for ${dev##*/}. Check the driver's registration log." >&2
+      nodes_ok=0
+    fi
+  done
+  if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ] && [ "$nodes_ok" = "1" ]; then
+    if ! sudo systemctl start nvidia-persistenced; then
+      echo "Could not restart nvidia-persistenced after restoring the device nodes. Check systemctl status nvidia-persistenced." >&2
+    fi
+  elif [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+    echo "Leaving nvidia-persistenced stopped until the device nodes are restored." >&2
+  fi
+}
+if ! alias_list=$(sudo bash tools/bind_dev_nodes.sh --list-bound); then
+  echo "ABORT: could not snapshot the /dev/nvidia device aliases." >&2
+  exit 1
+fi
+aliases=()
+if [ -n "$alias_list" ]; then
+  mapfile -t aliases <<<"$alias_list"
+  if ! sudo bash tools/bind_dev_nodes.sh --check-bind --only "${aliases[@]}"; then
+    echo "ABORT: could not verify rollback restoration of the mounted /dev/nvidia aliases." >&2
+    exit 1
+  fi
+fi
+declare -A minor_devices=()
+for dev in "${bound[@]}"; do
+  [ -e "$dev" ] || continue
+  if ! minor=$(registered_minor "$dev" 2>/dev/null) || ! [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "ABORT: could not save the original GPU minor for ${dev##*/}." >&2
+    exit 1
+  fi
+  if [ -n "${minor_devices[$minor]:-}" ]; then
+    echo "ABORT: multiple bound GPUs claim minor $minor." >&2
+    exit 1
+  fi
+  minor_devices[$minor]=$dev
+  saved_minors[$dev]=$minor
+  if [ -e "$dev/sriov_numvfs" ]; then
+    if ! read -r num_vfs < "$dev/sriov_numvfs" || ! [[ "$num_vfs" =~ ^(0|[1-9][0-9]*)$ ]]; then
+      echo "ABORT: could not save the enabled VF count for ${dev##*/}." >&2
+      exit 1
+    fi
+    saved_vf_counts[$dev]=$num_vfs
+  fi
+  name=nvidia$minor
+  if is_native_gpu_node "$name"; then
+    native_bdfs[$name]=${dev##*/}
+  fi
+done
+# All bound devices may be detached, leaving a first-free allocator at minor 0.
+for ((minor=0; minor<${#saved_minors[@]}; minor++)); do
+  if [ -z "${minor_devices[$minor]:-}" ]; then
+    echo "ABORT: GPU minor $minor is vacant, so rollback cannot restore the original minor assignments." >&2
+    exit 1
+  fi
+done
+for alias in "${aliases[@]}"; do
+  case "$alias" in
+    nvidia[0-9]*)
+      dev=${minor_devices[${alias#nvidia}]:-}
+      if [ -z "$dev" ]; then
+        echo "ABORT: could not verify the PCI device behind /dev/$alias." >&2
+        exit 1
+      fi
+      alias_bdfs[$alias]=${dev##*/} ;;
+  esac
+done
+stock_companions=(nvidia_drm nvidia_modeset nvidia_uvm)
+if [ "$UNLOAD_STOCK" = "1" ]; then
+  module_list=$(lsmod)
+  for m in "${stock_companions[@]}"; do
+    grep -q "^$m " <<<"$module_list" || continue
+    if ! image=$(matching_module_image "$m"); then
+      if grep -q '^nvidia_rs ' <<<"$module_list"; then
+        echo "ABORT: no matching rollback image for loaded $m. Restore its module file or use UNLOAD_STOCK=0." >&2
+        exit 1
+      fi
+      echo "WARN: no matching rollback image for loaded $m. Leaving it loaded; reboot to finish the driver switch." >&2
+      continue
+    fi
+    if ! snapshot_module_args "$m"; then
+      if grep -q '^nvidia_rs ' <<<"$module_list"; then
+        echo "ABORT: cannot save parameters for loaded $m. Restore access or use UNLOAD_STOCK=0." >&2
+        exit 1
+      fi
+      echo "WARN: cannot save parameters for loaded $m. Leaving it loaded; reboot to finish the driver switch." >&2
+      continue
+    fi
+    stock_images[$m]=$image
+  done
+fi
+replacement_companions=(nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge)
+module_list=$(lsmod)
+for m in "${replacement_companions[@]}"; do
+  if grep -q "^$m " <<<"$module_list"; then
+    if ! image=$(matching_module_image "$m"); then
+      echo "ABORT: no matching rollback image for loaded $m. Restore its indexed module file or unload it before retrying." >&2
+      exit 1
+    fi
+    replacement_images[$m]=$image
+    snapshot_module_args "$m" || exit 1
+  fi
+done
+if [ -n "${replacement_images[nvidia_rs_drm]:-}" ]; then
+  for dev in "${bound[@]}"; do
+    if has_drm_card "$dev"; then
+      saved_drm_cards[$dev]=1
+    fi
+  done
+fi
+restore_persistence_before_teardown() {
+  [ "$PERSISTENCED_WAS_ACTIVE" = 1 ] || return 0
+  local state
+  if [ "$persistence_stop_returned" = 1 ] &&
+     state=$(systemctl show -p ActiveState --value nvidia-persistenced 2>/dev/null); then
+    case "$state" in
+      active) return 0 ;;
+      inactive|failed)
+        if ! sudo systemctl start nvidia-persistenced; then
+          echo "Could not restart nvidia-persistenced. Check systemctl status nvidia-persistenced." >&2
+        fi
+        return ;;
+    esac
+  fi
+  echo "nvidia-persistenced was active before installation." >&2
+  echo "Wait for any stop job to finish, then check the service and restore it before retrying." >&2
+}
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  if ! persistence_state=$(systemctl show -p ActiveState --value nvidia-persistenced); then
+    echo "ABORT: cannot read the nvidia-persistenced state before device teardown." >&2
+    exit 1
+  fi
+  case "$persistence_state" in
+    inactive|failed) ;;
+    active)
+      # The shared unit does not identify which driver its clients use.
+      if [ "${PERSISTENCE_POLICY:-}" = stock-only ]; then
+        if [ "$UNLOAD_STOCK" != 0 ] ||
+           [ "$BIND_DEV_NODES" != 0 ] || [ "$CONFIGURE_MODPROBE" != 0 ] ||
+           [ "${#aliases[@]}" != 0 ]; then
+          echo "ABORT: PERSISTENCE_POLICY=stock-only requires UNLOAD_STOCK=0 BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 and no nvdriver aliases." >&2
+          exit 1
+        fi
+      elif [ "${PERSISTENCE_POLICY:-}" = stop ] ||
+           { [ "$UNLOAD_STOCK" = 1 ] && [ -z "${PERSISTENCE_POLICY:-}" ]; }; then
+        persistence_stop_returned=0
+        trap 'restore_persistence_before_teardown; clear_rollback_images; finish_install_policy_on_error' EXIT
+        PERSISTENCED_WAS_ACTIVE=1
+        if sudo timeout -k 5 30 systemctl stop nvidia-persistenced; then
+          persistence_stop_returned=1
+        fi
+        if [ "$persistence_stop_returned" != 1 ] ||
+           ! persistence_state=$(systemctl show -p ActiveState --value nvidia-persistenced) ||
+           [[ "$persistence_state" != inactive && "$persistence_state" != failed ]]; then
+          echo "ABORT: cannot confirm nvidia-persistenced stopped." >&2
+          exit 1
+        fi
+      else
+        echo "ABORT: nvidia-persistenced is active. Set PERSISTENCE_POLICY=stop to allow a stop or stock-only if it serves only stock GPUs." >&2
+        exit 1
+      fi ;;
+    *)
+      echo "ABORT: nvidia-persistenced is in state '$persistence_state'. Wait for it to settle before retrying." >&2
+      exit 1 ;;
+  esac
+fi
+echo "== unload =="
+sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
+# An interrupted GP107 preparation can still own live DMA. Leave its binding
+# intact for a subsequent retry.
+trap 'restore_prepared_devices; clear_rollback_images; finish_install_policy_on_error' EXIT
+# Drop the aliases before preparing any GPU. Rollback may rebind a prepared
+# device, and a surviving bind mount would still pin its old misc node.
+for alias in "${aliases[@]}"; do
+  alias_unmount_attempts+=("$alias")
+  if ! sudo umount "/dev/$alias"; then
+    echo "ABORT: could not unmount /dev/$alias." >&2
+    exit 1
+  fi
+done
+for dev in "${bound[@]}"; do
+  prepare=$dev/prepare_remove
+  [ -e "$prepare" ] || continue
+  # The driver link identifies the binding. Its PCI device target can survive
+  # an unbind and rebind at the same address.
+  if ! binding=$(stat -c '%d:%i' -- "$dev"); then
+    echo "Could not identify the binding for ${dev##*/}. Retry installation." >&2
+    exit 1
+  fi
+  preparing=$dev
+  printf '1\n' | sudo tee "$prepare" >/dev/null || exit 1
+  prepared+=("$preparing")
+  preparing=
+  # Detach this GPU before preparing the next. Rollback can stop rebinding
+  # after a failed probe, so later prepared GPUs must already be detached.
+  bdf=${dev##*/}
+  driver=${dev%/*}
+  if ! current_binding=$(stat -c '%d:%i' -- "$dev") || [ "$current_binding" != "$binding" ]; then
+    echo "PCI binding changed after removal preparation for $bdf. Retry installation." >&2
+    exit 1
+  fi
+  # Concurrent install, reload or manual rebind is unsupported. A userspace
+  # check alone cannot exclude a same-driver rebind before unbind. The
+  # driver quiesces the binding it actually detaches, so DMA safety does
+  # not depend on having prepared that same binding.
+  if ! printf '%s\n' "$bdf" | sudo tee "$driver/unbind" >/dev/null || [ -e "$dev" ]; then
+    echo "Could not unbind prepared device $bdf. Rolling back removal preparation." >&2
+    exit 1
+  fi
+done
+for dev in "${bound[@]}"; do
+  [ -e "$dev" ] || continue
+  [ ! -e "$dev/prepare_remove" ] || continue
+  legacy_unbind_attempts+=("$dev")
+  printf '%s\n' "${dev##*/}" | sudo tee "${dev%/*}/unbind" >/dev/null 2>&1 || true
+done
+for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+  [ -e "$dev" ] || continue
+  [ -e "$dev/prepare_remove" ] || continue
+  echo "A device requiring removal preparation is still bound at $dev. Retry installation." >&2
+  exit 1
+done
+unload_stock_module() {
+  local module=$1
+  if sudo rmmod "$module" 2>/dev/null; then
+    return 0
+  fi
+  if [ "$CONFIGURE_MODPROBE" = "1" ]; then
+    echo "WARN: stock $module is still pinned; modprobe blacklist will keep it out after reboot." >&2
+  else
+    echo "WARN: stock $module is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
+  fi
+  return 1
+}
+if [ "$UNLOAD_STOCK" = "1" ]; then
+  # These consumers can hold the nvdriver bridge modules even when stock
+  # nvidia is absent. Keep their previous unload order.
+  for m in "${stock_companions[@]}"; do
+    [ -n "${stock_images[$m]:-}" ] || continue
+    stock_unload_attempts+=("$m")
+    stock_unload_images+=("${stock_images[$m]}")
+    unload_stock_module "$m" || true
   done
 else
   echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
 fi
-for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
+for m in "${replacement_companions[@]}" nvidia_rs; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
-  if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
+  if grep -q "^$m " <<<"$module_list"; then
+    if [ "$m" = nvidia_rs ]; then
+      core_removal_pending=1
+      sudo rmmod "$m"
+      trap 'clear_rollback_images; finish_install_policy_on_error' EXIT
+    else
+      if [ -z "${replacement_images[$m]:-}" ]; then
+        echo "ABORT: $m loaded after rollback preparation. Retry installation." >&2
+        exit 1
+      fi
+      # Refresh the writable modeset allocation limit after GPU preparation.
+      if [ "$m" = nvidia_rs_modeset ]; then
+        snapshot_module_args "$m" || exit 1
+      fi
+      module_unload_attempts+=("$m")
+      sudo rmmod "$m"
+    fi
+  fi
 done
 module_list=$(lsmod)
 if grep -q '^nvidia_rs ' <<<"$module_list"; then
@@ -396,53 +1047,93 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
   echo "       sudo fuser -v /dev/nvidia*" >&2
   exit 1
 fi
-
-# Old nvdriver module is now absent: do not restore obsolete aliases after
-# a later installation/activation error. Retain the adopted new policy.
+clear_rollback_images
 trap release_policy_lock EXIT
+
+# Leave the stock PCI driver loaded until the replacement driver is gone.
+if [ "$UNLOAD_STOCK" = "1" ]; then
+  module_list=$(lsmod)
+  if grep -q '^nvidia ' <<<"$module_list"; then
+    unload_stock_module nvidia || true
+  fi
+fi
+
 if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then
   nvdriver_finish_udev commit
 fi
 
 echo "== install =="
+# GP107 packs are deterministic outputs of the authenticated 580.178.04
+# source object. Check the entire pack, including when no manifest was staged.
+firmware_pack_ready() {
+  local pack=$1 name=${2:-${1##*/}} digest
+  [ -f "$pack" ] && [ -s "$pack" ] || return 1
+  case "$name" in
+    gp107-acr.fw) digest=c2384e47382b3cd0ea79abdc48c555c1d737574057c04ab0cb317c98057aa5d8 ;;
+    gp107-pmu.fw) digest=a5c3d2106e2391b9ba83e73968d5c8a11792b73313927d07658142893ea4de4a ;;
+    gp107-nvenc.fw) digest=c51e497a669a31e97a96d69b0901418d6c9a3771f623a5af4281cbf69805eed8 ;;
+    *) return 0 ;;
+  esac
+  printf '%s  %s\n' "$digest" "$pack" | sha256sum --check --status -
+}
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
-  pre_gsp_families=(gv100 gm20x gp100 gp10x gp104-runtime)
-  missing_families=()
-  for family in "${pre_gsp_families[@]}"; do
-    if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
-      missing_families+=("$family")
-    fi
-  done
-  if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
-    missing_families=(all)
-  fi
-  if [ "${#missing_families[@]}" -gt 0 ]; then
-    for cand in \
-      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
-      if [ -r "$cand" ]; then
-        for family in "${missing_families[@]}"; do
-          echo "Extracting pre-GSP firmware ($family) from $cand ..."
-          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
-            echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
-        done
-        break
+  pre_gsp_families=(gv100 gm20x gp100 gp10x gp104-runtime gp107-acr gp107-pmu gp107-nvenc)
+  declare -A tried_objects=()
+  for cand in \
+    /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
+    /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
+    /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
+    [ -r "$cand" ] && [ -z "${tried_objects[$cand]:-}" ] || continue
+    tried_objects[$cand]=1
+    staged=0
+    for family in "${pre_gsp_families[@]}"; do
+      if firmware_pack_ready "$pre_gsp_dir/$family.fw"; then
+        staged=$((staged + 1))
       fi
     done
-  fi
+    [ "$staged" -lt "${#pre_gsp_families[@]}" ] || break
+    if [ "$staged" -eq 0 ]; then
+      echo "Extracting pre-GSP firmware (all) from $cand ..."
+      if python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all; then
+        continue
+      elif [ "$?" = 3 ]; then
+        # The extractor could not read or authenticate the source object.
+        continue
+      fi
+      echo "WARN: bulk pre-GSP firmware extraction from $cand failed; retrying the missing packs." >&2
+    fi
+    for family in "${pre_gsp_families[@]}"; do
+      firmware_pack_ready "$pre_gsp_dir/$family.fw" && continue
+      case "$family" in
+        gp107-*) selection=("--$family") ;;
+        *) selection=(--family "$family") ;;
+      esac
+      echo "Extracting pre-GSP firmware ($family) from $cand ..."
+      if python3 tools/extract_gv100_firmware.py --rm-object "$cand" "${selection[@]}"; then
+        continue
+      elif [ "$?" = 3 ]; then
+        break
+      fi
+      echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
+    done
+  done
 fi
 # Install any extracted ROM/firmware packs (tools/extract_gv100_firmware.py writes
 # under target/firmware) so first-open PMU/SEC2 bring-up finds them.
+optional_packs=()
 if [ -d target/firmware/nvidia-rs ]; then
   for fw in target/firmware/nvidia-rs/*/*.fw; do
-    [ -e "$fw" ] || continue
-    rel=${fw#target/firmware/}
-    sudo install -d -m 0755 "/lib/firmware/$(dirname "$rel")"
-    sudo install -m 0644 "$fw" "/lib/firmware/$rel"
+    [ -f "$fw" ] && [ -s "$fw" ] || continue
+    case "${fw##*/}" in
+      gp107-acr.fw|gp107-pmu.fw|gp107-nvenc.fw) optional_packs+=("$fw") ;;
+      *)
+        dest="/lib/firmware/${fw#target/firmware/}"
+        sudo install -d -m 0755 "${dest%/*}"
+        sudo install -m 0644 "$fw" "$dest" ;;
+    esac
   done
 fi
 # Copy GSP firmware blobs into /lib/firmware/nvidia/<ver>/ if found under /usr/src/nvidia*
@@ -555,6 +1246,344 @@ check_userspace_version_mismatch() {
   fi
 }
 check_userspace_version_mismatch
+# The Linux firmware package supplies GP107's graphics initialization lists.
+firmware_config=
+for config in "/boot/config-$KREL" "/lib/modules/$KREL/build/.config" /proc/config.gz; do
+  if [[ "$config" == /proc/config.gz && "$KREL" != "$RUNNING_KREL" ]]; then
+    continue
+  fi
+  [ -r "$config" ] || continue
+  if [[ "$config" == *.gz ]]; then
+    firmware_config=$(gzip -dc -- "$config") || continue
+  else
+    firmware_config=$(<"$config") || continue
+  fi
+  break
+done
+firmware_roots=()
+firmware_path_param=/sys/module/firmware_class/parameters/path
+if [[ "$KREL" == "$RUNNING_KREL" && -r "$firmware_path_param" ]]; then
+  # Preserve newlines from the sysfs value until the kernel's path rule is applied.
+  if firmware_path=$(cat -- "$firmware_path_param" && printf .); then
+    firmware_path=${firmware_path%.}
+    firmware_path=${firmware_path%$'\n'}
+    if [[ -n "$firmware_path" ]]; then
+      firmware_path=${firmware_path%%$'\n'*}
+      # The kernel looks up even relative firmware paths from init's root.
+      [[ "$firmware_path" = /* ]] || firmware_path="/$firmware_path"
+      firmware_roots+=("$firmware_path")
+    fi
+  else
+    echo "WARN: could not read the custom firmware path from $firmware_path_param; using default firmware roots." >&2
+  fi
+fi
+firmware_roots+=("/lib/firmware/updates/$KREL" /lib/firmware/updates "/lib/firmware/$KREL" /lib/firmware)
+firmware_path_lookup() {
+  # Shell file tests also fail when a parent directory cannot be searched.
+  timeout 5s python3 -I - "$1" 2>/dev/null <<'PY'
+import os
+import sys
+
+try:
+    os.stat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+except NotADirectoryError:
+    sys.exit(2)
+sys.exit(1)
+PY
+}
+usable_firmware_file() {
+  [ -f "$1" ] && [ -s "$1" ]
+}
+gr_rows_fit() {
+  local size=$1 row_bytes=$2
+  # This checks the size bound for 1 to 4096 GP107 graphics records.
+  (( size >= row_bytes && size <= 4096 * row_bytes && size % row_bytes == 0 ))
+}
+zstd_gr_bytes() {
+  local path=$1 decoded bytes decoder reader
+  decoded=$(
+    timeout 5s zstd -dcq -M64MB -- "$path" 2>/dev/null | wc -c
+    printf '%s %s\n' "${PIPESTATUS[@]}"
+  )
+  bytes=${decoded%$'\n'*}
+  read -r decoder reader <<<"${decoded##*$'\n'}"
+  [[ "$bytes" =~ ^[0-9]+$ && "$decoder" = 0 && "$reader" = 0 ]] || return 1
+  printf '%s\n' "$bytes"
+}
+xz_gr_bytes() {
+  local path=$1 decoded decoder reader bytes
+  decoded=$({
+    LC_ALL=C XZ_DEFAULTS= XZ_OPT= timeout 5s xz -dc --single-stream --memlimit-decompress=64MiB <"$path" |
+      wc -c
+    printf '%s %s\n' "${PIPESTATUS[@]}"
+  } 2>&1)
+  read -r decoder reader <<<"${decoded##*$'\n'}"
+  decoded=${decoded%$'\n'*}
+  bytes=${decoded##*$'\n'}
+  case "$decoder" in
+    0)
+      [[ "$bytes" =~ ^[0-9]+$ && "$reader" = 0 ]] || return 1 ;;
+    1)
+      # xz uses this exit code for I/O and resource errors as well as corruption.
+      case $'\n'"$decoded"$'\n' in
+        *$'\nxz: (stdin): Compressed data is corrupt\n'*) return 2 ;;
+      esac
+      return 1 ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$bytes"
+}
+zstd_firmware_content_size() {
+  local path=$1 header descriptor single_segment size_flag size_bytes offset i size=0
+  local -a bytes
+  header=$(od -An -v -w18 -N18 -tu1 -- "$path") || return 1
+  read -r -a bytes <<<"$header"
+  [[ "${bytes[*]:0:4}" == '40 181 47 253' && "${#bytes[@]}" -ge 5 ]] || return 1
+  descriptor=${bytes[4]}
+  single_segment=$(((descriptor >> 5) & 1))
+  size_flag=$((descriptor >> 6))
+  (( single_segment || size_flag )) || return 1
+  size_bytes=$((1 << size_flag))
+  offset=$((5 + (1 - single_segment)))
+  # The dictionary-ID flag selects a 0, 1, 2 or 4-byte field.
+  if (( descriptor & 3 )); then
+    offset=$((offset + (1 << ((descriptor & 3) - 1))))
+  fi
+  (( ${#bytes[@]} >= offset + size_bytes )) || return 1
+  # An unsigned 8-byte size outside Bash's signed range is also too large
+  # for the kernel to allocate. Keep all other capacities for the decode check.
+  if (( size_bytes == 8 && bytes[offset + 7] >= 128 )); then
+    return 1
+  fi
+  for ((i=offset + size_bytes - 1; i>=offset; i--)); do
+    size=$((size * 256 + bytes[i]))
+  done
+  if (( size_bytes == 2 )); then
+    size=$((size + 256))
+  fi
+  printf '%s\n' "$size"
+}
+first_xz_stream_listing() {
+  # xz --list validates the entire container. Recover the first stream's
+  # metadata when trailing bytes prevent listing the original file.
+  LC_ALL=C XZ_DEFAULTS= XZ_OPT= timeout 5s python3 -I - "$1" "$2" <<'PYXZ'
+import lzma
+import signal
+import subprocess
+import sys
+import tempfile
+
+def stop(*_):
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, stop)
+limit = 64 * 1024 * 1024
+decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=limit)
+remaining_input = limit
+remaining_output = int(sys.argv[2])
+with open(sys.argv[1], "rb") as source, tempfile.NamedTemporaryFile(suffix=".xz") as prefix:
+    while not decoder.eof:
+        if remaining_input == 0:
+            sys.exit(1)
+        chunk = source.read(min(65536, remaining_input))
+        if not chunk:
+            # Distinguish a complete read of an incomplete stream from a limit or I/O failure.
+            sys.exit(3)
+        remaining_input -= len(chunk)
+        try:
+            remaining_output -= len(decoder.decompress(chunk, max_length=remaining_output))
+        except lzma.LZMAError as error:
+            # FORMAT_XZ rejects a bad stream signature before checking the payload.
+            rejected = str(error) in ("Corrupt input data", "Input format not supported by decoder")
+            sys.exit(4 if rejected else 1)
+        if remaining_output == 0:
+            sys.exit(1)
+        prefix.write(chunk[:len(chunk) - len(decoder.unused_data)])
+    prefix.flush()
+    sys.exit(subprocess.run(["xz", "--robot", "--list", "-vv", "--", prefix.name]).returncode)
+PYXZ
+}
+kernel_xz_firmware_issue() {
+  local listing
+  listing=$(LC_ALL=C XZ_DEFAULTS= XZ_OPT= timeout 5s xz --robot --list -vv -- "$1" 2>/dev/null) ||
+    listing=$(first_xz_stream_listing "$1" "$2" 2>/dev/null) || {
+    case $? in
+      3) printf '%s\n' 'truncated XZ stream' ;;
+      4) printf '%s\n' 'corrupt XZ payload' ;;
+      *) printf '%s\n' unknown ;;
+    esac
+    return
+  }
+  awk -F '\t' -v bcj="$xz_bcj_filters" '
+    $1 == "stream" && $2 == 1 { check = $9 }
+    $1 == "block" && $2 == 1 {
+      if ($16 ~ /(^| )--delta([= ]|$)/) unsupported = 1
+      else if ($16 !~ /^--lzma2(=[^ ]+)?$/) {
+        count = split($16, filters, " ")
+        if (count != 2 || filters[2] !~ /^--lzma2(=[^ ]+)?$/ ||
+            index(bcj, " " filters[1] " ") == 0) unknown = 1
+      }
+    }
+    END {
+      if (check == "CRC64" || check == "SHA-256") print "unsupported XZ integrity check"
+      else if (unsupported) print "unsupported XZ filter"
+      else if (unknown || (check != "None" && check != "CRC32")) print "unknown"
+    }' <<<"$listing"
+}
+xz_bcj_filters=" "
+for filter in X86 POWERPC IA64 ARM ARMTHUMB ARM64 SPARC RISCV; do
+  if grep -qx "CONFIG_XZ_DEC_$filter=y" <<<"$firmware_config"; then
+    xz_bcj_filters+="--${filter,,} "
+  fi
+done
+firmware_suffixes=("")
+if grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' <<<"$firmware_config"; then
+  firmware_suffixes+=(.zst)
+fi
+if grep -Eqx 'CONFIG_FW_LOADER_COMPRESS(_XZ)?=y' <<<"$firmware_config" &&
+   ! grep -q '^# CONFIG_FW_LOADER_COMPRESS_XZ is not set$' <<<"$firmware_config"; then
+  firmware_suffixes+=(.xz)
+fi
+for dev in /sys/bus/pci/devices/*; do
+  [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+  [ "$(<"$dev/vendor")" = "0x10de" ] || continue
+  case "$(<"$dev/device")" in
+    0x1c[89a-f][0-9a-f]) ;;
+    *) continue ;;
+  esac
+  echo "== check GP107 graphics firmware payload sizes (record contents are validated by the driver) =="
+  for asset in sw_nonctx.bin sw_ctx.bin sw_bundle_init.bin sw_method_init.bin; do
+    selected=
+    plain_rejected=0
+    zstd_result=missing
+    row_bytes=8
+    [[ "$asset" != sw_ctx.bin ]] || row_bytes=12
+    limit=$((4096 * row_bytes + 1))
+    # The loader searches every root for plain files, then for Zstd, then XZ.
+    for suffix in "${firmware_suffixes[@]}"; do
+      # request_firmware advances to another suffix only after ENOENT.
+      if [ -n "$suffix" ] && (( plain_rejected )); then
+        echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. The final uncompressed copy is unusable and the kernel may skip compressed firmware." >&2
+        continue 2
+      fi
+      if [ "$suffix" = .xz ]; then
+        case "$zstd_result" in
+          rejected)
+            echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. The final Zstd copy was rejected, so the kernel will not try XZ." >&2
+            continue 2 ;;
+          unchecked)
+            echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify the final Zstd copy or whether the kernel can fall back to XZ." >&2
+            continue 2 ;;
+        esac
+      fi
+      for fwroot in "${firmware_roots[@]}"; do
+        path="$fwroot/nvidia/gp107/gr/$asset$suffix"
+        case "$suffix" in
+          "") plain_rejected=0 ;;
+          .zst) zstd_result=missing ;;
+        esac
+        if [ ! -e "$path" ]; then
+          lookup=0
+          firmware_path_lookup "$path" || lookup=$?
+          case "$lookup" in
+            0) continue ;;
+            2)
+              case "$suffix" in
+                "") plain_rejected=1 ;;
+                .zst) zstd_result=rejected ;;
+              esac
+              continue ;;
+          esac
+        fi
+        if [ ! -r "$path" ]; then
+          echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify firmware selection because the installer cannot read $path." >&2
+          continue 3
+        fi
+        if [ -f "$path" ]; then
+          if ! size=$(stat -Lc '%s' -- "$path"); then
+            echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify the size of $path." >&2
+            continue 3
+          fi
+          # The firmware loader uses INT_MAX for the raw read, even when it
+          # will decompress the file afterward.
+          if (( size > 2147483647 )); then
+            echo "WARN: Skipping $path: exceeds the kernel firmware read limit." >&2
+            case "$suffix" in
+              "") plain_rejected=1 ;;
+              .zst) zstd_result=rejected ;;
+            esac
+            continue
+          fi
+        fi
+        if [ -z "$suffix" ]; then
+          if ! usable_firmware_file "$path"; then
+            echo "WARN: Skipping $path: empty or not a regular file." >&2
+            plain_rejected=1
+            continue
+          fi
+        elif [ "$suffix" = .zst ]; then
+          if ! usable_firmware_file "$path" || ! frame_size=$(zstd_firmware_content_size "$path"); then
+            echo "WARN: Skipping $path: invalid header or no declared Zstd frame content size." >&2
+            zstd_result=rejected
+            continue
+          fi
+          if ! size=$(zstd_gr_bytes "$path"); then
+            echo "WARN: the target kernel supports $suffix firmware, but could not check the decoded contents of $path." >&2
+            # The kernel retries later roots after a decode error. A userspace
+            # decode failure alone cannot establish whether the kernel rejects it.
+            zstd_result=unchecked
+            continue
+          fi
+          if (( size > frame_size )); then
+            echo "WARN: Skipping $path: decoded payload exceeds the first Zstd frame content size." >&2
+            zstd_result=rejected
+            continue
+          fi
+        else
+          usable_firmware_file "$path" || continue
+        fi
+        if [ "$suffix" = .xz ]; then
+          xz_issue=$(kernel_xz_firmware_issue "$path" "$limit") || xz_issue=unknown
+          case "$xz_issue" in
+            unknown)
+              echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify XZ decoder compatibility for $path." >&2
+              continue 3 ;;
+            "") ;;
+            *)
+              echo "WARN: Skipping $path: $xz_issue." >&2
+              continue ;;
+          esac
+          decode=0
+          size=$(xz_gr_bytes "$path") || decode=$?
+          case "$decode" in
+            0) ;;
+            2)
+              echo "WARN: Skipping $path: corrupt XZ payload." >&2
+              continue ;;
+            *)
+              echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. The installer could not check the decoded contents of $path." >&2
+              continue 3 ;;
+          esac
+        fi
+        selected=$path
+        break 2
+      done
+    done
+    if [ -n "$selected" ]; then
+      if ! gr_rows_fit "$size" "$row_bytes"; then
+        echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset with complete records. Selected file $selected has an invalid payload size." >&2
+      fi
+    else
+      echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset in a format supported by the target kernel." >&2
+      if [ -z "$firmware_config" ]; then
+        echo "WARN: could not verify compressed firmware support for $KREL." >&2
+      fi
+    fi
+  done
+  break
+done
 sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
@@ -788,6 +1817,107 @@ if [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ -e /etc/systemd/system/nvdriver-tune.ser
 fi
 
 release_policy_lock
+
+# Publish optional packs after the required firmware and module writes.
+if [ "${#optional_packs[@]}" -ne 0 ]; then
+  staged_dir=
+  staged_owner=
+  staged_identity=
+  staged_pack_dir() {
+    sudo /usr/bin/python3 - "$1" "$staged_identity" "$staged_dir" "$staged_owner" <<'PY_STAGE'
+from pathlib import Path
+import signal
+import sys
+
+operation, recorded_identity, path, owner_name = sys.argv[1:]
+directory = Path(path)
+owner = directory.parent / owner_name
+signals = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+# Keep the directory and its ownership record together across signals.
+signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+def directory_identity():
+    info = directory.lstat()
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+if operation == "remove":
+    marked = owner.is_symlink()
+    expected_identity = str(owner.readlink()) if marked else recorded_identity
+    if expected_identity:
+        try:
+            identity = directory_identity()
+        except FileNotFoundError:
+            pass  # A previous cleanup removed the directory but left the marker.
+        else:
+            if expected_identity != identity or not directory.is_dir() or directory.is_symlink():
+                raise RuntimeError("firmware staging directory was replaced")
+            if marked:
+                (directory / "pack").unlink(missing_ok=True)
+            # A failed marker write precedes the pack copy. Remove only an empty directory.
+            directory.rmdir()
+        if marked:
+            owner.unlink()
+    sys.exit(0)
+try:
+    directory.mkdir(mode=0o755)
+except FileExistsError:
+    sys.exit(1)
+identity = directory_identity()
+# Return proof of exclusive creation even if the destination cannot take the marker.
+print(identity, flush=True)
+try:
+    directory.chmod(0o755)
+    # Create the marker atomically, without a separate write to its contents.
+    owner.symlink_to(identity)
+except OSError:
+    directory.rmdir()
+    raise
+sys.exit(bool(signal.sigpending() & signals))
+PY_STAGE
+  }
+  clear_staged_pack() {
+    if [ -n "$staged_dir" ] &&
+       { [ -n "$staged_identity" ] || [ -L "${staged_dir%/*}/$staged_owner" ]; }; then
+      if ! staged_pack_dir remove; then
+        echo "WARN: could not clean up firmware staging directory $staged_dir." >&2
+        return 1
+      fi
+    fi
+    staged_dir=
+    staged_owner=
+    staged_identity=
+  }
+  trap 'clear_staged_pack || true' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  for fw in "${optional_packs[@]}"; do
+    if ! firmware_pack_ready "$fw"; then
+      echo "WARN: ignoring invalid staged GP107 firmware $fw." >&2
+      continue
+    fi
+    dest="/lib/firmware/${fw#target/firmware/}"
+    # Choose the path before creating an exclusive staging directory on the
+    # destination filesystem so signal cleanup can find it.
+    if sudo install -d -m 0755 "${dest%/*}" &&
+       staging_name=$(mktemp --dry-run -- "$dest.XXXXXXXXXXXXXXXXXXXXXXXX"); then
+      staged_dir=${staging_name::-12}
+      staged_owner=".owner.${staging_name: -12}"
+      if staged_identity=$(staged_pack_dir create) &&
+         sudo install -m 0644 "$fw" "$staged_dir/pack" &&
+         firmware_pack_ready "$staged_dir/pack" "${fw##*/}" &&
+         sudo mv -fT -- "$staged_dir/pack" "$dest"; then
+        clear_staged_pack || clear_staged_pack || break
+        continue
+      fi
+    fi
+    echo "WARN: could not install optional firmware $dest; its GPU feature may be unavailable." >&2
+    clear_staged_pack || clear_staged_pack || break
+  done
+  if [ -z "$staged_dir" ]; then
+    trap - EXIT HUP INT TERM
+  fi
+fi
 
 echo "== reload =="
 # shellcheck disable=SC2086

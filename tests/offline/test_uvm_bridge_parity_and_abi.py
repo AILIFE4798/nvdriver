@@ -553,6 +553,10 @@ def _write_mock_headers(inc_dir: Path) -> None:
         (inc_dir / "drm" / h).write_text(MOCK_EMPTY_H, encoding="utf-8")
 
     # Overwrite functional headers last.
+    (linux_dir / "delay.h").write_text(
+        "#pragma once\nstatic inline void msleep(unsigned int duration) { (void)duration; }\n",
+        encoding="utf-8",
+    )
     (linux_dir / "types.h").write_text(MOCK_TYPES_H, encoding="utf-8")
     (linux_dir / "overflow.h").write_text(MOCK_OVERFLOW_H, encoding="utf-8")
     (linux_dir / "version.h").write_text(MOCK_VERSION_H, encoding="utf-8")

@@ -28,6 +28,7 @@ void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+int nv_rs_board_pci_rom(struct nv_rs_pci *pci, u8 *dst, size_t capacity, size_t *copied);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address.
@@ -92,6 +93,7 @@ void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 /* Disable bus mastering, verify it in PCI config, and drain pending transactions. */
+int nv_rs_pci_quiesce_dma_until(struct nv_rs_pci *pci, unsigned long deadline);
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
@@ -131,6 +133,8 @@ int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *pci, u64 rel_off, u64 ph
                                       u64 step_bytes, u64 flags, u32 count);
 int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, const u64 *dmas,
                                         u64 flags, u32 count);
+bool nv_rs_pci_freeze_bar0_until(struct nv_rs_pci *pci, unsigned long deadline);
+void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *pci, bool frozen);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* Checked BAR0 write with a non-sleeping callback serialized against AER and suspend. */

@@ -208,13 +208,14 @@ class TestDevLoopScripts(unittest.TestCase):
                         core_holders=(), core_rmmod_fail=False, live_uvm="Y",
                         extra_args=("uvm_sysfs_compat=0",),
                         drm_loaded=False, drm_loaded_srcversion=None,
-                        drm_rebuilt_srcversion=None, drm_params=None,
+                        drm_rebuilt_srcversion=None, drm_params=None, modeset_params=None,
                         dkms_modules=None, mutate_on_rmmod=None,
                         mutate_between_stage=False, vermagic_map=None,
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
                         lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
-                        selected_bound=False, late_gpu=None):
+                        selected_bound=False, late_gpu=None, gpu_minor=12, control_access=True, binding_change="",
+                        pci_unbind_failure="", prepare_mode=""):
         """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -228,11 +229,51 @@ class TestDevLoopScripts(unittest.TestCase):
             tmp_dir = root / "tmp"
             tmp_dir.mkdir()
             bdf = "0000:01:00.0"
+            if control_access:
+                (root / "dev/nvidia-rs-rmapi-ctl").touch()
+            (tools / "nvdriver_gpu_minor.py").write_text(
+                f"import sys\nassert sys.argv[1:] == [{bdf!r}]\nprint({gpu_minor})\n"
+            )
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
             if other_gpu:
                 (root / "sys/bus/pci/drivers/nvidia_rs" / other_gpu).mkdir(parents=True)
             if selected_bound:
                 (root / "sys/bus/pci/drivers/nvidia_rs" / bdf).mkdir(parents=True)
+            if prepare_mode:
+                driver = root / "sys/bus/pci/drivers/nvidia_rs"
+                (driver / bdf / "prepare_remove").touch()
+                (driver / "unbind").touch()
+                helper = (REPO / "tools/nvdriver_guarded_unbind.py").read_text()
+                helper = sandboxed_paths(helper, root, RELOAD_HOST_PATHS)
+                (tools / "nvdriver_guarded_unbind.py").write_text(
+                    f"mode = {prepare_mode!r}\ndriver = {str(driver)!r}\n" + """
+import os
+from pathlib import Path
+write = os.write
+armed = False
+def sysfs_write(fd, data):
+    global armed
+    path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+    binding = Path(driver) / "0000:01:00.0"
+    if path == binding / "prepare_remove":
+        assert data == b"guarded\\n"
+        if mode == "unsupported":
+            raise OSError("unsupported preparation")
+        armed = True
+        if mode == "replace":
+            binding.rename(binding.with_name("old"))
+            binding.mkdir()
+        if mode == "shared":
+            (binding.parent / "0000:02:00.0").mkdir()
+    else:
+        assert path == Path(driver) / "unbind" and armed
+        assert data == b"0000:01:00.0\\n"
+        print("guarded detach", file=sys.stderr)
+        (binding / "prepare_remove").unlink()
+        binding.rmdir()
+    return write(fd, data)
+os.write = sysfs_write
+""" + helper)
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)
@@ -240,7 +281,10 @@ class TestDevLoopScripts(unittest.TestCase):
                 (params.parent / "initstate").write_text("live\n")
             vm = vermagic_map or {}
             if display_status is not None:
-                (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
+                ms_params = root / "sys/module/nvidia_rs_modeset/parameters"
+                ms_params.mkdir(parents=True)
+                for k, v in (modeset_params or {}).items():
+                    (ms_params / k).write_text(v + "\n")
                 ms_body = "payload=modeset-new\n"
                 if "nvidia_rs_modeset" in vm:
                     ms_body += f"vermagic={vm['nvidia_rs_modeset']}\n"
@@ -312,6 +356,19 @@ class TestDevLoopScripts(unittest.TestCase):
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             source = sandboxed_paths(source, root, RELOAD_HOST_PATHS)
+            if pci_unbind_failure in ("timeout", "interrupt"):
+                # Simulate a live worker without sleeping for a minute. The fake tee
+                # exits with an error so replacing the poll by wait will fail the test.
+                source = source.replace("UNBIND=$!", """UNBIND=$!
+kill() {
+    [ "$1" = -0 ] && [ "$2" = "$UNBIND" ] && return 0
+    echo "unexpected signal: $*" >> "$TEST_ROOT/services.log"
+    return 1
+}
+sleep() {
+    # Signal the reload shell itself while it polls the still-visible binding.
+    if [ "$TEST_PCI_UNBIND_FAILURE" = interrupt ]; then command kill -TERM "$$"; fi
+}""", 1)
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
                 # copied and before dependent modules are copied.
@@ -338,11 +395,19 @@ class TestDevLoopScripts(unittest.TestCase):
                 "sudo": 'printf "sudo:%s\\n" "$*" >&2\n'
                 'case "$*" in "$TEST_LATE_AT"*) mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_LATE_GPU" ;; esac\n'
                 'case "$1" in\n'
-                'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2; rmdir "${2%/*}/$gpu" ;;\n'
+                '--) [ "$5" = "$TEST_ROOT/tools/nvdriver_guarded_unbind.py" ] || exit 97; shift; exec "$@" ;;\n'
+                'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2\n'
+                '[ -z "$TEST_PCI_UNBIND_FAILURE" ] || exit 124\n'
+                'rmdir "${2%/*}/$gpu" ;;\n'
                 'sh) shift; exec /bin/sh "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
                 'rm -r "$TEST_ROOT/sys/module/$2"\n'
+                'if [ "$2" = nvidia_rs_modeset ] && [ -n "$TEST_BINDING_CHANGE" ]; then\n'
+                '  binding="$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF"\n'
+                '  mv "$binding" "$TEST_ROOT/previous-binding" || exit 98\n'
+                '  [ "$TEST_BINDING_CHANGE" != replace ] || mkdir "$binding" || exit 98\n'
+                'fi\n'
                 'if [ -n "$TEST_MUTATE_ON_RMMOD" ] && [ "$2" = "$TEST_MUTATE_ON_RMMOD" ]; then\n'
                 '  for mf in "$TEST_ROOT/driver.ko" "$TEST_ROOT/nvidia_rs_modeset.ko" '
                 '"$TEST_ROOT/nvidia_rs_drm.ko" "$TEST_ROOT/uvm_bridge/nvidia_rs_uvm_bridge.ko" '
@@ -391,7 +456,14 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  [ "$TEST_PERSISTED" = 1 ] ;;\n'
                 'start) touch "$TEST_ROOT/restarted"; exit "$TEST_START_STATUS" ;;\n'
                 'stop) exit "$TEST_STOP_STATUS" ;;\nesac\n',
-                "timeout": 'printf "timeout:%s %s\\n" "$1" "$2" >> "$TEST_ROOT/services.log"\n'
+                "timeout": 'if [ "$1 $2 $3 $4 $5" = "-k 1 5 python3 tools/nvdriver_gpu_minor.py" ]; then\n'
+                '  [ -e "$TEST_ROOT/dev/nvidia-rs-rmapi-ctl" ] || exit 1; shift 3; exec "$@"\n'
+                'fi\n'
+                'if [ "$1 $2 $3 $4 $5 $6 $7 $8" = "-k 1 5 sudo -- /usr/bin/python3 -I -B" ]; then\n'
+                '  [ "$9" = "$TEST_ROOT/tools/nvdriver_gpu_minor.py" ] || exit 1\n'
+                '  echo "minor via sudo" >&2; shift 5; exec "$@"\n'
+                'fi\n'
+                'printf "timeout:%s %s\\n" "$1" "$2" >> "$TEST_ROOT/services.log"\n'
                 'if [ "$*" = "--kill-after=5s 30s systemctl stop nvidia-persistenced" ]; then shift 2; exec "$@"; fi\n'
                 '[ "$*" = "--kill-after=5s 30s systemctl start nvidia-persistenced" ] || exit 2\n'
                 'shift 2\n'
@@ -449,8 +521,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
                        TEST_INSMOD_STATUS=str(insmod_status),
-                       TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status),
-                       TEST_UNBIND_STATUS=str(unbind_status),
+                       TEST_BINDING_CHANGE=binding_change, TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status),
+                       TEST_UNBIND_STATUS=str(unbind_status), TEST_PCI_UNBIND_FAILURE=pci_unbind_failure,
                        TEST_DISPLAY_FAIL_MOD=display_failure[0] if display_failure else "",
                        TEST_DISPLAY_RC=str(display_failure[1]) if display_failure else "",
                        TEST_DISPLAY_STATUS=str(display_status or 0),
@@ -938,6 +1010,40 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual([line for line in proc.stderr.splitlines() if line.startswith("tee:")],
                          ["tee:unbind:0000:01:00.0"])
 
+    def test_reload_requires_guard_for_prepared_device(self):
+        for mode, message in (("ready", "guarded detach"), ("unsupported", "unsupported preparation"),
+                              ("replace", "binding changed"), ("shared", "another GPU")):
+            with self.subTest(mode=mode):
+                proc, _ = self.exercise_reload(selected_bound=True, prepare_mode=mode)
+                self.assertEqual(proc.returncode, 0 if mode == "ready" else 1, proc.stderr)
+                self.assertIn(message, proc.stderr)
+                self.assertNotIn("tee:unbind", proc.stderr)
+                if mode != "ready":
+                    self.assertNotIn("guarded detach", proc.stderr)
+                    self.assertNotIn("sudo:rmmod nvidia_rs\n", proc.stderr)
+                    self.assertIn("retry prepare_remove", proc.stderr)
+
+    def test_pci_unbind_failure_distinguishes_pending_and_failed_writes(self):
+        for failure, diagnostic in (("timeout", "has not returned after 60 s"),
+                                    ("write", "failed; not attempting rmmod or insmod"),
+                                    ("interrupt", None)):
+            with self.subTest(failure=failure):
+                proc, calls = self.exercise_reload(selected_bound=True, persisted=True, pci_unbind_failure=failure)
+                self.assertEqual(proc.returncode, 143 if failure == "interrupt" else 1, proc.stderr)
+                if diagnostic:
+                    self.assertIn(f"unbind of 0000:01:00.0 {diagnostic}", proc.stdout + proc.stderr)
+                if failure == "write":
+                    self.assertNotIn("outstanding PCI unbind", proc.stderr)
+                else:
+                    wait = "confirm the outstanding PCI unbind has finished"
+                    self.assertIn(wait, proc.stderr)
+                    self.assertLess(proc.stderr.index(wait), proc.stderr.index("Restore and verify the binding"))
+                self.assertNotIn("unexpected signal:", calls)
+                self.assertNotIn("sudo:rmmod", proc.stderr)
+                self.assertNotIn("sudo:insmod", proc.stderr)
+                self.assertNotIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                self.assertNotIn("start nvidia-persistenced", calls)
+
     def test_dev_reload_stops_at_a_gpu_that_was_bound_meanwhile(self):
         # Bound by hand after the check under the lock: the reload must neither unbind it nor unload its driver.
         for late_at, unbound, said in (("rmmod nvidia_rs_uvm_bridge", [], "not attempting unbind, rmmod or insmod"),
@@ -953,10 +1059,54 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertEqual([line for line in lines if line.startswith("tee:")], unbound)
                     self.assertNotIn("sudo:rmmod nvidia_rs", lines)
                     self.assertFalse([line for line in lines if "insmod" in line and "driver.ko" in line])
-                    # What was taken away so far comes back.
-                    self.assertTrue([line for line in lines if line.startswith("insmod-payload:nvidia_rs_uvm_bridge")])
-                    self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
-                    self.assertIn("start nvidia-persistenced", calls)
+                    # A detached GPU requires manual recovery, including its bridges.
+                    self.assertEqual("insmod-payload:nvidia_rs_uvm_bridge" in proc.stderr, not unbound)
+                    if unbound:
+                        self.assertIn("left unloaded: nvidia_rs_uvm_bridge", proc.stderr)
+                    self.assertEqual("bash tools/bind_dev_nodes.sh --bind" in proc.stdout, not unbound)
+                    self.assertEqual("start nvidia-persistenced" in calls, not unbound)
+
+    def test_changed_binding_during_display_removal_requires_manual_recovery(self):
+        for change in ("remove", "replace"):
+            with self.subTest(change=change):
+                proc, calls = self.exercise_reload(
+                    selected_bound=True, persisted=True, display_status=0, drm_loaded=True,
+                    binding_change=change, late_gpu=("rmmod nvidia_rs_modeset", "0000:02:00.0"))
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("binding changed", proc.stderr)
+                self.assertLess(proc.stderr.index("Restore and verify the binding for 0000:01:00.0"),
+                                proc.stderr.index("Load nvidia_rs_drm"))
+                self.assertNotIn("tee:unbind:", proc.stderr)
+                self.assertNotIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                self.assertNotIn("start nvidia-persistenced", calls)
+
+    def test_reload_preserves_virtual_heads_on_reload_and_scope_refusal(self):
+        params = {"virtual_display": "Y", "virtual_heads": "2", "max_alloc_mb": "64"}
+        saved = "virtual_display=1 virtual_heads=2 max_alloc_mb=64"
+        proc, _ = self.exercise_reload(display_status=0, modeset_params=params)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("nvidia_rs_modeset.ko " + saved, proc.stdout)
+
+        proc, _ = self.exercise_reload(display_status=0, modeset_params=params,
+                                       selected_bound=True, late_gpu=("tee", "0000:02:00.0"))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("not attempting rmmod or insmod", proc.stderr)
+        self.assertNotIn("outstanding PCI unbind", proc.stderr)
+        self.assertLess(proc.stderr.index("Restore and verify the binding for 0000:01:00.0"),
+                        proc.stderr.index("Load nvidia_rs_modeset with saved parameters: " + saved))
+
+    def test_scope_refusal_reports_both_display_modules_for_the_original_binding(self):
+        proc, calls = self.exercise_reload(
+            display_status=0, modeset_params={"virtual_heads": "2"}, drm_loaded=True,
+            drm_params={"fbdev": "N"}, selected_bound=True, persisted=True,
+            late_gpu=("rmmod nvidia_rs_modeset", "0000:02:00.0"))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("not attempting unbind", proc.stderr)
+        self.assertNotIn("tee:unbind:", proc.stderr)
+        self.assertLess(proc.stderr.index("Load nvidia_rs_modeset with saved parameters: virtual_heads=2"),
+                        proc.stderr.index("Load nvidia_rs_drm after modeset with saved parameters: fbdev=0"))
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+        self.assertIn("start nvidia-persistenced", calls)
 
     def test_display_load_failure_names_bridge_that_failed_to_load(self):
         proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), display_status=1,
@@ -1289,6 +1439,21 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertIn("bash tools/bind_dev_nodes.sh --bind --only", proc.stdout)
                     self.assertNotIn("service:start nvidia-persistenced", calls)
 
+    def test_reload_gpu_minor_uses_sudo_only_when_needed(self):
+        for access in (False, True):
+            with self.subTest(control_access=access):
+                proc, _ = self.exercise_reload(aliases="nvidia12", control_access=access)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual("minor via sudo" in proc.stderr, not access)
+                self.assertIn("bash tools/bind_dev_nodes.sh --bind --only nvidia12", proc.stdout)
+
+    def test_reload_refuses_saved_gpu_alias_for_another_minor(self):
+        proc, calls = self.exercise_reload(aliases="nvidia12", persisted=True, gpu_minor=13)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("owns minor 12 before restoring nvidia12", proc.stderr)
+        self.assertNotIn("start nvidia-persistenced", calls)
+        self.assertNotIn("bash tools/bind_dev_nodes.sh --bind --only nvidia12", proc.stdout + proc.stderr)
+
     def test_reload_restores_only_saved_mounts_including_gpu_only(self):
         for aliases in ("", "nvidia12", "nvidia-uvm nvidia12 nvidia-modeset"):
             with self.subTest(aliases=aliases):
@@ -1491,7 +1656,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                  symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,
                  modeset_entry=None, stale=None, stale_fs="0:5", rdev=None):
         real_stat = shutil.which("stat")
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="alias fixture ") as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
                 (root / name).mkdir()
@@ -1521,17 +1686,21 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     source_path.symlink_to(actual.name)
             (root / "dev/nvidia0-backup").write_text("unrelated")
             # Stale aliases: the mount on the alias names its root (source) as the kernel prints it.
-            if stale is not None:
-                lines = [f"22 1 0:5 / {root}/dev rw,nosuid shared:2 - devtmpfs udev rw"]
+            if mounted or stale is not None:
+                lines = ["22 1 0:5 / ./dev rw,nosuid shared:2 - devtmpfs udev rw"]
                 # A tuple of roots gives several records at one alias, in that order (an overmount).
-                records = [(alias, mount_root) for alias, roots in stale.items()
+                records = [(alias, mount_root) for alias, roots in (stale or {}).items()
                            for mount_root in ((roots,) if isinstance(roots, str) else roots)]
+                records.extend((alias, "/" + sources.get(alias, alias))
+                               for alias in mounted if alias not in (stale or {}))
                 for mount_id, (alias, mount_root) in enumerate(records, 30):
-                    lines.append(f"{mount_id} 22 {stale_fs} {mount_root} {root}/dev/{alias} "
+                    lines.append(f"{mount_id} 22 {stale_fs} {mount_root} ./dev/{alias} "
                                  "rw,nosuid shared:2 - devtmpfs udev rw")
                 (root / "proc/self").mkdir()
                 (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
-            source = sandboxed_bind_script(root)
+            # Run from the fixture root so TMPDIR never becomes part of a
+            # shell word or a whitespace-delimited mountinfo field.
+            source = sandboxed_bind_script(Path("."))
             # Regular files stand in for devices; actual inode comparisons remain unchanged.
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"
@@ -1561,7 +1730,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}", TEST_ROOT=td,
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
-            proc = subprocess.run(["bash", str(script), *args], check=False, env=env,
+            proc = subprocess.run(["bash", str(script), *args], cwd=root, check=False, env=env,
                                   capture_output=True, text=True, timeout=HANG_TIMEOUT)
             log = root / "calls"
             return proc, log.read_text().splitlines() if log.exists() else []
@@ -1943,22 +2112,24 @@ class TestExtractGv100Firmware(unittest.TestCase):
             source = root / "nv-kernel.o_binary"
             source.write_bytes(b"made-up object")
             digest = hashlib.sha256(source.read_bytes()).hexdigest()
-            arguments = ["--rm-object", str(source), "--family", "all",
+            arguments = ["--rm-object", str(source),
                          "--out", str(root / "gv100.fw"), "--manifest", str(root / "gv100.json")]
             with mock.patch.object(mod, "DIGEST", digest), \
                     mock.patch.object(mod, "_parse_elf_regions",
                                       return_value=({0: (base, bytes(data))}, pointers)), \
                     mock.patch("builtins.print"):
-                self.assertEqual(mod.main(arguments), 0)
-                for family in ("gm20x", "gp100", "gp10x"):
+                for family in ("gm20x", "gp100", "gp10x", "gp104-runtime"):
                     with self.subTest(family=family):
-                        mod.verify_pack(root / f"{family}.fw", family)
+                        invocation = [*arguments, "--family", family]
+                        self.assertEqual(mod.main(invocation), 0)
+                        self.assertEqual(mod.main([*invocation, "--check"]), 0)
+                        if family != "gp104-runtime":
+                            mod.verify_pack(root / f"{family}.fw", family)
                 gp100 = table(root / "gp100.fw")
                 gp104 = table(root / "gp104-runtime.fw")
                 gp10x = table(root / "gp10x.fw")
 
                 # A file of the older extractor is stale.
-                self.assertEqual(mod.main([*arguments, "--check"]), 0)
                 with mock.patch.dict(mod.FAMILY_DESCRIPTORS, {"gp100": ()}):
                     self.assertEqual(mod.main([*arguments, "--family", "gp100"]), 0)
                 self.assertEqual(table(root / "gp100.fw"), gp100[:len(gp100) - 14])
@@ -2029,6 +2200,32 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_verify_gp107_pack_selections(self):
+        script = REPO / "tools/extract_gv100_firmware.py"
+        spec = importlib.util.spec_from_file_location("extract_gv100_firmware", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        pmu = ((mod.GP107_PMU_BUNDLE, mod.GP107_PMU_RECORDS[:2]),
+               (mod.GP107_SEC2_BUNDLE, mod.GP107_SEC2_RECORDS),
+               (mod.GP107_DPU_BUNDLE, mod.GP107_DPU_RECORDS[:2]),
+               (0, (*mod.GP107_PMU_RECORDS[2:], *mod.GP107_DPU_RECORDS[2:],
+                    *mod.GP107_NVDEC_RECORDS)))
+        acr = ((mod.GP107_HS_ACR_BUNDLE, mod.GP107_HS_ACR_RECORDS),)
+        nvenc = ((0, ((0, 0x114aca0), (0, 0x114add8))),)
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "gp107.fw"
+            for family, groups in (("gp107-pmu", pmu), ("gp107-acr", acr), ("gp107-nvenc", nvenc)):
+                rows = [dict(descriptor=ident, bundle=bundle, tag=tag, decoded_size=1,
+                             stored_bytes=1, flags=0, stored=b"x")
+                        for bundle, group in groups for tag, ident, *_ in group]
+                with self.subTest(family=family):
+                    pack.write_bytes(mod.pack_container(rows))
+                    self.assertEqual(mod.main([f"--{family}", "--verify-pack", str(pack)]), 0)
+                    for index in range(len(rows)):
+                        pack.write_bytes(mod.pack_container(rows[:index] + rows[index + 1:]))
+                        with self.assertRaisesRegex(SystemExit, f"missing required {family} records"):
+                            mod.main([f"--{family}", "--verify-pack", str(pack)])
 
     def test_verify_pack_checks_family_requirements_and_digests_without_rm_object(self):
         spec = importlib.util.spec_from_file_location(

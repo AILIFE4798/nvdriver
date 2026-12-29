@@ -38,9 +38,10 @@ typedef uint64_t u64;
 struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
-    bool removed;
+    bool removed, bar0_frozen;
 };
 
+#define READ_ONCE(x) (x)
 static bool nv_rs_pci_is_removed(const struct nv_rs_pci *p)
 {
     return p->removed;
@@ -102,7 +103,7 @@ int main(void)
     const u64 GUARD = 0xfeedfacecafebeefULL;
     const u64 INIT = 0x5555aaaa12345678ULL;
     u64 backing[10];
-    struct nv_rs_pci pci;
+    struct nv_rs_pci pci = {0};
     const u64 vals[4] = {
         0x11110001aaaa0001ULL,
         0x22220002bbbb0002ULL,
@@ -141,6 +142,10 @@ int main(void)
     CHECK(nv_rs_pci_bar1_wc_write64_batch(&pci, 4, vals, 1) == -EINVAL, "unaligned write");
     CHECK(nv_rs_pci_bar1_wc_zero64_batch(&pci, 4, 1) == -EINVAL, "unaligned zero");
 
+    pci.bar0_frozen = true;
+    CHECK(nv_rs_pci_bar1_wc_write64_batch(&pci, 0, vals, 1) == -ENODEV, "frozen pci");
+    CHECK(nv_rs_pci_bar1_wc_zero64_batch(&pci, 0, 1) == -ENODEV, "frozen pci zero");
+    pci.bar0_frozen = false;
     pci.removed = true;
     CHECK(nv_rs_pci_bar1_wc_write64_batch(&pci, 0, vals, 1) == -ENODEV, "removed pci");
     CHECK(nv_rs_pci_bar1_wc_zero64_batch(&pci, 0, 1) == -ENODEV, "removed pci zero");
@@ -236,7 +241,9 @@ class PciBar1WcWrite64BatchTests(unittest.TestCase):
             re.M | re.S,
         )
         self.assertIsNotNone(match, "failed to extract BAR1 WC write64 batch helpers")
-        return match.group(0)
+        guard = re.search(r"^static inline bool nv_rs_pci_bar1_wc_available\(.*?^\}", text, re.M | re.S)
+        self.assertIsNotNone(guard)
+        return guard.group(0) + "\n" + match.group(0)
 
     def test_production_bar1_wc_write64_batch_64bit_and_32bit(self):
         cc = shutil.which("cc") or shutil.which("gcc")

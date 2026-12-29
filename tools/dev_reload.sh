@@ -52,9 +52,48 @@ LOCK_HOLD_OPEN=0
 STAGE_DIR=
 REPORT_REMOVED_BRIDGES_ON_EXIT=0
 RESTORE_PERSIST_ON_EXIT=0
+reload_pending=
+guarded_removal=0
+report_display_settings() {
+    if [ "$RELOAD_MODESET" -ne 0 ]; then
+        echo "Load nvidia_rs_modeset with saved parameters:$MODESET_ARGS"
+    fi
+    if [ "$RELOAD_DRM" -ne 0 ]; then
+        echo "Load nvidia_rs_drm after modeset with saved parameters:$DRM_ARGS"
+    fi
+}
+report_manual_recovery() {
+    case "$reload_pending" in
+        "PCI unbind") echo "Before retrying, confirm the outstanding PCI unbind has finished." ;;
+        nvidia_rs_*" removal")
+            echo "Wait for $reload_pending to finish before recovery. Reload only modules that are absent." ;;
+        "PCI detached"|"binding changed"|"failed PCI unbind"|"failed core insertion") : ;;
+        *) echo "Wait for $reload_pending to finish before recovery." ;;
+    esac
+    if [ "$guarded_removal" -eq 1 ]; then
+        echo "The GPU may be draining. If still bound, check support for guarded removal and retry prepare_remove."
+        echo "Unbind only after preparation succeeds. A fresh bind is required after preparation."
+    fi
+    echo "Verify a compatible nvidia_rs core is live. Restore and verify the binding for $NV_RS_DEV_RELOAD_BDF before loading display modules."
+    report_display_settings
+    [ -z "$SAVED_ALIASES" ] || echo "Saved device aliases: $SAVED_ALIASES"
+    for alias_name in ${SAVED_ALIASES:-}; do
+        case "$alias_name" in
+            nvidia[0-9]*)
+                echo "Before restoring $alias_name, verify that PCI device $NV_RS_DEV_RELOAD_BDF owns its minor." ;;
+        esac
+    done
+    if [ "$PERSISTED" -ne 0 ]; then
+        echo "nvidia-persistenced was active before reload. Restore and verify it only after GPU and alias recovery."
+    fi
+}
 on_exit() {
     exit_rc=$?
     trap - 0
+    if [ -n "$reload_pending" ]; then
+        report_manual_recovery >&2
+        RESTORE_PERSIST_ON_EXIT=0
+    fi
     if [ "$REPORT_REMOVED_BRIDGES_ON_EXIT" -ne 0 ]; then
         report_removed_bridges
     fi
@@ -176,6 +215,26 @@ other_gpus() {
 # Only now, under the lock: until then dual_gpu_parity.py could still leave another GPU bound.
 OTHERS=$(other_gpus)
 [ -z "$OTHERS" ] || { echo "refusing: nvidia_rs is also bound to$OTHERS; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
+
+# Record the driver link itself. Its target can survive unbind and rebind.
+selected_binding=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
+original_binding=
+needs_prepare=0
+if [ -e "$selected_binding" ]; then
+    [ ! -e "$selected_binding/prepare_remove" ] || needs_prepare=1
+    original_binding=$(stat -c '%d:%i' "$selected_binding") || exit 1
+fi
+require_original_binding() {
+    if [ -n "$original_binding" ]; then
+        [ "$reload_pending" != "PCI detached" ] && [ -e "$selected_binding" ] &&
+            [ "$(stat -c '%d:%i' "$selected_binding" 2>/dev/null)" = "$original_binding" ] && return 0
+    elif [ ! -e "$selected_binding" ]; then
+        return 0
+    fi
+    echo "The nvidia_rs binding changed for $NV_RS_DEV_RELOAD_BDF. Leave aliases and persistence disabled." >&2
+    reload_pending="binding changed"
+    exit 1
+}
 
 bridge_ko() {
     # install.sh copies every module flat into its install directory; a source tree builds
@@ -346,10 +405,11 @@ if [ -e /sys/module/nvidia_rs_modeset ]; then
         v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
         [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS $p=$v"
     done
-    if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
-        v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
-        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
-    fi
+    for p in virtual_heads max_alloc_mb; do
+        [ -r "/sys/module/nvidia_rs_modeset/parameters/$p" ] || continue
+        v=$(cat "/sys/module/nvidia_rs_modeset/parameters/$p" 2>/dev/null) || continue
+        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS $p=$v" ;; esac
+    done
 fi
 
 if [ -e /sys/module/nvidia_rs_drm ]; then
@@ -482,22 +542,72 @@ rmmod_wait() {
     return 0
 }
 
-apply_saved_aliases() (
+remove_display_module() {
+    # A signal or timeout can leave removal pending even while sysfs
+    # still lists the module. Keep the saved parameters for manual recovery.
+    reload_pending="$1 removal"
+    rmmod_rc=0
+    rmmod_wait "$1" || rmmod_rc=$?
+    [ "$rmmod_rc" -ne 124 ] || exit 1
+    reload_pending=
+    return "$rmmod_rc"
+}
+
+check_saved_gpu_aliases() (
+    set -f
+    # The snapshot helper emits only validated alias basenames.
+    # shellcheck disable=SC2086
+    set -- $SAVED_ALIASES
+    for alias_name do
+        case "$alias_name" in
+            nvidia[0-9]*)
+                minor=$(
+                    if [ -r /dev/nvidia-rs-rmapi-ctl ] && [ -w /dev/nvidia-rs-rmapi-ctl ]; then
+                        timeout -k 1 5 python3 tools/nvdriver_gpu_minor.py "$NV_RS_DEV_RELOAD_BDF"
+                    else
+                        timeout -k 1 5 sudo -- /usr/bin/python3 -I -B "$PWD/tools/nvdriver_gpu_minor.py" "$NV_RS_DEV_RELOAD_BDF"
+                    fi
+                ) || {
+                    echo "Could not determine the minor for $NV_RS_DEV_RELOAD_BDF. Leave $alias_name unbound." >&2
+                    return 1
+                }
+                if [ "$minor" != "${alias_name#nvidia}" ]; then
+                    echo "Verify that $NV_RS_DEV_RELOAD_BDF owns minor ${alias_name#nvidia} before restoring $alias_name." >&2
+                    return 1
+                fi ;;
+        esac
+    done
+)
+
+change_saved_alias_mounts() (
     mode=$1
     set -f
-    # The helper only emits validated basenames; keep splitting local to this subshell.
     # shellcheck disable=SC2086
     set -- $SAVED_ALIASES
     sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
 )
+
+apply_saved_aliases() {
+    if [ "$1" = --bind ]; then
+        require_original_binding
+        check_saved_gpu_aliases || return 1
+        # The minor lookup can sleep while another process changes the link.
+        require_original_binding
+    fi
+    change_saved_alias_mounts "$1"
+}
 
 # Another GPU can have been bound by hand since the check under the lock, and rmmod would take it too.
 stop_if_shared() {
     OTHERS=$(other_gpus)
     [ -n "$OTHERS" ] || return 0
     echo "refusing: nvidia_rs is now also bound to$OTHERS; not attempting $1." >&2
-    [ "$RELOAD_DRM$RELOAD_MODESET" = 00 ] || echo "the display modules were unloaded; load them again by hand" >&2
+    require_original_binding
     restore_removed_bridges
+    if [ -n "$original_binding" ] && [ "$RELOAD_DRM$RELOAD_MODESET" != 00 ]; then
+        echo "Verify the binding for $NV_RS_DEV_RELOAD_BDF before restoring display modules." >&2
+    fi
+    report_display_settings >&2
     [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
     restore_persistence || :
     exit 1
@@ -600,11 +710,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         REMOVED_BRIDGES="$REMOVED_BRIDGES $b"
     done
     if [ "$RELOAD_DRM" -ne 0 ]; then
-        rmmod_rc=0
-        rmmod_wait nvidia_rs_drm || rmmod_rc=$?
-        if [ "$rmmod_rc" -ne 0 ]; then
-            # A timed-out worker may still unregister devices; do not race it.
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+        if ! remove_display_module nvidia_rs_drm; then
             restore_removed_bridges
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
             restore_persistence || :
@@ -612,10 +718,8 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
     fi
     if [ "$RELOAD_MODESET" -ne 0 ]; then
-        rmmod_rc=0
-        rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
-        if [ "$rmmod_rc" -ne 0 ]; then
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+        if ! remove_display_module nvidia_rs_modeset; then
+            require_original_binding
             if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
                 if [ -z "$DRM_OLD_SNAP" ]; then
                     echo "nvidia_rs_drm was unloaded and no module file matches the loaded build; load it again by hand" >&2
@@ -631,9 +735,23 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
     fi
     stop_if_shared "unbind, rmmod or insmod"
-    d=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
-    if [ -e "$d" ]; then
-        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
+    require_original_binding
+    d=$selected_binding
+    if [ -n "$original_binding" ]; then
+        # Concurrent install, reload or manual rebind is unsupported. A userspace
+        # check alone cannot exclude a same-driver rebind before unbind. The
+        # driver quiesces the binding it actually detaches, so DMA safety does
+        # not depend on having prepared that same binding.
+        reload_pending="PCI unbind"
+        if [ "$needs_prepare" -eq 1 ] || [ -e "$d/prepare_remove" ]; then
+            # Never fall back to a BDF-only write if guarded preparation fails.
+            guarded_removal=1
+            sudo -- /usr/bin/python3 -I -B "$PWD/tools/nvdriver_guarded_unbind.py" \
+                "$NV_RS_DEV_RELOAD_BDF" "$original_binding" 8>&- 9<&- &
+        else
+            require_original_binding
+            ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
+        fi
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
@@ -643,14 +761,19 @@ if [ -e /sys/module/nvidia_rs ]; then
             exit 1
         fi
         if ! wait "$UNBIND" || [ -e "$d" ]; then
+            reload_pending="failed PCI unbind"
             echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
+        reload_pending="PCI detached"
+        guarded_removal=0
     fi
     stop_if_shared "rmmod or insmod"
     rmmod_rc=0
+    reload_pending="nvidia_rs removal"
     rmmod_wait nvidia_rs || rmmod_rc=$?
+    [ "$rmmod_rc" -eq 124 ] || reload_pending=
     if [ "$rmmod_rc" -ne 0 ]; then
         # A refused rmmod leaves the old core live, so its bridges can go back.
         if [ "$rmmod_rc" -ne 124 ] && [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" = live ]; then
@@ -660,7 +783,14 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
-sudo insmod "$KO_SNAP" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+reload_pending="replacement core insertion"
+sudo insmod "$KO_SNAP" "$@" || {
+    reload_pending="failed core insertion"
+    echo "insmod failed"
+    sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+    exit 1
+}
+reload_pending=
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
 RESTORE_PERSIST_ON_EXIT=1
@@ -690,7 +820,11 @@ if ! sudo udevadm settle; then
 fi
 # Restore requested aliases before reporting a settle failure.
 if [ -n "$SAVED_ALIASES" ]; then
-    apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
+    if ! check_saved_gpu_aliases; then
+        RESTORE_PERSIST_ON_EXIT=0
+        exit 1
+    fi
+    change_saved_alias_mounts --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then

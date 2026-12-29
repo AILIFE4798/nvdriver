@@ -689,6 +689,7 @@ pub struct Transport {
     /// same-storage `Transport::default()` replacements.
     transport_id: u64,
     command_heads: [u32; 2],
+    minimum_command_memory: u32,
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -777,6 +778,7 @@ impl Default for Transport {
         Self {
             transport_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
             command_heads: [HPQ_HEAD, LPQ_HEAD],
+            minimum_command_memory: 0,
             memory: None,
             ready: false,
             failed: false,
@@ -850,6 +852,22 @@ impl Transport {
 
     pub fn region_sent(&self) -> bool {
         self.region_sent
+    }
+
+    /// Configure a Pascal session whose initial WPR RPC requires command memory.
+    pub fn for_pascal_wpr() -> Self {
+        let mut transport = Self::for_pascal();
+        transport.minimum_command_memory = ((ACR_REQUEST_BYTES + 0x17) & !3) as u32;
+        transport
+    }
+
+    pub(super) fn uses_pascal_wpr(&self) -> bool {
+        self.minimum_command_memory != 0
+    }
+
+    /// Whether command memory is still owned by the PMU.
+    pub fn has_unretired_reply(&self) -> bool {
+        self.pending.is_some_and(|pending| !pending.done) || self.cancelled_mask != 0
     }
 
     pub fn has_failed(&self) -> bool {
@@ -1133,6 +1151,15 @@ impl Transport {
             u32::from(message.memory_bytes),
         )
         .ok();
+        if self.minimum_command_memory != 0
+            && self.memory.as_ref().is_none_or(|memory| {
+                !memory.fits_fbq_address()
+                    || memory.largest_free_bytes() < self.minimum_command_memory
+            })
+        {
+            self.failed = true;
+            return Ok(NO_MEMORY);
+        }
         self.falcon_value = message.falcon_value;
         // Consume rollover permission and invalidate any prior `Loaded`
         // acknowledgement before `ready = true` becomes visible, including if
@@ -1442,7 +1469,17 @@ impl Transport {
     /// What a wait pass runs when the PMU interrupt was pending.
     fn pass<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
         match self.interrupt_entry {
-            Some(gate) => pmu_irq_service::service(io, self, &gate, reply).map(|_| ()),
+            Some(gate) => {
+                let pass = pmu_irq_service::service(io, self, &gate, reply)?;
+                // HALT can arrive while acknowledging a settled reply. Refuse further
+                // posts, but leave retirement and cancellation to the normal wait exit.
+                // The IRQ alone is not CPUCTL confirmation of a Falcon halt.
+                if pass.after & pmu_irq_service::BIT_HALT != 0 {
+                    self.mark_failed();
+                    return Err(INVALID_STATE);
+                }
+                Ok(())
+            }
             None => self.receive(io, reply),
         }
     }
@@ -2008,6 +2045,24 @@ impl Transport {
         status
     }
 
+    /// Publishes the WPR region once the PMU accepts the request.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        if self.region_sent {
+            return Ok(NvStatus::OK);
+        }
+        let mut request = region_request(region.0, region.1);
+        let status = self.execute(io, &mut request)?;
+        self.region_sent = status == NvStatus::OK;
+        Ok(status)
+    }
+
     fn falcon_request_body<S: Io>(
         &mut self,
         io: &mut S,
@@ -2027,15 +2082,8 @@ impl Transport {
         } else if falcon == FALCON_PMU {
             return Ok(NOT_SUPPORTED);
         }
-        if !self.region_sent {
-            if !self.ready {
-                return Err(NOT_READY);
-            }
-            let mut request = region_request(region.0, region.1);
-            if self.execute(io, &mut request)? != NvStatus::OK {
-                return Ok(GENERIC);
-            }
-            self.region_sent = true;
+        if self.register_region(io, region)? != NvStatus::OK {
+            return Ok(GENERIC);
         }
         let Some(skip_reset) = io.falcon_lookup(falcon)? else {
             return Ok(GENERIC);

@@ -44,6 +44,7 @@ __attribute__((format(printf, 2, 3))) static void record(struct device *dev, con
 static const char *pci_target = "*";
 static const char *pci_name(struct pci_dev *pdev) { (void)pdev; return "0000:01:00.0"; }
 static bool nv_rs_pci_target_matches(const char *t, const char *n) { (void)t; (void)n; return true; }
+static int nv_rs_check_unbind_guard(struct pci_dev *pdev, bool arm) { (void)pdev; (void)arm; return 0; }
 static bool nv_rs_pci_admitted(int c, int s, int v, int d, int sv, int sd, bool explicit_target) {
     (void)c; (void)s; (void)v; (void)d; (void)sv; (void)sd; (void)explicit_target; return true;
 }

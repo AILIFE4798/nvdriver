@@ -49,6 +49,8 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
     struct mutex runtime_lock;
+    struct mutex runtime_clock_lock;
+    struct mutex diagnostic_open;
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
@@ -65,6 +67,10 @@ struct nv_rs_gpu_owner {
     bool runtime_short_wait;
     bool runtime_stop_req;
     bool runtime_stopping;
+    bool runtime_draining, runtime_abandon, gp107;
+    bool runtime_clock_available, runtime_clock_pending;
+    u32 runtime_clock_status;
+    struct completion runtime_clock_done;
     bool aer_recovering;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
@@ -90,6 +96,7 @@ struct nv_rs_gpu_owner {
     assert(cond); \
 } while (0)
 #define wake_up_all(wq) do { (void)(wq); wake_restore_calls++; } while (0)
+#define wake_up(wq) ((void)(wq))
 #define IS_ERR(p) ((p) == NULL)
 #define PTR_ERR(p) (-ENOMEM)
 
@@ -121,6 +128,7 @@ static bool restore_saw_started;
 static bool set_aer_on_power_get;
 static bool set_aer_on_runtime_lock;
 static bool set_aer_on_runtime_ready;
+static bool stop_on_runtime_ready;
 static bool pm_lost_latched;
 static bool set_aer_on_pm_lost_verify;
 static struct nv_rs_gpu_owner *aer_hook_owner;
@@ -154,6 +162,25 @@ static void mutex_unlock(struct mutex *m)
     assert(m->locked);
     m->locked = false;
 }
+
+static bool mutex_trylock(struct mutex *m)
+{
+    if (m->locked)
+        return false;
+    mutex_lock(m);
+    return true;
+}
+
+static void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
+{
+    mutex_unlock(&owner->diagnostic_open);
+}
+
+static bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner) { (void)owner; return false; }
+static bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci) { (void)pci; return false; }
+static void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *pci, bool frozen) { (void)pci; (void)frozen; }
+static void request_runtime_stop(struct nv_rs_gpu_owner *owner);
+static void complete(struct completion *c) { c->done = true; }
 
 static void init_completion(struct completion *c) { c->done = false; }
 static void reinit_completion(struct completion *c) { c->done = false; }
@@ -288,6 +315,10 @@ static void wait_for_completion(struct completion *c)
         set_aer_on_runtime_ready = false;
         nv_rs_gpu_owner_set_aer_recovering(aer_hook_owner, true);
     }
+    if (stop_on_runtime_ready && aer_hook_owner && c == &aer_hook_owner->runtime_ready) {
+        stop_on_runtime_ready = false;
+        request_runtime_stop(aer_hook_owner);
+    }
     c->done = true;
 }
 static int kthread_stop(struct task_struct *t) { (void)t; return 0; }
@@ -318,6 +349,7 @@ static void reset_counters(void)
     set_aer_on_power_get = false;
     set_aer_on_runtime_lock = false;
     set_aer_on_runtime_ready = false;
+    stop_on_runtime_ready = false;
     aer_hook_owner = NULL;
     for (int i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         nv_rs_runtime_owners[i] = NULL;
@@ -423,6 +455,18 @@ int main(void)
     assert(!owner.runtime_lock.locked);
     clear_restoring_on_wait = false;
 
+    /* A GP107 worker can request retirement between ready and publication. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci, .gp107 = true };
+    aer_hook_owner = &owner;
+    stop_on_runtime_ready = true;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EBUSY);
+    assert(owner.runtime_stopping && !owner.runtime_started && restore_calls == 0);
+    assert(owner.worker_state == NV_RS_WORKER_STOPPING);
+    assert(!owner.runtime_lock.locked && !owner.runtime_clock_lock.locked);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+
     /* 7. If AER begins while startup waits for runtime_ready, startup still
      *    publishes runtime_started and unlocks runtime_lock so AER can retire
      *    the worker, while skipping BAR1 restore. */
@@ -505,6 +549,8 @@ class AerRuntimeStartGateTests(unittest.TestCase):
             FIXTURE,
             owner.function("void nv_rs_gpu_owner_set_aer_recovering("),
             owner.function("bool nv_rs_gpu_owner_aer_recovering("),
+            owner.function("static void cancel_pending_clock_locked("),
+            owner.function("static void request_runtime_stop("),
             owner.function("int nv_rs_gpu_owner_runtime_start("),
             owner.function("const char *nv_rs_gpu_owner_worker_state("),
             CHECKS,
@@ -523,6 +569,7 @@ typedef uint64_t u64;
 typedef int atomic_t;
 typedef int pci_channel_state_t;
 typedef int pci_ers_result_t;
+#define pci_channel_io_normal 0
 #define pci_channel_io_perm_failure 2
 #define PCI_ERS_RESULT_DISCONNECT 1
 #define PCI_ERS_RESULT_NEED_RESET 2
@@ -539,15 +586,22 @@ typedef int pci_ers_result_t;
 struct mutex { bool locked; };
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
-struct nv_rs_pci { struct pci_dev *pdev; struct mutex access; bool removed; u32 *bar0; u64 length; };
+struct nv_rs_pci { struct pci_dev *pdev; struct mutex access; bool removed, bar0_frozen; u32 *bar0; u64 length; };
 struct completion { bool done; };
 struct task_struct { int dummy; };
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci; void *gpu; struct mutex runtime_lock;
     struct completion runtime_stopped; atomic_t runtime_starting;
     struct task_struct *runtime_task; bool runtime_started;
+    bool gp107, runtime_draining, runtime_abandon;
     bool runtime_stopping; bool aer_recovering; bool open_removing; int key;
 };
+#define nv_rs_gpu_owner_is_gp107(owner) ((owner)->gp107)
+#define nv_rs_gpu_owner_stop_frozen_runtime(owner, permanent) false
+#define nv_rs_gpu_owner_gp107_runtime_retired(owner) true
+#define nv_rs_gpu_owner_runtime_lost(owner) false
+#define nv_rs_gp107_runtime_quarantined(pci) false
+#define nv_rs_pci_set_bar0_frozen(lease, frozen) ((lease)->bar0_frozen = (frozen))
 static struct nv_rs_gpu_owner *aer_owner;
 static bool diagnostic_lock_available = true;
 static bool stop_result = true;
@@ -652,6 +706,15 @@ int main(void)
     rc = open_gpu_locked(&owner);
     assert(rc == 0 && first_open_calls == 1 && !owner.runtime_lock.locked);
     owner.runtime_started = false;
+
+    /* Idle GP107 must reach first-open without recursively taking runtime_lock. */
+    owner.gp107 = true;
+    owner.runtime_lock.locked = true;
+    assert(open_gpu_locked(&owner) == -EBUSY && first_open_calls == 1);
+    owner.runtime_lock.locked = false;
+    assert(open_gpu_locked(&owner) == 0 && first_open_calls == 2);
+    assert(first_open_saw_runtime_lock && !owner.runtime_lock.locked);
+    owner.gp107 = false;
 
     /* Confirmed stop keeps the existing AER recovery behavior. */
     stop_result = true; diagnostic_lock_available = true;

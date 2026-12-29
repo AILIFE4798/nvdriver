@@ -42,6 +42,17 @@ impl FirmwareFile {
         unsafe { request_cstr(pci, name) }.map(Self)
     }
 
+    /// Request a NUL-terminated file name held in a slice.
+    ///
+    /// # Safety
+    /// Same PCI ownership and context requirements as [Self::request].
+    pub(crate) unsafe fn request_named(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        if name.last() != Some(&0) {
+            return Err(-22);
+        }
+        unsafe { Self::request(pci, name.as_ptr()) }.map_err(|error| error.errno())
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the loader keeps the buffer alive and unchanged until the release in `drop`.
         unsafe { core::slice::from_raw_parts(self.0.data.as_ptr(), self.0.size) }

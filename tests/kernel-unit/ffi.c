@@ -9,7 +9,6 @@
 
 #include <string.h>
 #include "linux/types.h"
-#include <string.h>
 
 /* Minimal no-op adapters for the first-open stage fixture. */
 u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
@@ -34,6 +33,28 @@ u32 nv_rs_force_pcie_gen(void) { return 0; }
 size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }
+bool nv_rs_runtime_is_current(void *pci) { (void)pci; return false; }
+bool nv_rs_gp107_pmu_runtime_clock_control(void) { return false; }
+bool nv_rs_runtime_work_allowed(void *pci) { (void)pci; return false; }
+bool nv_rs_runtime_clock_tick_due(void *pci) { (void)pci; return false; }
+bool nv_rs_runtime_get_clock_request(void *pci, u32 *args)
+{ (void)pci; (void)args; return false; }
+void nv_rs_runtime_set_clock_available(void *pci, bool available)
+{ (void)pci; (void)available; }
+void nv_rs_runtime_complete_clock_request(void *pci, u32 status)
+{ (void)pci; (void)status; }
+void nv_rs_runtime_stop_from_worker(void *pci) { (void)pci; }
+void *nv_rs_rom_buffer_alloc(size_t bytes)
+{
+    return bytes && bytes <= 0xffffffffULL ? calloc(1, bytes) : NULL;
+}
+void nv_rs_rom_buffer_free(void *buffer) { free(buffer); }
+int nv_rs_board_rom_source(void *pci, uint16_t *device, bool *acpi)
+{ (void)pci; (void)device; (void)acpi; return -ENODEV; }
+int nv_rs_board_pci_rom(void *pci, uint8_t *dst, size_t capacity, size_t *copied)
+{ (void)pci; (void)dst; (void)capacity; *copied = 0; return -ENODEV; }
+void nv_rs_copy_owned(void *dst, const void *src, size_t bytes)
+{ memcpy(dst, src, bytes); }
 bool nv_rs_nvlink_enabled(void) { return false; }
 bool nv_rs_disable_ecc(void) { return false; }
 void nv_rs_hardware_inventory_log(void *pci, u32 off, u32 value)
@@ -1969,6 +1990,7 @@ int nv_rs_irq_close_lost(void *irq)
     return fixture_gp102_irq_close_rc;
 }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
@@ -2467,6 +2489,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_runtime_request_clock, void *, u32, u32, u32, u32, bool)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */

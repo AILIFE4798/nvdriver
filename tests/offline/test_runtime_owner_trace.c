@@ -25,7 +25,9 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     struct task_struct *runtime_task;
     struct pm_state *gpu;
-    bool open_removing, aer_recovering;
+    bool open_removing, aer_recovering, gp107, runtime_draining, runtime_abandon;
+    bool runtime_clock_lock, runtime_clock_available, runtime_clock_pending;
+    unsigned runtime_clock_done, runtime_clock_status;
     bool runtime_gr_reset_spin, runtime_gr_reset_lock, runtime_hshub_lock;
     int runtime_gr_reset_rc, runtime_hshub_rc;
     u64 runtime_hshub_pending_seq, runtime_hshub_claimed_seq, runtime_hshub_done_seq;
@@ -101,6 +103,8 @@ void nv_rs_hwmon_publish_gv100_thermal_limits(struct nv_rs_pci *pci, int32_t max
     record(pci, 'B');
 }
 
+#define nv_rs_gp107_runtime_quarantined(pci) false
+#define wait_for_completion_interruptible_timeout(p, ms) ((long)wait_completion_timeout((p), (ms)))
 #define completion_done(p) (*(p))
 #define nv_rs_gpu_pm_is_suspended(gpu) ((gpu)->suspended)
 #define nv_rs_gpu_pm_has_resume_failed(gpu) ((gpu)->resume_failed)

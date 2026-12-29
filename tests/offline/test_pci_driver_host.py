@@ -50,6 +50,43 @@ PCI_DRIVER_C = NVIDIA_DIR / "pci_driver.c"
 RMAPI_NODE_C = NVIDIA_DIR / "rmapi_node.c"
 SUBPROCESS_TIMEOUT = 60
 
+
+MOCK_PID_H = r"""
+#include <assert.h>
+struct task_struct { int exit_state; };
+struct pid { int refs; bool alive; struct task_struct task; };
+extern struct pid *mock_thread;
+extern int mock_rcu_depth;
+#define PIDTYPE_PID 0
+#define current mock_thread
+#define rcu_read_lock() (++mock_rcu_depth)
+#define rcu_read_unlock() (--mock_rcu_depth)
+#define get_task_pid(t,type) ((t)->refs++, (t))
+#define pid_task(p,type) (assert(mock_rcu_depth == 1), (p)->alive ? &(p)->task : NULL)
+#define put_pid(p) ((p)->refs--)
+#define list_for_each_entry_safe(pos,nextpos,head,field) \
+    for (pos = container_of((head)->next, typeof(*pos), field), \
+         nextpos = container_of(pos->field.next, typeof(*pos), field); \
+         &pos->field != (head); pos = nextpos, nextpos = container_of(pos->field.next, typeof(*pos), field))
+"""
+
+GP107_STUBS = r"""
+#include <linux/pid.h>
+#include <stdlib.h>
+bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *o) { return false; }
+void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *p, bool frozen) {}
+struct pid *mock_thread;
+int mock_rcu_depth;
+int prepare_status;
+bool mock_gp107;
+bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *o) { return mock_gp107; }
+int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *o) { return prepare_status; }
+void nv_rs_gpu_owner_begin_remove(struct nv_rs_gpu_owner *o) {}
+bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *o) { return true; }
+bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *o, bool permanent) { abort(); }
+int nv_rs_gpu_owner_gp107_resume_alive(struct nv_rs_gpu_owner *o, u32 gpu) { abort(); }
+"""
+
 MOCK_TYPES_H = r"""
 #ifndef _MOCK_LINUX_TYPES_H
 #define _MOCK_LINUX_TYPES_H
@@ -75,6 +112,7 @@ typedef uint64_t resource_size_t;
 typedef uint64_t dma_addr_t;
 typedef uint64_t phys_addr_t;
 
+#define READ_ONCE(v) (v)
 #define U16_MAX ((u16)0xffffu)
 #define U32_MAX ((u32)0xffffffffu)
 #define GFP_KERNEL 0u
@@ -350,6 +388,8 @@ HARNESS_C = r"""
 #include "rmapi_node.h"
 #include "sriov_reveal.h"
 #include "uvm_node.h"
+""" + GP107_STUBS + r"""
+bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *o, u32 gpu, bool *lost) { abort(); }
 
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *lease;
@@ -1354,6 +1394,42 @@ static void test_binding_vram_files(void)
     mock_rmapi_add_ret = 0;
 }
 
+static void test_guarded_preparation(void)
+{
+    static struct pid helper = { .alive = true }, other = { .alive = true };
+    struct pci_bus bus = { .domain_nr = 0, .number = 0x20 };
+    struct pci_dev old = { .dev = { .name = "0000:20:00.0", .driver_data = &mock_owner }, .bus = &bus };
+    struct pci_dev replacement = { .dev = { .name = "0000:20:00.0" }, .bus = &bus };
+    struct device_attribute *attr = container_of(mock_registered_driver->dev_groups[0]->attrs[0],
+                                                 struct device_attribute, attr);
+    mock_thread = &helper;
+    mock_admitted = false; /* Reaching ordinary admission produces -ENODEV. */
+    assert(attr->store(&old.dev, attr, "1", 1) == 1);
+    assert(mock_registered_driver->probe(&replacement, NULL) == -ENODEV);
+    assert(attr->store(&old.dev, attr, "invalid", 7) == -EINVAL);
+    prepare_status = -ETIMEDOUT;
+    assert(attr->store(&old.dev, attr, "guarded", 7) == -ETIMEDOUT && !helper.refs);
+    prepare_status = 0;
+    assert(attr->store(&old.dev, attr, "guarded", 7) == 7 && helper.refs == 1);
+    mock_thread = &other;
+    assert(attr->store(&old.dev, attr, "guarded", 7) == -EBUSY && !other.refs);
+    assert(mock_registered_driver->probe(&replacement, NULL) == -EBUSY);
+    replacement.devfn++;
+    assert(mock_registered_driver->probe(&replacement, NULL) == -ENODEV);
+    replacement.devfn--;
+    bus.domain_nr++;
+    assert(mock_registered_driver->probe(&replacement, NULL) == -ENODEV);
+    bus.domain_nr--;
+    helper.task.exit_state = 1; /* exited but not yet reaped */
+    assert(mock_registered_driver->probe(&replacement, NULL) == -ENODEV && !helper.refs);
+    assert(attr->store(&old.dev, attr, "guarded\n", 8) == 8 && other.refs == 1);
+    other.alive = false;
+    assert(mock_registered_driver->probe(&replacement, NULL) == -ENODEV && !other.refs);
+    other.alive = true;
+    assert(attr->store(&old.dev, attr, "guarded", 7) == 7 && other.refs == 1);
+    assert(!mock_rcu_depth && !mock_mutex_depth);
+}
+
 int main(void)
 {
     test_register_and_rollback();
@@ -1362,6 +1438,7 @@ int main(void)
     test_aer_recovery();
     test_binding_read_during_unbind();
     test_binding_vram_files();
+    test_guarded_preparation();
 
     /* Clean driver unregister */
     mock_plat_unreg_calls = 0;
@@ -1370,6 +1447,7 @@ int main(void)
     nv_rs_pci_driver_unregister();
     assert(mock_plat_unreg_calls == 1 && mock_pci_unregister_calls == 1 && mock_wq_destroy_calls == 1);
     assert(mock_wq_storage.active == 0 && mock_live_allocs == 0 && mock_mutex_depth == 0);
+    assert(!mock_thread->refs);
     puts("OK");
     return 0;
 }
@@ -1391,6 +1469,9 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "linux/list.h": MOCK_LIST_H,
         "linux/mutex.h": MOCK_MUTEX_H,
         "linux/spinlock.h": MOCK_SPINLOCK_H,
+        "linux/pid.h": MOCK_PID_H,
+        "linux/rcupdate.h": MOCK_EMPTY_H,
+        "linux/sched.h": MOCK_EMPTY_H,
         "linux/slab.h": MOCK_SLAB_H,
         "linux/module.h": MOCK_MODULE_H,
         "linux/ctype.h": MOCK_CTYPE_H,

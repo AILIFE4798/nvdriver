@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <linux/acpi.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
@@ -519,6 +520,23 @@ static int prom_read_u8(struct nv_rs_pci *pci, size_t off, u8 *out)
 	if (err)
 		return err;
 	*out = (u8)((lo >> shift) & 0xffU);
+	return 0;
+}
+
+/* The caller retains the GPU lease for the complete ROM acquisition. */
+int nv_rs_board_rom_source(struct nv_rs_pci *pci, u16 *device, bool *acpi)
+{
+	struct pci_dev *pdev = nv_rs_pci_pdev(pci);
+
+	if (!pdev || nv_rs_pci_is_removed(pci))
+		return -ENODEV;
+	*device = pdev->device;
+#ifdef CONFIG_ACPI
+	*acpi = ACPI_HANDLE(&pdev->dev) &&
+		acpi_has_method(ACPI_HANDLE(&pdev->dev), "_ROM");
+#else
+	*acpi = false;
+#endif
 	return 0;
 }
 

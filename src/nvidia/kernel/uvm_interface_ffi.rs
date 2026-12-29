@@ -504,17 +504,14 @@ static mut PENDING_CHANNEL_UNPINS: PendingUnpins<u64, MAX_UVM_RETAINED_CHANNELS>
 /// Takes the node mutex by trylock only, inside the bridge lock.
 /// No callback into stock UVM and no user copy is made while the node guard is held.
 #[cfg(not(nv_rs_edu_guest))]
-struct NodeTryGuard;
+struct NodeTryGuard(crate::rmapi_node::RmapiNodeLockGuard);
 
 #[cfg(not(nv_rs_edu_guest))]
 impl NodeTryGuard {
     /// The caller holds the bridge lock.
     unsafe fn try_once() -> Option<Self> {
         unsafe {
-            if nv_rs_rmapi_node_trylock() == 0 {
-                return None;
-            }
-            let guard = Self;
+            let guard = Self(crate::rmapi_node::RmapiNodeLockGuard::try_acquire()?);
             drain_pending_unpins();
             Some(guard)
         }
@@ -532,13 +529,6 @@ impl NodeTryGuard {
             }
             None
         }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-impl Drop for NodeTryGuard {
-    fn drop(&mut self) {
-        unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
 
@@ -898,6 +888,26 @@ mod test_locks {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_unlock() {}
+}
+
+/// Called after the GP107 owner has blocked restart, joined the worker and
+/// verified PCI DMA quiescence. No runtime engine lookup is needed afterward.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_gpu_dma_retired(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        retire_gpu_channels_locked(gpu_id);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
+}
+
+/// The caller holds the RM API lock and has confirmed channel retirement.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retire_gpu_channels_locked(gpu_id: u32) {
+    unsafe { iface_mut().retire_gpu_channels(gpu_id) };
+    schedule_retirement_retry(true);
 }
 
 /// Registers a live GPU in the RM↔UVM interface table with its live PCI/BAR0/DMA/PMA metadata.
@@ -1327,6 +1337,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_query_copy_engines_caps(
     device: u64,
     out_caps: *mut UvmGpuCopyEnginesCaps,
 ) -> u32 {
+    // SAFETY: The caller supplies writable capability storage. The RM API
+    // lock protects the device handle throughout the query.
     unsafe {
         if out_caps.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -1336,10 +1348,28 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_query_copy_engines_caps(
         // the RM read, so UVM is offered only the engines that map backs (#500).
         let iface = iface_mut();
         let gpu_id = iface.device_hw_ids(device).map(|(gpu_id, _)| gpu_id);
-        crate::rmapi_node::with_gpu_facts(gpu_id, |facts| {
-            iface.query_copy_engines_caps_with_rm_into(device, facts, &mut *out_caps)
-        })
-        .0
+        let caps = &mut *out_caps;
+        let (st, uses_ptop) = crate::rmapi_node::with_gpu_facts(gpu_id, |facts| {
+            let uses_ptop = facts
+                .and_then(|gpu| gpu.maxwell_pascal_chip())
+                .is_some_and(|chip| nv_rs_core::gpu::legacy_hal::fifo::copy_runlists_from_ptop(chip.id));
+            (iface.query_copy_engines_caps_with_rm_into(device, facts, caps), uses_ptop)
+        });
+        if let Some(gpu) = gpu_id.filter(|_| uses_ptop && st == NvStatus::OK) {
+            // Use the same PTOP routes as channel allocation. This lookup
+            // takes the node mutex, so run it after with_gpu_facts returns.
+            for (index, ce) in caps.copy_engine_caps.iter_mut().enumerate() {
+                if ce.flags == 0 {
+                    continue;
+                }
+                match crate::rmapi_node::uvm_hw_ce_runlist(gpu, index as u32) {
+                    Ok(_) => {}
+                    Err(status::NOT_SUPPORTED) => *ce = Default::default(),
+                    Err(err) => return err.0,
+                }
+            }
+        }
+        st.0
     }
 }
 
@@ -2152,7 +2182,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             Ok(h) => h,
             Err(st) => return st.0,
         };
-        let Some((va_space, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
+        let Some((va_space, gpu_id, bar0, pde3, pde0, ce_index, hw_tsg_id)) =
             tsg_hw.filter(|&(_, gpu_id, ..)| bind && gpu_id != 0)
         else {
             *channel_out = h;
@@ -2166,6 +2196,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             let _ = iface.channel_destroy(h);
             return status::INVALID_STATE.0;
         }
+        let runlist = match crate::rmapi_node::uvm_hw_ce_runlist(gpu_id, ce_index) {
+            Ok(runlist) => runlist,
+            Err(st) => {
+                let _ = iface.channel_destroy(h);
+                return st.0;
+            }
+        };
         let (Some(hw_chid), Some(gpfifo_va)) =
             (iface.channel_hw_chid(h), iface.alloc_internal_gpu_va(gpu_id, gpfifo_bytes, 0x1000))
         else {
@@ -2750,6 +2787,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
         if retained_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         // Stock UVM holds its VA space lock here. Under the bridge lock, take the node
@@ -2772,16 +2811,24 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
             Ok(h) => {
                 *retained_out = h;
                 #[cfg(not(nv_rs_edu_guest))]
-                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                let ch_lookup = match crate::rmapi_node::lookup_channel(
+                    user_client,
+                    user_channel,
+                    iface.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu),
+                    iface.vas_user_handles(va_space)
+                        .map(|(client, handle)| (u64::from(client) << 32) | u64::from(handle)),
+                    iface.vas_page_directory(va_space),
+                ) {
                     Ok(v) => Some(v),
-                    Err(st)
-                        if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>
-                    {
+                    // Only the missing native channel case uses the bridge's
+                    // synthetic context. A failed native context lookup must
+                    // release the reference and return the actual error.
+                    Err(st) if st == nv_rs_core::rmapi::status::INVALID_CHANNEL => None,
+                    Err(st) => {
                         let _ = iface.release_channel(h);
                         *retained_out = 0;
                         return st.0;
                     }
-                    Err(_) => None,
                 };
                 #[cfg(not(nv_rs_edu_guest))]
                 {
@@ -2793,8 +2840,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64, u64)> = None;
                 let has_lookup = ch_lookup.is_some();
+                if let Some((_, _, _, _, _, _, _, lifetime)) = ch_lookup {
+                    iface.set_retained_channel_engine_lifetime(h, lifetime);
+                }
                 // A GSP-hosted channel has no RMAPI table record; fall back
                 // to its GSP object-table submission values instead of
                 // publishing zeroed 620 fields for a channel that retained
@@ -2826,15 +2876,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                 // `gsp_channel_submission`), so its instance stays valid
                 // and uniquely matchable by fault lookups until the
                 // matching unpin on release.
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
+                let (runlist_id, group_id, chid, inst_addr, gr, ctx_vram, ctx_size, _engine_lifetime) =
                     if let Some(v) = ch_lookup {
                         v
                     } else if let Some((_, e, _)) = gsp_submission {
-                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, 0, 0)
+                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, gsp_submission.is_some_and(|(_, _, gr)| gr), 0, 0, 0)
                     } else {
-                        (0, 0, 0, 0, 0, 0)
+                        (0, 0, 0, 0, true, 0, 0, 0)
                     };
-                let gr = gsp_submission.map_or(runlist_id == 0, |(_, _, gr)| gr);
                 let engine_type = if gr { 1u32 } else { 2u32 };
                 // The rest of a GSP-hosted channel's identity. An RMAPI channel leaves these outputs
                 // untouched, so the caller's defaults stand.
@@ -2870,10 +2919,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = ctx_vram;
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = ctx_size;
                 }
                 // Publish the submission fields only on a successful RMAPI
                 // lookup or a GSP-hosted fallback. A 580 retain that found
@@ -2990,6 +3039,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         if count > 0 && (resource_ids.is_null() || resource_vas.is_null()) {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
         #[cfg(not(nv_rs_edu_guest))]
         let Some(_node) = NodeTryGuard::acquire() else {
@@ -2997,6 +3048,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         };
         let iface = iface_mut();
         // The stored channel handle is checked again before anything changes.
+        #[cfg(not(nv_rs_edu_guest))]
+        if iface.retained_channel_device_retired(retained_channel) {
+            return nv_rs_core::uvm::status::INVALID_STATE.0;
+        }
         #[cfg(not(nv_rs_edu_guest))]
         let channel = match retained_channel_checked(
             iface,
@@ -3022,7 +3077,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                 *slot = (*resource_ids.add(i), *resource_vas.add(i));
             }
             let st = crate::rmapi_node::uvm_bind_channel_resources(
-                user_client, user_channel, &res_pairs[..n], iface.vas_hw_lifetime(va_space), pde3,
+                &_node.0,
+                user_client,
+                user_channel,
+                &res_pairs[..n],
+                iface.vas_hw_lifetime(va_space),
+                pde3,
             );
             if st != NvStatus::OK {
                 return st.0;
@@ -3038,38 +3098,69 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
     retained_channel: u64,
     immediate: bool,
 ) -> u32 {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
+
     unsafe {
+        let stopped = core::cell::Cell::new(ChannelStop::Stopped);
+        let retired = core::cell::Cell::new(false);
         run_teardown(
             &mut TeardownLockSet,
             || {
                 let iface = iface_mut();
+                if iface.retained_channel_device_retired(retained_channel) {
+                    return None;
+                }
+                let lifetime = iface.retained_channel_engine_lifetime(retained_channel);
                 let gpu = iface
                     .retained_channel_va_space(retained_channel)
                     .and_then(|va_space| iface.vas_hw_info(va_space))
                     .map_or(0, |(id, _, _, _)| id);
                 let mut handles = None;
                 let _ = iface.retained_channel_info(retained_channel, |owner, client, handle| {
-                    handles = Some((owner, client, handle, gpu));
+                    handles = Some((owner, client, handle, gpu, lifetime));
                     NvStatus::OK
                 });
                 handles
             },
-            |(owner, client, handle, gpu)| {
+            |(owner, client, handle, gpu, _lifetime)| {
+                #[cfg(not(nv_rs_edu_guest))]
+                if _lifetime != 0 && crate::rmapi_node::uvm_channel_engine_retired(_lifetime) {
+                    retired.set(true);
+                    return;
+                }
                 if crate::rmapi_node::uvm_bridge_same_object(owner, client, handle, gpu)
                     == NvStatus::OK
                 {
                     // Forward stock UVM's bImmediate as nvGpuOpsStopChannel does
                     // (nv_gpu_ops.c:10960). nvUvmInterfaceStopChannel returns void.
                     #[cfg(not(nv_rs_edu_guest))]
-                    let _ = crate::rmapi_node::stop_channel_context(client, handle, immediate);
+                    stopped.set(crate::rmapi_node::stop_channel_context(client, handle, immediate));
                     #[cfg(nv_rs_edu_guest)]
                     let _ = (client, handle);
                 } else {
                     #[cfg(not(nv_rs_edu_guest))]
-                    crate::rmapi_node::reap_retiring_pinned_channel(retained_channel);
+                    {
+                        let stop = crate::rmapi_node::stop_retained_channel_context(
+                            retained_channel,
+                            _lifetime,
+                        );
+                        if stop == ChannelStop::Stopped {
+                            crate::rmapi_node::reap_retiring_pinned_channel(retained_channel);
+                        }
+                        stopped.set(stop);
+                    }
                 }
             },
-            || iface_mut().stop_channel(retained_channel, immediate).0,
+            || {
+                if stopped.get() == ChannelStop::Unconfirmed {
+                    return nv_rs_core::rmapi::status::NOT_READY.0;
+                }
+                let iface = iface_mut();
+                if retired.get() {
+                    iface.confirm_retained_channel_engine_retired(retained_channel, |_| true);
+                }
+                iface.stop_channel(retained_channel, immediate).0
+            },
         )
     }
 }
@@ -5097,6 +5188,45 @@ fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
     assert_eq!(registry.pma_alloc_pages(device, 8 * GIB, &mut whole), NvStatus::OK);
     assert_eq!(whole[0], 8 * GIB);
     assert_eq!(registry.pma_free_pages(device, &whole, 8 * GIB), NvStatus::OK);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn retained_channel_bind_takes_node_lock_once() {
+    use crate::rmapi_node::{lock_test_engine_pool, test_after_next_node_unlock, test_node_lock_depth, test_rmapi_node};
+
+    std::thread_local! {
+        static DEPTH_AT_FIRST_UNLOCK: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+    }
+
+    let _serial = lock_test_engine_pool();
+    let _node = test_rmapi_node();
+    let (session, device, va_space, channel) = unsafe {
+        let iface = iface_mut();
+        let uuid = [0xba; 16];
+        iface.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 << 30)).unwrap();
+        let (session, _) = iface.session_create().unwrap();
+        let device = iface.device_create(session, &uuid).unwrap();
+        let (va_space, _) = iface.address_space_create(device, 0, 1 << 20, false).unwrap();
+        let channel = iface.retain_channel(va_space, 1, 2, BridgeOwner::default()).unwrap();
+        (session, device, va_space, channel)
+    };
+
+    // The node lookup rejects the stale RM handles, but it must return
+    // without acquiring the same non-recursive mutex a second time.
+    test_after_next_node_unlock(|| DEPTH_AT_FIRST_UNLOCK.set(Some(test_node_lock_depth())));
+    let st = unsafe { nv_rs_uvm_iface_bind_channel_resources(channel, ptr::null(), ptr::null(), 0) };
+    let depth = DEPTH_AT_FIRST_UNLOCK.take();
+    unsafe {
+        let iface = iface_mut();
+        assert_eq!(iface.release_channel(channel), NvStatus::OK);
+        assert_eq!(iface.address_space_destroy(va_space), NvStatus::OK);
+        iface.device_destroy(device, |_| {});
+        iface.session_destroy(session, |_| {});
+    }
+    assert_eq!(st, status::OBJECT_NOT_FOUND.0);
+    assert_eq!(test_node_lock_depth(), 0);
+    assert_eq!(depth, Some(0));
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

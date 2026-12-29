@@ -1951,6 +1951,7 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "hmm.h": MOCK_HMM_H,
         "hugetlb.h": MOCK_EMPTY_H,
         "ioport.h": MOCK_IOPORT_H,
+        "list.h": "#include <linux/types.h>\n",
         "memremap.h": MOCK_MEMREMAP_H,
         "migrate.h": MOCK_MIGRATE_H,
         "mm.h": MOCK_MM_H,

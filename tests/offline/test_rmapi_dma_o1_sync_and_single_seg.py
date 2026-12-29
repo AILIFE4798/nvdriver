@@ -125,6 +125,7 @@ typedef uint64_t dma_addr_t;
 #define NV_RS_STATUS_BUSY_RETRY       0x00000003u
 #define NV_RS_STATUS_INVALID_ADDRESS  0x0000001eu
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x0000001fu
+#define NV_RS_STATUS_INVALID_STATE    0x00000040u
 #define NV_RS_STATUS_NO_MEMORY        0x00000051u
 #define NV_RS_STATUS_NOT_SUPPORTED    0x00000056u
 #define NV_RS_STATUS_OBJECT_NOT_FOUND 0x00000057u
@@ -271,6 +272,7 @@ struct nv_rs_rmapi_alloc {
     u64 count;
     struct page **pages;
     bool external_dma;
+    bool external_retired;
     u32 external_gpu_id;
     u64 *external_dma_addrs;
     bool user_pinned;
@@ -286,6 +288,7 @@ struct nv_rs_dma_check_ctx {
 };
 
 struct nv_rs_rmapi_dma_map {
+    struct nv_rs_rmapi_alloc *alloc;
     struct device *dev;
     int dir;
     u64 alloc_token;
@@ -371,7 +374,7 @@ static u64 g_charged_fresh, g_charged_reserved;
 static u64 g_charged_token, g_last_charged_token, g_returned_token;
 static int g_return_map_charge_calls;
 static u32 g_per_page_rc;
-static int g_pending_unmap_rc;
+static u32 g_pending_unmap_rc;
 static u64 g_pending_first, g_pending_end; /* pages the pending unmap covers */
 static u32 g_whole_sync_admit_rc;
 static u32 g_admit_rc;
@@ -422,6 +425,18 @@ static void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
     (void)gpu_id;
 }
 
+static bool nv_rs_rmapi_gpu_requires_dma_device(u32 gpu_id)
+{
+    (void)gpu_id;
+    return g_dev_gone;
+}
+
+static bool nv_rs_rmapi_dma_retiring(struct device *dev)
+{
+    (void)dev;
+    return false;
+}
+
 static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
 {
     (void)gpu_id;
@@ -444,7 +459,7 @@ static struct nv_rs_rmapi_dma_map *nv_rs_dma_reg_find(const struct nv_rs_rmapi_a
     return NULL;
 }
 
-static int nv_rs_rmapi_has_pending_dma_unmap_budget_locked(const struct nv_rs_rmapi_alloc *alloc,
+static u32 nv_rs_rmapi_has_pending_dma_unmap_budget_locked(const struct nv_rs_rmapi_alloc *alloc,
                                                            u64 start, u64 count, size_t *budget)
 {
     (void)alloc; (void)budget;
@@ -514,6 +529,8 @@ static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool pinned)
 static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool pinned)
 {
     (void)pinned;
+    if (!pages)
+        return;
     assert(token != 0 && token == g_charged_token);
     assert(pages <= g_charged_reserved);
     g_return_map_charge_calls++;
@@ -704,7 +721,7 @@ static u32 nv_rs_rmapi_dma_mark_needs_sync_range_peers_locked(
 }
 
 /* The scalar lookup's variants of the helpers above. */
-static int nv_rs_rmapi_has_pending_dma_unmap_locked(const struct nv_rs_rmapi_alloc *alloc, u64 start, u64 count)
+static u32 nv_rs_rmapi_has_pending_dma_unmap_locked(const struct nv_rs_rmapi_alloc *alloc, u64 start, u64 count)
 {
     return nv_rs_rmapi_has_pending_dma_unmap_budget_locked(alloc, start, count, NULL);
 }
@@ -1517,22 +1534,22 @@ int main(void)
     life_alloc.count = LIFE_PAGES;
 
     /* 4i. A pending unmap somewhere in the span only makes the probe decline, before anything is mapped or
-     *     charged; the lookup that maps the affected pages still reports it. Negative results are handled by
-     *     the callers although today's helper returns only 0 or 1. */
-    static const struct { int pend; u32 batch_rc; } pending_cases[] = {
-        { 1, NV_RS_STATUS_BUSY_RETRY },
-        { -1, NV_RS_STATUS_NO_MEMORY },
+     *     charged; the lookup that maps the affected pages still reports the specific refusal. */
+    static const u32 pending_cases[] = {
+        NV_RS_STATUS_BUSY_RETRY,
+        NV_RS_STATUS_NO_MEMORY,
+        NV_RS_STATUS_INVALID_STATE,
     };
     pdev.dev.dma_need_sync = false;
     for (size_t c = 0; c < ARRAY_SIZE(pending_cases); c++) {
         reset_lifecycle(&pdev.dev, &life_alloc);
         reset_probes(U64_MAX);
-        g_pending_unmap_rc = pending_cases[c].pend;
+        g_pending_unmap_rc = pending_cases[c];
         probe_buf[0] = CANARY0;
         rc = nv_rs_rmapi_os_dma_single_seg(0, life_alloc.token, 0, LIFE_PAGES, &probe_buf[0]);
         assert(rc == NV_RS_STATUS_NOT_SUPPORTED && probe_buf[0] == CANARY0);
         rc = nv_rs_rmapi_os_page_dma_batch(0, life_alloc.token, 0, LIFE_PAGES, batch_out);
-        assert(rc == pending_cases[c].batch_rc);
+        assert(rc == pending_cases[c]);
         assert(g_charge_map_calls == 0 && g_map_whole_calls == 0 && g_reg_dm == NULL);
         assert(pdev.dev.refcnt == 1 && nv_rs_rmapi_alloc_lock.locked == 0);
     }
@@ -1543,7 +1560,7 @@ int main(void)
     life_alloc.count = N_PAGES;
     reset_lifecycle(&pdev.dev, &life_alloc);
     reset_probes(U64_MAX);
-    g_pending_unmap_rc = 1;
+    g_pending_unmap_rc = NV_RS_STATUS_BUSY_RETRY;
     g_pending_first = 700;
     g_pending_end = 708;
     probe_buf[0] = CANARY0;
@@ -1972,11 +1989,10 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_rmapi_dma_free_sg_pad",
             "nv_rs_rmapi_dma_sg_uncharge",
             "nv_rs_rmapi_dma_drop_sgt_locked",
-            "nv_rs_rmapi_return_map_charge",
             "nv_rs_rmapi_dma_map_free_locked",
-            "nv_rs_rmapi_uncharge_extra",
             "nv_rs_rmapi_dma_map_has_mappings",
             "nv_rs_rmapi_dma_map_unmap_hw",
+            "nv_rs_rmapi_dma_map_free_unmapped_locked",
             "nv_rs_rmapi_dma_map_free_unmapped",
             "nv_rs_rmapi_dma_map_unmap_pending_unlock",
             "nv_rs_rmapi_dma_unmap_whole_discard",

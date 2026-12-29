@@ -1702,6 +1702,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.captured_fops = fops;
         return 0;
     }
+    bool nv_rs_rmapi_gpu_requires_dma_device(u32 gpu_id)
+    {
+        return gpu_id < ARRAY_SIZE(M.gpu_dev_map) && M.gpu_dev_map[gpu_id];
+    }
+    bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+    {
+        return nv_rs_rmapi_gpu_requires_dma_device(gpu_id) && M.gpu_dev_map[gpu_id] == dev;
+    }
     struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
     {
         if (gpu_id >= ARRAY_SIZE(M.gpu_dev_map) || !M.gpu_dev_map[gpu_id])

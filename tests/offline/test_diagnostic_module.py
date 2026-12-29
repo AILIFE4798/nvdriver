@@ -944,6 +944,7 @@ class DiagnosticModuleHostTests(unittest.TestCase):
             inc = root / "include/linux"
             inc.mkdir(parents=True)
             for name, content in (
+                ("list.h", "#pragma once\nstruct list_head { struct list_head *next, *prev; };\n"),
                 ("types.h", MOCK_TYPES_H),
                 ("init.h", MOCK_INIT_H),
                 ("version.h", MOCK_VERSION_H),

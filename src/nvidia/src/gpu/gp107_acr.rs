@@ -24,6 +24,19 @@ pub struct AcrFirmware<'a> {
     signature_offset: usize,
     production: &'a [u8],
     debug: &'a [u8],
+    stock_load: bool,
+}
+
+/// Raw GP107 OBJACR+0x1f0 assets from NVIDIA driver 580.178.04 bundle 0x1143150.
+/// The separate SEC2 bootloader is identical in NVIDIA's tagged bundle and
+/// the installed GP107 Linux firmware container.
+pub struct StockLoad<'a> {
+    pub image: &'a [u8],
+    pub layout: &'a [u8],
+    pub production: &'a [u8],
+    pub debug: &'a [u8],
+    pub patch_location: &'a [u8],
+    pub patch_index: &'a [u8],
 }
 
 struct Container<'a> {
@@ -61,9 +74,54 @@ fn segment(start: u32, len: u32, image_len: usize) -> Result<Range<u32>, Error> 
     Ok(start..end)
 }
 
+fn check_segments(
+    non_secure_code: &Range<u32>,
+    secure_code: &Range<u32>,
+    dmem: &Range<u32>,
+) -> Result<(), Error> {
+    // Reject pairwise overlap between code/data segments so that prepare_load writing the
+    // region descriptor into DMEM can never land inside executable bytes. Secure code is
+    // measured at its rounded start, which is the offset the hardware actually runs.
+    let rounded_secure_start = secure_code
+        .start
+        .checked_next_multiple_of(0x100)
+        .ok_or(Error::Firmware)?;
+    // The secure segment is measured from its rounded start with the original byte count,
+    // exactly the span `boot_descriptor` encodes (`secure_offset..secure_offset + secure_size`).
+    // Keeping the unshifted `secure_code.end` here leaves the tail
+    // `[secure_code.end, rounded_secure_start + len)` (and an inverted range when rounding
+    // pushes the start past the original end) unchecked against the other segments.
+    let secure_len = secure_code.end - secure_code.start;
+    let rounded_secure = rounded_secure_start
+        ..rounded_secure_start
+            .checked_add(secure_len)
+            .ok_or(Error::Firmware)?;
+    let overlaps = |a: &Range<u32>, b: &Range<u32>| a.start < b.end && b.start < a.end;
+    if overlaps(non_secure_code, &rounded_secure)
+        || overlaps(non_secure_code, dmem)
+        || overlaps(&rounded_secure, dmem)
+    {
+        return Err(Error::Firmware);
+    }
+    Ok(())
+}
+
+fn parse_bootloader(data: &[u8]) -> Result<(&[u8], u32), Error> {
+    let boot = container(data, 24)?;
+    let address = u32_at(boot.header, 0)?
+        .checked_mul(256)
+        .ok_or(Error::Firmware)?;
+    let code = slice(
+        boot.image,
+        u32_at(boot.header, 8)? as usize,
+        u32_at(boot.header, 12)? as usize,
+    )?;
+    Ok((code, address))
+}
+
 impl<'a> AcrFirmware<'a> {
     pub fn parse(ucode: &'a [u8], bootloader: &'a [u8]) -> Result<Self, Error> {
-        let boot = container(bootloader, 24)?;
+        let (bootloader, boot_address) = parse_bootloader(bootloader)?;
         let code = container(ucode, 32)?;
         let load = slice(
             ucode,
@@ -77,30 +135,7 @@ impl<'a> AcrFirmware<'a> {
         let non_secure_code = segment(u32_at(load, 0)?, u32_at(load, 4)?, code.image.len())?;
         let secure_code = segment(u32_at(load, 20)?, u32_at(load, 24)?, code.image.len())?;
         let dmem = segment(u32_at(load, 8)?, u32_at(load, 12)?, code.image.len())?;
-        // Reject pairwise overlap between code/data segments so that prepare_load writing the
-        // region descriptor into DMEM can never land inside executable bytes. Secure code is
-        // measured at its rounded start, which is the offset the hardware actually runs.
-        let rounded_secure_start = secure_code
-            .start
-            .checked_next_multiple_of(0x100)
-            .ok_or(Error::Firmware)?;
-        // The secure segment is measured from its rounded start with the original byte count,
-        // exactly the span `boot_descriptor` encodes (`secure_offset..secure_offset + secure_size`).
-        // Keeping the unshifted `secure_code.end` here leaves the tail
-        // `[secure_code.end, rounded_secure_start + len)` (and an inverted range when rounding
-        // pushes the start past the original end) unchecked against the other segments.
-        let secure_len = secure_code.end - secure_code.start;
-        let rounded_secure = rounded_secure_start
-            ..rounded_secure_start
-                .checked_add(secure_len)
-                .ok_or(Error::Firmware)?;
-        let overlaps = |a: &Range<u32>, b: &Range<u32>| a.start < b.end && b.start < a.end;
-        if overlaps(&non_secure_code, &rounded_secure)
-            || overlaps(&non_secure_code, &dmem)
-            || overlaps(&rounded_secure, &dmem)
-        {
-            return Err(Error::Firmware);
-        }
+        check_segments(&non_secure_code, &secure_code, &dmem)?;
         let signature = |offset| {
             let index = u32_at(ucode, u32_at(code.header, 20)? as usize)?;
             let base = u32_at(code.header, offset)?
@@ -115,14 +150,9 @@ impl<'a> AcrFirmware<'a> {
             return Err(Error::Firmware);
         }
         Ok(Self {
-            bootloader: slice(
-                boot.image,
-                u32_at(boot.header, 8)? as usize,
-                u32_at(boot.header, 12)? as usize,
-            )?,
-            boot_address: u32_at(boot.header, 0)?
-                .checked_mul(256)
-                .ok_or(Error::Firmware)?,
+            bootloader,
+            boot_address,
+            stock_load: false,
             non_secure_code,
             secure_code,
             dmem,
@@ -130,6 +160,53 @@ impl<'a> AcrFirmware<'a> {
             signature_offset,
             production: signature(8)?,
             debug: signature(0)?,
+        })
+    }
+
+    /// Decode NVIDIA's raw tagged high-security image with the shared GP107 Linux
+    /// SEC2 bootloader container. Region and signature preparation then use
+    /// the same code as the legacy Linux image.
+    #[inline(never)]
+    pub fn parse_stock_load(load: &StockLoad<'a>, bootloader: &'a [u8]) -> Result<Self, Error> {
+        if load.layout.len() != 36
+            || load.production.len() != 16
+            || load.debug.len() != 16
+            || load.patch_location.len() != 4
+            || load.patch_index.len() != 4
+            || u32_at(load.layout, 16)? != 1
+            || u32_at(load.patch_index, 0)? != 0
+        {
+            return Err(Error::Firmware);
+        }
+        let part = |offset, length| {
+            segment(
+                u32_at(load.layout, offset)?,
+                u32_at(load.layout, length)?,
+                load.image.len(),
+            )
+        };
+        let non_secure_code = part(0, 4)?;
+        let secure_code = part(20, 24)?;
+        let dmem = part(8, 12)?;
+        check_segments(&non_secure_code, &secure_code, &dmem)?;
+        let signature_offset = u32_at(load.patch_location, 0)? as usize;
+        if signature_offset < dmem.start as usize
+            || signature_offset.checked_add(16).ok_or(Error::Firmware)? > dmem.end as usize
+        {
+            return Err(Error::Firmware);
+        }
+        let (bootloader, boot_address) = parse_bootloader(bootloader)?;
+        Ok(Self {
+            bootloader,
+            boot_address,
+            non_secure_code,
+            secure_code,
+            dmem,
+            image: load.image,
+            signature_offset,
+            production: load.production,
+            debug: load.debug,
+            stock_load: true,
         })
     }
 
@@ -182,7 +259,7 @@ impl<'a> AcrFirmware<'a> {
             (0x220, (protected >> 8) as u32),
             (0x224, (end >> 8) as u32),
             (0x228, 1),
-            (0x22c, 0xf),
+            (0x22c, if self.stock_load { 0xc } else { 0xf }),
             (0x230, 0xc),
             (0x234, 2),
             (0x238, (shadow >> 8) as u32),
@@ -225,9 +302,20 @@ impl<'a> AcrFirmware<'a> {
         Ok(output)
     }
 
+    pub const fn boot_descriptor_bytes(&self) -> usize {
+        if self.stock_load {
+            0x54
+        } else {
+            0x4c
+        }
+    }
+
     /// Packed v1 Falcon bootloader DMEM record, interpreted by the signed
     /// bootloader. The two DMA addresses use the bound GPU virtual address space.
-    pub fn boot_descriptor(&self, image_address: u64, output: &mut [u8; 76]) -> Result<(), Error> {
+    pub fn boot_descriptor(&self, image_address: u64, output: &mut [u8]) -> Result<(), Error> {
+        if output.len() != self.boot_descriptor_bytes() {
+            return Err(Error::Output);
+        }
         if image_address & 0xff != 0 {
             return Err(Error::Placement);
         }
@@ -589,6 +677,40 @@ mod tests {
     }
 
     // ------------------------------------------------------------------------ 7
+    #[test]
+    fn tagged_load_checks_all_segment_pairs_at_boot_offsets() {
+        let (_, bl) = fixture();
+        let parse = |code_len: u32, secure: u32, size: u32| {
+            let mut layout = [0; 36];
+            for (word, value) in layout
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip([0, code_len, 0x200, 0x400, 1, secure, size, 0, 0])
+            {
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            let load = StockLoad {
+                image: &[0; 0x800],
+                layout: &layout,
+                production: &[0; 16],
+                debug: &[0; 16],
+                patch_location: &1000u32.to_le_bytes(),
+                patch_index: &[0; 4],
+            };
+            AcrFirmware::parse_stock_load(&load, &bl).map(|_| ())
+        };
+        assert_eq!(parse(0x200, 0x600, 0x200), Ok(()));
+        for (code, secure, size) in [
+            (0x600, 0x600, 0x200),
+            (0x200, 0x100, 0x100),
+            (0x200, 0x500, 0x100),
+            (0x100, 0x80, 0x180),
+        ] {
+            assert_eq!(parse(code, secure, size), Err(Error::Firmware));
+        }
+    }
+
     /// parse rejects overlapping non_secure_code and dmem segments.
     #[test]
     fn parse_rejects_overlapping_non_secure_code_and_dmem() {
@@ -686,5 +808,38 @@ mod tests {
             AcrFirmware::parse(&uc, &bl).is_ok(),
             "rounded secure ending exactly at dmem.start (1024) must not count as overlap"
         );
+    }
+
+    #[test]
+    fn load_rejects_a_signature_slot_that_overlaps_descriptor_fields() {
+        let image = [0; 0x400];
+        let signature = [0x5a; 16];
+        let mut output = [0xff; 0x400];
+        let mut firmware = AcrFirmware {
+            bootloader: &[],
+            boot_address: 0,
+            non_secure_code: 0..4,
+            secure_code: 4..8,
+            dmem: 0x100..0x400,
+            image: &image,
+            signature_offset: 0x310,
+            production: &signature,
+            debug: &signature,
+            stock_load: false,
+        };
+        for stock_load in [false, true] {
+            firmware.stock_load = stock_load;
+            firmware.signature_offset = 0x310;
+            assert_eq!(
+                firmware.prepare_load(0x40000, 0x80000, 0x40000, false, &mut output),
+                Err(Error::Firmware)
+            );
+            firmware.signature_offset = 0x180;
+            assert_eq!(
+                firmware.prepare_load(0x40000, 0x80000, 0x40000, false, &mut output),
+                Ok(())
+            );
+            assert_eq!(output[0x180..0x190], signature);
+        }
     }
 }

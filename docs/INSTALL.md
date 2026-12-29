@@ -37,6 +37,17 @@ sudo dnf install -y \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
+Install `xz` if the indexed modules needed for upgrade rollback use the
+`.ko.xz` format. The installer uses it to compare GNU build IDs.
+
+The optional GP107 XZ firmware test needs the Rust toolchain and the `xz`
+command on `PATH` (`xz-utils` on Debian or Ubuntu, `xz` on Fedora or Arch).
+It generates its own firmware fixture. Run it from the repository root with
+
+```sh
+cargo test -p nv-rs-core --test gp107_wpr_firmware -- --ignored --exact firmware_file::tests::xz_rejection_and_first_stream_match_firmware_loading
+```
+
 `tools/validate_all.sh --offline` also runs the host sanitizer fixtures, so the
 sanitizer runtimes must be present even when the kernel build succeeds without
 them. Install the package that matches the compiler's libasan soname: on
@@ -205,6 +216,12 @@ What `./install.sh` does automatically:
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` with the module options (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false` only under `AUTOLOAD=1`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
    Autoloading at boot is opt-in (`AUTOLOAD=1`). By default the installer loads the modules for the current boot only and writes no blacklist. Before rebooting into stock `nvidia`, check for manual overrides and a stale initramfs (Step 5).
+
+When the running kernel enforces module signatures or lockdown, the installer
+keeps loaded modules in place if it cannot verify a rollback image against
+that policy. An upgrade that needs to unload those modules stops before
+teardown. For that upgrade, run the installer from a maintenance boot where
+the modules it needs to replace are unloaded.
 
 #### Loading modeset and DRM on headless hosts
 
@@ -632,6 +649,7 @@ the DRM device registered after the failed firmware request.
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
   With `gp100_signed_gr=1` a Tesla P100 PCIe 16 GB also needs `nvidia/gp100/acr/bl.bin` and `nvidia/gp100/acr/ucode_unload.bin` of your distribution's `linux-firmware`. When one of the three files is missing or its structure is wrong, the GPU does not open and the kernel log names the file. Only the records of `gp100.fw` are compared with checksums: a changed byte in one of the two `linux-firmware` files is not noticed as long as the structure is intact. This version only checks the files; it does not put the protected region together from them, so a later version that does can still refuse a file.
+- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel. The matching NVIDIA driver object supplies the optional PMU packs for automatic boost.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package). Turing (TU10x/TU11x) release matching, module options and verification are covered in [TURING_GUIDE.md](TURING_GUIDE.md).
   Minimal cloud images (Debian/Fedora/Arch `cloud` images) ship none of it; on Ada the `nvidia/ad102/gsp/*-580.bin` boot files can be extracted from the NVIDIA `.run` with `tools/extract_gsp_boot_ucode.py` (see [the multi-distro field report](FIELD-REPORT-ad107-multi-distro.md)).
 
@@ -644,6 +662,13 @@ echo efi-framebuffer.0 | sudo tee /sys/bus/platform/drivers/efi-framebuffer/unbi
 ```
 
 The device and driver names differ with `simpledrm` (see `/sys/bus/platform/drivers/`).
+
+GP107 CUDA bring-up does not initialize NVENC. Encoder allocations are
+rejected before scheduling work.
+
+A GP107 bring-up note `4c470026` reports the usable VRAM in MiB when
+initialization stops for insufficient memory. A zero value can indicate that
+the platform firmware did not initialize the GPU.
 
 ### GP104 recovery after a Devinit DMA timeout
 
@@ -713,6 +738,19 @@ Then load the module again; until it is reloaded it keeps refusing this GPU. Whe
 | others, such as `ENOMEM` | The GPU could not be woken, enabled or mapped, or the IOMMU refused the reset. |
 
 A second write tries again, with another reset if the first got that far. If it keeps failing, only a reboot helps. If a teardown worker gives up more memory later, the module is in use again: write once more, which resets the GPU once more. A clear WPR2 after the reset proves the reset only if WPR2 was set before it; otherwise it is a consistency check (`docs/STOCK_DIVERGENCES.md`, SD-49).
+
+### Preparing a GP107 device for manual unbind
+
+Close GPU applications first. As root, write `1` to
+`/sys/bus/pci/devices/<BDF>/prepare_remove` before writing the device address
+to the driver's `unbind` file. Preparation stops the runtime worker and
+blocks new runtime starts until the next bind. Only proceed with unbind if
+preparation succeeds. If preparation is interrupted or times out, the driver
+keeps the device bound while the worker retires, and the write can be retried.
+
+If firmware retirement fails and the driver reports that a reboot is required,
+it retains the hardware backing and keeps the module pinned. Reboot before
+trying to bind this GPU again or unload the module.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

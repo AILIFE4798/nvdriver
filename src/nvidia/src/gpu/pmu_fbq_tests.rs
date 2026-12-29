@@ -1616,6 +1616,7 @@ struct EventModel {
     inner: Model,
     events: Vec<(Option<u32>, u8, u8)>,
     irqstat: u32,
+    irq_on_clear: u32,
     mailbox0: u32,
     irqsclr_writes: Vec<u32>,
     fail_msgq_head: bool,
@@ -1631,6 +1632,7 @@ impl EventModel {
             inner,
             events: Vec::new(),
             irqstat: pmu_irq_service::BIT_MESSAGE,
+            irq_on_clear: 0,
             mailbox0: 0,
             irqsclr_writes: Vec::new(),
             fail_msgq_head: false,
@@ -1674,6 +1676,7 @@ impl Io for EventModel {
                 }
                 self.irqsclr_writes.push(value);
                 self.irqstat &= !value;
+                self.irqstat |= core::mem::take(&mut self.irq_on_clear);
                 Ok(())
             }
             pmu_irq_service::IRQSSET => {
@@ -5465,6 +5468,34 @@ fn publish_rejects_a_discordant_occupied_or_out_of_range_command_head() {
     );
     assert_eq!(model.element(0), low0.as_slice());
     assert_eq!(model.registers[&HPQ_HEAD], ELEMENTS);
+}
+
+#[test]
+fn halt_during_reply_ack_blocks_the_next_post_without_losing_retirement() {
+    for halt in [false, true] {
+        let (mut io, mut transport) = EventModel::gated();
+        let free = command_free(&transport);
+        io.inner.replies = vec![(1, 1, 1, 0, 0, 0, 4), (2, 2, 2, 0, 0, 0, 4)];
+        if halt {
+            io.irq_on_clear = pmu_irq_service::BIT_HALT;
+        }
+        let expected = if halt {
+            Err(INVALID_STATE)
+        } else {
+            Ok(NvStatus::OK)
+        };
+        assert_eq!(transport.execute(&mut io, &mut hshub_update()), expected);
+        assert_eq!(io.irqsclr_writes, [pmu_irq_service::BIT_MESSAGE]);
+        assert!(!transport.has_unretired_reply());
+        assert_eq!(command_free(&transport), free);
+        assert_eq!(transport.has_failed(), halt);
+        assert!(!transport.is_falcon_halted());
+
+        io.irqstat |= pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(transport.execute(&mut io, &mut hshub_update()), expected);
+        assert_eq!(transport.last_execute_published(), !halt);
+        assert_eq!(io.inner.published_lpq.len(), if halt { 1 } else { 2 });
+    }
 }
 
 #[test]

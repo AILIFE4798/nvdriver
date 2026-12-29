@@ -845,12 +845,22 @@ def teardown_errors(name, body):
     return errors
 
 
-def snapshot_error(snapshot):
+def snapshot_error(snapshot, *, retained_stop=False):
     """The snapshot must hand the captured handles to the RM step, not None."""
-    names = re.findall(r"\b(\w+)\s*=\s*Some\s*\(\s*\(\s*owner\s*,\s*client\s*,\s*handle\s*,\s*gpu\s*\)\s*\)",
-                       snapshot)
+    fields = r"owner\s*,\s*client\s*,\s*handle\s*,\s*gpu"
+    if retained_stop:
+        fields += r"\s*,\s*lifetime"
+        retired_guard = (
+            r"(\|\|\s*\{\s*let\s+iface\s*=\s*iface_mut\(\);)\s*"
+            r"if\s+iface\.retained_channel_device_retired\(retained_channel\)\s*"
+            r"\{\s*return\s+None\s*;\s*\}"
+        )
+        snapshot, count = re.subn(retired_guard, r"\1", snapshot, count=1)
+        if count != 1:
+            return "Missing retained-device retirement guard before the snapshot"
+    names = re.findall(rf"\b(\w+)\s*=\s*Some\s*\(\s*\(\s*{fields}\s*\)\s*\)", snapshot)
     if len(names) != 1:
-        return "Snapshot must capture Some((owner, client, handle, gpu)) once"
+        return "Snapshot must capture the requested handle tuple once"
     name = names[0]
     if re.search(r"\breturn\b", snapshot):
         return "Return in snapshot"
@@ -1470,7 +1480,15 @@ class TestNodeLockOrder(unittest.TestCase):
             with self.subTest(name=name):
                 args = teardown_arguments(self.bodies[name])
                 self.assertEqual(len(args), 4)
-                self.assertIsNone(snapshot_error(args[1]))
+                self.assertIsNone(snapshot_error(args[1], retained_stop=name == "stop_channel"))
+
+    def test_s2_retained_stop_snapshot_rejects_wrong_lifetime_and_early_return(self):
+        snapshot = teardown_arguments(self.bodies["stop_channel"])[1]
+        self.assertIsNone(snapshot_error(snapshot, retained_stop=True))
+        without_lifetime = snapshot.replace("handle, gpu, lifetime", "handle, gpu")
+        self.assertIsNotNone(snapshot_error(without_lifetime, retained_stop=True))
+        extra_return = snapshot.replace("let lifetime", "return None; let lifetime", 1)
+        self.assertIsNotNone(snapshot_error(extra_return, retained_stop=True))
 
     def test_s2_rm_step_needs_identity_ok(self):
         for name in RM_STEP:

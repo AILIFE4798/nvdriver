@@ -12,6 +12,9 @@
 #include <linux/power_supply.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pid.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -236,6 +239,58 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 }
 #endif
 
+/* Driver unbind takes only a BDF. Keep it from matching a replacement
+ * binding while the thread that prepared this one can still issue its write.
+ * The helper opens both sysfs files before arming and exits after unbind. */
+struct nv_rs_unbind_guard {
+    struct list_head node;
+    struct pid *thread;
+    int domain;
+    u8 bus, devfn;
+};
+static DEFINE_MUTEX(nv_rs_unbind_lock);
+static LIST_HEAD(nv_rs_unbind_guards);
+
+/* A NULL device flushes all guards after PCI driver unregister. */
+static int nv_rs_check_unbind_guard(struct pci_dev *pdev, bool arm)
+{
+    struct nv_rs_unbind_guard *guard, *next;
+    int error = 0;
+
+    mutex_lock(&nv_rs_unbind_lock);
+    list_for_each_entry_safe(guard, next, &nv_rs_unbind_guards, node) {
+        struct task_struct *task;
+        bool live;
+
+        rcu_read_lock();
+        task = pid_task(guard->thread, PIDTYPE_PID);
+        live = task && !READ_ONCE(task->exit_state);
+        rcu_read_unlock();
+        if (!pdev || !live) {
+            list_del(&guard->node);
+            put_pid(guard->thread);
+            kfree(guard);
+        } else if (guard->domain == pci_domain_nr(pdev->bus) &&
+                   guard->bus == pdev->bus->number && guard->devfn == pdev->devfn) {
+            error = -EBUSY;
+        }
+    }
+    if (arm && !error) {
+        guard = kzalloc(sizeof(*guard), GFP_KERNEL);
+        if (!guard) {
+            error = -ENOMEM;
+        } else {
+            guard->domain = pci_domain_nr(pdev->bus);
+            guard->bus = pdev->bus->number;
+            guard->devfn = pdev->devfn;
+            guard->thread = get_task_pid(current, PIDTYPE_PID);
+            list_add_tail(&guard->node, &nv_rs_unbind_guards);
+        }
+    }
+    mutex_unlock(&nv_rs_unbind_lock);
+    return error;
+}
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -245,6 +300,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     int error, hwmon_error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
+    error = nv_rs_check_unbind_guard(pdev, false);
+    if (error)
+        return error;
 #ifdef CONFIG_PCI_IOV
     if (nv_rs_sriov_teardown_pending(pdev)) {
         dev_info(&pdev->dev,
@@ -451,9 +509,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
 #endif
-    /* No engines/IRQs are active during current preparation. Future runtime
-     * must quiesce them before this final driver-reference handoff. */
     nv_rs_open_trace("remove-enter");
+    nv_rs_gpu_owner_begin_remove(owner);
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
     /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
@@ -695,6 +752,34 @@ static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool runtime)
     return state == PCI_D3hot || state == PCI_D0 ? 0 : -EIO;
 }
 
+static bool nv_rs_pm_prepare_alive(struct pci_dev *pdev,
+                                   struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    unsigned long pm_deadline = jiffies + 10 * HZ;
+    u64 pm_gen, rmapi_pm_gen, rmapi_runtime_seq = 0;
+    int error;
+
+    pm_gen = nv_rs_dmabuf_block_pdev_pm(pdev);
+    rmapi_pm_gen = nv_rs_rmapi_pm_bar1_begin(gpu_id, &rmapi_runtime_seq);
+    error = nv_rs_rmapi_revoke_runtime_userd_bounded(gpu_id, false, pm_deadline);
+    if (!error)
+        error = nv_rs_dmabuf_quiesce_pdev_bounded(pdev, pm_deadline, false);
+    /* A live GP107 stop destroys channels. Defer it until neither drain
+     * can veto suspend, but require retirement before committing either. */
+    if (error || (nv_rs_gpu_owner_is_gp107(owner) &&
+                  (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000) ||
+                   !nv_rs_gpu_owner_gp107_runtime_retired(owner)))) {
+        nv_rs_dmabuf_restore_pdev_bounded(pdev, pm_deadline, pm_gen);
+        nv_rs_rmapi_rollback_pm_bar1_bounded(gpu_id, pm_deadline,
+                                             nv_rs_gpu_owner_runtime_active(owner),
+                                             rmapi_pm_gen, rmapi_runtime_seq);
+        return false;
+    }
+    nv_rs_dmabuf_commit_pdev_suspend(pdev);
+    nv_rs_rmapi_commit_pm_bar1_suspend(gpu_id);
+    return true;
+}
+
 static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
                                   struct nv_rs_gpu_owner *owner, u32 gpu_id,
                                   bool runtime)
@@ -702,7 +787,7 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
     int stop_err, clean_err;
 
-    stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+    stop_err = nv_rs_gpu_owner_is_gp107(owner) ? 0 : nv_rs_gpu_owner_runtime_stop(owner);
     clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
     nv_rs_modeset_clear_disp_instmem(gpu_id);
     if (stop_err)
@@ -735,7 +820,7 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
 {
     nv_rs_pm_revoke_lost_bus_master(pdev, owner, gpu_id);
     nv_rs_modeset_clear_disp_instmem(gpu_id);
-    if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
+    if (!nv_rs_gpu_owner_is_gp107(owner) && !nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
         dev_warn(&pdev->dev, "runtime worker did not retire during lost-GPU PM suspend\n");
     return nv_rs_pm_enter_d3hot(pdev, runtime);
 }
@@ -773,36 +858,31 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     }
 
     diagnostic_locked = nv_rs_gpu_owner_trylock_diagnostic_open(owner);
-    if (!diagnostic_locked && nv_rs_gpu_pm_verify_alive(gpu) == 0) {
+    if (!diagnostic_locked && (nv_rs_gpu_owner_is_gp107(owner) || nv_rs_gpu_pm_verify_alive(gpu) == 0)) {
         nv_rs_gpu_pm_suspend_rollback(gpu);
         return -EBUSY;
     }
 
     nv_rs_modeset_notify_suspend(gpu_id);
-    lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    if (nv_rs_gpu_owner_is_gp107(owner)) {
+        if (!nv_rs_gpu_owner_gp107_suspend_runtime(owner, gpu_id, &lost)) {
+            nv_rs_gpu_pm_suspend_rollback(gpu);
+            if (!lost)
+                nv_rs_pm_queue_modeset_resume(owner);
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+            return -EBUSY;
+        }
+    } else {
+        lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    }
     if (!lost) {
-        unsigned long pm_deadline = jiffies + 10 * HZ;
-        u64 pm_gen, rmapi_pm_gen, rmapi_runtime_seq = 0;
-        int native_err = 0;
-
-        pm_gen = nv_rs_dmabuf_block_pdev_pm(pdev);
-        rmapi_pm_gen = nv_rs_rmapi_pm_bar1_begin(gpu_id, &rmapi_runtime_seq);
-        error = nv_rs_rmapi_revoke_runtime_userd_bounded(gpu_id, false, pm_deadline);
-        if (!error)
-            native_err = nv_rs_dmabuf_quiesce_pdev_bounded(pdev, pm_deadline, false);
-        if (error || native_err) {
-            nv_rs_dmabuf_restore_pdev_bounded(pdev, pm_deadline, pm_gen);
-            nv_rs_rmapi_rollback_pm_bar1_bounded(gpu_id, pm_deadline,
-                                                 nv_rs_gpu_owner_runtime_active(owner),
-                                                 rmapi_pm_gen, rmapi_runtime_seq);
+        if (!nv_rs_pm_prepare_alive(pdev, owner, gpu_id)) {
             nv_rs_gpu_pm_suspend_rollback(gpu);
             nv_rs_pm_queue_modeset_resume(owner);
             if (diagnostic_locked)
                 nv_rs_gpu_owner_unlock_diagnostic_open(owner);
             return -EBUSY;
         }
-        nv_rs_dmabuf_commit_pdev_suspend(pdev);
-        nv_rs_rmapi_commit_pm_bar1_suspend(gpu_id);
     } else {
         error = nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
         if (error) {
@@ -820,10 +900,10 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id, false)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id, false);
 
-    if (error)
-        nv_rs_pm_do_resume(dev);
     if (diagnostic_locked)
         nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+    if (error)
+        nv_rs_pm_do_resume(dev);
     return error ? -EIO : 0;
 }
 
@@ -844,7 +924,7 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     if (out_was_revoked)
         *out_was_revoked = false;
 
-    if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
+    if (nv_rs_gpu_owner_runtime_lost(owner) || quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
         nv_rs_pm_return_to_d3hot(pdev, false);
         return -EBUSY;
     }
@@ -858,7 +938,9 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         return -EIO;
     }
     pci_clear_master(pdev);
-    error = nv_rs_gpu_pm_verify_alive(gpu);
+    error = nv_rs_gpu_owner_is_gp107(owner)
+                ? nv_rs_gpu_owner_gp107_resume_alive(owner, gpu_id)
+                : nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
         nv_rs_pm_return_to_d3hot(pdev, true);
@@ -1624,7 +1706,18 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     decision = nv_rs_gpu_pm_runtime_suspend(gpu, nv_rs_gpu_owner_runtime_active(owner),
                                             nv_rs_gpu_owner_runtime_pm_parked(owner));
     if (decision == 1) {
-        if (nv_rs_gpu_pm_verify_alive(gpu)) {
+        bool lost;
+
+        if (nv_rs_gpu_owner_is_gp107(owner)) {
+            if (!nv_rs_gpu_owner_gp107_suspend_runtime(owner, gpu_id, &lost)) {
+                nv_rs_gpu_pm_runtime_resume_finish(gpu);
+                nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+                return -EBUSY;
+            }
+        } else {
+            lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
+        }
+        if (lost) {
             error = nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
             if (error) {
                 dev_warn(dev,
@@ -1637,30 +1730,17 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
             }
             error = nv_rs_pm_suspend_lost(pdev, owner, gpu_id, true);
         } else {
-            unsigned long pm_deadline = jiffies + 10 * HZ;
-            u64 pm_gen, rmapi_pm_gen, rmapi_runtime_seq = 0;
-            int native_err = 0;
-
-            pm_gen = nv_rs_dmabuf_block_pdev_pm(pdev);
-            rmapi_pm_gen = nv_rs_rmapi_pm_bar1_begin(gpu_id, &rmapi_runtime_seq);
-            error = nv_rs_rmapi_revoke_runtime_userd_bounded(gpu_id, false, pm_deadline);
-            if (!error)
-                native_err = nv_rs_dmabuf_quiesce_pdev_bounded(pdev, pm_deadline, false);
-            if (error || native_err) {
-                nv_rs_dmabuf_restore_pdev_bounded(pdev, pm_deadline, pm_gen);
-                nv_rs_rmapi_rollback_pm_bar1_bounded(gpu_id, pm_deadline,
-                                                     nv_rs_gpu_owner_runtime_active(owner),
-                                                     rmapi_pm_gen, rmapi_runtime_seq);
+            if (!nv_rs_pm_prepare_alive(pdev, owner, gpu_id)) {
                 nv_rs_gpu_pm_runtime_resume_finish(gpu);
                 nv_rs_gpu_owner_unlock_diagnostic_open(owner);
                 return -EBUSY;
             }
-            nv_rs_dmabuf_commit_pdev_suspend(pdev);
-            nv_rs_rmapi_commit_pm_bar1_suspend(gpu_id);
             error = nv_rs_pm_suspend_alive(pdev, owner, gpu_id, true);
         }
-        if (error)
-            error = nv_rs_pmops_runtime_resume(dev) ? -EIO : -EBUSY;
+        if (error) {
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+            return nv_rs_pmops_runtime_resume(dev) ? -EIO : -EBUSY;
+        }
     } else if (decision < 0) {
         error = decision == -EAGAIN ? -EAGAIN : -EIO;
     }
@@ -1827,15 +1907,19 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     u32 gpu_id = owner ? nv_rs_pdev_gpu_id(pdev) : 0;
+    bool frozen_gp107 = nv_rs_gpu_owner_is_gp107(owner) && state != pci_channel_io_normal;
     bool worker_stopped = true;
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
-    /* Contain DMA immediately before waiting on the runtime worker, bound the
+    /* Frozen GP107 cannot touch PCI config space. It still needs the same
+     * software drain and suspend commits before slot reset as other GPUs.
+     * Otherwise contain DMA before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it.
      * Close peer DMA-BUF admission and PM BAR1 admission immediately under
      * lightweight spinlocks so early disconnect exits and reversible -EBUSY
      * drain fallbacks cannot reopen a mapping window. */
-    pci_clear_master(pdev);
+    if (!frozen_gp107)
+        pci_clear_master(pdev);
     if (owner) {
         nv_rs_gpu_owner_set_aer_drain_ok(owner, false);
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
@@ -1843,7 +1927,9 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     nv_rs_dmabuf_block_pdev_reason(pdev, NV_RS_DMABUF_BLOCK_AER, true);
     if (gpu_id)
         nv_rs_rmapi_block_pm_bar1_admission(gpu_id);
-    if (owner) {
+    if (frozen_gp107) {
+        worker_stopped = nv_rs_gpu_owner_stop_frozen_runtime(owner, state == pci_channel_io_perm_failure);
+    } else if (owner) {
         if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
         } else {
@@ -1858,13 +1944,15 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         if (!worker_stopped)
             nv_rs_aer_close_access(owner);
     }
-    pci_clear_master(pdev);
+    if (!frozen_gp107)
+        pci_clear_master(pdev);
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
      * still issue MMIO or re-enable Bus Master. Check this before perm-failure
      * revocation so AER never blocks on nv_rs_modeset_bar1_revoke_lock held
      * by the timed-out worker. */
-    if (!worker_stopped || (gpu_id && nv_rs_rmapi_runtime_retirement_pending(gpu_id))) {
+    if (!worker_stopped || !nv_rs_gpu_owner_gp107_runtime_retired(owner) ||
+        (gpu_id && nv_rs_rmapi_runtime_retirement_pending(gpu_id))) {
         dev_err(&pdev->dev,
                 "nvidia_rs: %s during AER; disconnecting device\n",
                 !worker_stopped ? "runtime worker or diagnostic open did not retire"
@@ -1949,6 +2037,15 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
+    bool gp107 = nv_rs_gpu_owner_is_gp107(owner);
+
+    if (nv_rs_gpu_owner_runtime_lost(owner) ||
+        !nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+        /* PCI reset alone cannot retire the Falcon and channel DMA backing. */
+        nv_rs_gpu_owner_stop_frozen_runtime(owner, true);
+        pci_clear_master(pdev);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
 
     /* Refuse to restore Bus Master if error_detected did not complete a full
      * BAR1/native drain and suspend commit for this recovery attempt, or if a
@@ -2016,16 +2113,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         void *gpu = nv_rs_gpu_owner_state(owner);
         struct nv_rs_pci *lease;
 
-        if (nv_rs_gpu_pm_verify_alive(gpu) != 0) {
-            pci_clear_master(pdev);
-            if (pci_is_enabled(pdev))
-                pci_disable_device(pdev);
-            dev_err(&pdev->dev,
-                    "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed on AER slot_reset (gpu_id=0x%08x); preserving DMA revocation and disconnecting device\n",
-                    gpu_id);
-            goto err_disconnect;
-        }
-
         lease = nv_rs_gpu_owner_pci_get(owner);
         if (!lease) {
             pci_clear_master(pdev);
@@ -2036,6 +2123,23 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                     gpu_id);
             goto err_disconnect;
         }
+        /* Frozen-channel error handling gated BAR0 before retiring the
+         * worker. Startup remains gated until the AER resume callback. */
+        if (gp107)
+            nv_rs_pci_set_bar0_frozen(lease, false);
+        if (nv_rs_gpu_pm_verify_alive(gpu) != 0) {
+            if (gp107)
+                nv_rs_pci_set_bar0_frozen(lease, true);
+            nv_rs_pci_put(lease);
+            pci_clear_master(pdev);
+            if (pci_is_enabled(pdev))
+                pci_disable_device(pdev);
+            dev_err(&pdev->dev,
+                    "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed on AER slot_reset (gpu_id=0x%08x); preserving DMA revocation and disconnecting device\n",
+                    gpu_id);
+            return PCI_ERS_RESULT_DISCONNECT;
+        }
+
         {
             bool diagnostic_only = nv_rs_gpu_is_diagnostic_only(nv_rs_gpu_owner_state(owner));
             bool was_revoked = false;
@@ -2045,6 +2149,8 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
                     nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE ||
                     nv_rs_rmapi_runtime_retirement_pending(gpu_id)) {
+                    if (gp107)
+                        nv_rs_pci_set_bar0_frozen(lease, true);
                     nv_rs_pci_put(lease);
                     pci_clear_master(pdev);
                     if (pci_is_enabled(pdev))
@@ -2063,6 +2169,8 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 if (bm_err) {
                     if (was_revoked)
                         nv_rs_pci_revoke_bus_master_for_suspend(lease);
+                    if (gp107)
+                        nv_rs_pci_set_bar0_frozen(lease, true);
                     nv_rs_pci_put(lease);
                     pci_clear_master(pdev);
                     if (pci_is_enabled(pdev))
@@ -2137,6 +2245,43 @@ static const struct pci_device_id nv_rs_ids[] = {
       .class_mask = 0xff0000 },
     {0}
 };
+static ssize_t prepare_remove_store(struct device *dev,
+                                    struct device_attribute *attr,
+                                    const char *buf, size_t count)
+{
+    bool guarded = sysfs_streq(buf, "guarded");
+    int status;
+
+    if (!guarded && !sysfs_streq(buf, "1"))
+        return -EINVAL;
+    status = nv_rs_gpu_owner_prepare_remove(dev_get_drvdata(dev));
+    /* Removal drains this binding's active attribute stores before another
+     * probe can succeed. Do not hold the guard mutex across preparation. */
+    if (!status && guarded)
+        status = nv_rs_check_unbind_guard(to_pci_dev(dev), true);
+    if (status)
+        return status;
+    return count;
+}
+static DEVICE_ATTR_WO(prepare_remove);
+
+static struct attribute *nv_rs_attrs[] = {
+    &dev_attr_prepare_remove.attr,
+    NULL,
+};
+
+static umode_t nv_rs_attrs_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+    struct device *dev = kobj_to_dev(kobj);
+
+    return nv_rs_gpu_owner_is_gp107(dev_get_drvdata(dev)) ? attr->mode : 0;
+}
+
+static const struct attribute_group nv_rs_attr_group = {
+    .attrs = nv_rs_attrs,
+    .is_visible = nv_rs_attrs_visible,
+};
+
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 
 /* RM node init finishes before PCI registration. Unregistering the PCI driver
@@ -2350,7 +2495,8 @@ static const struct attribute_group nv_rs_binding_group = {
     .attrs = nv_rs_binding_attrs,
     .is_visible = nv_rs_binding_attr_visible,
 };
-static const struct attribute_group *nv_rs_binding_groups[] = {
+static const struct attribute_group *nv_rs_dev_groups[] = {
+    &nv_rs_attr_group,
     &nv_rs_binding_group,
     NULL
 };
@@ -2364,7 +2510,7 @@ static struct pci_driver nv_rs_driver = {
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
     .groups = nv_rs_driver_groups,
-    .dev_groups = nv_rs_binding_groups,
+    .dev_groups = nv_rs_dev_groups,
 #ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,
 #endif
@@ -2406,6 +2552,7 @@ int nv_rs_pci_driver_register(void)
 #endif
         nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
+        nv_rs_check_unbind_guard(NULL, false);
         nv_rs_gsp_clk_override_exit();
         nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
@@ -2431,6 +2578,7 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    nv_rs_check_unbind_guard(NULL, false);
     nv_rs_gsp_clk_override_exit();
     nv_rs_laptop_tgp_exit();
     nv_rs_acpi_power_exit();

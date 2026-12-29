@@ -35,9 +35,10 @@ typedef uint64_t u64;
 struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
-    bool removed;
+    bool removed, bar0_frozen;
 };
 
+#define READ_ONCE(x) (x)
 static bool nv_rs_pci_is_removed(const struct nv_rs_pci *p)
 {
     return p->removed;
@@ -83,7 +84,7 @@ int main(void)
 {
     static u64 window[WORDS];
     u64 out[9];
-    struct nv_rs_pci p = { window, sizeof window, false };
+    struct nv_rs_pci p = { window, sizeof window, false, false };
     u32 i;
 
     for (i = 0; i < WORDS; i++)
@@ -94,6 +95,9 @@ int main(void)
     if (nv_rs_pci_bar1_wc_read_block(NULL, 0, out, 1) != -EINVAL) return fail("null pci");
     if (nv_rs_pci_bar1_wc_read_block(&p, 0, NULL, 1) != -EINVAL) return fail("null vals");
     if (nv_rs_pci_bar1_wc_read_block(&p, 4, out, 1) != -EINVAL) return fail("unaligned offset");
+    p.bar0_frozen = true;
+    if (nv_rs_pci_bar1_wc_read_block(&p, 0, out, 1) != -ENODEV) return fail("frozen");
+    p.bar0_frozen = false;
     p.removed = true;
     if (nv_rs_pci_bar1_wc_read_block(&p, 0, out, 1) != -ENODEV) return fail("removed");
     p.removed = false;
@@ -132,7 +136,9 @@ class PciBar1WcReadBlockTests(unittest.TestCase):
         text = SOURCE.read_text(encoding="utf-8")
         match = re.search(r"^int nv_rs_pci_bar1_wc_read_block\(.*?^\}", text, re.M | re.S)
         self.assertIsNotNone(match, "failed to extract nv_rs_pci_bar1_wc_read_block")
-        return match.group(0)
+        guard = re.search(r"^static inline bool nv_rs_pci_bar1_wc_available\(.*?^\}", text, re.M | re.S)
+        self.assertIsNotNone(guard)
+        return guard.group(0) + "\n" + match.group(0)
 
     def test_production_bar1_wc_read_block_kernel_and_fixture(self):
         cc = shutil.which("cc") or shutil.which("gcc")

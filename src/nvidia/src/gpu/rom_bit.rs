@@ -606,18 +606,21 @@ pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClock
 /// Finds the last valid BIT `'C'` (`0x43`) v2 token (`>= 0x18` bytes, matching stock
 /// `_nv037435rm` `0x261250`, `0x2629c0`, `0x262f27`) and decodes its v2 table pointers.
 pub fn parse_last_bit_clock_v2_ptrs(data: &[u8], bit_offset: u32) -> Option<BitClockPtrs> {
+    parse_bit_clock_ptrs(data, &last_bit_clock_v2_token(data, bit_offset)?).ok()
+}
+
+pub(super) fn last_bit_clock_v2_token(data: &[u8], bit_offset: u32) -> Option<BitTokenEntry> {
     let mut read = |at| data.get(at).copied();
     let dir = BitDirHeader::read_with(&mut read, bit_offset as usize, data.len())?
         .validate(&mut read, data.len())?;
     let (data_ptr, data_size) =
         dir.find_token(&mut read, data.len(), (BitTokenId::Clock, 2), 0x18)?;
-    let tok = BitTokenEntry {
+    Some(BitTokenEntry {
         id: BitTokenId::Clock as u8,
         data_version: 2,
         data_size: u16::try_from(data_size).ok()?,
         data_ptr: u32::try_from(data_ptr).ok()?,
-    };
-    parse_bit_clock_ptrs(data, &tok).ok()
+    })
 }
 
 /// The data bytes of `tok`, when the token has the expected id and lies inside `data`.

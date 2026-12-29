@@ -341,6 +341,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define DEFINE_RATELIMIT_STATE(name, iv, br) struct ratelimit_state name = { (iv), (br) }
         static inline int __ratelimit(struct ratelimit_state *rs) { (void)rs; return 1; }
         #define dev_warn(dev, fmt, ...)       do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+        #define dev_err(dev, fmt, ...) dev_warn(dev, fmt, ##__VA_ARGS__)
         #define WARN_ON(cond) ({ int __c = !!(cond); __c; })
         #define WARN_ON_ONCE(cond) WARN_ON(cond)
 
@@ -432,6 +433,10 @@ MOCK_HEADERS: dict[str, str] = {
             entry->next = entry; entry->prev = entry;
         }
         static inline void list_del_init(struct list_head *entry) { list_del(entry); }
+        static inline void list_move(struct list_head *entry, struct list_head *head) {
+            list_del(entry);
+            list_add(entry, head);
+        }
         static inline void list_move_tail(struct list_head *entry, struct list_head *head) {
             list_del(entry); list_add_tail(entry, head);
         }
@@ -1457,6 +1462,55 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/vmstat.h": '#include "mock_rmapi_state.h"\n',
     "linux/wait.h": '#include "mock_rmapi_state.h"\n',
     "linux/workqueue.h": '#include "mock_rmapi_state.h"\n',
+    "linux/xarray.h": textwrap.dedent(
+        r"""
+        #include "mock_rmapi_state.h"
+
+        struct xarray_entry {
+            unsigned long index;
+            void *value;
+        };
+        struct xarray {
+            struct xarray_entry entries[32];
+            size_t count;
+        };
+        #define DEFINE_XARRAY(name) struct xarray name = { 0 }
+
+        static inline void *xa_load(struct xarray *array, unsigned long index) {
+            for (size_t i = 0; i < array->count; i++) {
+                if (array->entries[i].index == index)
+                    return array->entries[i].value;
+            }
+            return NULL;
+        }
+
+        static inline void *xa_store(struct xarray *array, unsigned long index, void *value, gfp_t flags) {
+            for (size_t i = 0; i < array->count; i++) {
+                if (array->entries[i].index == index) {
+                    void *old = array->entries[i].value;
+                    array->entries[i].value = value;
+                    return old;
+                }
+            }
+            if (array->count == ARRAY_SIZE(array->entries))
+                return ERR_PTR(-ENOMEM);
+            array->entries[array->count++] = (struct xarray_entry){ index, value };
+            return NULL;
+        }
+
+        static inline void *xa_mk_value(unsigned long value) {
+            return (void *)(uintptr_t)((value << 1) | 1);
+        }
+
+        static inline int xa_err(void *entry) {
+            return IS_ERR(entry) ? (int)PTR_ERR(entry) : 0;
+        }
+
+        static inline void xa_destroy(struct xarray *array) {
+            array->count = 0;
+        }
+        """
+    ),
     "asm/cpufeature.h": '#include "mock_rmapi_state.h"\n',
     "asm/memtype.h": '#include "mock_rmapi_state.h"\n',
     "asm/processor.h": '#include "mock_rmapi_state.h"\n',
@@ -2294,6 +2348,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)out;
         return -ENODATA;
     }
+    /* The fixture's Tesla does not use GP107 retirement. */
+    bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *o) { return false; }
+    bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *o) { abort(); }
+    bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *o) { abort(); }
     struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) {
         if (!o)
             return NULL;
@@ -2449,6 +2507,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.uvm_retire_pci_dma_calls++;
         M.last_uvm_retire_dev = dev;
     }
+    void nv_rs_uvm_begin_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                        struct device *dev) { abort(); }
+    void nv_rs_uvm_finish_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                         bool dma_quiesced) { abort(); }
+    void nv_rs_uvm_gpu_dma_retired(u32 gpu_id) { abort(); }
     void nv_rs_uvm_reclaim_backings(void) { M.uvm_reclaim_calls++; }
     bool nv_rs_uvm_drain_deferred_work(void) { M.uvm_drain_calls++; return false; }
     int nv_rs_acpi_power_state(struct pci_dev *p) { (void)p; return 0; }

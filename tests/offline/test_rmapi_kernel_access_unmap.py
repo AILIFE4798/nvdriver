@@ -67,7 +67,7 @@ struct nv_rs_rmapi_dma_map {
     struct device *dev;
     enum dma_data_direction dir;
     u32 gpu_id;
-    bool coherent, needs_sync, sg_mapped, contiguous;
+    bool coherent, needs_sync, sg_mapped, contiguous, quarantined, retiring;
     u64 map_bytes, count, mapped_pages_count;
     struct sg_table sgt;
     struct list_head pending_unmap_node;
@@ -169,6 +169,23 @@ static void nv_rs_rmapi_sync_bounced_range_locked(struct nv_rs_rmapi_alloc *allo
 }
 """
 
+STUBS += r"""
+#define NV_RS_STATUS_INVALID_STATE 0x40u
+#define NV_RS_STATUS_BUSY_RETRY 0x03u
+#define NV_RS_DMA_SCAN_BUDGET 262144
+#define list_for_each_entry(pos, head, member) \
+    for (struct list_head *link = (head)->next; \
+         link != (head) && ((pos) = (void *)((char *)link - offsetof(__typeof__(*(pos)), member))); \
+         link = link->next)
+static int nv_rs_rmapi_range_overlaps_dma_map_checked(struct nv_rs_rmapi_alloc *alloc,
+    u64 start, u64 count, struct nv_rs_rmapi_alloc *owner, struct nv_rs_rmapi_dma_map *dm, size_t *budget)
+{
+    assert(locked && alloc == &memory && owner == &memory && dm == &map);
+    assert(start < owner->count && count <= owner->count - start && *budget);
+    return start < dm->count;
+}
+"""
+
 CASES = r"""
 static struct device coherent = { true }, noncoherent = { false };
 static unsigned writes;
@@ -179,6 +196,14 @@ static void kernel_writes(void)
     u8 read[8];
 
     assert(nv_rs_rmapi_total_pending_dma_unmaps == 1 && map.pending_owner_alloc == &memory);
+    map.retiring = true;
+    assert(nv_rs_rmapi_os_kernel_read(3, 7, 64, read, 6) == NV_RS_STATUS_BUSY_RETRY);
+    assert(nv_rs_rmapi_pending_unmap_had_busy);
+    nv_rs_rmapi_pending_unmap_had_busy = false;
+    map.quarantined = true;
+    assert(nv_rs_rmapi_os_kernel_read(3, 7, 64, read, 6) == NV_RS_STATUS_INVALID_STATE);
+    assert(nv_rs_rmapi_os_kernel_write(3, 7, 64, (const u8 *)"unsafe", 6) == NV_RS_STATUS_INVALID_STATE);
+    map.quarantined = map.retiring = false;
     assert(!nv_rs_rmapi_os_kernel_read(3, 7, 64, read, 6) && !memcmp(read, "device", 6));
     assert(!nv_rs_rmapi_os_kernel_write(3, 7, PAGE_SIZE - 4, (const u8 *)"notifier", 8));
     writes++;
@@ -234,6 +259,8 @@ class KernelAccessDuringUnmapTests(unittest.TestCase):
             "nv_rs_dma_sync_range",
             "nv_rs_rmapi_dma_map_copy_back_locked",
             "nv_rs_rmapi_alloc_unmap_dma",
+            "nv_rs_rmapi_pending_dma_status_locked",
+            "nv_rs_rmapi_kernel_dma_status_locked",
             "nv_rs_rmapi_kernel_mapped_locked",
             "nv_rs_rmapi_os_kernel_write",
             "nv_rs_rmapi_os_kernel_read",

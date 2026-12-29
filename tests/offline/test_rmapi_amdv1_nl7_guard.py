@@ -310,35 +310,12 @@ static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned)
     g_extra_charged -= pages;
 }
 
-/* The driver's two wrappers take the lock themselves. */
-static void set_ledger_lock(int locked)
-{
-    if (g_ledger_lock) {
-        assert(*g_ledger_lock != locked);
-        *g_ledger_lock = locked;
-    }
-}
-
-static void nv_rs_rmapi_uncharge_extra(u64 pages, bool user_pinned)
-{
-    set_ledger_lock(1);
-    nv_rs_alloc_reg_uncharge_extra(pages, user_pinned);
-    set_ledger_lock(0);
-}
-
 static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool user_pinned)
 {
     assert(!g_ledger_lock || *g_ledger_lock);
     (void)token;
     (void)user_pinned;
     g_returned_reserved += pages;
-}
-
-static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned)
-{
-    set_ledger_lock(1);
-    nv_rs_alloc_reg_return_map_charge(token, pages, user_pinned);
-    set_ledger_lock(0);
 }
 
 static void put_device(struct device *dev) { dev->refs--; }
@@ -530,7 +507,7 @@ struct nv_rs_rmapi_alloc {
     u64 token;
     u64 count;
     struct page **pages;
-    bool external_dma;
+    bool external_dma, external_retired;
     u32 external_gpu_id;
     u64 *external_dma_addrs;
     bool user_pinned;
@@ -698,6 +675,8 @@ static void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t siz
 }
 static struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id) { (void)gpu_id; g_gpu->refs++; return g_gpu; }
 static void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id) { (void)gpu_id; }
+static bool nv_rs_rmapi_dma_retiring(struct device *dev) { (void)dev; return false; }
+static bool nv_rs_rmapi_gpu_requires_dma_device(u32 gpu_id) { (void)gpu_id; return false; }
 static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
 {
     (void)gpu_id;
@@ -722,7 +701,9 @@ static struct nv_rs_rmapi_dma_map *nv_rs_dma_reg_find(const struct nv_rs_rmapi_a
 static u32 nv_rs_dma_reg_insert(const struct nv_rs_rmapi_alloc *alloc, u32 gpu_id, struct device *dev,
                                 struct nv_rs_rmapi_dma_map *dm, bool needs_sync)
 {
-    (void)alloc; (void)gpu_id; (void)dev; (void)needs_sync;
+    (void)gpu_id; (void)dev; (void)needs_sync;
+    /* Retirement takes the allocation from the published map itself. */
+    assert(dm->alloc == alloc && dm->alloc_token == alloc->token);
     assert(nv_rs_rmapi_alloc_lock.locked);
     if (g_fail_insert)
         return NV_RS_STATUS_NO_MEMORY;
@@ -982,8 +963,8 @@ static void check_header_cost(struct device *dev, struct page **pages)
                         sizeof(dm->sg_pad_page) - sizeof(dm->sg_pad_charge);
 
     /* SD-26 names these numbers: whoever changes the header has to correct them there too. */
-    assert(without == 216 && offsetof(struct nv_rs_rmapi_dma_map, encoded) == 232);
-    assert((PAGE_SIZE - without) / sizeof(u64) == 485);
+    assert(without == 248 && offsetof(struct nv_rs_rmapi_dma_map, encoded) == 264);
+    assert((PAGE_SIZE - without) / sizeof(u64) == 481);
     for (u64 filled = 1; filled <= 2; filled++) {
         const u64 full = (filled * PAGE_SIZE - without) / sizeof(u64);
 
@@ -2053,6 +2034,7 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_sg_lead_bytes",
             "nv_rs_dma_sg_walk_start",
             "nv_rs_dma_sg_walk_next",
+            "nv_rs_rmapi_dma_map_free_unmapped_locked",
             "nv_rs_rmapi_dma_map_free_unmapped",
         ]
         if "-DCONFIG_IOMMU_API=1" in extra_cflags:

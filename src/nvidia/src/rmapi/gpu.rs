@@ -13407,6 +13407,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.refresh_virtual_roots_for_space(gpu, removed_sid);
         }
     }
+    pub fn va_space_identity(&self, client: u32, handle: u32) -> Option<u64> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .map(|entry| entry.space_id)
+    }
     /// Returns the page directory recorded for `(client, handle)`, if any.
     pub fn space_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
         self.find_space_entry(client, handle)
@@ -15158,6 +15165,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             return match self.device {
                 Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
                     handle: 0,
+                    identity: device.default_space_id,
                     // The same space as the index-3 alias names. `kgmmuInstBlkVaLimitGet`
                     // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
                     // limit is 40 bits for both selectors.
@@ -15201,6 +15209,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             .ok_or(status::INVALID_STATE)?;
         Ok(SpaceInfo {
             handle,
+            identity: entry.space_id,
             space: match entry.space {
                 Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             },
@@ -18510,6 +18519,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
+        if let Some(entry) = self
+            .classes
+            .find(object.client, object.handle)
+            .filter(|entry| {
+                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+            })
+        {
+            // RM serializes close/free and PERF_BOOST through the same node
+            // mutex until each synchronous clock request completes. A live
+            // boost session therefore processes this destroy before handle
+            // reuse. Once stopping, the runtime owns all remaining releases.
+            let _ = self.engine.gp107_cuda_boost(
+                entry.gpu_id,
+                object.client,
+                object.handle,
+                0,
+                0,
+                true,
+            );
+        }
         // An event's own registration, and (rmapiFreeResourcePrologue) those on a freed source.
         let mut from = 0;
         while let Some((idx, ev)) = self
@@ -20100,6 +20129,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             // 0x801909 `_nv022243rm` [D]: per-device CUDA limit refcount.
             CMD_PERF_SET_CUDA_LIMIT => gpu.props.apply_cuda_limit(params[0]),
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                if params.len() != 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                self.engine.gp107_cuda_boost(
+                    entry.gpu_id,
+                    object.client,
+                    object.handle,
+                    get(params, 0),
+                    get(params, 4),
+                    false,
+                )
+            }
             // 0x2080200a `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` (8 B).
             CMD_PERF_BOOST => perf_boost(params),
             CMD_DEBUG_SET_EXCEPTION_MASK => {
@@ -21106,6 +21150,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GR_SET_CTXSW_PREEMPTION_MODE
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                self.classes.channels.set_gp107_compute_preemption(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    object.client,
+                    params,
+                )
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
                 let compute_mode = get(params, 12);
                 if compute_mode > 2 {
@@ -21379,7 +21433,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     if !ready {
                         return status::NOT_SUPPORTED;
                     }
-                    return kernel_ce::gp107_four_copy_engine_list(params);
+                    let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
+                    if method.id == ctrl_ext3::CMD_GPU_0123 {
+                        return kernel_ce::engines_v1(
+                            kernel_ce::gp107_engine_types(encoder_ready),
+                            params,
+                            self.nested,
+                        );
+                    }
+                    return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
                 }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {

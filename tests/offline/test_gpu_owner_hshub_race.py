@@ -30,6 +30,9 @@ struct nv_rs_pci { int id; }; struct task_struct { int id; };
 /*STRUCT*/
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define jiffies 1UL
+#define time_after_eq(a, b) ((a) >= (b))
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define NV_RS_WAIT_TIMEOUT(mod, exp, ...) (exp)
@@ -52,6 +55,7 @@ static void mutex_unlock(struct mutex *m) { L(); assert(m->held); m->held = 0; U
 static void spin_lock(spinlock_t *s) { L(); while (s->held) swait(); s->held = 1; pthread_mutex_unlock(&mu); }
 static void spin_unlock(spinlock_t *s) { L(); assert(s->held); s->held = 0; U(); }
 static void reinit_completion(struct completion *c) { L(); c->done = 0; pthread_mutex_unlock(&mu); }
+static bool completion_done(struct completion *c) { L(); bool done = c->done != 0; U(); return done; }
 static void complete(struct completion *c) { L(); c->done++; U(); }
 static void wake_up(wait_queue_head_t *wq) { (void)wq; L(); U(); }
 static unsigned long wait_for_completion_timeout(struct completion *c, unsigned long ms) {
@@ -64,6 +68,10 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
     while (!c->done) { c->w++; comp_w++; pthread_cond_broadcast(&cv); swait(); c->w--; comp_w--; }
     c->done--; pthread_mutex_unlock(&mu); return 1;
 }
+static void wait_for_completion(struct completion *c) {
+    L(); while (!c->done) swait(); c->done--; U();
+}
+void nv_rs_runtime_complete_clock_request(struct nv_rs_pci *pci, u32 status);
 static int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*cb)(void *), void *x) { (void)p; if (cb) cb(x); return 0; }
 static bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { (void)p; return false; }
 struct device;

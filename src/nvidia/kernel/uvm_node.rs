@@ -6323,8 +6323,17 @@ impl Backend for KernelUvmBackend {
             // (`add_user_channel`)
             return Ok(NvStatus(st));
         }
-        let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
-            match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
+        let Some(tree) = find_tree(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        let lookup = unsafe {
+            rmapi_node::lookup_channel(
+                channel.client, channel.object, Some(tree.gpu_id), Some(gpu_va_space),
+                Some((tree.root_phys, true)),
+            )
+        };
+        let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size, lifetime) =
+            match lookup {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
             };
@@ -6345,9 +6354,10 @@ impl Backend for KernelUvmBackend {
         #[cfg(nv_rs_edu_guest)]
         let retained_tok = (u64::from(channel.client) << 32) | u64::from(channel.object);
         out.token = retained_tok;
+        out.engine_lifetime = lifetime;
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
-        if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+        if graphics && ctx_vram != 0 && ctx_size != 0 {
             out.resources[0] = ChannelResource {
                 id: 0,
                 descriptor: ctx_vram,
@@ -6476,11 +6486,14 @@ impl Backend for KernelUvmBackend {
         if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
             return Ok(NvStatus(st));
         }
-        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
+        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle, Some(gpu_va_space)) } {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            if tree.gpu_id != gpu_id {
+                return Ok(status::INVALID_DEVICE);
+            }
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
             // referenced by the saved golden context image once per V2 VA space, before
             // promoting the channel context so OOM leaves channel state untouched and
@@ -6492,6 +6505,11 @@ impl Backend for KernelUvmBackend {
                     return Ok(status::NO_MEMORY);
                 }
                 tree.globals_mapped = true;
+            }
+            if !resources.is_empty() {
+                if let Err(st) = tree.flush_tlb_or_latch() {
+                    return Ok(st);
+                }
             }
         }
         // SAFETY: a UVM ioctl holds `nv_rs_rmapi_node_lock`, which guards the RM node that this looks the channel up in.
@@ -6508,6 +6526,21 @@ impl Backend for KernelUvmBackend {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
+    }
+
+    fn stop_retained_channel(
+        &mut self,
+        channel: u64,
+        engine_lifetime: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        // Internal UVM holds the RM node lock here, as at the retain lookup.
+        #[cfg(not(nv_rs_edu_guest))]
+        if engine_lifetime != 0 && unsafe { rmapi_node::uvm_channel_engine_retired(engine_lifetime) } {
+            return Ok(ChannelStop::Stopped);
+        }
+        let _ = engine_lifetime;
+        self.stop_channel(channel, immediate)
     }
 
     fn remove_user_channel(&mut self, gpu_va_space: u64, channel: u64) -> Result<(), Unavailable> {
@@ -6976,7 +7009,7 @@ impl Backend for KernelUvmBackend {
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
             let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-            if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+            if phys == 0 || !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
                 if i > 0 {
                     tree.flush_rollback_tlb();
                 }

@@ -149,6 +149,27 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
+bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gpu_id, bool *lost);
+int nv_rs_gpu_owner_gp107_resume_alive(struct nv_rs_gpu_owner *owner, u32 gpu_id);
+bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent);
+bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_begin_remove(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner);
+bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
+bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
+bool nv_rs_gp107_pmu_runtime_clock_control(void);
+void nv_rs_runtime_stop_from_worker(struct nv_rs_pci *pci);
+void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);
+bool nv_rs_runtime_work_allowed(struct nv_rs_pci *pci);
+bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci);
+bool nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args);
+void nv_rs_runtime_complete_clock_request(struct nv_rs_pci *pci, u32 status);
+u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
+                                u32 flags, u32 duration, bool destroy);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
 const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);

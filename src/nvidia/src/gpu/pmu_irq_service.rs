@@ -178,6 +178,13 @@ pub fn service<S: Io>(
     io.write32(IRQSCLR, pass.pending)?;
     if serviced {
         if !transport.is_ready() {
+            if transport.uses_pascal_wpr() {
+                // A rejected WPR INIT never constructed the message queue.
+                return Err(pass
+                    .init
+                    .filter(|status| *status != NvStatus::OK)
+                    .unwrap_or(INVALID_STATE));
+            }
             // The original calls through the unbuilt message queue here.
             return Err(INVALID_STATE);
         }

@@ -777,6 +777,7 @@ impl Model {
             resolver: Fixed {
                 space: SpaceInfo {
                     handle: SPACE_7,
+                    identity: 0,
                     space_id: 0,
                     space: VaSpace {
                         externally_owned: true,
