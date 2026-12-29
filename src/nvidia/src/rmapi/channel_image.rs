@@ -270,6 +270,37 @@ pub fn ramfc_from_parameters(
     emit_ramfc_words(|offset| words.word(offset), parameters, sink)
 }
 
+/// GP107 client RAMFC stores captured from NVIDIA's _nv028300rm.
+pub(crate) fn gp107_ramfc(
+    parameters: RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    if parameters.gpfifo_va >> 40 != 0
+        || parameters.gpfifo_va & 7 != 0
+        || !parameters.gpfifo_entries.is_power_of_two()
+        || parameters.channel_id >= 4096
+        || parameters.default_device >= 32
+    {
+        return status::INVALID_ARGUMENT;
+    }
+    let Ok(words) = fifo::ramfc_words(parameters) else {
+        return status::INVALID_ARGUMENT;
+    };
+    sink(Op::Write(&[
+        (0x48, words.gp_base),
+        (0x4c, words.gp_base_hi),
+        (0x10, words.signature),
+        (0x84, words.pb_header),
+        (0x94, words.subdevice),
+        (0x30, words.acquire),
+        (0xf8, words.timeslice),
+        (0xe8, words.channel_id),
+        (0xe4, words.hce_ctrl),
+        (0xf4, words.config_init),
+        (0x9c, 0x100),
+    ]))
+}
+
 /// TSG header of a runlist: type, timeslice, number of channel entries, group id.
 pub fn runlist_header(timeout: u8, scale: u8, length: u32, group: u32) -> [u32; 4] {
     [

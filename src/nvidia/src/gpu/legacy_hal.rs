@@ -3028,6 +3028,31 @@ mod tests {
     }
 
     #[test]
+    fn pascal_copy_runlists_match_gp107() {
+        // PTOP device-info records from a Quadro P2000 Mobile.
+        let words = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(words),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
+    }
+
+    #[test]
     fn pascal_copy_runlists_match_next_p100_and_p104() {
         // PR #282 hardware fixtures (7d19fff). Nonzero words from the hardware PTOP table at BAR0 0x22700.
         let gp100 = [
@@ -3933,6 +3958,9 @@ mod tests {
         assert!(space < run);
     }
 
+    /// The recorded idle `NV_PFB_PRI_MMU_CTRL` of a P100 (`0x0020_8001`) has space and an
+    /// empty PRI FIFO: an invalidate is sent and found done at once. The encoded MMIO
+    /// sequence must use the same completion polarity as the live polling helper.
     #[test]
     fn pascal_invalidate_requires_fifo_empty() {
         use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_done, invalidate_space};

@@ -9316,6 +9316,16 @@ impl<A: RmAlloc> Table<A> {
         self.quarantined_live != 0
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
+        self.remove_with_video_userd(client, handle, false)
+    }
+
+    /// Remove a named object while optionally keeping its contiguous USERD extent.
+    pub fn remove_with_video_userd(
+        &mut self,
+        client: u32,
+        handle: u32,
+        retain_video_userd: bool,
+    ) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
         let need_dma_scan = self.dma_refs_disabled
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
@@ -9330,15 +9340,38 @@ impl<A: RmAlloc> Table<A> {
         }
         let slot = obj_slot?;
         self.unlink_p2p_slot(slot);
-        let removed = self.objects.clear_slot(slot)?;
+        let removed = self.objects[slot]?;
         self.forget_promotion(|i, _| i == slot);
         self.obj_index.remove(client, handle, slot);
+        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
+            self.dma_refs[slot] = 0;
+        }
+        if retain_video_userd
+            && !self.objects.iter().enumerate().any(|(index, object)| {
+                index != slot
+                    && object.is_some_and(|obj| {
+                        // A UVM pin can disappear without checking for live USERD users.
+                        !(obj.client == 0 && obj.handle & 0xf000_0000 == PIN_HANDLES)
+                            && backing_shares_resource(
+                                obj.gpu,
+                                obj.backing,
+                                removed.gpu,
+                                removed.backing,
+                            )
+                    })
+            })
+        {
+            // Reuse the existing slot so allocation failure cannot expose live USERD.
+            let retained = self.objects[slot].as_mut()?;
+            retained.client = 0;
+            retained.handle = 0;
+            self.obj_index.insert(0, 0, slot);
+            return Some(removed);
+        }
+        self.objects.clear_slot(slot)?;
         if let Some((k0, k1)) = backing_index_key(removed.gpu, removed.backing) {
             self.backing_index.remove(k0, k1, slot);
             self.backing_objects_live = self.backing_objects_live.saturating_sub(1);
-        }
-        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
-            self.dma_refs[slot] = 0;
         }
         self.video_cache_on_change(removed.gpu, removed.backing, false);
         self.unlink_virt_object_slot(slot, &removed);
@@ -13465,10 +13498,20 @@ pub(super) mod tests {
             ]
         );
         assert_eq!(asked, [1, 2]);
-        // the owner frees its handle: the duplicate is then the only holder
-        table.remove(1, 2).unwrap();
+        // The duplicate remains the only named holder while a channel uses the USERD.
+        table.remove_with_video_userd(1, 2, true).unwrap();
         let (seen, _) = video_usage_of(&table, 7);
         assert!(seen.contains(&(4102, 0x0100_0000, VideoShare::Private)));
+        assert!(table.find(0, 0).is_none());
+
+        // Retain the last backing in both allocator accounting and the backing index.
+        let pin = table.pin_object(2, 3).unwrap();
+        table.remove_with_video_userd(2, 3, true).unwrap();
+        table.unpin_object(pin, &mut NoOs, &mut NoEngine);
+        assert!(table.has_backing_ref(7, shared));
+        assert_eq!(table.find(0, 0).unwrap().backing, shared);
+        table.drop_video_orphan(7, 0x2000_0000);
+        assert!(!table.has_backing_ref(7, shared));
     }
 
     type VideoUsage = std::vec::Vec<(u32, u64, VideoShare)>;
