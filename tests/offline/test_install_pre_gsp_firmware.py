@@ -2,6 +2,7 @@
 import gzip
 import lzma
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -103,9 +104,9 @@ class RollbackPolicy(unittest.TestCase):
             sig = root / "sig_enforce"
             lockdown = root / "lockdown"
             config = root / "config.gz"
-            policy = policy.replace("/sys/module/module/parameters/sig_enforce", str(sig))
-            policy = policy.replace("/sys/kernel/security/lockdown", str(lockdown))
-            policy = policy.replace("/proc/config.gz", str(config))
+            policy = policy.replace("/sys/module/module/parameters/sig_enforce", shlex.quote(str(sig)))
+            policy = policy.replace("/sys/kernel/security/lockdown", shlex.quote(str(lockdown)))
+            policy = policy.replace("/proc/config.gz", shlex.quote(str(config)))
 
             def check(expected):
                 result = subprocess.check_output(
