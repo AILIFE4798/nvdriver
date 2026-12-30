@@ -3194,6 +3194,7 @@ fn park_legacy_runtime(
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
                     crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false);
+                    crate::gp102_events::recheck_parked_stall(pci);
                 }
                 3 => nv_rs_runtime_hshub_complete(pci, -95),
                 4 => {
@@ -3283,8 +3284,20 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+        unsafe extern "C" {
+            fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
+        }
+        // The signed GP107 path parks separately from the other Pascal GPUs.
+        // Both start and stop enter with the API lock and no register guard.
+        let mut with_node = |op: &mut dyn FnMut()| crate::rmapi_node::with_rmapi_node_lock_from_api(op);
+        crate::gp102_events::start(pci, &mut with_node);
         let stopped = park_legacy_runtime(pci, clock);
+        let abandoned = stopped == Ok(false) || nv_rs_pci_is_removed(pci);
+        // Drain IRQs before deactivation releases the stopped event slot.
+        // Even on close failure retire the engine and retain firmware backing.
+        let closed = crate::gp102_events::stop(pci, abandoned, &mut with_node);
         crate::rmapi_node::deactivate_runtime_checked(pci, stopped == Ok(false))
+            .and(closed)
             .map_err(Gp107RuntimeError::Uncertain)?;
         stopped.map(|_| ()).map_err(Gp107RuntimeError::Clean)
     }
