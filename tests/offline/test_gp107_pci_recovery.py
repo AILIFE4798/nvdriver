@@ -25,11 +25,31 @@ static bool retired, fenced;
 #define mutex_unlock(p) do { assert(*(p)); *(p) = false; } while (0)
 #define nv_rs_gpu_owner_unlock_diagnostic_open(o) mutex_unlock(&(o)->diagnostic_open)
 #define nv_rs_gpu_owner_gp107_runtime_retired(o) retired
-static unsigned long jiffies, stop_deadline;
+static unsigned long jiffies, power_deadline, stop_deadline;
 #define msecs_to_jiffies(ms) (ms)
 #define nv_rs_pci_quiesce_dma_until(p, d) (assert(refs == 1 && (d) == stop_deadline), fences++, fenced ? 0 : -EIO)
-#define stop_runtime_locked(o, d, ...) (assert(refs == 1 && (o)->runtime_draining && (o)->runtime_lock), stop_deadline = (d), jiffies += 9999, stop_error)
-#define nv_rs_pci_power_get(pci) (gets++, resume_error ? resume_error : (refs++, 0))
+static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long deadline,
+                               bool abandon, bool interruptible)
+{
+    assert(refs == 1 && owner->runtime_draining && owner->runtime_lock);
+    assert(!abandon && interruptible);
+    assert(deadline == power_deadline && deadline - jiffies == 9997);
+    stop_deadline = deadline;
+    jiffies = deadline - 1;
+    return stop_error;
+}
+
+static int nv_rs_pci_power_get_until(int pci, unsigned long deadline)
+{
+    (void)pci;
+    gets++;
+    power_deadline = deadline;
+    jiffies += 3;
+    if (resume_error)
+        return resume_error;
+    refs++;
+    return 0;
+}
 #define nv_rs_pci_power_put(pci) do { puts++; assert(refs == 1); refs--; } while (0)
 static bool mutex_trylock(bool *lock)
 {

@@ -216,16 +216,17 @@ MOCK_MUTEX_H = """\
 #define _MOCK_LINUX_MUTEX_H
 #include <assert.h>
 extern int mock_active_mutex_locks;
+extern int mock_stalled_access;
 struct mutex { int locked; };
 #define DEFINE_MUTEX(n) struct mutex n = { 0 }
 static inline void mutex_init(struct mutex *m) { m->locked = 0; }
 static inline void mutex_lock(struct mutex *m) {
-    assert(m->locked == 0);
+    assert(!mock_stalled_access && m->locked == 0);
     m->locked = 1;
     mock_active_mutex_locks++;
 }
 static inline int mutex_trylock(struct mutex *m) {
-    if (m->locked) return 0;
+    if (mock_stalled_access || m->locked) return 0;
     mutex_lock(m);
     return 1;
 }
@@ -592,6 +593,7 @@ static struct resource g_parent_res = { .start = 0x10000000ULL, .end = 0xfffffff
 
 unsigned long jiffies;
 int interrupted;
+int mock_stalled_access;
 int mock_active_mutex_locks = 0;
 
 static struct {
@@ -1085,6 +1087,27 @@ static void test_pm_holds_and_runtime_err_recovery(void)
     int put_before = M.pm_rt_put_noidle_calls;
     assert(nv_rs_pci_power_get(p) == -EIO);
     assert(M.pm_rt_put_noidle_calls == put_before + 1);
+    pdev.current_state = PCI_D0;
+
+    /* A stalled BAR owner must not pin the temporary runtime PM reference. */
+    int power_refs = M.pm_rt_outstanding;
+    unsigned long deadline = jiffies + 3;
+    mock_stalled_access = 1;
+    assert(nv_rs_pci_power_get_until(p, deadline) == -ETIMEDOUT);
+    assert(jiffies == deadline && M.pm_rt_outstanding == power_refs);
+    interrupted = 1;
+    assert(nv_rs_pci_power_get_until(p, jiffies + 1) == -EINTR);
+    assert(M.pm_rt_outstanding == power_refs && !mock_active_mutex_locks);
+    interrupted = 0;
+    mock_stalled_access = 0;
+
+    /* A valid post-resume device keeps precisely one temporary reference. */
+    assert(nv_rs_pci_power_get_until(p, jiffies + 1) == 0);
+    assert(M.pm_rt_outstanding == power_refs + 1 && !mock_active_mutex_locks);
+    nv_rs_pci_power_put(p);
+    pdev.current_state = PCI_D3hot;
+    assert(nv_rs_pci_power_get_until(p, jiffies + 1) == -EIO);
+    assert(M.pm_rt_outstanding == power_refs && !mock_active_mutex_locks);
     pdev.current_state = PCI_D0;
 
     nv_rs_pci_mark_removed(p);

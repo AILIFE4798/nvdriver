@@ -912,7 +912,7 @@ void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *p)
  * resume task (or the runtime kthread it synchronously spawns while waiting on
  * `runtime_ready`) may take the non-blocking refcount bypass; every concurrent
  * caller waits in `pm_runtime_resume_and_get()` until resume finishes. */
-int nv_rs_pci_power_get(struct nv_rs_pci *p)
+static int nv_rs_pci_power_get_ref(struct nv_rs_pci *p)
 {
     struct device *dev;
     int error = 0;
@@ -979,7 +979,14 @@ retry_power_get:
         pm_runtime_get_noresume(dev);
     }
 
-    mutex_lock(&p->access);
+    return 0;
+}
+
+/* Completes a power reference acquisition with the access mutex held. */
+static int nv_rs_pci_power_validate_and_unlock(struct nv_rs_pci *p)
+{
+    int error = 0;
+
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
     else if (READ_ONCE(p->pdev->current_state) != PCI_D0 || !pci_is_enabled(p->pdev))
@@ -987,8 +994,18 @@ retry_power_get:
     mutex_unlock(&p->access);
 
     if (error)
-        pm_runtime_put_noidle(dev);
+        nv_rs_pci_power_put(p);
     return error;
+}
+
+int nv_rs_pci_power_get(struct nv_rs_pci *p)
+{
+    int error = nv_rs_pci_power_get_ref(p);
+
+    if (error)
+        return error;
+    mutex_lock(&p->access);
+    return nv_rs_pci_power_validate_and_unlock(p);
 }
 
 void nv_rs_pci_power_put(struct nv_rs_pci *p)
@@ -2142,6 +2159,22 @@ static int nv_rs_pci_access_until(struct nv_rs_pci *p, unsigned long deadline, b
             msleep(10);
     }
     return -ETIMEDOUT;
+}
+
+/* The PM core resumes synchronously. Bound the access-lock validation
+ * after it returns, and drop the temporary reference on every refusal. */
+int nv_rs_pci_power_get_until(struct nv_rs_pci *p, unsigned long deadline)
+{
+    int error = nv_rs_pci_power_get_ref(p);
+
+    if (error)
+        return error;
+    error = nv_rs_pci_access_until(p, deadline, true);
+    if (error) {
+        nv_rs_pci_power_put(p);
+        return error;
+    }
+    return nv_rs_pci_power_validate_and_unlock(p);
 }
 
 /* Removal preparation shares one budget with worker retirement. The PCI

@@ -2926,7 +2926,8 @@ int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
         return -EOPNOTSUPP;
     /* The driver sysfs group keeps the owner alive, but the GPU may be
      * in D3cold. Resume before taking locks needed by the PM callbacks. */
-    status = nv_rs_pci_power_get(owner->pci);
+    deadline = jiffies + msecs_to_jiffies(10000);
+    status = nv_rs_pci_power_get_until(owner->pci, deadline);
     if (status)
         return status;
     status = -EBUSY;
@@ -2938,7 +2939,6 @@ int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
      * Firmware and DMA ownership stay in place if the caller is interrupted
      * or the worker misses the deadline. A later preflight can retry. */
     smp_store_release(&owner->runtime_draining, true);
-    deadline = jiffies + msecs_to_jiffies(10000);
     status = stop_runtime_locked(owner, deadline, false, true);
     if (!status)
         status = nv_rs_gpu_owner_gp107_runtime_retired(owner)

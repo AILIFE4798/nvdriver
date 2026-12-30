@@ -1207,6 +1207,10 @@ int nv_rs_pci_power_get(struct nv_rs_pci *pci) {
     __atomic_add_fetch(&pci->power_refs, 1, __ATOMIC_SEQ_CST);
     return 0;
 }
+int nv_rs_pci_power_get_until(struct nv_rs_pci *pci, unsigned long deadline) {
+    (void)deadline;
+    return nv_rs_pci_power_get(pci);
+}
 void nv_rs_pci_power_put(struct nv_rs_pci *pci) {
     __atomic_sub_fetch(&pci->power_refs, 1, __ATOMIC_SEQ_CST);
 }

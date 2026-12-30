@@ -43,6 +43,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 void nv_rs_pci_close_access(struct nv_rs_pci *pci);
 void nv_rs_pci_finish_remove(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);
+int nv_rs_pci_power_get_until(struct nv_rs_pci *pci, unsigned long deadline);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *pci);
 void nv_rs_pci_power_get_noresume(struct nv_rs_pci *pci);

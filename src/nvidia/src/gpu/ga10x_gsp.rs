@@ -10124,7 +10124,7 @@ mod tests {
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
-                2,
+                1,
             ),
             (
                 // Opt-in RTD3 helper; probe only drops its initial usage ref when rtd3_enable=1.
@@ -10224,8 +10224,15 @@ mod tests {
         let platform = include_str!("../../../../kernel-open/nvidia/platform_driver.c");
         assert!(platform.contains("pm_runtime_resume_and_get(dev)"));
         assert!(platform.contains("if (g->pm_active) {\n        pm_runtime_put_sync(dev);"));
-        let power = glue_fn(adapter, "int nv_rs_pci_power_get(");
-        assert!(power.contains("pm_runtime_put_noidle(dev);"));
+        for entry in ["int nv_rs_pci_power_get(", "int nv_rs_pci_power_get_until("] {
+            let power = glue_fn(adapter, entry);
+            assert!(power.contains("nv_rs_pci_power_get_ref(p)"));
+            assert!(power.contains("return nv_rs_pci_power_validate_and_unlock(p);"));
+        }
+        let validate = glue_fn(adapter, "static int nv_rs_pci_power_validate_and_unlock(");
+        assert!(validate.contains("if (error)\n        nv_rs_pci_power_put(p);"));
+        let bounded = glue_fn(adapter, "int nv_rs_pci_power_get_until(");
+        assert!(bounded.contains("if (error) {\n        nv_rs_pci_power_put(p);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
         let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
