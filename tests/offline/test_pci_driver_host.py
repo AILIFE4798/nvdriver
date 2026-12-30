@@ -83,6 +83,7 @@ bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *o) { return mock_gp107; }
 int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *o) { return prepare_status; }
 void nv_rs_gpu_owner_begin_remove(struct nv_rs_gpu_owner *o) {}
 bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *o) { return true; }
+void nv_rs_gpu_owner_begin_frozen_aer(struct nv_rs_gpu_owner *o) { (void)o; abort(); }
 bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *o, bool permanent) { abort(); }
 int nv_rs_gpu_owner_gp107_resume_alive(struct nv_rs_gpu_owner *o, u32 gpu) { abort(); }
 """

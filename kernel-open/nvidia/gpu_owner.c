@@ -2974,6 +2974,12 @@ bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner)
            nv_rs_pci_quiesce_dma(owner->pci) == 0;
 }
 
+void nv_rs_gpu_owner_begin_frozen_aer(struct nv_rs_gpu_owner *owner)
+{
+    nv_rs_pci_begin_frozen_aer(owner->pci);
+    nv_rs_hwmon_worker_stop(nv_rs_pci_device(owner->pci));
+}
+
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
 {
     if (!owner)

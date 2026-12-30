@@ -1922,7 +1922,13 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         pci_clear_master(pdev);
     if (owner) {
         nv_rs_gpu_owner_set_aer_drain_ok(owner, false);
-        nv_rs_gpu_owner_set_aer_recovering(owner, true);
+        /* The bounded BAR freeze synchronizes any admitted PCI access.
+         * Config space is available again at slot_reset, where Bus Master
+         * is cleared before recovery can restore access. */
+        if (frozen_gp107)
+            nv_rs_gpu_owner_begin_frozen_aer(owner);
+        else
+            nv_rs_gpu_owner_set_aer_recovering(owner, true);
     }
     nv_rs_dmabuf_block_pdev_reason(pdev, NV_RS_DMABUF_BLOCK_AER, true);
     if (gpu_id)

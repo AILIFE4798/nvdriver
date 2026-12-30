@@ -1246,6 +1246,9 @@ int nv_rs_pci_call_while_operational(struct nv_rs_pci *pci, void (*fn)(void *), 
         fn(ctx);
     return 0;
 }
+void nv_rs_pci_begin_frozen_aer(struct nv_rs_pci *pci) {
+    nv_rs_pci_set_aer_recovering(pci, true);
+}
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering) {
     if (pci)
         __atomic_store_n(&pci->aer_recovering, recovering, __ATOMIC_RELEASE);

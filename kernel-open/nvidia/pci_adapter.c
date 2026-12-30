@@ -1860,6 +1860,14 @@ static void nv_rs_pci_publish_aer_recovering(struct nv_rs_pci *p, bool recoverin
     smp_store_release(&p->aer_recovering, recovering);
     spin_unlock_irqrestore(&p->aer_publish_lock, flags);
 }
+void nv_rs_pci_begin_frozen_aer(struct nv_rs_pci *p)
+{
+    /* A boot write can stall holding both access and aer_publish_lock.
+     * Close admission now. The bounded BAR freeze waits for already
+     * admitted operations, and the caller disconnects if they do not end. */
+    smp_store_release(&p->aer_recovering, true);
+}
+
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
 {
     if (!p) return;

@@ -95,9 +95,12 @@ typedef unsigned u32;
 typedef enum { pci_channel_io_normal, pci_channel_io_frozen, pci_channel_io_perm_failure } pci_channel_state_t;
 typedef enum { PCI_ERS_RESULT_DISCONNECT, PCI_ERS_RESULT_NEED_RESET } pci_ers_result_t;
 struct pci_dev { int unused; };
-struct nv_rs_gpu_owner { bool gp107, recovering, drained; };
+struct nv_rs_pci { struct pci_dev *pdev; bool aer_recovering, access, aer_publish_lock; };
+struct nv_rs_gpu_owner { bool gp107, drained, runtime_abandon; struct nv_rs_pci *pci; };
 static struct nv_rs_gpu_owner gpu;
-static int clears, stage;
+static struct nv_rs_pci pci;
+static int clears, stage, hwmon_stops;
+static bool access_stalled;
 static bool access_closed, peer_blocked, bar1_blocked, permanent, invalidated;
 enum { OK, WORKER, RETIRED, PENDING, BAR1, NATIVE, BAR1_COMMIT, NATIVE_COMMIT };
 static int failure;
@@ -108,9 +111,18 @@ static int failure;
 #define pci_get_drvdata(pdev) ((void)(pdev), &gpu)
 #define nv_rs_pdev_gpu_id(pdev) 1
 #define nv_rs_gpu_owner_is_gp107(o) ((o)->gp107)
-#define pci_clear_master(pdev) clears++
+#define pci_clear_master(dev) do { assert((dev) == pci.pdev); clears++; } while (0)
+#define smp_store_release(p, v) (*(p) = (v))
+#define WRITE_ONCE(p, v) ((p) = (v))
+#define spin_lock_irqsave(p, f) do { assert(!*(p)); *(p) = true; (f) = 0; } while (0)
+#define spin_unlock_irqrestore(p, f) do { assert(*(p) && (f) == 0); *(p) = false; } while (0)
+#define mutex_lock(p) do { assert(!access_stalled && !*(p)); *(p) = true; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = false; } while (0)
+#define nv_rs_gpu_owner_runtime_lost(o) false
+#define nv_rs_pci_set_bar0_frozen(p, v) ((void)(p), (void)(v))
+#define nv_rs_pci_device(p) ((p)->pdev)
+#define nv_rs_hwmon_worker_stop(dev) do { assert((dev) == pci.pdev); hwmon_stops++; } while (0)
 #define nv_rs_gpu_owner_set_aer_drain_ok(o,v) do { assert(!(v) || stage == 4); (o)->drained = (v); } while (0)
-#define nv_rs_gpu_owner_set_aer_recovering(o,v) ((o)->recovering = (v))
 #define nv_rs_dmabuf_block_pdev_reason(dev,reason,v) (peer_blocked = (v))
 #define nv_rs_rmapi_block_pm_bar1_admission(id) (bar1_blocked = true)
 #define nv_rs_gpu_owner_trylock_diagnostic_open(o) true
@@ -119,9 +131,10 @@ static int failure;
 #define nv_rs_pci_revoke_bus_master_for_suspend(lease) ((void)(lease))
 #define nv_rs_pci_put(lease) ((void)(lease))
 #define nv_rs_gpu_pm_mark_suspend_teardown_skipped(id) ((void)0)
-#define nv_rs_gpu_owner_runtime_stop_bounded(o,ms) (assert(clears == 1), failure != WORKER)
-#define nv_rs_aer_close_access(o) (assert((o) == &gpu && gpu.recovering), access_closed = true)
-#define nv_rs_gpu_owner_stop_frozen_runtime(o,perm) (permanent = (perm), failure != WORKER)
+#define nv_rs_gpu_owner_runtime_stop_bounded(o,ms) (assert(clears == 3), failure != WORKER)
+#define nv_rs_aer_close_access(o) (assert((o) == &gpu && pci.aer_recovering), access_closed = true)
+#define nv_rs_gpu_owner_stop_frozen_runtime(o,perm) \
+    (assert((o)->pci->aer_recovering && hwmon_stops == 1), permanent = (perm), !access_stalled && failure != WORKER)
 #define nv_rs_gpu_owner_gp107_runtime_retired(o) (failure != RETIRED)
 #define nv_rs_rmapi_runtime_retirement_pending(id) (failure == PENDING)
 #define nv_rs_rmapi_schedule_revoke_lost(id) ((void)0)
@@ -132,7 +145,7 @@ static int failure;
 #define nv_rs_dmabuf_commit_pdev_suspend_bounded(dev,d) drain(NATIVE_COMMIT,d)
 static int drain(int operation, unsigned long deadline)
 {
-    assert(deadline && gpu.recovering && !gpu.drained && peer_blocked && bar1_blocked);
+    assert(deadline && pci.aer_recovering && !gpu.drained && peer_blocked && bar1_blocked);
     assert(operation == BAR1 + stage);
     stage++;
     return failure == operation;
@@ -144,27 +157,37 @@ int main(void)
 {
     struct pci_dev dev = {0};
     for (failure = OK; failure <= NATIVE_COMMIT; failure++) {
-        gpu = (struct nv_rs_gpu_owner){ .gp107 = true, .drained = failure != OK };
-        stage = 0;
+        pci = (struct nv_rs_pci){ .pdev = &dev };
+        gpu = (struct nv_rs_gpu_owner){ .gp107 = true, .drained = failure != OK, .pci = &pci };
+        stage = hwmon_stops = 0;
         peer_blocked = bar1_blocked = invalidated = false;
         assert(nv_rs_aer_error_detected(&dev, pci_channel_io_frozen) ==
                (failure ? PCI_ERS_RESULT_DISCONNECT : PCI_ERS_RESULT_NEED_RESET));
-        assert(!clears && !permanent && peer_blocked && bar1_blocked && gpu.recovering);
+        assert(!clears && !permanent && peer_blocked && bar1_blocked && pci.aer_recovering);
         assert(gpu.drained == !failure && invalidated == !!failure);
         assert(failure || stage == 4);
     }
     failure = OK;
-    stage = 0;
+    stage = hwmon_stops = 0;
     invalidated = false;
     assert(nv_rs_aer_error_detected(&dev, pci_channel_io_perm_failure) == PCI_ERS_RESULT_DISCONNECT);
     assert(permanent && invalidated && !gpu.drained && !clears);
-    stage = 0;
+    stage = hwmon_stops = 0;
+    pci.aer_recovering = false;
+    access_stalled = true;
+    pci.aer_publish_lock = true;
+    assert(nv_rs_aer_error_detected(&dev, pci_channel_io_frozen) == PCI_ERS_RESULT_DISCONNECT);
+    assert(pci.aer_recovering && !clears && !stage && !gpu.drained);
+
+    pci.aer_publish_lock = false;
+    access_stalled = false;
+    stage = hwmon_stops = 0;
     assert(nv_rs_aer_error_detected(&dev, pci_channel_io_normal) == PCI_ERS_RESULT_NEED_RESET);
-    assert(clears == 2 && gpu.drained && !access_closed);
-    clears = stage = 0;
+    assert(clears == 4 && hwmon_stops == 1 && gpu.drained && !access_closed);
+    clears = stage = hwmon_stops = 0;
     failure = WORKER;
     assert(nv_rs_aer_error_detected(&dev, pci_channel_io_normal) == PCI_ERS_RESULT_DISCONNECT);
-    assert(access_closed && clears == 2 && !gpu.drained && !stage);
+    assert(access_closed && clears == 4 && hwmon_stops == 1 && !gpu.drained && !stage);
 }
 """
 
@@ -183,9 +206,18 @@ class Gp107PciRecovery(unittest.TestCase):
         self.run_callback(PREPARE, function, PREPARE_CASES)
 
     def test_frozen_error(self):
-        function = extract_function("kernel-open/nvidia/pci_driver.c", "static pci_ers_result_t",
-                                    "nv_rs_aer_error_detected")
-        self.run_callback(AER, function, AER_CASES)
+        adapter = "kernel-open/nvidia/pci_adapter.c"
+        owner = "kernel-open/nvidia/gpu_owner.c"
+        functions = [
+            extract_function(adapter, "static void", "nv_rs_pci_publish_aer_recovering"),
+            extract_function(adapter, "void", "nv_rs_pci_begin_frozen_aer"),
+            extract_function(adapter, "void", "nv_rs_pci_set_aer_recovering"),
+            extract_function(owner, "void", "nv_rs_gpu_owner_set_aer_recovering"),
+            extract_function(owner, "void", "nv_rs_gpu_owner_begin_frozen_aer"),
+            extract_function("kernel-open/nvidia/pci_driver.c", "static pci_ers_result_t",
+                             "nv_rs_aer_error_detected"),
+        ]
+        self.run_callback(AER, "\n".join(functions), AER_CASES)
 
 
 if __name__ == "__main__":

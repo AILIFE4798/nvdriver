@@ -597,6 +597,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping; bool aer_recovering; bool open_removing; int key;
 };
 #define nv_rs_gpu_owner_is_gp107(owner) ((owner)->gp107)
+#define nv_rs_gpu_owner_begin_frozen_aer(owner) assert(false)
 #define nv_rs_gpu_owner_stop_frozen_runtime(owner, permanent) false
 #define nv_rs_gpu_owner_gp107_runtime_retired(owner) true
 #define nv_rs_gpu_owner_runtime_lost(owner) false

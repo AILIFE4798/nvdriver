@@ -290,7 +290,7 @@ fn mobile_voltage_ceiling(rom: &[u8]) -> Option<u32> {
     let (header, rows, _) = gp107_voltage::table_v10(rom, perf, 0x50, 6, 28).ok()?;
     // Thermal policy 1, GPU channel zero, UFXP11.5 limit.
     if header[4] != u8::MAX
-        || rows[..2] != [1, 0]
+        || !crate::le::idx::eq(&rows[..2], &[1, 0])
         || u32::from(crate::le::get::u16(rows, 2)? >> 5)
             < gp10x_boost3_governor::MIN_THERMAL_TARGET_C
     {

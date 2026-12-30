@@ -237,7 +237,7 @@ impl<I: Io> Device for Hardware<'_, I> {
         }
         let mut rpc = [0u8; 32];
         rpc[1] = 2;
-        rpc[24..28].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        crate::le::idx::copy(&mut rpc[24..28], &(bytes.len() as u32).to_le_bytes());
         rpc[28] = 0x38;
         let reply =
             self.1
