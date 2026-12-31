@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 (`chip HAL 0x1f`) `OBJMSENC` (`NVENC0`/`NVENC1`) non-light-secure Falcon
 //! framebuffer DMA bootstrap, fuse presence, IRQ/notifier mapping, and `0xc2b7` lifecycle.
 //!

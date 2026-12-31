@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* The nvidia_rs tracepoints (nv_rs_trace.h) and their exported emitters (nv_rs_trace_emit.h). */
 #include <linux/module.h>
 
@@ -28,3 +28,9 @@ void nv_rs_trace_fail(const char *module, const char *func, s64 value, u32 budge
 	trace_fail(module, func, value, budget_ms);
 }
 EXPORT_SYMBOL(nv_rs_trace_fail);
+
+void nv_rs_trace_rm_alloc(u32 client, u32 object, u32 class_id, u32 status, u64 size)
+{
+	trace_rm_alloc(client, object, class_id, status, size);
+}
+EXPORT_SYMBOL(nv_rs_trace_rm_alloc);

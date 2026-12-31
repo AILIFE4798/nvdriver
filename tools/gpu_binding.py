@@ -360,7 +360,8 @@ def run_bounded(command, timeout, close_fds=False, **options):
         output, errors = process.communicate(timeout=timeout)
     except BaseException as error:
         error.process = process
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):  # neither may replace what ended the wait
+        # None of these may replace what ended the wait. With text=True the output can be no UTF-8.
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
             process.kill()
             process.communicate(timeout=KILL_TIMEOUT)
         raise

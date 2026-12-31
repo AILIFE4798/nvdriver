@@ -79,12 +79,14 @@ class FirstOpenReportTests(unittest.TestCase):
                     ns["write_report"]({"new": 2})
                     self.assertEqual((stat.S_IFMT(out.lstat().st_mode), out.lstat().st_mode & 0o777), (stat.S_IFREG, mode))
                     self.assertEqual((json.loads(out.read_text()), victim.read_text(), os.umask(umask)), ({"new": 2}, "victim", umask))
-            for refused in (None, PermissionError()):
-                with (self.subTest(refused=refused), patch.object(os, "fchown", side_effect=refused) as own,
-                      patch.object(os, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o640, st_uid=4321, st_gid=8765))):
+            # A group that is not the one from before gets nothing that was only for that one.
+            for refused, before, mode in ((None, 0o640, 0o640), (PermissionError(), 0o640, 0o600), (PermissionError(), 0o664, 0o644),
+                                          (PermissionError(), 0o604, 0o604), (PermissionError(), 0o600, 0o600)):
+                with (self.subTest(refused=refused, before=before), patch.object(os, "fchown", side_effect=refused) as own,
+                      patch.object(os, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | before, st_uid=4321, st_gid=8765))):
                     ns["write_report"]({"new": 3})
                 own.assert_called_once_with(ANY, 4321, 8765)
-                self.assertEqual((json.loads(out.read_text()), out.stat().st_mode & 0o777), ({"new": 3}, 0o640))
+                self.assertEqual((json.loads(out.read_text()), out.stat().st_mode & 0o777), ({"new": 3}, mode))
             ns["out"] = out.with_name(f"hardware-first-open-{'x' * 230}.json")  # 255 bytes, the longest name
             ns["write_report"]({"new": 4})
             self.assertEqual(json.loads(ns["out"].read_text()), {"new": 4})

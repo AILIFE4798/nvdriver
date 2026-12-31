@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 (Tesla P4, GDDR5) 4-FBP memory-clock geometry, P8/P0 PLL targets, and
 //! expansion-ROM-aware VBIOS Memory Clock Table 1.1 shadow-script planner.
 //!

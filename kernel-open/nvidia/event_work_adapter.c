@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux allocation/ordered deferred execution only. RM thread/GPU lock policy
  * and event eligibility/list/callback semantics belong to the Rust owner. */
 #include <linux/slab.h>

@@ -449,6 +449,27 @@ mod tests {
         });
     }
 
+    /// A GPU that comes out of D3cold has no memory size before its own boot is over: that is no size of 0.
+    #[test]
+    fn the_memory_size_is_read_after_the_gpu_boot() {
+        with_test_gmc_pci(&[], |gsp| {
+            for (family, reg, value, mb) in [
+                (Family::Ga10x, 0x11_83a4, 0x4000, 0x4000),
+                (Family::Tu10x, 0x10_0ce0, 0x8a, 0x2000),
+            ] {
+                gsp.fw_family = family;
+                let [cpuctl, plm, progress, ..] = fw::gsp_after_reset_regs(family).unwrap();
+                for (reg, value) in [(cpuctl, 0x10), (plm, 1), (progress, 1), (reg, 0)] {
+                    gsp.wr(reg, value);
+                }
+                assert_eq!(gsp.read_fb_mb(), Err(ETIMEDOUT), "{family:?}");
+                gsp.wr(progress, 0xff);
+                gsp.wr(reg, value);
+                assert_eq!(gsp.read_fb_mb(), Ok(mb), "{family:?}");
+            }
+        });
+    }
+
     /// The record of a GMCAPI event with 8 bytes of data.
     fn gmc_event(command: u32) -> [u8; nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES + 8] {
         let mut event = [0u8; nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES + 8];

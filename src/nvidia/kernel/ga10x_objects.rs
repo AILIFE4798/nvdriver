@@ -1451,7 +1451,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
 /// page-table read. Every root comes from `vas_server_pdes`, which returns none without its list.
 ///
 /// [`Ga10xMem`]: crate::ga10x_mem::Ga10xMem
-fn free_space(g: &mut Ga10xGpu, root: u64) {
+pub(crate) fn free_space(g: &mut Ga10xGpu, root: u64) {
     if !g.mem.free_tracked_vas_pages(root) {
         ga10x_gsp::error(
             g.mem.regs.0,
@@ -3402,7 +3402,7 @@ pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Op
 
 /// `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS` (580.178.04 `ctrl2080fifo.h`).
 pub(crate) const FIFO_DISABLE_CHANNELS: u32 = 0x2080_110b;
-const DISABLE_CHANNELS_MAX: usize = 64;
+pub(crate) const DISABLE_CHANNELS_MAX: usize = 64;
 const DISABLE_CHANNELS_BYTES: usize = 24 + 8 * DISABLE_CHANNELS_MAX;
 /// Not on the stack, where the compiler would clear it with `memset`. Used under the RM API node's lock only.
 static mut DISABLE_CHANNELS_PARAMS: [u8; DISABLE_CHANNELS_BYTES] = [0; DISABLE_CHANNELS_BYTES];

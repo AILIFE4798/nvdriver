@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Native control protocol with opt-in owned PCI/GPU preparation. */
 #include <linux/init.h>
 #include <linux/module.h>

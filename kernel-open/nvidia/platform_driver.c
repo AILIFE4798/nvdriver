@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
 #include <limits.h>

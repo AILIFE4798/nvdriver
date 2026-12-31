@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 (`chip HAL 0x1f`) `OBJBSP` (`NVDEC0`) runtime Falcon engine state,
 //! LS image selection, scrub mailbox/halt checks, and `0xc2b0` channel-alloc lifecycle.
 //!

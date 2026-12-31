@@ -156,6 +156,7 @@ fn set_parts_budget(state: &State, budget: Option<level_guard::Budget>) {
 
 const GPC_REQUEST: u32 = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
 const GR_BUSY: u32 = 0x10_a518;
+const FB_BUSY: u32 = 0x10_a528;
 
 struct Reg {
     retained_volt: Vec<gpu::PendingPmuVoltRestore>,
@@ -217,7 +218,7 @@ impl RegisterIo for Reg {
             self.p0_register_writes.push(offset);
         }
         if value == pmu_pmgr::PMU_IDLE_COUNT_RESET && (0x10_a508..=0x10_a578).contains(&offset) {
-            if offset == GR_BUSY { self.clocks.insert(GR_BUSY, 0); }
+            if matches!(offset, GR_BUSY | FB_BUSY) { self.clocks.insert(offset, 0); }
             return Ok(());
         }
         if offset == GPC_REQUEST {
@@ -276,6 +277,7 @@ impl Reg {
             (gv100_p0_boost::THERM_TEMP_C, 50),
             (0x2_0460, 0),
             (GR_BUSY, 0),
+            (FB_BUSY, 0),
         ]);
         for base in [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC] {
             self.clocks.insert(base, gv100_p0_boost::NAFLL_LOCKED_MASK);
@@ -368,6 +370,9 @@ fn nv_rs_pci_gpu_id(_: u32) -> u32 {
 
 thread_local! {
     static SHORT_WAIT: Cell<bool> = const { Cell::new(false) };
+    static NVLINK_READY: Cell<bool> = const { Cell::new(false) };
+    static IDLE_POLL: Cell<bool> = const { Cell::new(false) };
+    static IDLE_POLL_DEMAND: Cell<bool> = const { Cell::new(false) };
     static POWER_LOGS: RefCell<Vec<(u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
     static FLOOR_LOGS: RefCell<Vec<(u32, bool, bool)>> = const { RefCell::new(Vec::new()) };
     static SCALE_LOGS: RefCell<Vec<(u32, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -571,8 +576,8 @@ fn nv_rs_power_floor_log(_: u32, floor_khz: u32, held: bool, input_limits_unknow
     FLOOR_LOGS.with(|v| v.borrow_mut().push((floor_khz, held, input_limits_unknown)));
 }
 
-fn nv_rs_runtime_set_short_wait(_: u32, fast: bool) {
-    assert_ne!(SHORT_WAIT.replace(fast), fast);
+fn nv_rs_runtime_set_short_wait(_: u32, fast: bool, idle_poll: bool) {
+    assert_ne!((SHORT_WAIT.replace(fast), IDLE_POLL.replace(idle_poll)), (fast, idle_poll));
 }
 fn nv_rs_pmu_power_log(_: u32, stage: u32, a: u32, b: u32, c: u32) {
     POWER_LOGS.with(|v| v.borrow_mut().push((stage, a, b, c)));
@@ -720,6 +725,9 @@ mod rmapi_node {
     }
     pub fn gpu_activity_epoch(_: u32) -> u32 {
         ASKED.get().activity
+    }
+    pub fn gpu_idle_poll_demand(_: u32) -> bool {
+        crate::IDLE_POLL_DEMAND.get()
     }
     pub fn set_live_clock_state(_: u32, _: bool, _: u32) {}
     pub fn add_live_power_cap_time(_: u32, _: u64) {}
@@ -940,6 +948,7 @@ struct PmuIo<'a, 'b> {
     /// The GPC clock when the last fan status query came, and whether the PMU halts at the next one.
     gpc_at_fan_status: Option<u16>,
     halt_at_fan_status: bool,
+    fb_busy_on_fan_status: u32,
 }
 
 // Standalone host fixture linked against non-test `libnv_rs_core.rlib`, which
@@ -1063,6 +1072,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fan_row: fan_row(2, 0x469),
             gpc_at_fan_status: None,
             halt_at_fan_status: false,
+            fb_busy_on_fan_status: 0,
         };
         io.map_surface();
         let init = init_message(command_bytes);
@@ -1466,6 +1476,9 @@ impl Io for PmuIo<'_, '_> {
                 .copy_from_slice(&self.max_limit_uv.to_le_bytes());
         }
         if self.surface[at + 1..at + 3] == FAN_STATUS[..2] && self.surface[at + 0x10..at + 0x12] == FAN_STATUS[2..] {
+            if self.fb_busy_on_fan_status != 0 {
+                *self.registers.clocks.get_mut(&FB_BUSY).unwrap() += self.fb_busy_on_fan_status;
+            }
             self.gpc_at_fan_status =
                 self.registers.clocks.contains_key(&GPC_REQUEST).then(|| self.registers.gpc_ndiv());
             if self.halt_at_fan_status {
@@ -4276,9 +4289,12 @@ fn runtime_from(
     ina3221_loc: Option<(u32, u8)>,
 ) -> Runtime {
     SHORT_WAIT.set(false);
+    IDLE_POLL.set(false);
     let mut tick_aux = TickAux {
         tick_pace: Default::default(),
         busy_watch: Default::default(),
+        idle_wake_watch: Default::default(),
+        idle_poll_deadline_ns: 0,
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
@@ -5546,18 +5562,106 @@ fn active_retune_latches_the_failed_pmu_cap_and_requires_clock_preflight() {
 }
 
 #[test]
+fn nvlink_copy_wakes_p8_before_the_next_governor_tick() {
+    for counter in [GR_BUSY, FB_BUSY] {
+        runtime_case(718_750, |io| {
+            NVLINK_READY.set(true);
+            let mut run = started(io, 750_000);
+            ask(|asked| (asked.gpu_pct, asked.power_limit_mw) = (0, 0));
+            seconds(io, &mut run, 4);
+            assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+            assert!(!IDLE_POLL.get());
+            IDLE_POLL_DEMAND.set(true);
+            tick_once(io, &mut run);
+            assert!(IDLE_POLL.get());
+            let deadline = run.tick_aux.idle_poll_deadline_ns;
+
+            clock::NS.set(clock::NS.get() + S / 1_000);
+            tick(io, &mut run);
+            assert_eq!(run.tick_aux.idle_poll_deadline_ns, deadline);
+            assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+
+            io.set_synced_uv(750_000);
+            *io.registers.clocks.entry(counter).or_default() += 1;
+            clock::NS.set(clock::NS.get() + S / 1_000);
+            assert!(clock::NS.get() < deadline);
+            tick(io, &mut run);
+            assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active,
+                "counter {counter:#x}, wake pending {}, GPU NDIV {}",
+                run.tick_aux.wake_pending, io.registers.gpc_ndiv());
+            assert!(!IDLE_POLL.get());
+            assert_eq!(run.tick_aux.idle_poll_deadline_ns, 0);
+            NVLINK_READY.set(false);
+            IDLE_POLL_DEMAND.set(false);
+            unload(io, &run);
+        });
+    }
+}
+
+#[test]
+fn p8_poll_rebaselines_after_the_fan_rpc_and_the_one_hz_counter_reset() {
+    with_running_fan(|io| {
+        clock::NS.set(0);
+        io.sync_pwm = true;
+        io.set_synced_uv(718_750);
+        let mut run = started(io, 750_000);
+        NVLINK_READY.set(true);
+        IDLE_POLL_DEMAND.set(true);
+        ask(|asked| (asked.gpu_pct, asked.power_limit_mw) = (0, 0));
+        seconds(io, &mut run, 4);
+        assert!(IDLE_POLL.get());
+
+        io.fb_busy_on_fan_status = 31;
+        let before = fan_queries(io);
+        for _ in 0..5 {
+            tick_once(io, &mut run);
+            if fan_queries(io) > before {
+                break;
+            }
+        }
+        assert_eq!(fan_queries(io), before + 1);
+        assert_eq!(io.registers.clocks[&FB_BUSY], 31);
+        let deadline = run.tick_aux.idle_poll_deadline_ns;
+        clock::NS.set(clock::NS.get() + S / 1_000);
+        tick(io, &mut run);
+        assert_eq!(run.tick_aux.idle_poll_deadline_ns, deadline);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+
+        io.fb_busy_on_fan_status = 1;
+        seconds(io, &mut run, 1);
+        assert_eq!(io.registers.clocks[&FB_BUSY], 1);
+        let deadline = run.tick_aux.idle_poll_deadline_ns;
+        clock::NS.set(clock::NS.get() + S / 1_000);
+        tick(io, &mut run);
+        assert_eq!(run.tick_aux.idle_poll_deadline_ns, deadline);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+
+        IDLE_POLL_DEMAND.set(false);
+        tick_once(io, &mut run);
+        assert!(!IDLE_POLL.get());
+        NVLINK_READY.set(false);
+        unload(io, &run);
+    });
+}
+
+#[test]
 fn idle_wake_retries_unreadable_pwm_and_obeys_the_saved_cap() {
     runtime_case(718_750, |io| {
         let mut run = started(io, 750_000);
+        NVLINK_READY.set(true);
+        IDLE_POLL_DEMAND.set(true);
         ask(|asked| (asked.gpu_pct, asked.power_limit_mw) = (0, 0));
         seconds(io, &mut run, 4);
         assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        assert!(IDLE_POLL.get());
         io.state.transport.borrow_mut().mark_falcon_halted();
         run.tick_aux.wake_fallback_cap = 74;
         io.registers.fail_read = Some(VID0_PWM_0);
         ask(|asked| asked.gpu_pct = 100);
         seconds(io, &mut run, 2);
         assert!(run.tick_aux.wake_pending);
+        assert!(!IDLE_POLL.get());
+        assert_eq!(run.tick_aux.idle_poll_deadline_ns, 0);
 
         io.registers.fail_read = None;
         io.set_synced_uv(750_000);
@@ -5567,6 +5671,8 @@ fn idle_wake_retries_unreadable_pwm_and_obeys_the_saved_cap() {
         assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
         assert_eq!((run.tick_aux.wake_fallback_cap, io.registers.gpc_ndiv()), (74, 74));
         no_write_above(io, 74);
+        NVLINK_READY.set(false);
+        IDLE_POLL_DEMAND.set(false);
     });
 }
 

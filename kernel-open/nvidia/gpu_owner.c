@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -87,6 +87,7 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_pm_parked;
     bool runtime_short_wait;
+    bool runtime_idle_poll;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_drain_ok;
@@ -109,6 +110,7 @@ struct nv_rs_gpu_owner {
 /* TickPace::FAST_TICKS (thermal_power.rs) is the ratio of the two. */
 #define NV_RS_RUNTIME_TICK_MS 200
 #define NV_RS_RUNTIME_FAST_TICK_MS 50
+#define NV_RS_RUNTIME_IDLE_POLL_NS NSEC_PER_MSEC
 
 static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
@@ -318,6 +320,16 @@ static const struct kernel_param_ops v100_hbm_ndiv_ops = {
 module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+
+/* Opt-in compute instruction-level preemption (CILP) on GV100. 0 (default): the
+ * 0x20801210 control keeps its range-check-only reply and no context image word is
+ * written. Nonzero: the requested compute preemption mode is kept per channel group
+ * and written to MAIN+0x84 of its GR context image; a live group is stopped, written
+ * and started again. */
+static unsigned int v100_cilp;
+module_param(v100_cilp, uint, 0444);
+MODULE_PARM_DESC(v100_cilp, "Opt-in GV100 compute instruction-level preemption: keep the 0x20801210 requested compute mode per channel group and write it to the GR MAIN context image; a live group is stopped, written and started again (default 0: unchanged range-check-only reply; read when the RM API node is initialized)");
+u32 nv_rs_v100_cilp(void) { return READ_ONCE(v100_cilp); }
 u32 nv_rs_v100_hbm_ndiv_gen(void)
 {
     u32 gen = (u32)atomic_read(&v100_hbm_ndiv_gen);
@@ -1961,14 +1973,18 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
      * live power-cap enforcement (#853) converges within <= 2 s while idle
      * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
      * nv_rs_runtime_set_short_wait() makes it 50 ms. */
-    wait_event_idle_timeout(owner->runtime_wq,
-                            READ_ONCE(owner->runtime_stop_req) ||
-                                atomic_read(&owner->runtime_gr_reset_state) == 1 ||
-                                READ_ONCE(owner->runtime_hshub_pending_seq) !=
-                                    READ_ONCE(owner->runtime_hshub_done_seq),
-                            msecs_to_jiffies(owner->runtime_short_wait ?
+#define RUNTIME_REQUEST_PENDING() (READ_ONCE(owner->runtime_stop_req) || \
+    atomic_read(&owner->runtime_gr_reset_state) == 1 || \
+    READ_ONCE(owner->runtime_hshub_pending_seq) != READ_ONCE(owner->runtime_hshub_done_seq))
+    if (owner->runtime_idle_poll)
+        __wait_event_hrtimeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
+                               ns_to_ktime(NV_RS_RUNTIME_IDLE_POLL_NS), TASK_IDLE);
+    else
+        wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
+                                msecs_to_jiffies(owner->runtime_short_wait ?
                                                  NV_RS_RUNTIME_FAST_TICK_MS :
                                                  NV_RS_RUNTIME_TICK_MS));
+#undef RUNTIME_REQUEST_PENDING
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -1986,14 +2002,15 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return 0;
 }
 
-/* Shortens the waits of nv_rs_runtime_park_wait() while the GV100 power governor steps the clock
- * down (stock divergence SD-186). Only the runtime worker itself sets and reads the flag. */
-void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast)
+/* Only the runtime worker sets and reads these wait flags. */
+void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast, bool idle_poll)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
 
-    if (owner && READ_ONCE(owner->runtime_task) == current)
+    if (owner && READ_ONCE(owner->runtime_task) == current) {
         owner->runtime_short_wait = fast;
+        owner->runtime_idle_poll = idle_poll;
+    }
 }
 
 int nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -2407,6 +2424,7 @@ retry_runtime_start:
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_short_wait = false;
+    owner->runtime_idle_poll = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);

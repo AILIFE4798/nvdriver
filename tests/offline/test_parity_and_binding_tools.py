@@ -1118,15 +1118,15 @@ exec "$@"
     def test_next_run_and_late_command_never_miss_each_other(self) -> None:
         for when in ("new_run", "refuse_child"):  # the command comes right before the next run writes its token, or after its look
             with self.subTest(when=when), tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
-                first = gpu_binding.lock_host()
-                run = gpu_binding.lock_run(first)
-                os.close(first)
+                with os.fdopen(gpu_binding.lock_host()) as first:
+                    run = gpu_binding.lock_run(first.fileno())
                 real = getattr(gpu_binding, when)
 
                 def step(*arguments, real=real, run=run, when=when):
                     if when == "refuse_child":
                         real(*arguments)
-                        self.assertRaisesRegex(SystemExit, "does not have", gpu_binding.lock_child, run)
+                        with self.assertRaisesRegex(SystemExit, "does not have"):
+                            os.close(gpu_binding.lock_child(run))
                     else:
                         self.addCleanup(os.close, gpu_binding.lock_child(run))
                         real(*arguments)
@@ -1135,7 +1135,8 @@ exec "$@"
                     if when == "refuse_child":
                         os.close(gpu_binding.lock_host())
                     else:
-                        self.assertRaisesRegex(SystemExit, "already running", gpu_binding.lock_host)
+                        with self.assertRaisesRegex(SystemExit, "already running"):
+                            os.close(gpu_binding.lock_host())
 
     def test_command_has_the_second_lock_before_it_looks_at_the_first(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
@@ -1163,7 +1164,8 @@ exec "$@"
                 if held and content == wanted == run:
                     os.close(gpu_binding.lock_child(wanted))
                 else:
-                    self.assertRaisesRegex(SystemExit, "nothing was changed", gpu_binding.lock_child, wanted)
+                    with self.assertRaisesRegex(SystemExit, "nothing was changed"):
+                        os.close(gpu_binding.lock_child(wanted))
                 gpu_binding.refuse_child()  # it left nothing behind
                 self.assertEqual((os.listdir("/proc/self/fd"), Path(td, "lock").exists()), (before, held is not None))
 

@@ -63,6 +63,7 @@ struct nv_rs_gpu_owner {
     bool runtime_started;
     bool runtime_parked;
     bool runtime_short_wait;
+    bool runtime_idle_poll;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
@@ -396,9 +397,10 @@ int main(void)
     assert(restore_calls == 0);
     nv_rs_gpu_owner_set_aer_recovering(&owner, false);
     owner.runtime_short_wait = true;
+    owner.runtime_idle_poll = true;
     assert(nv_rs_gpu_owner_runtime_start(&owner) == 0);
     /* The new worker tells only changes of the pace, and begins with the normal one. */
-    assert(!owner.runtime_short_wait);
+    assert(!owner.runtime_short_wait && !owner.runtime_idle_poll);
     assert(pci_get_calls == 1 && pci_put_calls == 1);
     assert(power_get_calls == 1 && power_put_calls == 1);
     assert(kthread_create_calls == 1);

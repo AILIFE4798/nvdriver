@@ -4543,6 +4543,13 @@ pub(crate) fn gp104_recovery_table() -> std::sync::MutexGuard<'static, ()> {
     TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Serialize users of `RETAINED_LEGACY_PCIE_SLOTS` across the PM tests and adapter fixtures.
+#[cfg(test)]
+pub(crate) fn legacy_pcie_restore_table() -> std::sync::MutexGuard<'static, ()> {
+    static TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TABLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[inline(never)]
 fn empty_pending_legacy_pcie() -> nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
     EMPTY_PENDING_LEGACY_PCIE
@@ -7749,6 +7756,7 @@ mod pm_tests {
 
     #[test]
     fn retained_legacy_pcie_restore_pins_module_and_preserves_unverified_identity() {
+        let _legacy_pcie = legacy_pcie_restore_table();
         static PINS: AtomicU32 = AtomicU32::new(0);
         fn pin_get() -> bool {
             PINS.fetch_add(1, Ordering::AcqRel);
@@ -9094,6 +9102,7 @@ mod pm_tests {
 
     #[test]
     fn match_endpoint_identity_treats_missing_boot0_as_unverified() {
+        let _legacy_pcie = legacy_pcie_restore_table();
         let uuid_a = [0x11u8; 16];
         let uuid_b = [0x22u8; 16];
         let stored = LegacyPcieIdentity {
@@ -9552,6 +9561,7 @@ mod pm_tests {
 
     #[test]
     fn bridge_renumbering_swap_and_presence_guard_preserve_records() {
+        let _legacy_pcie = legacy_pcie_restore_table();
         static SWAP_PINS: AtomicU32 = AtomicU32::new(0);
         fn sw_get() -> bool {
             SWAP_PINS.fetch_add(1, Ordering::AcqRel);
@@ -9773,6 +9783,7 @@ mod pm_tests {
 
     #[test]
     fn reduced_cfg_size_dsn_zero_on_nonzero_saved_bridge_returns_unverified_bridge() {
+        let _legacy_pcie = legacy_pcie_restore_table();
         static REDUCED_PINS: AtomicU32 = AtomicU32::new(0);
         fn rd_get() -> bool {
             REDUCED_PINS.fetch_add(1, Ordering::AcqRel);

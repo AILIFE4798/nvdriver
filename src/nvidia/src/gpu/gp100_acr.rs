@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP100's high-secure ACR firmware for the PMU: the load records of driver 580.178.04 in
 //! `gp100.fw`, and linux-firmware's `nvidia/gp100/acr/{bl,ucode_unload}`. Parses both and prepares
 //! the images the falcon bootloader loads. `gp100_secure_boot` runs them.

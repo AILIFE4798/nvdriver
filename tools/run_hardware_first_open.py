@@ -276,7 +276,8 @@ def add_failure(text):
 
 def write_report(content):
     """In one step, so that a write that fails or breaks off leaves the report from before. The new one belongs to the same
-    user as that one, who can have it from an earlier run, and is open to the same users."""
+    user as that one, who can have it from an earlier run, and is open to the same users. When the owner cannot be set, it is
+    written all the same, and its other group may do only what everybody may."""
     handle, new = tempfile.mkstemp(dir=out.parent, prefix=".first-open-")  # a new file, whatever is there; a label can be long
     try:
         with open(handle, "w") as file:
@@ -288,8 +289,10 @@ def write_report(content):
                 old = os.lstat(out)
                 if stat.S_ISREG(old.st_mode):
                     mode = old.st_mode & 0o777
-                    with contextlib.suppress(OSError):  # the report counts more than its owner
+                    try:
                         os.fchown(handle, old.st_uid, old.st_gid)
+                    except OSError:
+                        mode &= 0o707 | (mode & 0o007) << 3
             os.fchmod(handle, mode)  # mkstemp() makes it only for root
         os.replace(new, out)
     except BaseException:

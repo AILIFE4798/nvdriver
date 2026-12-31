@@ -161,6 +161,8 @@ def extract_tick(source: str) -> str:
         "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap, ina3221_loc } = run;\n"
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
         "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, FIXED_UV.get(), 0, *ina3221_loc);\n"
+        "let nvlink_ready = NVLINK_READY.get();\n"
+        "let gpu_id = nv_rs_pci_gpu_id(io.registers.pci_token());\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 
@@ -407,13 +409,14 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             source,
         )
         # The governor sets the pace, and a change of it reaches the wait of the worker.
-        self.assertIn(
-            "let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick(); "
-            "if tick_aux.tick_pace.set_fast(fast) {",
-            source,
+        self.assertIn("let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick();", source)
+        self.assertIn("let pace_changed = tick_aux.tick_pace.set_fast(fast);", source)
+        self.assertIn("if pace_changed || idle_poll != poll_idle_next {", source)
+        self.assertIn("nv_rs_runtime_set_short_wait(regs.pci_token(), fast, poll_idle_next)", source)
+        self.assertLess(
+            source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"),
+            source.index("if is_1hz_tick || lock_changed || wake_now {"),
         )
-        self.assertIn("unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) }; }", source)
-        self.assertLess(source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"), source.index("if is_1hz_tick || lock_changed {"))
         self.assertEqual((source.count("work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));"), source.count("pmu_pmgr::reset_hw_idle_counters")), (2, 0))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         for cases in ("test_gv100_fan_hwmon.rs", "test_gv100_telemetry_provenance.rs"):

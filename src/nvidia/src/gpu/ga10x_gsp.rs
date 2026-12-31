@@ -171,7 +171,7 @@ pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY_GA100
     };
     let v = read(reg);
-    v >> 20 != 0xbad && v & 1 != 0
+    !super::bar0_poll::is_pri_error_word(v) && v & 1 != 0
 }
 
 /// Whether `family` is an integrated `ZERO_FB` Blackwell SoC (`GB10B`/`GB20B`/`GB20C`,
@@ -1081,6 +1081,9 @@ pub enum VfTlbInvalidate {
     SysmemPdb(u64, bool),
     TuringBar1(u64),
     AmpereBar1(u64),
+    /// Stock leaves out the BAR1 downgrade's SYSMEMBAR and ACK for BAR2 (`kgmmuInvalidateTlb_GM107`,
+    /// kern_gmmu_gm107.c:226-236).
+    TuringBar2(u64),
 }
 
 impl VfTlbInvalidate {
@@ -1120,6 +1123,7 @@ impl VfTlbInvalidate {
             ),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
+            Self::TuringBar2(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY),
         };
         wait()?;
         if let Some(pdb) = pdb {
@@ -2484,7 +2488,7 @@ pub struct FbLayout {
 /// `LOWER_MAG` (9:4) << (`LOWER_SCALE` (3:0) + 20) bytes, 15/16 of it with `ECC_MODE` (30) on. A priv error reads 0
 /// (refused by [`fb_layout`]).
 pub fn local_memory_range_mb(reg: u32) -> u32 {
-    if reg & 0xfff0_0000 == 0xbad0_0000 || reg == u32::MAX {
+    if super::bar0_poll::is_pri_fault_word(reg) {
         return 0;
     }
     let bytes = u64::from((reg >> 4) & 0x3f) << ((reg & 0xf) + 20);
@@ -2510,7 +2514,7 @@ pub fn fb_layout_for_family(
     vga_workspace: u32,
     has_frts: bool,
 ) -> Result<FbLayout> {
-    if usable_fb_mb == 0 || usable_fb_mb == u32::MAX || usable_fb_mb & 0xbad0_0000 == 0xbad0_0000 {
+    if usable_fb_mb == 0 || super::bar0_poll::is_pri_fault_word(usable_fb_mb) {
         return Err(Error::BadLayout);
     }
     let fb_size = u64::from(usable_fb_mb) << 20;
@@ -6325,7 +6329,12 @@ mod tests {
         assert_eq!((l.heap_addr, l.heap_size), (0x5_f350_0000, 0x810_0000));
         assert_eq!(l.wpr2_addr, 0x5_f340_0000);
         assert_eq!(l.nonwpr_addr, 0x5_f330_0000);
+        assert!(fb_layout(0, 1).is_err());
+        assert!(fb_layout(u32::MAX, 1).is_err());
+        assert!(fb_layout(0xbad0_0000, 1).is_err());
         assert!(fb_layout(0xbadf_5040, 1).is_err());
+        // Non-PRI words that merely have the 0xbad0_0000 bits set must not match as PRI errors.
+        assert!(fb_layout(0xbfd0_0000, 1).is_ok());
     }
 
     #[test]

@@ -247,7 +247,7 @@ def main():
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(") for name in ("push", "push_with")),
+        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(") for name in ("push", "push_with", "cmdq_room")),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:

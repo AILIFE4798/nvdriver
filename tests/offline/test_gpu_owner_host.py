@@ -235,6 +235,7 @@ static inline void wake_up(wait_queue_head_t *wq) {
 static inline void wake_up_all(wait_queue_head_t *wq) { wake_up(wq); }
 
 unsigned long mock_effective_timeout_ms(unsigned long jiffies_timeout);
+unsigned long mock_idle_hrtimeout_ms(unsigned long ns, int state);
 void mock_abs_deadline(struct timespec *ts, unsigned long ms);
 
 #define wait_event(wq, cond) do { \
@@ -261,6 +262,11 @@ void mock_abs_deadline(struct timespec *ts, unsigned long ms);
 })
 
 #define wait_event_idle_timeout(wq, cond, timeout) wait_event_timeout((wq), (cond), (timeout))
+#define NSEC_PER_MSEC 1000000UL
+#define TASK_IDLE 0x402
+#define ns_to_ktime(ns) (ns)
+#define __wait_event_hrtimeout(wq, cond, timeout, state) \
+    wait_event_timeout((wq), (cond), mock_idle_hrtimeout_ms((timeout), (state)))
 #endif
 """
 
@@ -733,6 +739,8 @@ static struct {
     int first_open_calls;
     int first_open_ret;
     bool first_open_runs_runtime_loop;
+    bool idle_poll_first_tick;
+    bool idle_poll_timed_out;
     bool first_open_hang_gr_reset;
     bool first_open_ignore_stop_once;
     bool wait_gr_claimed_on_timeout;
@@ -799,6 +807,8 @@ static void reset_mock(void)
     M.first_open_calls = 0;
     M.first_open_ret = 0;
     M.first_open_runs_runtime_loop = false;
+    M.idle_poll_first_tick = false;
+    M.idle_poll_timed_out = false;
     __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.first_open_ignore_stop_once, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.wait_gr_claimed_on_timeout, false, __ATOMIC_RELEASE);
@@ -842,6 +852,11 @@ unsigned long mock_effective_timeout_ms(unsigned long jiffies_timeout) {
     if (cap > 0 && jiffies_timeout > cap)
         return cap;
     return jiffies_timeout;
+}
+
+unsigned long mock_idle_hrtimeout_ms(unsigned long ns, int state) {
+    assert(ns == NSEC_PER_MSEC && state == TASK_IDLE);
+    return ns / NSEC_PER_MSEC;
 }
 
 void mock_abs_deadline(struct timespec *ts, unsigned long ms) {
@@ -1463,7 +1478,8 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     u64 ticket = nv_rs_runtime_bar1_sample_begin(M.active_pci);
     assert(ticket == 7);
     nv_rs_runtime_bar1_sample_publish(ticket, 0);
-    nv_rs_runtime_set_short_wait(M.active_pci, true);
+    bool idle_poll = M.idle_poll_first_tick;
+    nv_rs_runtime_set_short_wait(M.active_pci, true, idle_poll);
     for (;;) {
         int ev = nv_rs_runtime_park_wait(M.active_pci);
         if (ev <= 0) {
@@ -1481,6 +1497,10 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
                 wait_for_completion(&M.worker_allow_gr_done);
             }
             nv_rs_runtime_gr_reset_complete(M.active_pci, 0);
+        } else if (ev == 2 && idle_poll) {
+            idle_poll = false;
+            nv_rs_runtime_set_short_wait(M.active_pci, true, idle_poll);
+            __atomic_store_n(&M.idle_poll_timed_out, true, __ATOMIC_RELEASE);
         } else if (ev == 3) {
             u32 args[4] = {0};
             nv_rs_runtime_hshub_get_args(M.active_pci, args);
@@ -1962,7 +1982,11 @@ static void test_runtime_kthread_and_requests(void)
 
     /* Start live runtime worker thread */
     M.first_open_runs_runtime_loop = true;
+    M.idle_poll_first_tick = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    for (int i = 0; i < 100 && !__atomic_load_n(&M.idle_poll_timed_out, __ATOMIC_ACQUIRE); i++)
+        usleep(5000);
+    assert(__atomic_load_n(&M.idle_poll_timed_out, __ATOMIC_ACQUIRE));
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(mock_hwmon_state() == MOCK_HWMON_READY);

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import signal
 import subprocess
@@ -490,11 +491,23 @@ class RestoreTargetTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired) as stopped:
             gpu_binding.run_bounded(["sleep", "60"], timeout=0.1)
         self.assertEqual(stopped.exception.process.poll(), -signal.SIGKILL)
+        start = subprocess.Popen
+
+        def written(*arguments, **options):
+            process = start(*arguments, **options)
+            self.addCleanup(process.kill)
+            self.assertTrue(select.select([process.stdout], [], [], 30)[0])
+            return process
+        with (mock.patch.object(gpu_binding.subprocess, "Popen", written),  # what it wrote before the timeout is no text
+              self.assertRaises(subprocess.TimeoutExpired) as stopped):
+            gpu_binding.run_bounded(["sh", "-c", "printf '\\377'; exec sleep 60"], timeout=0.1, encoding="utf-8")
+        self.assertEqual(stopped.exception.process.poll(), -signal.SIGKILL)
         # SIGKILL does not end it, or something fails there.
         for error, kill, wait in ((subprocess.TimeoutExpired(["x"], 30), None, subprocess.TimeoutExpired(["x"], 10)),
                                   (KeyboardInterrupt(), None, subprocess.TimeoutExpired(["x"], 10)),
                                   (subprocess.TimeoutExpired(["x"], 30), PermissionError(1, "kill"), None),
-                                  (subprocess.TimeoutExpired(["x"], 30), None, OSError(5, "read"))):
+                                  (subprocess.TimeoutExpired(["x"], 30), None, OSError(5, "read")),
+                                  (subprocess.TimeoutExpired(["x"], 30), None, UnicodeDecodeError("utf-8", b"\377", 0, 1, "read"))):
             with (self.subTest(error=error, kill=kill, wait=wait), mock.patch.object(gpu_binding.subprocess, "Popen") as start,
                   self.assertRaises(type(error)) as stopped):
                 start.return_value.communicate.side_effect = [error, wait]

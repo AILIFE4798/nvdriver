@@ -1279,7 +1279,11 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertIsNotNone(unlock)
         self.assertIsNotNone(commit)
         self.assertLess(commit.start(), unlock.start())
-        self.assertEqual(len(re.findall(raw, self.rmapi)), 1)
+        # A caller that is held out gives the lock back at once: it has changed nothing.
+        held_out = r"if \(!nv_rs_rmapi_is_held_out\(\)\)\s*return[ 0]*;\s*" + raw
+        for name in ("nv_rs_rmapi_lock_acquire", "nv_rs_rmapi_lock_acquire_interruptible"):
+            self.assertEqual(len(re.findall(held_out, c_body(self.rmapi, name))), 1, name)
+        self.assertEqual(len(re.findall(raw, self.rmapi)), 3)
 
     def test_procfs_client_vram_uses_only_the_snapshot_read_path(self):
         show = c_body(self.rmapi, "nv_rs_proc_gpu_client_vram_show")

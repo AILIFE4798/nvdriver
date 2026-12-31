@@ -424,9 +424,14 @@ fn decode_pll_mnp(coeff: u32) -> Option<(u64, u64, u64)> {
 }
 
 pub fn refmpll_khz(coeff: u32, sdm: u32) -> Option<u32> {
+    refpll_khz(27_000, coeff, sdm)
+}
+
+/// [`refmpll_khz`] for any reference clock, as the PLL Info Table gives one.
+pub fn refpll_khz(input_khz: u32, coeff: u32, sdm: u32) -> Option<u32> {
     let (m, n, pl) = decode_pll_mnp(coeff)?;
     let fn_raw = (sdm & 0xffff) as i16 as i64;
-    let num = 27_000i64.checked_mul((n as i64) * 8192 + 4096 + fn_raw)?;
+    let num = i64::from(input_khz).checked_mul((n as i64) * 8192 + 4096 + fn_raw)?;
     let den = (m * pl * 8192) as i64;
     if num <= 0 || den <= 0 {
         return None;
@@ -3079,6 +3084,10 @@ mod tests {
         );
         assert_eq!(mclk_khz(0, 0x0004_3b01, 0x0667_1000, 0x0001_1401), None);
         assert_eq!(refmpll_khz(0, 0), None);
+        // M 2, N 53, P 1 without a fraction (0x1000 + 0xf000 is 0 in 16 bits): 53 / 2 of the reference.
+        for (reference, khz) in [(27_000, 715_500), (25_000, 662_500), (100_000, 2_650_000)] {
+            assert_eq!(refpll_khz(reference, 0x0001_3502, 0xf000), Some(khz));
+        }
         assert_eq!(drampll_khz(275_400, 0), None);
     }
 

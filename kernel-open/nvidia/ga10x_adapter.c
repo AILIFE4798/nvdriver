@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux services for the GA10x GSP-RM client (src/nvidia/kernel/ga10x_*.rs): log lines, a sleeping wait, PCI facts
  * and config space, a BAR0 fill, the CPU clocks, the caller's credentials, module parameters. No GPU logic lives here. */
 #include <linux/acpi.h>
@@ -47,6 +47,9 @@ MODULE_PARM_DESC(uvm_kchan, "GA10x/AD10x on GSP-RM: build the UVM kernel channel
 static uint uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults, "GA10x/AD10x on GSP-RM: 2 registers the replayable fault buffer with GSP-RM and services it cancel-only on the UVM kernel channel (needs uvm_kchan=1); 3 also services faults on pageable (HMM) addresses once HMM is on; 0 off (default: 0)");
+static uint gsp_bar2_window;
+module_param(gsp_bar2_window, uint, 0444);
+MODULE_PARM_DESC(gsp_bar2_window, "Turing on GSP-RM: set up a 16 MiB BAR2 window onto the kernel-side video memory at boot, check it and log the result. 0 off (default), 1 on but unused, 2 on and time page table writes through BAR1, PRAMIN and BAR2 at boot, 3 write the GPU's page tables through it");
 static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and each cancel the UVM R620 servicer issues, with one representative fault for a cancel that covers several (default: 0)");
@@ -75,6 +78,12 @@ u32 nv_rs_uvm_r620_faults_param(void);
 u32 nv_rs_uvm_r620_faults_param(void)
 {
     return uvm_r620_faults;
+}
+
+u32 nv_rs_gsp_bar2_window_param(void);
+u32 nv_rs_gsp_bar2_window_param(void)
+{
+    return gsp_bar2_window;
 }
 
 bool nv_rs_uvm_kchan_enabled(void);

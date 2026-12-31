@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* The gate described in entry_gate.h, built as the block layer freezes a request queue (blk_queue_enter,
  * blk_mq_freeze_queue): a percpu_ref counts the tasks inside; killing it stops new ones, and resurrecting it undoes
  * that at any time, which an rwsem's writer or synchronize_srcu() cannot. */

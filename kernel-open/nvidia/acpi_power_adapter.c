@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* ACPI AC-adapter (_PSR) and GPU D-notifier (0xD1..0xD5) power-source bridge
  * matching OpenRM 580.178.04 nv-acpi.c / osapi.c / osinit.c / kern_perf_pwr.c. */
 #include <linux/acpi.h>

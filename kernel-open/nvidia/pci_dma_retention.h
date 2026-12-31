@@ -12,7 +12,7 @@ struct nv_rs_pci_claim {
     struct pci_dev *pdev;
     struct nv_rs_pci_claim *next;
     struct nv_rs_dma_context *dma;
-    void __iomem *bar0, *bar1, *bar1_wc, *bar2;
+    void __iomem *bar0, *bar1, *bar1_wc, *bar2, *bar2_wc;
     const struct dma_map_ops *dma_ops;
     const struct iommu_domain *dma_domain;
     const struct bus_dma_region *dma_ranges;

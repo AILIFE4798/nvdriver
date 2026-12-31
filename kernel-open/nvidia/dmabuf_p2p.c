@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * Native Linux dma-buf + P2PDMA export over GPU BAR1/VRAM bus addresses.
  *
@@ -695,7 +695,7 @@ static bool nv_rs_dmabuf_attach_allowed(struct dma_buf_attachment *attachment)
 #endif
     if (!dmabuf_p2p_dynamic || !attachment->importer_ops)
         return false;
-#if defined(NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS)
+#if defined(NV_RS_HAVE_DMABUF_OPS_INVALIDATE_MAPPINGS)
     if (!attachment->importer_ops->invalidate_mappings)
         return false;
 #else

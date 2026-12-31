@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux IRQ lifetime adapter. Actual GPU interrupt semantics are HAL callbacks. */
 #ifdef NV_RS_IRQ_HOST_FIXTURE
 #include "irq_mock.h"

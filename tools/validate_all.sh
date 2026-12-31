@@ -342,6 +342,7 @@ step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
 step sleep_buffer_adapter python3 tests/offline/test_sleep_buffer.py
 step nano_timer_adapter python3 tests/offline/test_nano_timer_adapter.py
 step sriov_reveal_adapter python3 tests/offline/test_sriov_reveal.py
+step rmapi_hold_out python3 tests/offline/test_rmapi_hold_out.py
 step thread_state_adapter python3 tests/offline/test_thread_state_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 secs=15 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts

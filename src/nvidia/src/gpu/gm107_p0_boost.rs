@@ -10,8 +10,8 @@
 //! retains its ownership until the saved state is restored or invalidated
 //! by reset, removal, or loss of exclusive access.
 
+use super::bar0_poll::{checked, is_pri_fault_word, Wait, WaitError};
 use super::clock_order::{set_rail, ClocksFit};
-use super::hbm_clock::is_bus_error;
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -131,7 +131,7 @@ fn read(io: &mut impl RegisterIo, offset: u32) -> Result<u32, ClockError> {
     let value = io
         .read32(offset)
         .map_err(|status| ClockError::Register { offset, status })?;
-    if is_bus_error(value) {
+    if is_pri_fault_word(value) {
         return Err(ClockError::Readback { offset, value });
     }
     Ok(value)
@@ -163,17 +163,25 @@ fn poll(
     wait_us: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), ClockError> {
-    for _ in 0..wait_us {
-        if read(io, offset)? & mask == expected {
-            return Ok(());
-        }
-        delay_us(1);
+    Wait {
+        tries: wait_us.saturating_add(1),
+        step_us: 1,
     }
-    check(io, offset, mask, expected).map_err(|error| match error {
-        ClockError::Readback { value, .. } if !is_bus_error(value) => {
-            ClockError::Timeout { offset }
-        }
-        other => other,
+    .until(
+        io,
+        |io| checked(io.read32(offset)?),
+        |_, us| delay_us(us),
+        |value| value & mask == expected,
+    )
+    .map(|_| ())
+    .map_err(|error| match error {
+        WaitError::TimeOver(_) => ClockError::Timeout { offset },
+        WaitError::ReadFailed(value) => ClockError::Readback { offset, value },
+        WaitError::GpuGone => ClockError::Readback {
+            offset,
+            value: u32::MAX,
+        },
+        WaitError::Status(status) => ClockError::Register { offset, status },
     })
 }
 

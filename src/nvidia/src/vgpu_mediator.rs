@@ -998,24 +998,27 @@ struct OwedReply {
 const SHORT_ERROR_INLINE_BYTES: usize = RPC_HEADER_BYTES + 0x28 + 32;
 
 /// Where an owed reply's bytes live: a dispatched reply and an executed FREE keep their whole frame, an error reply is
-/// its header alone. Only a saved reply waits for a control publication: a FREE publishes nothing, so its reply goes
-/// at once whatever publication is still pending, which keeps fencing the next request's admission.
+/// its header alone. Only a saved reply waits for a control publication: a FREE publishes nothing, and neither does a
+/// page-directory recovery control, so their replies go at once whatever publication is still pending, which keeps
+/// fencing the next request's admission. A recovery reply is never the saved reply, so acknowledging it keeps the
+/// older saved reply owed.
 #[derive(Clone, Copy)]
 enum ReplyBody {
     Saved(usize),
     Free(usize),
+    Recovery(usize),
     Error([u8; RPC_HEADER_BYTES]),
-    #[cfg_attr(not(test), allow(dead_code))]
     ShortError,
-    #[cfg_attr(not(test), allow(dead_code))]
     FrameError(usize),
 }
 
 impl ReplyBody {
-    /// The reply to a request the dispatcher ran in `frame`.
-    const fn dispatched(function: u32, frame: usize) -> Self {
+    /// The reply to a request the dispatcher ran in `frame`; `recovery` marks a page-directory control.
+    const fn dispatched(function: u32, frame: usize, recovery: bool) -> Self {
         if function == vgpu_func::FREE {
             Self::Free(frame)
+        } else if recovery {
+            Self::Recovery(frame)
         } else {
             Self::Saved(frame)
         }
@@ -1023,7 +1026,10 @@ impl ReplyBody {
 
     const fn frame(&self) -> Option<usize> {
         match *self {
-            Self::Saved(frame) | Self::Free(frame) | Self::FrameError(frame) => Some(frame),
+            Self::Saved(frame)
+            | Self::Free(frame)
+            | Self::Recovery(frame)
+            | Self::FrameError(frame) => Some(frame),
             Self::Error(_) | Self::ShortError => None,
         }
     }
@@ -1040,7 +1046,6 @@ impl RpcReplies {
         self.owed.iter().any(Option::is_some)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn has_room(&self) -> bool {
         self.owed.iter().any(Option::is_none)
     }
@@ -1085,7 +1090,6 @@ impl RpcReplies {
         self.insert(reply, body, None)
     }
     /// Records a bounded inline error reply directly into the slot's parallel buffer, or refuses it when full.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn record_short_error(&mut self, reply: PendingRpcReply, bytes: &[u8]) -> Result<usize, i32> {
         if bytes.len() > SHORT_ERROR_INLINE_BYTES || reply.reply_len != bytes.len() {
             return Err(-22);
@@ -1094,7 +1098,8 @@ impl RpcReplies {
     }
 
     /// The reply in `slot` was delivered to the guest: it goes, and so does every reply recorded before it, except
-    /// that a `FREE` or an unadmitted error reply runs behind a saved reply while that reply waits for publication,
+    /// that a `FREE`, a page-directory recovery control or an unadmitted error reply runs behind a saved reply while
+    /// that reply waits for publication,
     /// so acknowledging it leaves the older `Saved` reply intact. True if any older reply was still owed and dropped
     /// (which the caller records as abandoned).
     fn acknowledged(&mut self, slot: usize) -> bool {
@@ -1165,7 +1170,6 @@ const fn frame_len_valid(len: usize, msg_buf_bytes: usize) -> bool {
 }
 
 /// A FREE frame carries its parameters; trailing bytes past them are allowed, as the dispatcher allows them.
-#[cfg_attr(not(test), allow(dead_code))]
 const fn free_frame_valid(len: usize, msg_buf_bytes: usize) -> bool {
     frame_len_valid(len, msg_buf_bytes) && len - RPC_HEADER_BYTES >= FREE_PARAMS_BYTES
 }
@@ -1389,6 +1393,7 @@ pub struct VgpuSession {
     /// so session retirement still reports `had_unpublished_reply = true` to the backend.
     had_abandoned_rpc_reply: bool,
     large_rpc_active: bool,
+    large_rpc_request_id: u32,
     large_rpc_hdr: RpcHeader,
     large_rpc_expected: usize,
     large_rpc_received: usize,
@@ -1482,6 +1487,7 @@ impl VgpuSession {
             replies: RpcReplies::NONE,
             had_abandoned_rpc_reply: false,
             large_rpc_active: false,
+            large_rpc_request_id: 0,
             large_rpc_hdr: RpcHeader::request(0, 0, 0, gfid),
             large_rpc_expected: 0,
             large_rpc_received: 0,
@@ -2266,18 +2272,25 @@ impl VgpuSession {
         }
     }
 
+    /// Records `INVALID_ADDRESS` on an owed saved `SUCCESS` control reply when deferred
+    /// publication discovers that the moved USERD is invalid.
+    fn record_invalid_address_on_saved_control(&mut self) {
+        if let Some(slot) = self.replies.saved()
+            && self.replies.owed[slot]
+                .as_ref()
+                .is_some_and(|o| o.reply.status == rpc_result::SUCCESS)
+        {
+            self.rewrite_saved_control_reply_status(slot, rpc_result::INVALID_ADDRESS);
+        }
+    }
+
     fn try_complete_control_publication<B: VgpuHostBackend>(
         &mut self,
         backend: &mut B,
     ) -> Result<(), i32> {
         if let Err(err) = backend.complete_control_publication() {
-            if err == CONTROL_PUBLICATION_INVALID_ADDRESS
-                && let Some(slot) = self.replies.saved()
-                && self.replies.owed[slot]
-                    .as_ref()
-                    .is_some_and(|o| o.reply.status == rpc_result::SUCCESS)
-            {
-                self.rewrite_saved_control_reply_status(slot, rpc_result::INVALID_ADDRESS);
+            if err == CONTROL_PUBLICATION_INVALID_ADDRESS {
+                self.record_invalid_address_on_saved_control();
             }
             return Err(err);
         }
@@ -2323,9 +2336,10 @@ impl VgpuSession {
             return Ok(());
         };
         let bytes = match &owed.body {
-            ReplyBody::Saved(frame) | ReplyBody::Free(frame) | ReplyBody::FrameError(frame) => {
-                &self.frames[*frame][..reply.reply_len]
-            }
+            ReplyBody::Saved(frame)
+            | ReplyBody::Free(frame)
+            | ReplyBody::Recovery(frame)
+            | ReplyBody::FrameError(frame) => &self.frames[*frame][..reply.reply_len],
             ReplyBody::Error(header) => &header[..],
             ReplyBody::ShortError => &self.replies.short_errors[slot][..reply.reply_len],
         };
@@ -2385,9 +2399,11 @@ impl VgpuSession {
             stat_seq: hdr.sequence,
             status,
         };
-        let slot = self
-            .replies
-            .record(reply, ReplyBody::dispatched(hdr.function, staging))?;
+        let recovery = self.request_may_settle_publication(hdr.function);
+        let slot = self.replies.record(
+            reply,
+            ReplyBody::dispatched(hdr.function, staging, recovery),
+        )?;
         self.publish_owed_reply(
             slot,
             backend,
@@ -2439,9 +2455,99 @@ impl VgpuSession {
         )
     }
 
+    /// A well-formed FREE behind a saved reply whose control publication is still pending at the PF
+    /// runs in `frame`, which holds neither an owed reply nor an active continuation, and keeps its
+    /// whole declared reply. If the PF reports that channel publication cleared (the FREE retired
+    /// its channel), the saved reply is rewritten to `INVALID_ADDRESS` when retired invalid or
+    /// dropped otherwise; older owed replies stay until the guest acknowledges this reply.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn free_behind_saved_reply<B: VgpuHostBackend>(
+        &mut self,
+        rpc: RpcHeader,
+        frame: usize,
+        request_id: u32,
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        resp_gpa: u64,
+        backend: &mut B,
+    ) -> Result<(), i32> {
+        let reply_len = rpc.length as usize;
+        Self::read_buf_at(
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            msg_buf_bytes,
+            backend,
+            RPC_HEADER_BYTES as u64,
+            &mut self.frames[frame][RPC_HEADER_BYTES..reply_len],
+        )?;
+        let channel_pub_was_pending = backend.channel_publication_pending();
+        let params = &mut self.frames[frame][RPC_HEADER_BYTES..];
+        let status = backend.rm_free(rd_u32(params, 0), rd_u32(params, 4), rd_u32(params, 8));
+        wr_u32(params, 12, status);
+        if channel_pub_was_pending && !backend.channel_publication_pending() {
+            if backend.take_retired_control_publication_invalid_address() {
+                self.record_invalid_address_on_saved_control();
+            } else if self.replies.drop_where(|o| {
+                matches!(o.body, ReplyBody::Saved(_)) && o.reply.status == rpc_result::SUCCESS
+            }) {
+                self.had_abandoned_rpc_reply = true;
+            }
+        }
+        self.record_and_publish_dispatched_reply(
+            request_id,
+            rpc,
+            reply_len,
+            status,
+            frame,
+            backend,
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            msg_buf_bytes,
+            resp_gpa,
+        )
+    }
+
+    /// A FREE arriving behind a saved reply whose control publication the PF still holds.
+    fn free_behind_pending_publication<B: VgpuHostBackend>(
+        &self,
+        hdr: &[u8],
+        msg_buf_bytes: usize,
+        backend: &B,
+    ) -> Option<(RpcHeader, usize)> {
+        let free = RpcHeader::decode(hdr).ok().filter(|h| {
+            h.function == vgpu_func::FREE && free_frame_valid(h.length as usize, msg_buf_bytes)
+        })?;
+        let continuation = self.large_rpc_active.then_some(self.large_rpc_frame);
+        let frame = self
+            .replies
+            .spare_frames()
+            .find(|&f| Some(f) != continuation)?;
+        (self.replies.has_room()
+            && self.replies.saved().is_some()
+            && backend.control_publication_pending())
+        .then_some((free, frame))
+    }
+
     /// Selects a staging frame not held by any owed reply or active continuation (or the
-    /// continuation's own frame when `continuing`).
-    fn stage_frame_for_request(&mut self, continuing: bool) -> Result<(), i32> {
+    /// continuation's own frame when `continuing`). Before an ordinary request is read while a
+    /// saved reply's PF control publication is pending, completes that publication first.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_beside_owed_replies<B: VgpuHostBackend>(
+        &mut self,
+        request_id: u32,
+        decoded_hdr: Option<RpcHeader>,
+        continuing: bool,
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        backend: &mut B,
+    ) -> Result<(), i32> {
         let continuation = self.large_rpc_active.then_some(self.large_rpc_frame);
         if let (true, Some(frame)) = (continuing, continuation) {
             self.staging = frame;
@@ -2452,17 +2558,214 @@ impl VgpuSession {
                 .find(|&f| Some(f) != continuation)
                 .ok_or(-16)?;
         }
+        if self.replies.saved().is_some() && backend.control_publication_pending() {
+            match self.header_may_settle_publication(
+                request_id,
+                decoded_hdr,
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                backend,
+            )? {
+                Some(true) => {}
+                Some(false) => self.try_complete_control_publication(backend)?,
+                None => return Err(-16),
+            }
+        }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn header_is_fragmented_primary<B: VgpuHostBackend>(
+        h: RpcHeader,
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        backend: &mut B,
+    ) -> Result<bool, i32> {
+        let frame_len = h.length as usize;
+        let (off, base, needs_full_reply) =
+            if h.function == vgpu_func::ALLOC_MEMORY && frame_len >= RPC_HEADER_BYTES + 0x3c {
+                (0x38usize, RPC_HEADER_BYTES + 0x40, false)
+            } else if h.function == vgpu_func::GSP_RM_CONTROL
+                && frame_len >= VGPU_MAX_SINGLE_RPC_BYTES
+                && frame_len >= RPC_HEADER_BYTES + 0x28
+            {
+                (0x10usize, RPC_HEADER_BYTES + 0x28, true)
+            } else if h.function == vgpu_func::ALLOC_OBJECT
+                && frame_len >= VGPU_MAX_SINGLE_RPC_BYTES
+                && frame_len >= RPC_HEADER_BYTES + 0x18
+            {
+                (0x10usize, RPC_HEADER_BYTES + 0x18, true)
+            } else {
+                return Ok(false);
+            };
+        let mut word = [0u8; 4];
+        Self::read_buf_at(
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            msg_buf_bytes,
+            backend,
+            (RPC_HEADER_BYTES + off) as u64,
+            &mut word,
+        )?;
+        let raw = rd_u32(&word, 0);
+        let total = if h.function == vgpu_func::ALLOC_MEMORY {
+            base + ((raw >> 16) as usize).saturating_mul(8)
+        } else {
+            base.saturating_add(raw as usize)
+        };
+        let max_allowed = if needs_full_reply {
+            msg_buf_bytes.min(VGPU_MAX_RPC_FRAME_BYTES)
+        } else {
+            VGPU_MAX_RPC_FRAME_BYTES
+        };
+        Ok(total > frame_len && total <= max_allowed)
+    }
+
+    /// Classifies an incoming header while a saved reply is fenced behind a pending PF control
+    /// publication: `Some(true)` may settle/bypass the publication, `Some(false)` is a valid
+    /// non-settling request that must wait for publication completion, and `None` is a malformed,
+    /// unknown, competing-primary, or mismatched-continuation doorbell that must be rejected
+    /// without touching the pending publication.
+    #[allow(clippy::too_many_arguments)]
+    fn header_may_settle_publication<B: VgpuHostBackend>(
+        &self,
+        request_id: u32,
+        hdr: Option<RpcHeader>,
+        msg_ap: VgpuBufAperture,
+        msg_gpa: Option<u64>,
+        msg_bar2_off: u64,
+        msg_buf_bytes: usize,
+        backend: &mut B,
+    ) -> Result<Option<bool>, i32> {
+        let Some(h) = hdr else {
+            return Ok(None);
+        };
+        if !request_frame_valid(h.function, h.length as usize, msg_buf_bytes) {
+            return Ok(None);
+        }
+        if h.function == vgpu_func::CONTINUATION_RECORD {
+            if !self.large_rpc_active || h.sequence != self.large_rpc_next_seq {
+                return Ok(None);
+            }
+            return Ok(Some(
+                self.request_may_settle_publication(self.large_rpc_hdr.function),
+            ));
+        }
+        if !is_known_rpc_function(h.function) {
+            return Ok(None);
+        }
+        if self.large_rpc_active
+            && self.large_rpc_request_id != request_id
+            && Self::header_is_fragmented_primary(
+                h,
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                backend,
+            )?
+        {
+            return Ok(None);
+        }
+        if h.function == vgpu_func::FREE {
+            return Ok(free_frame_valid(h.length as usize, msg_buf_bytes).then_some(true));
+        }
+        if matches!(
+            h.function,
+            vgpu_func::SET_PAGE_DIRECTORY | vgpu_func::UNSET_PAGE_DIRECTORY
+        ) {
+            return Ok(Some(true));
+        }
+        if matches!(
+            h.function,
+            vgpu_func::GSP_RM_CONTROL | vgpu_func::RM_API_CONTROL
+        ) {
+            let mut cmd_bytes = [0u8; 4];
+            Self::read_buf_at(
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                backend,
+                (RPC_HEADER_BYTES + 0x08) as u64,
+                &mut cmd_bytes,
+            )?;
+            let cmd = rd_u32(&cmd_bytes, 0);
+            return Ok(Some(matches!(
+                cmd,
+                CTRL_CMD_DMA_SET_PAGE_DIRECTORY | CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
+            )));
+        }
+        Ok(Some(false))
+    }
+
+    fn short_page_directory_control_reply_len(
+        &self,
+        function: u32,
+        payload_len: usize,
+    ) -> Option<usize> {
+        if !matches!(
+            function,
+            vgpu_func::GSP_RM_CONTROL | vgpu_func::RM_API_CONTROL
+        ) {
+            return None;
+        }
+        let (hdr_len, size_off) = if function == vgpu_func::GSP_RM_CONTROL {
+            (0x28usize, 0x10usize)
+        } else {
+            (0x20usize, 0x18usize)
+        };
+        if payload_len < hdr_len {
+            return None;
+        }
+        let payload = &self.frames[self.staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+        let cmd = rd_u32(payload, 0x08);
+        let min_params = match cmd {
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY => Some(32usize),
+            CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY => Some(8usize),
+            _ => None,
+        }?;
+        let avail_params_size = payload_len.saturating_sub(hdr_len);
+        let declared_params_size = rd_u32(payload, size_off) as usize;
+        let effective_params_size = declared_params_size.min(avail_params_size);
+        (effective_params_size < min_params)
+            .then_some(RPC_HEADER_BYTES + hdr_len + effective_params_size)
+    }
+
+    fn request_may_settle_publication(&self, function: u32) -> bool {
+        if matches!(
+            function,
+            vgpu_func::FREE | vgpu_func::SET_PAGE_DIRECTORY | vgpu_func::UNSET_PAGE_DIRECTORY
+        ) {
+            return true;
+        }
+        if matches!(
+            function,
+            vgpu_func::GSP_RM_CONTROL | vgpu_func::RM_API_CONTROL
+        ) {
+            let cmd = rd_u32(&self.frames[self.staging], RPC_HEADER_BYTES + 0x08);
+            return matches!(
+                cmd,
+                CTRL_CMD_DMA_SET_PAGE_DIRECTORY | CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY
+            );
+        }
+        false
+    }
+
     /// Admits a validated request for dispatch, completing any pending PF control publication
-    /// except for `FREE` (which may retire a fenced channel while preserving any owed reply).
+    /// except for `FREE` or a confirming page-directory control (which may settle a PF hold while
+    /// preserving any owed reply).
     fn admit_request<B: VgpuHostBackend>(
         &mut self,
         function: u32,
         backend: &mut B,
     ) -> Result<(), i32> {
-        let may_settle = function == vgpu_func::FREE;
+        let may_settle = self.request_may_settle_publication(function);
         let pub_pending = backend.control_publication_pending();
         if !may_settle && pub_pending {
             self.try_complete_control_publication(backend)?;
@@ -2474,8 +2777,8 @@ impl VgpuSession {
         } else {
             let _ = backend.take_retired_control_publication_invalid_address();
             self.had_abandoned_rpc_reply |= self.replies.clear();
+            self.large_rpc_active = false;
         }
-        self.large_rpc_active = false;
         Ok(())
     }
 
@@ -2526,9 +2829,33 @@ impl VgpuSession {
             0,
             &mut hdr_bytes,
         )?;
+        if let Some((free, frame)) =
+            self.free_behind_pending_publication(&hdr_bytes, msg_buf_bytes, backend)
+        {
+            return self.free_behind_saved_reply(
+                free,
+                frame,
+                request_id,
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                resp_gpa,
+                backend,
+            );
+        }
         let decoded_hdr = RpcHeader::decode(&hdr_bytes).ok();
         let continuing = decoded_hdr.is_some_and(|h| h.function == vgpu_func::CONTINUATION_RECORD);
-        self.stage_frame_for_request(continuing)?;
+        self.stage_beside_owed_replies(
+            request_id,
+            decoded_hdr,
+            continuing,
+            msg_ap,
+            msg_gpa,
+            msg_bar2_off,
+            msg_buf_bytes,
+            backend,
+        )?;
         let staging = self.staging;
         let mut rpc = match decoded_hdr {
             Some(h) => h,
@@ -2623,6 +2950,7 @@ impl VgpuSession {
             }
             if chunk_len == remaining {
                 self.admit_request(self.large_rpc_hdr.function, backend)?;
+                self.large_rpc_active = false;
             }
             self.large_rpc_received += chunk_len;
             self.large_rpc_next_seq = self.large_rpc_next_seq.wrapping_add(1);
@@ -2779,7 +3107,11 @@ impl VgpuSession {
                         VGPU_MAX_RPC_FRAME_BYTES
                     };
                     if total <= max_allowed {
+                        if self.large_rpc_active && self.large_rpc_request_id != request_id {
+                            return Err(-16);
+                        }
                         self.large_rpc_active = true;
+                        self.large_rpc_request_id = request_id;
                         self.large_rpc_frame = staging;
                         self.large_rpc_hdr = rpc;
                         self.large_rpc_expected = total;
@@ -2822,6 +3154,76 @@ impl VgpuSession {
                 rpc.sequence,
                 err_status,
             );
+        }
+
+        if let Some(reply_len) =
+            self.short_page_directory_control_reply_len(rpc.function, payload_len)
+        {
+            if !self.replies.has_room() {
+                return Err(-16);
+            }
+            if !backend.control_publication_pending() {
+                self.large_rpc_active = false;
+            }
+            let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
+            rpc.length = reply_len as u32;
+            rpc.rpc_result = status;
+            if rpc.rpc_result_private == rpc_result::RPC_PENDING {
+                rpc.rpc_result_private = status;
+            }
+            let _ = rpc.encode(&mut self.frames[staging][..RPC_HEADER_BYTES]);
+            let reply = PendingRpcReply {
+                request_id,
+                reply_len,
+                stat_func: rpc.function,
+                stat_seq: rpc.sequence,
+                status,
+            };
+            let slot = self
+                .replies
+                .record_short_error(reply, &self.frames[staging][..reply_len])?;
+            return self.publish_owed_reply(
+                slot,
+                backend,
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                resp_gpa,
+            );
+        }
+
+        if rpc.function == vgpu_func::SET_GUEST_SYSTEM_INFO && payload_len >= 8 {
+            let payload = &self.frames[staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len];
+            if (rd_u32(payload, 0), rd_u32(payload, 4))
+                < (VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620)
+            {
+                rpc.rpc_result = rpc_result::NOT_SUPPORTED;
+                rpc.rpc_result_private = rpc_result::NOT_SUPPORTED;
+                let _ = rpc.encode(&mut self.frames[staging][..RPC_HEADER_BYTES]);
+                let reply = PendingRpcReply {
+                    request_id,
+                    reply_len: effective_len,
+                    stat_func: rpc.function,
+                    stat_seq: rpc.sequence,
+                    status: rpc_result::NOT_SUPPORTED,
+                };
+                let slot = if effective_len <= SHORT_ERROR_INLINE_BYTES {
+                    self.replies
+                        .record_short_error(reply, &self.frames[staging][..effective_len])?
+                } else {
+                    self.replies.record(reply, ReplyBody::FrameError(staging))?
+                };
+                return self.publish_owed_reply(
+                    slot,
+                    backend,
+                    msg_ap,
+                    msg_gpa,
+                    msg_bar2_off,
+                    msg_buf_bytes,
+                    resp_gpa,
+                );
+            }
         }
 
         if !is_known_rpc_function(rpc.function) {
@@ -2874,6 +3276,12 @@ impl VgpuSession {
                 }
                 let guest_major = rd_u32(payload, 0);
                 let guest_minor = rd_u32(payload, 4);
+                if (guest_major, guest_minor)
+                    < (VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620)
+                {
+                    rpc.rpc_result_private = rpc_result::NOT_SUPPORTED;
+                    return rpc_result::NOT_SUPPORTED;
+                }
                 self.negotiated_vgx_major = guest_major.min(VGX_MAJOR_VERSION_NUMBER_620);
                 self.negotiated_vgx_minor = if guest_major <= VGX_MAJOR_VERSION_NUMBER_620 {
                     guest_minor
@@ -6006,9 +6414,12 @@ mod tests {
         assert!(!r.holds(0) && !r.clear() && !r.acknowledged(0) && !r.acknowledged(99));
         assert!(r.spare_frames().eq([0, 1, 2]));
 
-        let saved = ReplyBody::dispatched(vf::GSP_RM_CONTROL, 0);
-        let free = ReplyBody::dispatched(vf::FREE, 1);
+        let saved = ReplyBody::dispatched(vf::GSP_RM_CONTROL, 0, false);
+        let free = ReplyBody::dispatched(vf::FREE, 1, true);
+        let recovery = ReplyBody::dispatched(vf::RM_API_CONTROL, 3, true);
         assert_eq!((saved.frame(), free.frame()), (Some(0), Some(1)));
+        assert!(matches!(free, ReplyBody::Free(1)) && matches!(recovery, ReplyBody::Recovery(3)));
+        assert_eq!(recovery.frame(), Some(3));
         assert_eq!((err.frame(), ReplyBody::ShortError.frame()), (None, None));
         assert_eq!(ReplyBody::FrameError(2).frame(), Some(2));
 
@@ -6223,17 +6634,109 @@ mod tests {
         );
         assert_eq!(send(&mut session, &mut b, 91, &frame), Err(-16));
         assert!(b.ctrl_calls == 1 && session.has_pending_rpc_reply());
-        // An unadmitted unknown-function error ack while `91` is saved and fenced must not discard `91`.
+        // A non-settling request while `91` is saved and fenced is refused unread before staging
+        // consumes a reply slot, leaving `91` owed and `pub_pending` latched.
         let mut bad_f = [0u8; RPC_HEADER_BYTES];
         RpcHeader::request(0xdead_beef, 0, 77, 1)
             .encode(&mut bad_f[..RPC_HEADER_BYTES])
             .unwrap();
-        assert_eq!(send(&mut session, &mut b, 90, &bad_f), Ok(()));
-        assert_eq!(
-            session.stats.last_rpc_result,
-            rpc_result::RPC_UNKNOWN_FUNCTION
-        );
+        assert_eq!(send(&mut session, &mut b, 90, &bad_f), Err(-16));
         assert!(b.ctrl_calls == 1 && b.pub_pending && session.has_pending_rpc_reply());
+        // A spurious/mismatched CONTINUATION_RECORD must also be rejected without calling
+        // complete_control_publication(), leaving the pending publication and saved reply intact.
+        let mut bad_cont = [0u8; RPC_HEADER_BYTES + 16];
+        RpcHeader::request(vgpu_func::CONTINUATION_RECORD, 16, 99, 1)
+            .encode(&mut bad_cont[..RPC_HEADER_BYTES])
+            .unwrap();
+        b.clear_on_err = true;
+        assert_eq!(send(&mut session, &mut b, 86, &bad_cont), Err(-16));
+        assert!(b.pub_pending && session.replies.find(91).is_some());
+        b.clear_on_err = false;
+        // Short SET_PAGE_DIRECTORY control and RM_API_CONTROL UNSET_PAGE_DIRECTORY bypass the
+        // pending publication gate and leave `91` saved.
+        let mut short_pd = [0u8; RPC_HEADER_BYTES + 0x28 + 16];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 16, 78, 1)
+            .encode(&mut short_pd[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut short_pd,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut short_pd, RPC_HEADER_BYTES + 0x10, 16);
+        assert_eq!(send(&mut session, &mut b, 88, &short_pd), Ok(()));
+        assert!(b.pub_pending && session.replies.saved().is_some());
+        let mut rm_unset = [0u8; RPC_HEADER_BYTES + 0x20 + 4];
+        RpcHeader::request(vgpu_func::RM_API_CONTROL, 0x20 + 4, 79, 1)
+            .encode(&mut rm_unset[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut rm_unset,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut rm_unset, RPC_HEADER_BYTES + 0x18, 4);
+        assert_eq!(send(&mut session, &mut b, 89, &rm_unset), Ok(()));
+        assert!(b.pub_pending && session.replies.saved().is_some());
+        // A full-size SET_PAGE_DIRECTORY control, past the inline error buffer, is a recovery reply: it is
+        // published at once and acknowledging it leaves `91` owed.
+        let mut full_pd = [0u8; RPC_HEADER_BYTES + 0x28 + 0x40];
+        RpcHeader::request(vgpu_func::GSP_RM_CONTROL, 0x28 + 0x40, 98, 1)
+            .encode(&mut full_pd[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut full_pd,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut full_pd, RPC_HEADER_BYTES + 0x10, 0x40);
+        assert_eq!(send(&mut session, &mut b, 98, &full_pd), Ok(()));
+        assert!(b.ctrl_calls == 4 && b.pub_pending && session.replies.find(91).is_some());
+        // The same recovery control reassembled from a fragmented primary and a continuation is also
+        // published at once, and `91` stays owed.
+        let mut frag_pd = [0u8; VGPU_MAX_SINGLE_RPC_BYTES];
+        RpcHeader::request(
+            vgpu_func::GSP_RM_CONTROL,
+            (VGPU_MAX_SINGLE_RPC_BYTES - RPC_HEADER_BYTES) as u32,
+            20,
+            1,
+        )
+        .encode(&mut frag_pd[..RPC_HEADER_BYTES])
+        .unwrap();
+        wr_u32(
+            &mut frag_pd,
+            RPC_HEADER_BYTES + 0x08,
+            CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+        );
+        wr_u32(&mut frag_pd, RPC_HEADER_BYTES + 0x10, 4200);
+        assert_eq!(send(&mut session, &mut b, 99, &frag_pd), Ok(()));
+        // A competing fragmented non-recovery primary must return -16 before attempting
+        // try_complete_control_publication(), leaving both the continuation and pub_pending intact.
+        let mut comp_frag = [0u8; VGPU_MAX_SINGLE_RPC_BYTES];
+        RpcHeader::request(
+            vgpu_func::GSP_RM_CONTROL,
+            (VGPU_MAX_SINGLE_RPC_BYTES - RPC_HEADER_BYTES) as u32,
+            22,
+            1,
+        )
+        .encode(&mut comp_frag[..RPC_HEADER_BYTES])
+        .unwrap();
+        wr_u32(&mut comp_frag, RPC_HEADER_BYTES + 0x10, 4200);
+        b.clear_on_err = true;
+        assert_eq!(send(&mut session, &mut b, 101, &comp_frag), Err(-16));
+        assert!(session.large_rpc_active && b.pub_pending && session.replies.find(91).is_some());
+        b.clear_on_err = false;
+        let mut cont = [0u8; RPC_HEADER_BYTES + 176];
+        RpcHeader::request(vgpu_func::CONTINUATION_RECORD, 176, 21, 1)
+            .encode(&mut cont[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(send(&mut session, &mut b, 100, &cont), Ok(()));
+        assert!(
+            b.ctrl_calls == 5
+                && b.pub_pending
+                && !session.large_rpc_active
+                && session.replies.find(91).is_some()
+        );
         // FREE bypasses the fenced publication while `91` stays owed, clearing the latch and
         // latching `retired_invalid`; retrying `91` then rewrites the saved reply to INVALID_ADDRESS.
         let mut free_f = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
@@ -6243,7 +6746,7 @@ mod tests {
         assert_eq!(send(&mut session, &mut b, 92, &free_f), Ok(()));
         assert!(b.inner.free_count == 1 && !b.pub_pending && session.has_pending_rpc_reply());
         assert_eq!(send(&mut session, &mut b, 91, &frame), Ok(()));
-        assert!(b.ctrl_calls == 1 && !session.has_pending_rpc_reply());
+        assert!(b.ctrl_calls == 5 && !session.has_pending_rpc_reply());
         let (mut out, mut rid) = ([0u8; RPC_HEADER_BYTES + 0x28], [0u8; 4]);
         b.read_guest_mem(MSG_GPA, &mut out).unwrap();
         b.read_guest_mem(RESP_GPA, &mut rid).unwrap();
@@ -6268,7 +6771,7 @@ mod tests {
         b.clear_on_err = false;
         assert_eq!(send(&mut session, &mut b, 94, &frame), Ok(()));
         assert!(!session.has_pending_rpc_reply());
-        // Resending a fragmented primary cleanly restarts an incomplete continuation.
+        // A competing fragmented primary returns -16 without replacing an active continuation.
         let mut frag = [0u8; 4096];
         RpcHeader::request(
             vgpu_func::GSP_RM_CONTROL,
@@ -6280,7 +6783,73 @@ mod tests {
         .unwrap();
         wr_u32(&mut frag, RPC_HEADER_BYTES + 0x10, 4600);
         assert_eq!(send(&mut session, &mut b, 93, &frag), Ok(()));
-        assert_eq!(send(&mut session, &mut b, 93, &frag), Ok(()));
+        assert_eq!(send(&mut session, &mut b, 95, &frag), Err(-16));
+        // SET_GUEST_SYSTEM_INFO < 620 is rejected pre-admission via ShortError and FrameError.
+        let mut old_small = [0u8; RPC_HEADER_BYTES + 16];
+        RpcHeader::request(vgpu_func::SET_GUEST_SYSTEM_INFO, 16, 10, 1)
+            .encode(&mut old_small[..RPC_HEADER_BYTES])
+            .unwrap();
+        wr_u32(
+            &mut old_small,
+            RPC_HEADER_BYTES,
+            VGX_MAJOR_VERSION_NUMBER_620,
+        );
+        wr_u32(
+            &mut old_small,
+            RPC_HEADER_BYTES + 4,
+            VGX_MINOR_VERSION_NUMBER_620 - 1,
+        );
+        assert_eq!(send(&mut session, &mut b, 96, &old_small), Ok(()));
+        assert_eq!(session.stats.last_rpc_result, rpc_result::NOT_SUPPORTED);
+        let mut old_large = [0u8; RPC_HEADER_BYTES + SHORT_ERROR_INLINE_BYTES];
+        RpcHeader::request(
+            vgpu_func::SET_GUEST_SYSTEM_INFO,
+            SHORT_ERROR_INLINE_BYTES as u32,
+            11,
+            1,
+        )
+        .encode(&mut old_large[..RPC_HEADER_BYTES])
+        .unwrap();
+        wr_u32(
+            &mut old_large,
+            RPC_HEADER_BYTES,
+            VGX_MAJOR_VERSION_NUMBER_620 - 1,
+        );
+        wr_u32(&mut old_large, RPC_HEADER_BYTES + 4, 0xff);
+        assert_eq!(send(&mut session, &mut b, 97, &old_large), Ok(()));
+        assert_eq!(session.stats.last_rpc_result, rpc_result::NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn set_guest_system_info_negotiates_guest_minor_at_major_620() {
+        let mut session = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 << 20, None));
+        let mut b = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut session, &mut b);
+        let mut negotiate = |id: u32, major: u32, minor: u32| {
+            let mut f = [0u8; RPC_HEADER_BYTES + 0x10];
+            RpcHeader::request(vgpu_func::SET_GUEST_SYSTEM_INFO, 0x10, id, 1)
+                .encode(&mut f[..RPC_HEADER_BYTES])
+                .unwrap();
+            wr_u32(&mut f, RPC_HEADER_BYTES, major);
+            wr_u32(&mut f, RPC_HEADER_BYTES + 4, minor);
+            let mut rid = [0u8; 4];
+            wr_u32(&mut rid, 0, id);
+            b.write_guest_mem(CTRL_GPA + 4, &rid).unwrap();
+            b.write_guest_mem(MSG_GPA, &f).unwrap();
+            session
+                .handle_doorbell(doorbell_handle::VF_RPC_MESSAGE, &mut b)
+                .unwrap();
+            (session.negotiated_vgx_major, session.negotiated_vgx_minor)
+        };
+        // A guest at major 620 keeps its own minor; a newer major is clamped to 620 with the 620 minor.
+        assert_eq!(
+            negotiate(1, VGX_MAJOR_VERSION_NUMBER_620, 0x20),
+            (VGX_MAJOR_VERSION_NUMBER_620, 0x20)
+        );
+        assert_eq!(
+            negotiate(2, VGX_MAJOR_VERSION_NUMBER_620 + 1, 0x01),
+            (VGX_MAJOR_VERSION_NUMBER_620, VGX_MINOR_VERSION_NUMBER_620)
+        );
     }
 
     #[test]

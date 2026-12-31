@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #include <linux/jiffies.h>
 #include <linux/time64.h>
 #include <linux/ktime.h>

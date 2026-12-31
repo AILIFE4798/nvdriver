@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 MSENC (`OBJMSENC` instances 0..=1) owner and shared channel-context transaction in `580.178.04`.
 
 use crate::rmapi::status::{

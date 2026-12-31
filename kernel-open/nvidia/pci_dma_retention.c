@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_DMA_HOST_FIXTURE)
 #include <linux/device/bus.h>
 #include <linux/dma-mapping.h>
@@ -89,6 +89,7 @@ static void nv_rs_pci_free_claim(struct nv_rs_pci_claim *claim)
 
     if (claim->bar2) pci_iounmap(pdev, claim->bar2);
     if (claim->bar1_wc) iounmap(claim->bar1_wc);
+    if (claim->bar2_wc) iounmap(claim->bar2_wc);
     if (claim->bar1) pci_iounmap(pdev, claim->bar1);
     pci_iounmap(pdev, claim->bar0);
     if (pci_is_enabled(pdev))

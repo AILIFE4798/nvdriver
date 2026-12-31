@@ -1012,6 +1012,15 @@ impl TickPace {
     const FAST_TICKS: u8 = 4;
     const SLOW_WORK: u8 = 5 * Self::FAST_TICKS;
 
+    /// Normal governor interval, including while a faster P8 activity poll is armed.
+    pub const fn interval_us(&self) -> u32 {
+        if self.fast {
+            Self::NORMAL_TICK_US / Self::FAST_TICKS as u32
+        } else {
+            Self::NORMAL_TICK_US
+        }
+    }
+
     /// Starts a tick. Returns whether it is the one of this second that does the slow work.
     pub const fn start(&mut self) -> bool {
         self.elapsed += if self.fast { 1 } else { Self::FAST_TICKS };
