@@ -100,7 +100,44 @@ pub struct Pass {
 fn pending<S: Io>(io: &mut S) -> Result<u32, NvStatus> {
     let status = io.read32(IRQSTAT)?;
     let mask = io.read32(IRQMASK)?;
-    Ok(io.read32(IRQDEST)? & status & mask)
+    let dest = io.read32(IRQDEST)?;
+    // Replacement guard: masking a BAR0 fault can turn it into a plausible
+    // HALT. Check the raw words before dispatching or acknowledging anything.
+    if [status, mask, dest]
+        .into_iter()
+        .any(super::bar0_poll::is_pri_fault_word)
+    {
+        return Err(super::stage::GPU_IS_LOST);
+    }
+    Ok(dest & status & mask)
+}
+
+fn dispatch_before_halt<S: Io>(
+    io: &mut S,
+    transport: &mut Transport,
+    reply: &mut [u8],
+    pass: &mut Pass,
+) -> Result<bool, NvStatus> {
+    if pass.pending & BIT_EXTERNAL_ERROR != 0 {
+        io.state_dump(DUMP_KIND)?;
+        let value = io.read32(EXTERNAL_ERROR)?;
+        io.write32(EXTERNAL_ERROR, value & 0x7fff_ffff)?;
+    }
+    let mut serviced = false;
+    if pass.pending & BIT_MESSAGE != 0 {
+        if io.read32(MAILBOX0)? == MAILBOX_MARKER {
+            io.write32(MAILBOX0, 0)?;
+            pass.marker = true;
+        } else {
+            serviced = true;
+            if transport.is_ready() {
+                transport.receive(io, reply)?;
+            } else {
+                pass.init = Some(transport.receive_init(io)?);
+            }
+        }
+    }
+    Ok(serviced)
 }
 
 /// One call of the class's interrupt service.  `reply` receives the reply of
@@ -125,28 +162,19 @@ pub fn service<S: Io>(
     if pass.pending == 0 {
         return Ok(pass);
     }
-    if pass.pending & BIT_EXTERNAL_ERROR != 0 {
-        io.state_dump(DUMP_KIND)?;
-        let value = io.read32(EXTERNAL_ERROR)?;
-        io.write32(EXTERNAL_ERROR, value & 0x7fff_ffff)?;
-    }
-    let mut serviced = false;
-    if pass.pending & BIT_MESSAGE != 0 {
-        if io.read32(MAILBOX0)? == MAILBOX_MARKER {
-            io.write32(MAILBOX0, 0)?;
-            pass.marker = true;
-        } else {
-            serviced = true;
-            if transport.is_ready() {
-                transport.receive(io, reply)?;
-            } else {
-                pass.init = Some(transport.receive_init(io)?);
-            }
-        }
-    }
-    if pass.pending & BIT_HALT != 0 {
-        io.halted()?;
-    }
+    // _nv052510rm tests the saved HALT bit independently of MESSAGE's
+    // result. Attempt the callback once, preserving the first error and
+    // withholding IRQSCLR on failure. Only the runtime CPUCTL check can
+    // establish a halt for the wake margin and one-shot ICD dump.
+    let dispatch = dispatch_before_halt(io, transport, reply, &mut pass);
+    let halt = if pass.pending & BIT_HALT != 0 {
+        io.halted()
+    } else {
+        Ok(())
+    };
+    transport.pass_halt_err = halt.err();
+    let serviced = dispatch?;
+    halt?;
     io.write32(IRQSCLR, pass.pending)?;
     if serviced {
         if !transport.is_ready() {

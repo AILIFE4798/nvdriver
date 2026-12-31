@@ -1,0 +1,19 @@
+# Check out every text file with LF line endings on every platform. Several tests read source
+# files and match multi-line snippets, and the shell and Python tools run with LF; a Windows
+# checkout with core.autocrlf=true would otherwise turn them into CRLF and fail those tests.
+#
+# An existing checkout made with core.autocrlf=true still holds CRLF copies after it pulls this
+# file, and the evidence trees below can then show as modified. Re-check it out once, keeping
+# local work aside *before* the pull (a stash taken afterwards would also capture those CRLF
+# copies and put them back):
+#   git stash push            # before pulling this file; skip when nothing is modified
+#   git pull
+#   git rm --cached -r -q . && git reset --hard
+#   git stash pop             # only if you stashed above
+* text=auto eol=lf
+
+# Evidence trees are recorded output and stay byte-for-byte as recorded (AGENTS.md section 3).
+reports/** -text
+captures/** -text
+analysis/** -text
+licenses/** -text

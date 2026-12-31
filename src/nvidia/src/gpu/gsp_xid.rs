@@ -18,7 +18,8 @@
 //! Observed stock line on TU117 `[O]`: `NVRM: Xid (PCI:0000:01:00): 31, pid=3730, name=cuda-soak-fault, channel
 //! 0x0000000a, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_0 faulted @ 0xde_adbe0000. ...`
 
-use crate::le::{get, idx};
+use crate::gpu::gsp_event;
+use crate::le::idx;
 
 /// `ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT`.
 pub const XID_MMU_FAULT: u32 = 31;
@@ -60,15 +61,15 @@ pub struct RcTriggered {
 }
 
 impl RcTriggered {
-    /// `None` when the payload ends before `mmuFaultAddrHi`.
+    /// A 580.178.04 record (`gsp_event::base::BASE`), through [`gsp_event::decode`]; `None` when it is shorter than
+    /// its structure. The kernel decodes each release's records in that release's layout
+    /// ([`gsp_event::RcTriggered::xid_report`]).
     pub fn parse(p: &[u8]) -> Option<Self> {
-        Some(Self {
-            engine: get::u32(p, 0x00)?,
-            chid: get::u32(p, 0x04)?,
-            gfid: get::u32(p, 0x08)?,
-            xid: get::u32(p, 0x10)?,
-            fault_va: u64::from(get::u32(p, 0x20)?) << 32 | u64::from(get::u32(p, 0x1c)?),
-        })
+        let base = &gsp_event::base::BASE;
+        match gsp_event::decode(base, base.event("RC_TRIGGERED")?, p) {
+            gsp_event::Event::RcTriggered(rc) => Some(rc.xid_report()),
+            _ => None,
+        }
     }
 }
 
@@ -84,18 +85,14 @@ pub struct OsErrorLog<'a> {
 }
 
 impl<'a> OsErrorLog<'a> {
-    /// `None` when the payload ends before `errString`; the text stops at its NUL or after 0x100 bytes.
+    /// A 580.178.04 record (`gsp_event::base::BASE`), through [`gsp_event::decode`]; `None` when the payload ends
+    /// before `errString`. The text stops at its NUL or after 0x100 bytes.
     pub fn parse(p: &'a [u8]) -> Option<Self> {
-        let tail = p.get(0x10..)?;
-        let tail = &tail[..tail.len().min(TEXT_BYTES)];
-        let len = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
-        Some(Self {
-            xid: get::u32(p, 0x00)?,
-            prev_xid: get::u32(p, 0x04)?,
-            runlist: get::u32(p, 0x08)?,
-            chid: get::u32(p, 0x0c)?,
-            text: &tail[..len],
-        })
+        let base = &gsp_event::base::BASE;
+        match gsp_event::decode(base, base.event("OS_ERROR_LOG")?, p) {
+            gsp_event::Event::OsErrorLog(e) => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -400,6 +397,14 @@ impl XidQueue {
         LogPush::Queued
     }
 
+    /// The fast-path record (`ROBUST_CHANNEL_FAST_PATH_ERROR`), which 580.178.04's `_kgspRpcRCTriggered` only
+    /// acknowledges (kernel_gsp.c:602-611): GSP-RM sends it once the RC records before it were processed, so an error
+    /// log whose RC has not come by then gets none, and the next RC of its (Xid, ChID) is a new error with its own
+    /// line. [`Self::push_rc_triggered`] does the same with the record when it is given one.
+    pub fn fast_path_rc(&mut self) {
+        self.texted = false;
+    }
+
     /// Queues a report built from an RC, unless the error log already carried this (Xid, ChID) or the RC is the
     /// fast-path ack. A queued error log of the same (Xid, ChID) with empty text takes the RC's details instead (it
     /// keeps its `preemptiveRemovalPreviousXid`). `false` when nothing was queued.
@@ -615,27 +620,27 @@ pub fn format_line(out: &mut [u8], gpu_id: u32, r: &XidReport, owner: Option<Own
 }
 
 /// A byte line that stops at the end of its buffer.
-struct Line<'a> {
-    out: &'a mut [u8],
-    len: usize,
+pub(super) struct Line<'a> {
+    pub(super) out: &'a mut [u8],
+    pub(super) len: usize,
 }
 
 impl Line<'_> {
-    fn byte(&mut self, c: u8) {
+    pub(super) fn byte(&mut self, c: u8) {
         if let Some(slot) = self.out.get_mut(self.len) {
             *slot = c;
             self.len += 1;
         }
     }
 
-    fn put(&mut self, s: &[u8]) {
+    pub(super) fn put(&mut self, s: &[u8]) {
         for &c in s {
             self.byte(c);
         }
     }
 
     /// `%u`.
-    fn dec(&mut self, v: u32) {
+    pub(super) fn dec(&mut self, v: u32) {
         let mut div = 1_000_000_000u32;
         while div > 1 && v / div == 0 {
             div /= 10;
@@ -647,7 +652,7 @@ impl Line<'_> {
     }
 
     /// `%0{width}x`.
-    fn hex(&mut self, v: u64, width: u32) {
+    pub(super) fn hex(&mut self, v: u64, width: u32) {
         let mut digits = 1u32;
         while digits < 16 && v >> (4 * digits) != 0 {
             digits += 1;

@@ -39,25 +39,31 @@ constructor, and trees deeper than client -> child cannot be built here; the fre
 for such trees is not covered by this oracle (see the implementation notes).
 """
 import json
+import hashlib
+import os
 import struct
 import sys
+from _survey_inputs import resolve_repository_transcript
 
 
 def _require(condition, message=None):
     if not condition:
         raise AssertionError(message if message is not None else 'check failed')
 
-from unicorn import UC_HOOK_CODE
-from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RSI
+try:
+    from unicorn import UC_HOOK_CODE
+    from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RSI
+    _UNICORN_IMPORT_ERROR = None
+except ImportError as error:
+    UC_HOOK_CODE = UC_X86_REG_RDI = UC_X86_REG_RDX = UC_X86_REG_RSI = None
+    _UNICORN_IMPORT_ERROR = error
 
 from rmapi_binary_emulator import DIGEST, ROOT, STOP, Emulator
 
 LOCK = STOP + 0x800
 OUT = ROOT / "target/rmapi"
 
-E = Emulator()
-if "DEBUG" in sys.argv:
-    E.trace_calls()
+E = None
 state = {"admin": 0, "diag": [], "purge": 0, "gpu_flags": {}, "called": None, "freed": [],
          "generator": None}
 
@@ -160,7 +166,7 @@ FIXTURES = {
     "_nv030277rm": lambda a: state["gpu_flags"].get(a[0], {}).get("kind", 0),
     "_nv030607rm": lambda a: 1, "_nv030593rm": lambda a: 0,
 }
-HOOKS = {name: E.install(name, handler) for name, handler in FIXTURES.items()}
+HOOKS = {}
 
 
 def observe_free(emu, address, size, unused):
@@ -175,13 +181,37 @@ def observe_generator(emu, address, size, unused):
                           E.q(client + 0xb0))
 
 
-E.cpu.hook_add(UC_HOOK_CODE, observe_free, begin=E.by_name["_nv019537rm"],
-               end=E.by_name["_nv019537rm"])
-E.cpu.hook_add(UC_HOOK_CODE, observe_generator, begin=E.by_name["_nv019538rm"],
-               end=E.by_name["_nv019538rm"])
+SERVER = SYSTEM_SLOT = None
 
-SERVER = E.by_name["_nv029076rm"]
-SYSTEM_SLOT = E.by_name["_nv029075rm"]
+
+def initialize_emulator():
+    global E, HOOKS, SERVER, SYSTEM_SLOT
+    if E is not None:
+        return
+    if _UNICORN_IMPORT_ERROR is not None:
+        error = RuntimeError("Unicorn (`unicorn`) is required to run the RMAPI oracle")
+        raise error from _UNICORN_IMPORT_ERROR
+    emulator = Emulator()
+    if "DEBUG" in sys.argv:
+        emulator.trace_calls()
+    hooks = {name: emulator.install(name, handler) for name, handler in FIXTURES.items()}
+    emulator.cpu.hook_add(UC_HOOK_CODE, observe_free,
+                          begin=emulator.by_name["_nv019537rm"],
+                          end=emulator.by_name["_nv019537rm"])
+    emulator.cpu.hook_add(UC_HOOK_CODE, observe_generator,
+                          begin=emulator.by_name["_nv019538rm"],
+                          end=emulator.by_name["_nv019538rm"])
+    server = emulator.by_name["_nv029076rm"]
+    system_slot = emulator.by_name["_nv029075rm"]
+    E, HOOKS, SERVER, SYSTEM_SLOT = emulator, hooks, server, system_slot
+
+
+try:
+    initialize_emulator()
+except (FileNotFoundError, RuntimeError, ValueError):
+    if (_UNICORN_IMPORT_ERROR is None and __name__ != "__main__"
+            and (os.environ.get("NV_KERNEL_O_BINARY") or os.environ.get("NV_RS_RM_OBJECT"))):
+        raise
 
 
 def setup(probed=(), attached=()):
@@ -754,7 +784,7 @@ CE_STAGES = ("objce-preinit", "kce-init", "objce-init", "objce-preload", "kce-lo
 STAGE_FIXTURES = {"os_delay_us": lambda a: 0,
                   "os_get_monotonic_tick_resolution_ns": lambda a: 1000000}
 BAR0 = 0x7000000000
-TRANSCRIPT = ROOT / "target/trace/b3-bar0.txt"
+TRANSCRIPT = resolve_repository_transcript(ROOT)
 # Registers the attach reads, by reader (see the implementation notes, slice 2).
 ATTACH_REGISTERS = (0x0, 0x4, 0xa00, 0x88000, 0x88008, 0x8802c, 0x88084, 0x1373a0, 0x21c04,
                     0x21434, 0x10ac08, 0x15f8, 0x140)
@@ -777,15 +807,21 @@ SWEEP_REGISTERS = (0x200, 0x1074, 0x1100, 0x2004, *range(0x2390, 0x23c8, 4), 0x2
                    0x214f8, 0x21510, 0x21580, 0x21c04, 0x21ed4, 0x22400,
                    *range(0x22700, 0x22800, 4), 0x1373a0, *range(0xa00000, 0xa000dc, 4))
 _first_reads = {}
+_first_reads_identity = None
 
 
 def first_reads():
     """First read of every register in the physical transcript of 0000:b3:00.0."""
-    if not _first_reads:
-        for line in TRANSCRIPT.read_text().splitlines():
+    global _first_reads_identity
+    raw = TRANSCRIPT.read_bytes()
+    identity = (str(TRANSCRIPT), hashlib.sha256(raw).hexdigest())
+    if _first_reads_identity != identity:
+        _first_reads.clear()
+        for line in raw.decode().splitlines():
             parts = line.split()
             if parts[0] == "R":
                 _first_reads.setdefault(int(parts[1], 16), int(parts[2], 16))
+        _first_reads_identity = identity
     return _first_reads
 
 
@@ -1387,7 +1423,7 @@ def slice3c_sequences(client, good, pattern):
         case.initialized(1)
         _, device = case.alloc(client, client, 0, 0x80, params=good)
         _, subdevice = case.alloc(client, device, 0, 0x2080, params=bytes(4))
-        engines = lambda obj=subdevice, size=340, block=None, **keywords: case.control(
+        engines = lambda obj=subdevice, size=340, block=None, _case=case, **keywords: _case.control(
             client, obj, 0x20800170, params=(pattern[:size] if block is None else block),
             **keywords)
         if registers is None:
@@ -1796,7 +1832,7 @@ def slice3_sequences(client, good, pattern):
         for poke in pokes:
             case.poke(*poke)
         run(device, 0x801402, 3)
-        for poke, value in zip(pokes, saved):
+        for poke, value in zip(pokes, saved, strict=True):
             case.poke(*poke[:3], value)
     run(subdevice, 0x801402, 3)
     run(device, 0x801402, 4)
@@ -1896,6 +1932,11 @@ def _verify_or_write_oracle(path, text, check, label):
 
 
 def main():
+    try:
+        initialize_emulator()
+    except (FileNotFoundError, RuntimeError, ValueError) as error:
+        print(f"SKIP (RMAPI oracle not checked): {error}")
+        return 2
     check = "--check" in sys.argv
     lines = ["# Original RM API escape path under instruction emulation; see "
              "tools/check_rmapi_binary.py", f"# original sha256 {DIGEST}"]
@@ -1924,4 +1965,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

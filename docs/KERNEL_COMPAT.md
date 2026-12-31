@@ -1,6 +1,26 @@
 # Kernel-version compat guards
 
-Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.3+.
+Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.4+.
+
+## ARM64 shadow call stack builds
+
+When the kernel enables `CONFIG_SHADOW_CALL_STACK`, the Rust core library must reserve x18 too. Install the pinned compiler's sources and populate Cargo's build-std cache once from the repository root.
+
+```sh
+rustup component add rust-src
+RUSTC_BOOTSTRAP=1 cargo -Zbuild-std=core build --locked --release --target aarch64-unknown-none -p nv-rs-abi
+```
+
+The normal `make modules` build and standalone codegen audits use that cache offline. Each configuration gets a private sysroot. Make prepares its `core` and `compiler_builtins` before the first Rust compilation, even when an audit runs before `make modules`. A missing Cargo cache entry stops the build.
+
+To exercise both direct compilation paths on an ARM64 SCS host, run these commands in a fresh checkout after populating the Cargo cache. The nonempty flag selects the architecture audit's direct compilation path.
+
+```sh
+make -f tests/software-manager/codegen.mk
+RUST_KERNEL_EXTRA_FLAGS=-Cdebuginfo=0 sh tools/test_gpu_arch_codegen.sh
+```
+
+With SCS enabled, the module checker reserves x18 and permits only the standard link-register push and pop through it. The checker also rejects NEON/FP use, memory helper calls and excessive stack frames. A successful build establishes no hardware result.
 
 ## Stock-parity version-independent patterns
 
@@ -8,13 +28,15 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 - **`.llseek` omitted (`NULL`)** across `diagnostic.c`, `gpu_owner.c`, `uvm_node.c`, and `rmapi_node.c` (×2): matches stock `nvidia_fops` (`nv.c:227`) and `uvm_fops` (`uvm.c:1076`). Returns `-ESPIPE` on every kernel version (5.15–7.3+) without referencing the removed `no_llseek` macro (gone in v6.12).
 - **`container_of()` for `struct timer_list`** in `nano_timer_adapter.c`: matches stock `common/inc/nv-timer.h:39` and works on every kernel version without `from_timer` / `timer_container_of` (v6.16) guards.
+- **The VMA flags themselves instead of `VM_SPECIAL` and `is_vm_hugetlb_page()`** in `hmm_adapter.c` (`nv_rs_hmm_must_use_sysmem`): 7.4 dropped the first and renamed the second to `vma_is_hugetlb()` (stock 620.85.02 conftest `NV_VMA_IS_HUGETLB_PRESENT`). The flags have the same names on every supported kernel.
+- **An own declaration of `vfs_path_lookup()`** in `uvm_node.c`: every supported kernel exports it, but `linux/namei.h` declares it only from 6.4 (Ubuntu 22.04's 5.15 has the declaration too; RHEL 9 and Debian 12 do not). Repeating an identical declaration needs no guard.
 - **`#if defined(MAX_PAGE_ORDER)`** in `rom_fw_adapter.c`: matches stock `common/inc/nv-linux.h:335` (`order > MAX_PAGE_ORDER` on ≥6.8, `order >= MAX_ORDER` on older kernels and distro backports).
 
 ## Version guards
 
 | Symbol | Boundary | Site |
 |---|---|---|
-| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `rmapi_node.c` ×4, `uvm_node.c` ×1, `nvidia_rs_drm.c` ×2 |
+| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `nvidia/nv_rs_vm_flags.h` (`nv_rs_vm_flags_set` / `nv_rs_vm_flags_clear`), used by `rmapi_node.c`, `uvm_node.c`; `dmabuf_p2p.c` ×1, `nvidia_rs_drm.c` ×4 |
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | `#ifndef PCI_IRQ_INTX` (6.10 & RHEL 9.8) | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
 | `MODULE_IMPORT_NS` (`DMA_BUF` / `"DMA_BUF"`) | **5.16** / `RHEL_RELEASE_CODE` (ident), **6.13** (string) | `dmabuf_p2p.c`, `nvidia_rs_drm.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** | `nano_timer_adapter.c` |
@@ -25,30 +47,44 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `drm_driver.date` (field removed) | **6.14** | `nvidia-drm/nvidia_rs_drm.c` |
 | `<linux/aperture.h>` vs `<drm/drm_aperture.h>` (`aperture_remove_conflicting_pci_devices`) | **6.2** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_LINUX_APERTURE_H` / `NV_RS_HAVE_DRM_APERTURE_H`) |
 | `drm_client_setup` (`<drm/clients/drm_client_setup.h>` / `<drm/drm_client_setup.h>` vs `drm_fbdev_ttm_setup` / `drm_fbdev_generic_setup`) | **6.12 / 6.13** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H`, etc.) |
+| `<drm/drm_fb_helper.h>` → `<drm/clients/drm_fbdev_helper.h>` (`struct drm_fb_helper`, same name) | **7.4** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_CLIENTS_FBDEV_HELPER_H` from `kernel-open/compat_probes.mk`) |
 | `drm_mode_config_funcs.fb_create` & `drm_helper_mode_fill_fb_struct` `info` parameter | **6.17** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO`) |
 | `drm_gem_object_funcs.vmap` `struct iosys_map` / `<linux/iosys-map.h>` | **5.18** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_IOSYS_MAP` / `NV_RS_HAVE_LINUX_IOSYS_MAP_H`) |
 | `struct drm_atomic_state` → `struct drm_atomic_commit` in the plane / CRTC atomic helper callbacks | definition in `drm_atomic.h` (seen in **7.3**) | `nvidia-drm/nvidia_rs_drm.c` ×5 (via `NV_RS_HAVE_DRM_ATOMIC_COMMIT` from `kernel-open/compat_probes.mk`) |
+| `drm_plane_funcs.reset` / `drm_crtc_funcs.reset` + `drm_atomic_helper_{plane,crtc}_reset` → `.atomic_create_state` + `drm_atomic_helper_{plane,crtc}_create_state` | declaration in `drm_atomic_state_helper.h` (hook added in **7.3**, `.reset` removed in **7.4**) | `nvidia-drm/nvidia_rs_drm.c` ×2 (via `NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE` from `kernel-open/compat_probes.mk`) |
 | `drm_connector_helper_funcs.mode_valid` `const struct drm_display_mode *` | **6.15** (`drm_modeset_helper_vtables.h`) | `nvidia-drm/nvidia_rs_drm.c` (`nv_rs_conn_mode_valid`, via `NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST`) |
 | `struct drm_connector::eld_mutex` | declaration in `drm/drm_connector.h` (**6.6**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_CONN_ELD_MUTEX` from `kernel-open/compat_probes.mk`) |
 | `struct drm_display_info::has_audio` | declaration in `drm/drm_connector.h` (**6.5**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO` from `kernel-open/compat_probes.mk`, fallback `drm_detect_monitor_audio`) |
 | `drm_plane_helper_funcs.atomic_async_check` `bool flip` parameter | declaration in `drm_modeset_helper_vtables.h` (seen in **7.0+**) | `nvidia-drm/nvidia_rs_drm.c` (`nv_rs_cursor_atomic_async_check`, via `NV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP` from `kernel-open/compat_probes.mk`) |
 | `drm_edid_read_custom` / `drm_edid_connector_add_modes` | **6.3** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_EDID_READ_CUSTOM`) |
 | `pin_user_pages(..., vmas)` → without `vmas` | declaration in `mm.h` (**6.5**), as stock's `NV_PIN_USER_PAGES_HAS_ARGS_VMAS` | `rmapi_node.c` (via `NV_RS_PIN_USER_PAGES_HAS_VMAS` from `kernel-open/compat_probes.mk`) |
+| `get_user_pages_remote(..., vmas, locked)` → without `vmas` | declaration in `mm.h` (**6.5**), as stock's conftest `get_user_pages_remote` | `hmm_adapter.c` (HMM H4f-1 CPU population, via `NV_RS_GUP_REMOTE_HAS_VMAS` from `kernel-open/compat_probes.mk`) |
+| `pm_runtime_get_if_active(dev, ign_usage_count)` → `(dev)` | declaration in `pm_runtime.h` (**6.9**; Ubuntu 6.8 backports it) | `pci_adapter.c` (via `NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE` from `kernel-open/compat_probes.mk`) |
+| `dev_pagemap_ops.page_free` → `folio_free` (stock conftest `NV_PAGEMAP_OPS_HAS_FOLIO_FREE`) | `folio_free` in `linux/memremap.h` (**6.19**) | `hmm_adapter.c` (HMM H4a device-private pages, via `NV_RS_PAGEMAP_OPS_HAS_FOLIO_FREE` from `kernel-open/compat_probes.mk`) |
+| `zone_device_page_init(page)` → `(page, pgmap, order)` (stock conftest `NV_ZONE_DEVICE_PAGE_INIT_HAS_PGMAP_AND_ORDER_ARGS`) | declaration in `linux/memremap.h` (**6.19**) | `hmm_adapter.c` (`nv_rs_hmm_migrate_dst`, via `NV_RS_ZONE_DEVICE_PAGE_INIT_HAS_PGMAP` from `kernel-open/compat_probes.mk`) |
+| `page->pgmap` → `page_pgmap()` (stock conftest `NV_PAGE_PGMAP_PRESENT`) | declaration in `linux/mmzone.h` (**6.14**) | `hmm_adapter.c` (device page → its `nv_rs_hmm_devmem` in `page_free`, via `NV_RS_HAVE_PAGE_PGMAP` from `kernel-open/compat_probes.mk`) |
+| `migrate_device_range()` (part of stock UVM's `UVM_IS_CONFIG_HMM()`, conftest `NV_MIGRATE_DEVICE_RANGE_PRESENT`) | declaration in `linux/migrate.h` (**6.1**) | `uvm_node.c` (`nv_rs_uvm_module_config`, via `NV_RS_HAVE_MIGRATE_DEVICE_RANGE` from `kernel-open/compat_probes.mk`) |
 | `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`, `rom_fw_adapter.c` |
 | `dma_resv_reserve_shared` / `dma_resv_add_{shared,excl}_fence` → `dma_resv_reserve_fences` / `dma_resv_add_fence` | declarations in `dma-resv.h` (**5.19**; Ubuntu 5.15 backported `dma_resv_reserve_fences` independently) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_RESV_RESERVE_FENCES` / `NV_RS_HAVE_DMA_RESV_ADD_FENCE` from `kernel-open/compat_probes.mk`) |
 | `dma_fence_ops.use_64bit_seqno` → `dma_fence_init64` | declaration in `dma-fence.h` (**6.17**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_FENCE_INIT64` from `kernel-open/compat_probes.mk`) |
 | `DRM_PLANE_HELPER_NO_SCALING` → `DRM_PLANE_NO_SCALING` | `#ifndef DRM_PLANE_NO_SCALING` (**6.1**) | `nvidia-drm/nvidia_rs_drm.c` |
 | `platform_driver.remove` (`int` → `void`) | **6.11** | `nvidia/platform_driver.c` |
 | `CONFIG_FW_LOADER_COMPRESS` (XZ only) → `CONFIG_FW_LOADER_COMPRESS_XZ` / `_ZSTD` | **5.19** | `ga10x_adapter.c` (`nv_rs_firmware_installed`: which compressed firmware suffixes `ga10x_gsp_rm=auto` accepts) |
+| `init_task.fs` → `userspace_init_fs` (the fs `request_firmware()` opens firmware with; `init_task.fs` stays on the kernel's rootfs). From **7.3** `kernel_read_file_from_path_initns()` opens the path with `filp_open()` under `scoped_with_init_fs()`, so a relative `firmware_class.path` resolves from userspace init's working directory; before, `file_open_root()` on `init_task.fs`'s root resolved every path from that root | declaration in `linux/fs_struct.h` with its export in `Module.symvers`; with the `scoped_with_init_fs()` macro as well, the lookup runs under it with `kern_path()`; without the export, `init_task.fs`'s root, which PID 1 shares | `ga10x_adapter.c` (`nv_rs_firmware_installed`, via `NV_RS_HAVE_USERSPACE_INIT_FS` from `kernel-open/compat_probes.mk`); `tools/live_control_test.py` resolves the same candidates inside `/proc/1/root` with `openat2(RESOLVE_IN_ROOT)` (absolute symlinks stay in init's root) and answers "unknown" when it cannot reproduce that lookup |
 | `struct file::f_count` → `f_ref` / `file_ref_get()` | **6.13** (or `NV_RS_HAVE_FILE_REF` from `kernel-open/compat_probes.mk` for distro backports) | `nvidia/rmapi_plat_io.h` |
 | `dma_buf_move_notify` / `importer_ops->move_notify` → `dma_buf_invalidate_mappings` / `importer_ops->invalidate_mappings` | declaration in `dma-buf.h` (7.1+) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS` from `kernel-open/compat_probes.mk`) |
 | `file->f_count` → `get_file_active()` | declaration in `fs.h` (6.8+, required on 6.12+ `file_ref_t f_ref`) | `dmabuf_p2p.c` (via `NV_RS_HAVE_GET_FILE_ACTIVE` from `kernel-open/compat_probes.mk`) |
-| `dma_buf_attach_revocable()` (without it importers cannot attach by default: CPU mmap only unless load-time `dmabuf_p2p_dynamic=1` allows verified drain-on-notify unpinned dynamic peer2peer importers: `amdgpu`, `mlx5_core`, `nvme`) | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE` from `kernel-open/compat_probes.mk`) |
+| `dma_buf_attach_revocable()` (without it importers cannot attach by default: CPU mmap only unless load-time `dmabuf_p2p_dynamic=1` allows verified drain-on-notify unpinned dynamic peer2peer importers: `amdgpu`, `mlx5_core`, `nvme` on the native RM exporter; DRM/PRIME vidmem exports in `nv_rs_dmabuf_ext_attach_check()` always require `dma_buf_attach_revocable()`) | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE` from `kernel-open/compat_probes.mk`) |
 | `dma_resv_wait_timeout(obj, bool wait_all, …)` → `(obj, enum dma_resv_usage, …)` | `enum dma_resv_usage` in `dma-resv.h` (**5.19**) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMA_RESV_USAGE` from `kernel-open/compat_probes.mk`) |
 | `ftrace_regs_set_instruction_pointer` / `ftrace_regs_has_args` | declarations in `linux/ftrace.h` / `asm/ftrace.h` (**6.2** upstream for both, with `ftrace_regs_set_instruction_pointer` on x86-64); `NV_RS_HAVE_FTRACE_REGS_SET_IP` and `NV_RS_HAVE_FTRACE_REGS_HAS_ARGS` header probes together with kernel configuration (`CONFIG_PCI_IOV`, `CONFIG_DYNAMIC_FTRACE_WITH_REGS`, `CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS`, `CONFIG_X86_64`) determine support on upstream and backported kernels | `nvidia/sriov_reveal.c` (via `kernel-open/compat_probes.mk`) |
 | `system_wq` / `system_unbound_wq` → `system_percpu_wq` / `system_dfl_wq` | declarations in `linux/workqueue.h` (**6.19+ / 7.x**, where direct uses of the old symbols warn at runtime) | `nvidia/nv_rs_wq.h` (`NV_RS_SYSTEM_PERCPU_WQ` / `NV_RS_SYSTEM_DFL_WQ` via `NV_RS_HAVE_SYSTEM_PERCPU_WQ` / `NV_RS_HAVE_SYSTEM_DFL_WQ` from `kernel-open/compat_probes.mk`), used by `rmapi_node.c`, `uvm_node.c`, `acpi_power_adapter.c` |
+| `__assign_str(dst, src)` → `__assign_str(dst)` | definition in `trace/stages/stage6_event_callback.h` (**6.10**) | `nvidia/nv_rs_trace.h` (`nv_rs_assign_str`, via `NV_RS_ASSIGN_STR_ONE_ARG` from `kernel-open/compat_probes.mk`) |
 | `mm->mmap` / `vma->vm_next` → `VMA_ITERATOR` / `for_each_vma` | **6.1** (`maple_tree` VMA iterator) | `nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version`) |
+| `set_pages_array_wc` + `pat_enabled` (`<asm/set_memory.h>`, `<asm/memtype.h>`) | x86 declarations + `Module.symvers` exports (5.6+ `<asm/memtype.h>`) | `nvidia/rmapi_node.c`, `tests/vm/edu_adapter_test.c` (via `NV_RS_HAVE_PAT_WC_POOL` from `kernel-open/compat_probes.mk`) |
+| `dma_dev_need_sync()` (`<linux/dma-mapping.h>`; `dev->dma_skip_sync`, later `DEV_FLAG_DMA_SKIP_SYNC`) | declaration in `linux/dma-mapping.h` (**6.10**); without it creation-time SG sync validation runs the full per-page walk and caches clean spans in `dm->sg_sync_verified` | `nvidia/rmapi_node.c` (`nv_rs_dev_dma_skip_sync_safe`, via `NV_RS_HAVE_DMA_DEV_NEED_SYNC` from `kernel-open/compat_probes.mk`) |
+| `NR_KERNEL_MISC_RECLAIMABLE` + `mod_node_page_state` (`<linux/mmzone.h>`, `<linux/vmstat.h>`) | enum + declaration + `Module.symvers` export (Stock 620.73.04/620.85.02 `nv-vm.c:410-418`) | `nvidia/rmapi_node.c` (`nv_rs_ho_pool_mod_reclaimable`, via `NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE` from `kernel-open/compat_probes.mk`) |
 
+- **Recognising the AMD-Vi driver** (`nv_rs_dev_iommu_is_amd_vi` in `rmapi_node.c`) needs no guard and no symbol: `dev->iommu->iommu_dev->dev` exists in every supported kernel, and the driver has registered its instances as `ivhd%d` in each release checked (5.15, 6.1, 6.6, 6.12, 6.18, 7.0, 7.3). Its `iommu_ops` are static and `iommu_ops.owner` is `NULL` for every built-in IOMMU driver, so neither identifies it. If a kernel renames the instances, the guard page of SD-26 silently stops being used and DMA addresses are stock's again.
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 
 ## ENDBR / IBT (`CONFIG_X86_KERNEL_IBT=y` + `CONFIG_OBJTOOL_WERROR=y`)
@@ -70,4 +106,4 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 ## Target stock ABI for the bridge conformance checks
 
-`make uvm-bridge` / `make modeset-bridge` run `tools/check_{uvm,modeset}_symbol_conformance.py`. Select the stock release with `TARGET_STOCK_ABI=580|620|<release>` (make) or `--target-stock-abi` / `NV_RS_TARGET_STOCK_ABI` (scripts); a release major or a full release such as `620.73.04` is accepted. Without a target the checks behave as before: the exact stock symbol/CRC gate is skipped when the installed `nvidia.ko` is not the reference release (`version.mk`, 580.178.04). With a target the gate is mandatory, a stock `nvidia.ko` of another release is refused (exit 1 with an error), and the UVM check expects 76 (580) or 79 (620) `nvUvmInterface*` imports unless `--expected-symbol-count` says otherwise. This only selects what is checked: the 620 UVM/modeset ABI in the bridges and the Rust core (issue #45) is a separate change, so a 620 target currently fails on the missing exports and CRC mismatches it is meant to expose. 580.178.04 remains the parity reference.
+`make uvm-bridge` / `make modeset-bridge` run `tools/check_{uvm,modeset}_symbol_conformance.py`. Select the stock release with `TARGET_STOCK_ABI=580|620|<release>` (make) or `--target-stock-abi` / `NV_RS_TARGET_STOCK_ABI` (scripts); a release major or a full release such as `620.73.04` is accepted. Without a target the checks behave as before: the exact stock symbol/CRC gate is skipped when the installed `nvidia.ko` is not the reference release (`version.mk`, 580.178.04). With a target the gate is mandatory, a stock `nvidia.ko` of another release is refused (exit 1 with an error), and the UVM check expects 76 (580) or 79 (620) `nvUvmInterface*` imports unless `--expected-symbol-count` says otherwise. For UVM the target also selects what is built: a 620 target compiles the Rust core and the UVM bridge with the 620.73.04 layouts, and no target means the 580 layouts. Pass the same target to every `make` command that builds the core (`modules`, `uvm-bridge`, `modeset-bridge`, `modules_install`), or export `NV_RS_TARGET_STOCK_ABI` once: a command without it rebuilds the core for 580, and a 620 UVM bridge then refuses to load beside that core until both are rebuilt with one target. 580.178.04 remains the parity reference.

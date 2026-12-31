@@ -125,6 +125,30 @@ class ReplayDiffTests(unittest.TestCase):
         self.assertEqual(metrics["status_match_rate_pct"], 0.0)
         self.assertEqual(metrics["not_supported_fallbacks"], 1)
 
+    def test_missing_repeated_step_is_reported_despite_matching_statuses(self) -> None:
+        step = rd.step_of(_rm_control_rec(0x20800102, 4, 0, b"\x01\x02\x03\x04"))
+        issues, metrics = rd.analyze_workload("short", [step, step], [step])
+        self.assertEqual(len(issues), 1)
+        self.assertIn("missing in ours", issues[0])
+        self.assertEqual(metrics["matched_steps"], 1)
+        self.assertEqual(metrics["status_matches"], 1)
+
+    def test_identical_payload_prefix_with_truncation_marker_is_incomplete(self) -> None:
+        record = _rm_control_rec(0x20800102, 4, 0, b"\x01\x02")
+        for stock_truncated, candidate_truncated in ((True, False), (False, True), (True, True)):
+            with self.subTest(stock=stock_truncated, candidate=candidate_truncated):
+                stock = rd.step_of(dict(record, param_truncated=stock_truncated), keep_payload=True)
+                candidate = rd.step_of(dict(record, param_truncated=candidate_truncated), keep_payload=True)
+                issues, metrics = rd.analyze_workload("short", [stock], [candidate], diff_payload=True)
+                self.assertEqual(len(issues), 1)
+                self.assertIn("incomplete payload", issues[0])
+                self.assertEqual(metrics["payload_checked_steps"], 1)
+                self.assertEqual(metrics["payload_exact_matches"], 0)
+                mismatch = metrics["payload_mismatches"][0]
+                self.assertEqual(mismatch["compared_bytes"], 0)
+                self.assertEqual(mismatch["first_diff"]["stock_truncated"], stock_truncated)
+                self.assertEqual(mismatch["first_diff"]["ours_truncated"], candidate_truncated)
+
     def test_existing_golden_format_stays_compatible(self) -> None:
         golden_path = ROOT / "captures/golden/stock-620.73.04.json"
         golden = json.loads(golden_path.read_text())["workloads"]
@@ -149,6 +173,12 @@ class ReplayDiffTests(unittest.TestCase):
         self.assertEqual(metrics_m["payload_checked_steps"], 2)
         self.assertEqual(metrics_m["payload_exact_matches"], 1)
         self.assertEqual(metrics_m["payload_step_match_rate_pct"], 50.0)
+
+        # Nor may bytes that only the candidate has pass as compared; a golden without any payload stays comparable.
+        issues_s, metrics_s = rd.analyze_workload("old stock", [g, c_missing], [g, g], diff_payload=True)
+        self.assertEqual([i.split(": ")[-1] for i in issues_s], ["missing stock payload"])
+        self.assertEqual(metrics_s["payload_step_match_rate_pct"], 50.0)
+        self.assertEqual(rd.analyze_workload("no payloads", [c_missing], [g], diff_payload=True)[0], [])
 
         # 0x2080a097 slot 4: percentage at +72..+76 is volatile, domain ID at +68..+72 is strict.
         masks = rd.load_field_masks(ROOT / "tools/ioctl_capture/field_masks.json")
@@ -181,7 +211,7 @@ class ReplayDiffTests(unittest.TestCase):
                     str(ROOT / "tools/ioctl_capture/nv_ioctl_capture.c"),
                     "-ldl",
                 ],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(res.returncode, 0, f"gcc failed: {res.stderr}")

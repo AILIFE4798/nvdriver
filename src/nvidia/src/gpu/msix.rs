@@ -1,103 +1,15 @@
 //! Closed 580 PCI MSI-X admission before the GPU object is constructed.
+use crate::gpu::registry_options::{assignments, parse_number, parse_pci_address, strip_spaces};
 use crate::hypervisor::HypervisorType;
 use crate::{gpu::gv100::load::access::PciAddress, hardware::BootRegisters};
 use nv_rs_abi::NvStatus;
 
 const KEY: &[u8] = b"EnableMSI";
 
-fn bytes(input: &[u8]) -> impl Iterator<Item = u8> + Clone + '_ {
-    input
-        .iter()
-        .copied()
-        .filter(|byte| !matches!(byte, b' ' | b'\t'..=b'\r'))
-}
-
-fn assignments(input: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    input.split(|&byte| byte == b';').filter_map(|token| {
-        let mut parts = token.split(|&byte| byte == b'=');
-        let name = parts.next()?;
-        let value = parts.next()?;
-        if bytes(name).next().is_none() || bytes(value).next().is_none() || parts.next().is_some() {
-            return None;
-        }
-        Some((name, value))
-    })
-}
-
-fn digit(byte: u8) -> Option<u32> {
-    match byte.to_ascii_lowercase() {
-        b'0'..=b'9' => Some(u32::from(byte - b'0')),
-        b'a'..=b'f' => Some(u32::from(byte - b'a') + 10),
-        _ => None,
-    }
-}
-
-fn number<I: Iterator<Item = u8> + Clone>(
-    input: &mut core::iter::Peekable<I>,
-    mut base: u32,
-) -> (u32, bool) {
-    let mut consumed = false;
-    if input.peek() == Some(&b'0') {
-        let mut prefix = input.clone();
-        prefix.next();
-        if matches!(base, 0 | 16)
-            && matches!(prefix.next(), Some(b'x' | b'X'))
-            && (base == 16 || prefix.peek().is_some_and(u8::is_ascii_hexdigit))
-        {
-            *input = prefix;
-            base = 16;
-            consumed = true;
-        } else if base == 0 {
-            base = 8;
-        }
-    }
-    if base == 0 {
-        base = 10;
-    }
-    let mut value = 0u32;
-    while let Some(next) = input.peek().copied().and_then(digit).filter(|&d| d < base) {
-        input.next();
-        value = value.wrapping_mul(base).wrapping_add(next);
-        consumed = true;
-    }
-    (value, consumed)
-}
-
-fn pci_address(input: &[u8]) -> Option<PciAddress> {
-    let mut parts = input.splitn(2, |&byte| byte == b'.');
-    let mut bdf = bytes(parts.next()?).peekable();
-    let function = match parts.next().map(bytes) {
-        None => 0,
-        Some(mut index) => match (index.next(), index.next()) {
-            (Some(value @ b'0'..=b'7'), None) => value - b'0',
-            _ => return None,
-        },
-    };
-    let (first, _) = number(&mut bdf, 16);
-    if bdf.next() != Some(b':') || bdf.peek().is_none() {
-        return None;
-    }
-    let (second, _) = number(&mut bdf, 16);
-    let (domain, bus, slot) = match bdf.next() {
-        None => (0, first, second),
-        Some(b':') => {
-            // The packaged parser accepts a numerical slot prefix.
-            let (third, consumed) = number(&mut bdf, 16);
-            if !consumed {
-                return None;
-            }
-            (first, second, third)
-        }
-        _ => return None,
-    };
-    // The original narrows bus and slot at the find_pci call.
-    Some(PciAddress {
-        domain,
-        bus: bus as u8,
-        slot: slot as u8,
-        function,
-    })
-}
+/// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK`: bit 0 set once FWSEC lets software read `GFW_BOOT`.
+pub const GFW_BOOT_PLM: u32 = 0x11_8128;
+/// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT`: bits 7:0 are 0xff when the boot after a reset has completed.
+pub const GFW_BOOT: u32 = 0x11_8234;
 
 /// Effective load-time EnableMSI for the retained PCI function. The global
 /// option parser updates the named module parameter before writing it to RM.
@@ -105,20 +17,20 @@ fn pci_address(input: &[u8]) -> Option<PciAddress> {
 pub fn startup_msi(parameter: u32, global: &[u8], per_device: &[u8], device: PciAddress) -> u32 {
     let mut value = parameter;
     for (name, option) in assignments(global) {
-        if bytes(name).eq(KEY.iter().copied()) {
-            value = number(&mut bytes(option).peekable(), 0).0;
+        if strip_spaces(name).eq(KEY.iter().copied()) {
+            value = parse_number(&mut strip_spaces(option).peekable(), 0).0;
         }
     }
     let mut matches_device = false;
     for (name, option) in assignments(per_device) {
-        if bytes(name).eq(b"pci".iter().copied()) {
-            matches_device = pci_address(option) == Some(device);
+        if strip_spaces(name).eq(b"pci".iter().copied()) {
+            matches_device = parse_pci_address(option) == Some(device);
         } else if matches_device
-            && bytes(name)
+            && strip_spaces(name)
                 .map(|byte| byte.to_ascii_lowercase())
                 .eq(b"enablemsi".iter().copied())
         {
-            value = number(&mut bytes(option).peekable(), 0).0;
+            value = parse_number(&mut strip_spaces(option).peekable(), 0).0;
         }
     }
     value
@@ -148,8 +60,8 @@ pub fn admit<I: Io>(
 
     let mut progress = 0;
     for _ in 0..0x802 {
-        progress = if io.read32(0x118128)? & 1 != 0 {
-            io.read32(0x118234)? as u8
+        progress = if io.read32(GFW_BOOT_PLM)? & 1 != 0 {
+            io.read32(GFW_BOOT)? as u8
         } else {
             0
         };

@@ -51,7 +51,10 @@ unload. The render nodes matter because a compositor or a compute process can ho
   # Example (Volta GV100; use --family gm20x|gp100|gp10x|all for Maxwell/Pascal):
   sudo python3 tools/extract_gv100_firmware.py --family gv100 --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
   ```
-- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `580.178.04` `gsp_*.bin` under `/lib/firmware/nvidia/580.178.04/` (and extract RISC-V boot ucode if needed via `python3 tools/extract_gsp_boot_ucode.py --help`), then boot with `gsp_abi=580`.
+- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `gsp_tu10x.bin` (Turing, GA100) or `gsp_ga10x.bin` under `/lib/firmware/nvidia/<release>/` for the release you boot. See [GSP_FIRMWARE.md](GSP_FIRMWARE.md) and [DRIVER_PROFILES.md](DRIVER_PROFILES.md).
+  - **Default path (`ga10x_gsp=1`):** boots `580.178.04`, or the release set with `driver_version`: `580.196.07` (not on GA100) or `580.173.02` (Ada, Hopper and Blackwell only, for example GB20B). Where a release is not listed for a chip, it boots `580.178.04`. With `driver_version=auto` (the default), a missing `580.178.04` image makes it try `580.196.07` next, except on GA100. With an explicit `driver_version` there is no fallback, and a missing image fails the boot. This path does not read `gsp_abi`. A driver profile selected with `ga10x_gsp_rm` (Ada only) replaces the R580 release and needs both `gsp_ga10x.bin` and `ucodes_ga10x.bin` of the profile's release. Turing booters for `580.178.04` and `580.196.07` are bundled in the module, but Ada, Hopper and Blackwell also load boot ucode from files (`python3 tools/extract_gsp_boot_ucode.py --help`; it covers Ada with `--chip ad102` and GB202–GB207 with `--chip gb202`).
+  - **`gsp_bringup` path (`ga10x_gsp=0`):** `gsp_abi` defaults to `620`, which loads only R620 releases; set `gsp_abi=580` to load an R580 image. Ada, Hopper and Blackwell also need the external GSP bootloader (`nvidia/<chip>/gsp/bootloader-580.bin`) here; without it the load fails with `ENOENT`. This path tries the release named by `driver_version` first when it belongs to the selected ABI, then the other releases of that ABI in a fixed order.
+  - **GA10x R620 diagnostic (GA102–GA107 with `ga10x_gsp=0`, `gsp_abi=620`, bring-up levels 1 to 8):** tries the R620 release named by `driver_version` first. Levels 0 and 9 are refused with `-95` (`EOPNOTSUPP`); with `bringup` unset the level is 9, so set it explicitly. It needs `gsp_ga10x.bin` and `ucodes_ga10x.bin` of the same release, and a boot pack such as `nvidia/nvdriver/ga102_boot.fw` (`python3 tools/extract_gsp_boot_firmware.py --help`).
 
 ---
 
@@ -114,14 +117,49 @@ sudo python3 tools/vm/run_vfio_guest.py \
   --cmd 'timeout 15 nvidia-smi -q > /tmp/smi.txt; s=$?; head -n 60 /tmp/smi.txt; [ "$s" -eq 0 ]'
 
 # Example: Turing card in an isolated single-device IOMMU group (sm_70 cubin is valid on Volta/Turing;
-# for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
+# for Pascal/Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_60/sm_86/sm_89:
+# `make native-hello NATIVE_HELLO_ARCH=sm_86` writes native_hello.sm86.cubin)
 sudo python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
-  --modparams 'gsp_abi=580' \
+  --modparams 'ga10x_gsp=1 driver_version=580.178.04 uvm_sysfs_compat=1' \
   --cmd 'timeout 15 nvidia-smi && timeout 15 /repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 ```
 
-A run that passes argument checking writes into its own directory, `/var/tmp/nv-rs-vfio-<bdf_underscored>-<driver>-<random>/` (a fresh `mkdtemp`, mode 0700, outside the checkout; the path is printed first), holding `serial.log` and `report.json` and nothing from an earlier run. A refusal before the `run directory:` line is printed (an empty or invalid option, an unusable `--out-dir`, an untrusted `--home-mount`, a comma in a path, `--acpi-pr3` with several `--bdf`, a non-positive `--timeout`) leaves only the message on stderr and exit status 2: no directory and no report. The parity tool's own argument errors (everything before it publishes `started`) behave the same. `--out-dir DIR` names the directory instead; it must not exist yet, must resolve outside the checkout, `/usr` and every other directory the guest can read (`--home-mount`; compared on resolved paths, so links do not help), and every ancestor must belong to root or the invoking sudo user and not be group/other-writable (unless sticky). Reports are published through a directory descriptor opened at creation. (`--log-out`, `--report-out`, `--repo-rw` and `--run-id` no longer exist.) The report is published atomically and carries `state`: `started`, `refused`, `errored`, `interrupted`, `timed_out`, `failed` or `passed` (only the last two are verdicts), `phase` (`prepare`: nothing was locked, unbound or started; `hardware`: it may have been), `teardown_unconfirmed` (true when a child may still run but none could be named; `live_children` is then empty and is no proof that nothing runs), `live_children` (processes that may still run; QEMU's own PID is in `qemu_pidfile`, written by QEMU itself, because nothing is published between starting QEMU and the first signal check), and `bindings` (per device the driver bound before and after; nothing is ever rebound automatically). Not every report has every field: `qemu_pidfile` is in the hardware-phase reports only, and `bindings` only in the reports the hardware phase finishes, not in prepare-phase reports or in the `started` one. The live run must be root (`sudo python3 tools/vm/run_vfio_guest.py ...`; `--self-check` needs no root; `sudo` drops the environment, so pass `NV_RS_VM_RAM_MB` / `NV_RS_VM_CPU` with `sudo --preserve-env=NV_RS_VM_RAM_MB,NV_RS_VM_CPU python3 tools/vm/run_vfio_guest.py ...`, there are no matching CLI options): QEMU is launched directly, so it holds the per-GPU locks and receives the runner's signals. The checkout is always exported to the guest **read-only**; a `--cmd` that writes uses the guest's `/tmp`. The stock modules are resolved on the host (`--stock-kmods-dir`, else dkms, else `target/stock-580-kmods`; a missing directory moves on to the next source, any other error is reported; the fallback applies only when no explicit `--stock-kmods-dir` is given, an explicit directory that is missing is refused), copied into the run's scratch space and recorded with their SHA-256; the guest loads only those copies. `nvidia-uvm.ko` is required for an automatically selected source, with `--require-uvm`, and whenever the command is the default suite (checked while preparing, before any lock or unbind); only a custom `--cmd` with an explicit `--stock-kmods-dir` may go without it, the run prints a note and the report records `stock.uvm_loaded: false`. The runner's note is repeated on stderr by `tools/vm/vfio_parity_diff.py`, which also reads the field: a stock report without `uvm_loaded` is not a pass, and `uvm_loaded: false` is never a pass (for the default suite the `strict_diffs` entry says the suite needs UVM; for a custom `--cmd` it says the stock arm ran without UVM), with `--compare-only` (and for a custom `--cmd` run live with an explicit `--stock-kmods-dir` that has no `nvidia-uvm.ko`) it writes `state: failed` and exits 1, while a live default-suite run passes `--require-uvm`, so a missing `nvidia-uvm.ko` makes the stock arm refuse while preparing: the parity tool stops with an error and writes no verdict; with `--compare-only`, arms that differ in GPUs, configuration or tree, and an arm whose log does not match its own report's `log_sha256` (the two arms' logs themselves differ), are refused before anything is written (exit 2, no `parity.json`); `--timeout` is read only by a live run. The probe bounds `nvidia-smi` (30 s) and each hwmon read (5 s) and prints `NV_PARITY_SMI_RC=<rc>` after the XML block; a non-zero value, a hwmon read that timed out, whatever status the guest's `timeout` returns for it (`NV_PARITY_HWMON_TIMEOUTS`; a read that fails at once, such as `-ENODATA`, is dropped and not counted), a missing hwmon block, or a missing or garbled `NV_PARITY_SMI_RC` / `NV_PARITY_HWMON_TIMEOUTS` record, is a `strict_diffs` entry, and `--compare-only` refuses the options that only a live run reads (`--cmd`, `--romfile`, `--stock-kmods-dir`, `--modparams`, `--acpi-pr3`, `--with-companions`, `--pass-audio`, `--rombar-off`). The Rust driver is staged the same way: `kernel-open/nvidia_rs.ko` is copied (a missing module is refused before the lock) and its SHA-256 recorded as `rust_module`; the generated init loads only that copy (a guest script may still name the live `kernel-open/nvidia_rs.ko`, which is why that file is digested too, see `ignored_inputs`). `config` records what the guest sees of the read-only checkout: `tree` (HEAD, a SHA-256 over `git diff --binary HEAD`, `tracked_sha256` over the content and exec bit of every tracked file as it is on disk (a tracked file deleted from the checkout counts as `absent`), and one over the sorted untracked, non-ignored files with their contents; an untracked nested repository is refused and its path is printed; `unknown` when git fails; two `unknown` identities are never equal and the run cannot pass), `host_userspace` and `host_firmware` (SHA-256 of the host `/usr/bin/nvidia-smi`, `/usr/lib/x86_64-linux-gnu/libnvidia-*.so*` and `/usr/lib/x86_64-linux-gnu/libcuda*.so*` files and of the two directories `/usr/lib/firmware/nvidia` and `/usr/lib/firmware/nvidia-rs` (no other firmware path), which the guest reads through its `/usr` export), `guest_devices` (which card sits in which virtual slot, so GPU ids match between runs) and `ignored_inputs` (always both ignored directories `target/stock-580.178.04/userspace` and `target/hardware-hello` and the live `kernel-open/nvidia_rs.ko`, `absent` when missing, whatever the command says; the stock arm's `drm.ko` is read from the host `/usr` export and the helper modules (9p, netfs, ecc, virtio) are staged but not hashed), and size and mtime of `--home-mount` / `--extra-blk` sources (their contents are not hashed and not re-checked after the guest exits, so reports that used them are not accepted as same-workload evidence, however many invocations produced them). The tree, the ignored inputs, the host userspace and the host firmware are digested before the guest starts and again after it exits (`tree_after`, `tree_unchanged`, `ignored_inputs_after`, `ignored_inputs_unchanged`, `host_inputs_after`, `host_inputs_unchanged`); any difference means the run does not pass. A `host_userspace` glob that matched no file is recorded as `absent` (a host that keeps its NVIDIA libraries elsewhere, e.g. `/usr/lib64`, has them undigested). An empty value for `--cmd`, `--expect-stock-version`, `--romfile`, `--home-mount`, `--stock-kmods-dir` or `--out-dir` is refused. `qemu_pidfile` names the file QEMU is asked to write; after a SIGKILL of the runner it may not exist yet, so a missing PID file is not evidence that QEMU has exited (`live_children` may be empty or stale after a SIGKILL; check the process list). Only the files named above are fingerprinted: NVIDIA libraries outside `/usr/lib/x86_64-linux-gnu` and any other `/usr` file are not. Accepted limits (not fixed): a read-only `--home-mount` can expose other runs' artifacts stored beneath it, so keep run directories outside shared homes; the input scan after QEMU exits holds the PCI locks, so a stalled filesystem delays the next run; a local account that can open a GPU's sysfs directory can hold its advisory lock and block runs on it (the refusal is safe). Accepted limits, repeated in the report as `provenance_note`: an edit reverted before the second digest is not seen, and other git-ignored files that a custom `--cmd` uses are not fingerprinted, so a pass does not prove two runs executed identical workloads. Links are followed when digesting; an unreadable file or an unknown identity refuses the run in the prepare phase (nothing locked or unbound) and, if it appears after the run, the run does not pass (`inputs_changed_or_unknown`). `--stock-kmods-dir` itself must not be writable by others (a sticky world-writable directory such as `/tmp` is refused), the directory that was opened is the one that was checked, and each module file in it must belong to root or the invoking user and not be group/other-writable. The host's other `/usr` files (python, libc, `/usr/local/cuda`) are not fingerprinted. A guest started earlier by an older runner may still have a writable checkout: stop such guests first. The command text itself is not analysed. A directory that cannot be listed while digesting makes that digest unknown. `--home-mount` is resolved once, must have a trusted ancestry (as above) and the resolved path is what QEMU exports; a comma in any path handed to a QEMU option (including `--out-dir`) is refused. `--romfile` is copied into the run directory, QEMU gets the copy and `config.romfile_sha256` hashes it (the original path is not recorded). `--out-dir`'s parent is resolved once and the directory is created through it. After a SIGKILL of the runner the last report is the incomplete `started` one: it does not establish that the children exited or that the bindings are unchanged, so verify both (`qemu_pidfile`, `/proc`, the bound drivers) before any recovery. The run directory descriptors stay open until the process exits (the runner is one-shot), and the input scan after QEMU exits still holds the GPU locks, so a stalled filesystem can delay the next run. Trust: the checkout and its owner are trusted (as for any `sudo python3` from a checkout); the guest and other local users are not.
+A run that passes argument checking writes into its own directory, `/var/tmp/nv-rs-vfio-<bdf_underscored>-<driver>-<random>/` (a fresh `mkdtemp`, mode 0700, outside the checkout; the path is printed first), holding `serial.log` and `report.json` and nothing from an earlier run. The runner creates `serial.log` in the hardware phase, right before it launches QEMU (so the file exists, empty, when the launch itself fails or a signal stops the run at that point): a run that ends while preparing (`phase: prepare`, for example a stock-version refusal or a staged module that no longer matches the live one) leaves `report.json` without it, and the report's `log` field then names a file that does not exist. A refusal before the `run directory:` line is printed (an empty or invalid option, an unusable `--out-dir`, an untrusted `--home-mount`, a comma in a path, an `--extra-blk` or `--home-mount` whose guest mountpoint is `/kmods`, above it or below it (it would hide the staged drivers), `--acpi-pr3` with several `--bdf`, `--acpi-rom` next to `--romfile` or `--acpi-pr3` or with several `--bdf`, a non-positive `--timeout`) leaves only the message on stderr and exit status 2: no directory and no report. The parity tool's own argument errors (everything before it publishes `started`) behave the same. `--out-dir DIR` names the directory instead; it must not exist yet, must resolve outside the checkout, `/usr` and every other directory the guest can read (`--home-mount`; compared on resolved paths, so links do not help), and every ancestor must belong to root or the invoking sudo user and not be group/other-writable (unless sticky). Reports are published through a directory descriptor opened at creation. (`--log-out`, `--report-out`, `--repo-rw` and `--run-id` no longer exist.) The report is published atomically and carries `state`: `started`, `refused`, `errored`, `interrupted`, `timed_out`, `failed` or `passed` (only the last two are verdicts), `phase` (`prepare`: nothing was locked or unbound and QEMU was not started, though a stuck host step can still be a live child; `hardware`: devices may have been locked/unbound or QEMU started), `teardown_unconfirmed` (true when a child may still run but none could be named; `live_children` is then empty and is no proof that nothing runs), `live_children` (processes that may still run; QEMU's own PID is in `qemu_pidfile`, written by QEMU itself, because nothing is published between starting QEMU and the first signal check), and `bindings` (per device the driver bound before and after; nothing is ever rebound automatically, and a failed bind tries to clear `driver_override` and prints the exact command to run by hand if it could not — except that on a bind timeout or a host taint the clear is skipped (the step is stuck in the kernel or the machine oopsed, so writing sysfs could hang or corrupt it), leaving `driver_override` set with no command printed; after any failed switch inspect `/sys/bus/pci/devices/<bdf>/driver_override` and clear it by hand only once the stuck host step has stopped and the device is safe to touch — while the override stays set, a later probe binds that device to `vfio-pci`). Not every report has every field: `qemu_pidfile` is in the hardware-phase reports only, and `bindings` only in the reports the hardware phase finishes, not in prepare-phase reports or in the `started` one. The live run must be root (`sudo python3 tools/vm/run_vfio_guest.py ...`; `--self-check` needs no root; `sudo` drops the environment, so pass `NV_RS_VM_RAM_MB` / `NV_RS_VM_CPU` with `sudo --preserve-env=NV_RS_VM_RAM_MB,NV_RS_VM_CPU python3 tools/vm/run_vfio_guest.py ...`, there are no matching CLI options): QEMU is launched directly, so it holds the per-GPU locks and receives the runner's signals. The checkout is always exported to the guest **read-only**; a `--cmd` that writes uses the guest's `/tmp`. The stock modules are resolved on the host (`--stock-kmods-dir`, else dkms, else `target/stock-580-kmods`; a missing directory moves on to the next source, any other error is reported; the fallback applies only when no explicit `--stock-kmods-dir` is given, an explicit directory that is missing is refused), copied into the run's scratch space and recorded with their SHA-256; the guest loads only those copies. `nvidia-uvm.ko` is required for an automatically selected source, with `--require-uvm`, and whenever the command is the default suite (checked while preparing, before any lock or unbind); only a custom `--cmd` with an explicit `--stock-kmods-dir` may go without it, the run prints a note and the report records `stock.uvm_loaded: false`. The runner's note is repeated on stderr by `tools/vm/vfio_parity_diff.py`, which also reads the field: a stock report without `uvm_loaded` is not a pass, and `uvm_loaded: false` is never a pass (for the default suite the `strict_diffs` entry says the suite needs UVM; for a custom `--cmd` it says the stock arm ran without UVM), with `--compare-only` (and for a custom `--cmd` run live with an explicit `--stock-kmods-dir` that has no `nvidia-uvm.ko`) it writes `state: failed` and exits 1, while a live default-suite run passes `--require-uvm`, so a missing `nvidia-uvm.ko` makes the stock arm refuse while preparing: the parity tool stops with an error and writes no verdict; with `--compare-only`, arms that differ in GPUs, configuration or tree, and an arm whose log does not match its own report's `log_sha256` (the two arms' logs themselves differ), are refused before anything is written (exit 2, no `parity.json`); `--timeout` is read only by a live run. The probe bounds `nvidia-smi` (30 s) and each hwmon read (5 s) and prints `NV_PARITY_SMI_RC=<rc>` after the XML block; a non-zero value, a hwmon read that timed out, whatever status the guest's `timeout` returns for it (`NV_PARITY_HWMON_TIMEOUTS`; a read that fails at once, such as `-ENODATA`, is dropped and not counted), a missing hwmon block, or a missing or garbled `NV_PARITY_SMI_RC` / `NV_PARITY_HWMON_TIMEOUTS` record, is a `strict_diffs` entry, and `--compare-only` refuses the options that only a live run reads (`--cmd`, `--romfile`, `--stock-kmods-dir`, `--modparams`, `--acpi-pr3`, `--with-companions`, `--pass-audio`, `--rombar-off`). The Rust driver is staged the same way: `kernel-open/nvidia_rs.ko` is copied (a missing module is refused before the lock) and its SHA-256 recorded as `rust_module`; the generated init loads only that copy (a guest script may still name the live `kernel-open/nvidia_rs.ko`, which is why that file is digested too, see `ignored_inputs`). `config` records what the guest sees of the read-only checkout: `tree` (HEAD, a SHA-256 over `git diff-index -p --binary HEAD`, `tracked_sha256` over the content and exec bit of every tracked file as it is on disk (a tracked file deleted from the checkout counts as `absent`), and one over the sorted untracked, non-ignored files with their contents; an untracked nested repository is refused and its path is printed; `unknown` when git fails; two `unknown` identities are never equal and the run cannot pass), `host_userspace` and `host_firmware` (SHA-256 of the host `/usr/bin/nvidia-smi`, `libnvidia-*.so*` and `libcuda*.so*` files in `/usr/lib/x86_64-linux-gnu` and in `/usr/lib64` and of the two directories `/usr/lib/firmware/nvidia` and `/usr/lib/firmware/nvidia-rs` (no other firmware path), which the guest reads through its `/usr` export), `guest_devices` (which card sits in which virtual slot, so GPU ids match between runs) and `ignored_inputs` (always both ignored directories `target/stock-580.178.04/userspace` and `target/hardware-hello` and the live `kernel-open/nvidia_rs.ko`, `absent` when missing, whatever the command says; the stock arm's `drm.ko` is read from the host `/usr` export and the helper modules (9p, netfs, ecc, virtio) are staged but not hashed), and size and mtime of `--home-mount` / `--extra-blk` sources (their contents are not hashed and not re-checked after the guest exits, so reports that used them are not accepted as same-workload evidence, however many invocations produced them). The tree, the ignored inputs, the host userspace and the host firmware are digested before the guest starts and again after it exits (`tree_after`, `tree_unchanged`, `ignored_inputs_after`, `ignored_inputs_unchanged`, `host_inputs_after`, `host_inputs_unchanged`); any difference means the run does not pass. A `host_userspace` glob that matched no file is recorded as `absent` (a Debian host has none in `/usr/lib64` and a Fedora host none in `/usr/lib/x86_64-linux-gnu`; a host that keeps its NVIDIA libraries in a third place has them undigested). An empty value for `--cmd`, `--expect-stock-version`, `--romfile`, `--acpi-rom`, `--home-mount`, `--stock-kmods-dir` or `--out-dir` is refused. A `--cmd` that holds only blank lines, line continuations and shell comments is refused the same way: the guest would run nothing and report the status of the step before it. `qemu_pidfile` names the file QEMU is asked to write; after a SIGKILL of the runner it may not exist yet, so a missing PID file is not evidence that QEMU has exited (`live_children` may be empty or stale after a SIGKILL; check the process list). Only the files named above are fingerprinted: NVIDIA libraries outside `/usr/lib/x86_64-linux-gnu` and `/usr/lib64` and any other `/usr` file are not. Accepted limits (not fixed): a read-only `--home-mount` can expose other runs' artifacts stored beneath it, so keep run directories outside shared homes; the input scan after QEMU exits holds the PCI locks, so a stalled filesystem delays the next run; a local account that can open a GPU's sysfs directory can hold its advisory lock and block runs on it (the refusal is safe). Accepted limits, repeated in the report as `provenance_note`: an edit reverted before the second digest is not seen, and other git-ignored files that a custom `--cmd` uses are not fingerprinted, so a pass does not prove two runs executed identical workloads. Links are followed when digesting; an unreadable file or an unknown identity refuses the run in the prepare phase (nothing locked or unbound) and, if it appears after the run, the run does not pass (`inputs_changed_or_unknown`). `--stock-kmods-dir` itself must not be writable by others (a sticky world-writable directory such as `/tmp` is refused), the directory that was opened is the one that was checked, and each module file in it must belong to root or the invoking user and not be group/other-writable. The host's other `/usr` files (python, libc, `/usr/local/cuda`) are not fingerprinted. A guest started earlier by an older runner may still have a writable checkout: stop such guests first. The command text itself is not analysed. A directory that cannot be listed while digesting makes that digest unknown. `--home-mount` is resolved once, must have a trusted ancestry (as above) and the resolved path is what QEMU exports; a comma in any path handed to a QEMU option (including `--out-dir`) is refused. `--romfile` is copied into the run directory, QEMU gets the copy and `config.romfile_sha256` hashes it (the original path is not recorded). `--acpi-rom PATH` is the alternative for boards whose firmware hangs when SeaBIOS executes the image (Optimus laptops): the copy is handed to QEMU as inert `-fw_cfg` data plus a generated SSDT that attaches `_ROM(Offset, Length)` to the passed-through function's own guest node (the plan pins the guest address of the root port and of the function and the path is read back from those pins, so a plan that leaves a device to QEMU is refused instead of naming a node guessed from the host BDF), the device always gets `rombar=0`, and `romfile=` is never passed; it takes a single `--bdf`, refuses to combine with `--romfile` or `--acpi-pr3`, and an image larger than the guest `_ROM` cache is refused rather than truncated. The empty image, the missing image and the oversized one are all refused while preparing, before anything is locked or unbound, and `config.acpi_rom_sha256` hashes the copy the way `config.romfile_sha256` does; that hash is checked on the bytes read into the run directory, not on the size the preflight stat saw, so an image that turned empty or grew past the cache in between is refused and no half copy is left behind, while a swap that stays inside both bounds is accepted and the recorded hash is the digest of the bytes that were actually staged. The parity tool takes no `--acpi-rom` of its own (`--compare-only` refuses the options only a live run reads, and `--acpi-rom` is not among them because `vfio_parity_diff.py` never had it): an ACPI-ROM arm is compared with `--compare-only` over directories written by `run_vfio_guest.py`, and its reader requires `config.acpi_rom` and `config.acpi_rom_sha256` to be a consistent pair - an image with an unknown digest, or a digest with no image, refuses the comparison, while a report written before the option existed, carrying neither key, is read as `acpi_rom: false` and stays comparable against a newer arm that records it that way - a key that is present but written as `null` is neither and refuses the comparison too. `--out-dir`'s parent is resolved once and the directory is created through it. After a SIGKILL of the runner the last report is the incomplete `started` one: it does not establish that the children exited or that the bindings are unchanged, so verify both (`qemu_pidfile`, `/proc`, the bound drivers) before any recovery. The run directory descriptors stay open until the process exits (the runner is one-shot), and the input scan after QEMU exits still holds the GPU locks, so a stalled filesystem can delay the next run. Trust: the checkout and its owner are trusted (as for any `sudo python3` from a checkout); the guest and other local users are not.
+
+If the stock workload fails during live parity, the runner stops before starting the
+Rust arm. The parity report records `state: errored` because there is no comparison,
+and `stock/report.json` and `stock/serial.log` contain the baseline failure.
+
+**Replaying archived VFIO runs.** From the repository root, pass the two
+distinct directories that contain the recorded `report.json` and `serial.log`:
+
+```sh
+python3 tools/vm/vfio_parity_diff.py --compare-only \
+  --stock-dir /path/to/archive/stock --rust-dir /path/to/archive/rust
+```
+
+The comparison uses the archived files and does not launch QEMU.
+To save the machine-readable result at a known location, add `--out-dir DIR`
+with a new directory path that satisfies the output-directory rules above.
+Read `DIR/parity.json`; stdout also includes the `run directory:` line.
+
+Invalid archive inputs, such as a missing `serial.log` or reports for
+different GPUs, exit with status `2` before creating the output directory.
+There is no new `parity.json` in that case. A completed comparison that
+fails because of a difference exits with status `1` and writes `parity.json`
+with `state: failed` and `passed: false`. A passing comparison writes the
+report and exits with status `0`.
+
+`vfio_parity_diff.py --compare-only` accepts up to 128
+nested JSON objects or arrays in `report.json`. The report itself uses one level, leaving
+127 for a suite summary. Suite JSON must also use unique keys and finite numbers.
+The comparator reparses `serial.log`, so duplicate keys in the log can invalidate an
+older capture even when `report.json` contains only the last value. Keep the original
+pair and the matching runner and comparator revision for historical offline replay.
+For current results, correct the workload output and capture both runs again.
+In `report.json`, `suite_result` describes the last summary. `rejected_suites` lists
+the zero-based indices of summaries rejected by the parser, including earlier ones.
 
 ---
 
@@ -152,7 +190,39 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 > does not confirm ACR execution (the sequence continues without ACR when the firmware pack
 > is missing, when the HS Falcon ACR run fails, and on GM107/GM108). `runtime_engines=1`
 > (Stage 3b) adds the persistent runtime engines only when `bringup` is unset or `0`; any
-> nonzero `bringup` disables runtime mode even with `runtime_engines=1`.
+> nonzero `bringup` disables runtime mode even with `runtime_engines=1`. On these chips
+> `tools/run_hardware_first_open.py` passes only when the notes name the card's own chip. Without
+> runtime mode the last stage must also be 1 (`--bringup 0`) or 2 (`--bringup 1`), and a higher
+> level is reported as failed; with it no stage is required.
+
+### Reading GV100 bring-up notes from a saved log
+
+The first word identifies the stage; the second word is specific to that stage.
+For example, the V100 log in [#627](https://github.com/nvdriver/nvdriver/issues/627)
+contains these pairs:
+
+| Note | Value | Meaning |
+|---|---|---|
+| `4e440001` | `00050000` | The NVDEC stage completed. |
+| `46490001` | `ffff0003` | The FIFO stage did not run because level 4 or 5 did not complete. |
+| `41430001` | `ffff0003` | The ACR stage did not run because a lower stage did not complete. |
+| `504d0001` | `ffff0003` | The PMU stage did not run; a lower stage did not complete or the ACR load failed. |
+| `42320001` | `ffff0001` | BAR2 placement was refused. The two preceding `4232002f` notes, if present, give the refusal reason and its detail, in that order. |
+
+These pairs show a BAR2 placement refusal but do not identify its reason on
+their own. They also do not explain the separate RTX 3090 Ti hang in #627.
+
+### Laptop resets during the first GSP open
+
+On a Dell Precision 7760 with an RTX A5000 Laptop GPU (`10de:24b6`), the
+[#2354 reporter](https://github.com/nvdriver/nvdriver/issues/2354) saw a hard reset just after `booter-load`
+in Discrete Graphics mode, with the NVIDIA GPU driving the boot console (`ACPI sysinfo: primary=1`).
+With BIOS **Hybrid Graphics** enabled, the Intel iGPU drove the display, the NVIDIA GPU reported
+`primary=0`, and the same driver build (`980e5454`) brought up CUDA successfully.
+
+If you see that reset on the same setup, stop testing in Discrete Graphics mode. For compute-only
+bring-up, use the reporter's Hybrid Graphics configuration if available. The cause of the reset was
+not confirmed; the report does not establish that the firmware framebuffer caused it.
 
 ### Stage 3a — Staged Bring-Up (`bringup=0..9`, one stage at a time)
 
@@ -207,6 +277,22 @@ for line in sys.stdin:
 " "$DMESG_START_TS"
 }
 
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+# A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
+# GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `sudo rmmod nvidia_rs_dma_retention`
+# is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
+# a GPU, until that GPU is unplugged or the host reboots.
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+  note_dir=$(mktemp -d) || exit 1
+  note_ok=no
+  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+    sudo cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+  rm -rf "$note_dir"
+  [ "$note_ok" = yes ] ||
+    { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
+else
+  sudo insmod kernel-open/nvidia_rs_dma_retention.ko
+fi
 sudo insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \
@@ -243,6 +329,15 @@ dmesg_since_start
 echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
 ```
+
+> [!WARNING]
+> Unbind before `rmmod`. While the card is bound, the driver can hold module references, and
+> `sudo rmmod nvidia_rs` then fails with `Module nvidia_rs is in use` without calling
+> `nv_rs_remove`. The card stays bound, so run the `unbind` above and retry `rmmod`.
+>
+> On GV100, `rmmod` can still fail after `unbind`: the driver keeps its module reference while the
+> card's P0 clock or PMU VOLT state has not been restored. Check `dmesg` and do not force the
+> unload. A host reboot clears this state.
 
 ### Stage 3b — Persistent Runtime Engines (Only After `bringup=0..9` All Succeed)
 
@@ -282,6 +377,22 @@ stage3b_fail() {
   exit 1
 }
 
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+# A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
+# GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `rmmod nvidia_rs_dma_retention`
+# is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
+# a GPU, until that GPU is unplugged or the host reboots.
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+  note_dir=$(mktemp -d) || exit 1
+  note_ok=no
+  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+    cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+  rm -rf "$note_dir"
+  [ "$note_ok" = yes ] ||
+    { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
+else
+  insmod kernel-open/nvidia_rs_dma_retention.ko
+fi
 insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \
@@ -350,11 +461,125 @@ rmmod nvidia_rs
 > always takes precedence over runtime mode. Stage 3b is passed with **no** `bringup=` at all;
 > a well-meant `bringup=9` here turns this check into a staging run with no runtime to verify.
 
+### Stage 3c — Scanout gate (`scanout-retest.sh`)
+
+DRM registration and connectors reported as connected do not prove scanout.
+In [#2301](https://github.com/nvdriver/nvdriver/issues/2301), a Quadro P4000
+(`10de:1bb1`) on `v0.3.0` (`e3ad304`) registered a DRM device with four
+connected connectors despite display-channel setup failures. Dumb-buffer
+creation returned `ENOMEM` and the monitors stayed dark.
+
+Stage 3b ends by unbinding the PCI device and unloading `nvidia_rs`. Stage 3c
+expects the stack loaded and bound again: load it as described in
+[docs/INSTALL.md](INSTALL.md), and keep the display manager stopped for the run.
+On a headless-only host (a 3D controller with no display controller),
+`install.sh` defaults `LOAD_DESKTOP_KMS=0` and loads only `nvidia_rs` and the
+bridges. Rerun it with `LOAD_DESKTOP_KMS=1` (or load `nvidia_rs_modeset` and
+`nvidia_rs_drm modeset=1` yourself) before running this stage.
+
+Stages 3a/3b prove that RM, the engines and the device nodes come up. They say
+nothing about KMS: `validate_all.sh` and the oracles cover RM/UVM controls, not
+whether an atomic commit reaches the display engine. `scanout-retest.sh` is that
+missing check, and it is the only per-tree evidence for the "scanout pending"
+rows in [README.md](../README.md):
+
+```sh
+# Stop whatever owns the display first (display manager, compositor service).
+sudo ./scanout-retest.sh --modeset        # picks the DRM card bound to the nvidia_rs PCI driver
+sudo ./scanout-retest.sh --modeset --connector DP-1 --frames 240 --hold-ms 10000
+sudo ./scanout-retest.sh --probe-only     # read-only: connectors + connector-ID set
+```
+
+It builds `tools/kms-scanout.c` and `tools/nv_conn_probe.c` into an exec-capable
+work directory (default `${XDG_CACHE_HOME:-$HOME/.cache}/nvdriver/scanout-gate/run.<random>`,
+using the environment of the process that runs the script, including under `sudo`).
+The `WORK` line reports the actual directory for each run. An
+explicit `--work` must be an absolute, empty or missing directory with no
+symlink component; its ancestors must be owned by the caller or root and, unless
+sticky, not group/other-writable, and the work directory itself must not be
+group/other-writable even when sticky. The default cache base goes through the
+same ancestor checks, and the run directory is opened and verified through its
+descriptor before anything is written or executed in it. It refuses to run while
+another process holds the card open, and each time before it opens the card it checks
+for a kernel oops and for nvidia tasks stuck in D state. Every helper has its own
+timeout; a timeout ends the run with `fail-timeout`. With `--modeset` it takes over scanout for the flip stage,
+removes the test pattern again, and reads back a `dmesg` window. The window starts at the first
+occurrence of the last line of its initial read; a missing boundary is treated
+as `incomplete`, never as a complete window. Verdict lines go to stdout and to
+`<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
+
+Each default invocation creates a separate directory. For a comparison across
+driver revisions, record the tested commit, repetition number, `WORK` path and
+terminal `VERDICT` together for each run. Keep that run's `verdict.txt` and
+`dmesg.window` if present. A full kernel log saved once per revision provides
+context but does not identify which verdict belongs to which repetition.
+For [#3914](https://github.com/nvdriver/nvdriver/issues/3914), keep
+`dmesg-master.txt` for the comparison revision and `dmesg-test.txt` for the
+test revision. Repeating the comparison log redirection with the same filename
+would overwrite the baseline. Use a fresh artifact directory for each comparison.
+
+During `--modeset`, DPCD/AUX probe failures reported for other `DP-*` connectors
+are ignored once `display.log` maps their dpyIds and the connector being
+exercised is selected; the gate prints `LOG complete errors=N ignored=M`,
+where `ignored` counts those suppressed diagnostics and does not fail the run.
+The raw `dmesg.window` still contains every line, and `--probe-only` counts all
+errors.
+
+The connector map describes only the selected DRM card. DPCD/AUX log lines
+carry a `dpyId` but no GPU address, and different GPUs can reuse the same
+`dpyId`. If another GPU running `nvidia_rs` can log during the run, review the
+raw `dmesg.window` before relying on the filtered error count.
+
+The helper classifies a connector `physical` only when it exposes a non-empty EDID
+blob, and `virtual` when its DRM type is `VIRTUAL`. Everything else is `unknown`:
+the headless fallback is typed as DisplayPort, so type alone cannot tell it apart
+from a real output. The driver's headless fallback currently supplies a synthetic
+128-byte EDID, so until the driver exposes an explicit fallback marker such a
+connector can still be classified `physical`; on a host with no physical output,
+do not read a `pass` as scanout evidence. The verdict is taken from the connector
+the helper actually tested, not from the earlier `--list` selection.
+
+Read the verdict narrowly:
+
+| Verdict | Meaning |
+| --- | --- |
+| `pass` | atomic modeset, `--frames` (must be > 0) page flips confirmed by the driver's own page-flip events, disable request accepted, log window complete and free of actionable `nvidia_rs` errors (`errors=0`; suppressed other-DP probe errors appear only as `ignored=N`) |
+| `pass-virtual-only` | same, but the tested connector is classed virtual: the driver fabricated it because it found no physical output, so the KMS path works but no display engine was exercised |
+| `pass-connector-unknown` | same, but the tested connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
+| `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
+| `fail*` | a stage failed. Connector probe: see `<work>/probe.log`. Modeset or flips: see `<work>/stage1.log`, and the log window if the run got that far (a timeout does not). `fail-health`: the verdict text names the reason, and no log may exist |
+
+With a missing log boundary, `LOG incomplete errors=0 ignored=0` means no
+errors were counted because the window could not be checked. Even when the
+modeset stage passes, the terminal result is `VERDICT pass-with-log-incomplete`
+with a nonzero exit status. For [#3914](https://github.com/nvdriver/nvdriver/issues/3914),
+that is an inconclusive run, not a pass or evidence of a disable timeout.
+
+A pass is not a claim about pixels. A commit the driver rejects while still
+delivering the flip event is only logged as a rate-limited warning
+(`kernel-open/nvidia-drm/nvidia_rs_drm.c`), so the helper cannot see it; that gap
+belongs to the driver, not to this gate, and a report should say "flips
+completed", not "scanout verified". The helper prints `TEARDOWN accepted`, not
+`ok`: a successful disable ioctl means the kernel accepted the request, not that
+the driver proved the head was handed off.
+
 ### Decoding Common `bringup note` & RM Control Logs
-- `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
+- `4c470001` is the legacy HAL index; `4c470002` is the stage (`3` means legacy runtime active).
+  `4c470003` is the ACR Falcon base, `4c470005` the firmware record count, and `4c470006` the ACR mailbox 0 value.
+- `4c470004`: Legacy FECS context size in bytes. The driver logs the fallback `00180000` only if
+  legacy FECS size discovery reads back an implausible size. If GM107's netlist size query returns
+  an invalid size and cleanup fails, the driver logs `4c47000b` and returns before legacy discovery
+  or any `4c470004` note. Neither this note nor stage `3` proves CUDA context creation:
+  the [GTX 980 Ti retest (#657)](https://github.com/nvdriver/nvdriver/issues/657#issuecomment-7532977986)
+  reached stage `3` with that fallback, but `cuCtxCreate_v2` returned `999`.
+- `4c47000b`: GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed activation, the unload failed (value: its errno), or was skipped because the engines are not known to have stopped (`fffffff0`, `-EBUSY`).
+- `4c470024`: First read of the board power sensor (INA3221) on a Maxwell or Pascal GPU. `ff000000`: the VBIOS names no sensor. Otherwise `PPAACCRR`: I2C port, 7-bit address, result (`00` = the sensor answered) and a detail byte. Result `04` means no acknowledge; the detail is what the port's line register read after the driver set its enable bit (bit 2). Result `09` means that the CPU may not write this port; the detail is the port's access mask. The driver then does not touch the port, and board power stays `N/A` unless the PMU firmware reads it. This result can also come once from a later read, when the mask could not be read at first. A P100 is expected to show `024009cf`.
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
 - `47530001`..`47530003`: GSP-RM boot milestones.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
+- `4c470020`: A Maxwell or Pascal GPU was not started, because no memory size could be measured. The value is register `0x100ce0`. On Pascal the size comes from this register, and 0 means that nothing initialized the card. On Maxwell the size comes from the FBPA registers and `0x100ce0` is only the second source: a healthy GTX 850M gives a PRI error (`0xbad.....`) there.
+- `4c470350`..`4c47035f`: Start of a Tesla P100 that no firmware initialized (`gp100_cold_post=1`). `4c47035d` is the result, `4c470351` the reason of a refusal; see [the tables](INSTALL.md#starting-a-tesla-p100-that-no-firmware-initialized).
+- `4c470440`..`4c470448`: The memory-controller words after such a start (`gp100_cold_fb`). `4c470440` is the result: the groups that were written (`7` = all), `80` when `gp100_cold_fb=128` only logged the words, or `0x1000` plus a code. `1001`, `1002`, `1003` and `1005`: a check refused, and nothing was written. `1004`: a register access failed, before, during or after the writes, so nothing, a part or everything was written. `4c470441` then names the register, and `4c470442` its value (the errno for `1004`).
 - `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`), `0x57` (`NV_ERR_OBJECT_NOT_FOUND`), or `0x1f` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture. `0x56` has two distinct causes: the command can be genuinely unimplemented for the addressed class on this chip generation, or the command can simply have been sent to an object whose class does not own it — see below before diagnosing an architecture gap.
 
 To tell the two `0x56` cases apart, resolve who owns the command before blaming silicon. Dispatch looks up the command id against the addressed object's class and then its ancestor classes (the `resControlLookup` walk in `src/nvidia/src/rmapi/server.rs`; legacy v1 converter commands are synthesized separately) and returns `NOT_SUPPORTED` when neither owns it, before any handler executes — leaving the parameter buffer exactly as the caller passed it. Each exported method's owning class is the first field of its row in `src/nvidia/src/rmapi/control_table.rs`; the target object's client-facing class and the internal class those rows key on are both in `src/nvidia/src/resources.rs` (for example: client `0x0080` → internal `0xe0ac20` device, `0x2080` → `0x4b01b3` subdevice, `0x2081` → `0xb7a47c` binary API). Compare through the internal class — including ancestors — and a mismatch localizes the `0x56` to addressing, not to missing hardware support.
@@ -369,6 +594,9 @@ When opening a **GPU Bring-Up Report** issue on GitHub, please include:
 3. **`dmesg` excerpt:** `dmesg | grep -E 'nvidia_rs|NVRM|BUG|Oops|Call Trace'` covering load, workload, and unload.
 4. **Userspace results:** Output of `nvidia-smi`, `cuInit`, and the first failing RM/UVM control hex code (if any).
 5. **Stock baseline comparison (optional):** Output of the same command under stock `nvidia.ko` for side-by-side parity reference.
+
+For inference workloads, [record how the weights are mapped](INFERENCE_MEMORY.md)
+and report startup, prefill and decode separately.
 
 ---
 

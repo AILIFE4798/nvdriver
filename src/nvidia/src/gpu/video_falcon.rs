@@ -69,24 +69,34 @@ impl VideoEngine {
         self.class_id_for_arch(0x140)
     }
 
-    /// Architecture-parameterized RM class ID (Maxwell `0xb0b0`, Pascal `0xc1b0`/`0xc2b0`,
-    /// Volta `0xc3b0`/`0xc3b7`, Turing `0xc4b0`/`0xc4b7`, Ampere+ `0xc6b0`/`0xc7b7`).
-    pub const fn class_id_for_arch(self, arch_id: u32) -> u32 {
-        match (arch_id, self) {
-            (_, Self::Sec2) => 0xb6b9,
-            (0x110..=0x12f, Self::Nvdec0) => 0xb0b0,
-            (0x110..=0x12f, _) => 0xb0b7,
-            (0x130, Self::Nvdec0) => 0xc1b0,
-            (0x130, _) => 0xc1b7,
-            (0x131..=0x13f, Self::Nvdec0) => 0xc2b0,
-            (0x131..=0x13f, _) => 0xc2b7,
-            (0x140..=0x14f, Self::Nvdec0) => 0xc3b0,
-            (0x140..=0x14f, _) => 0xc3b7,
-            (0x160..=0x16f, Self::Nvdec0) => 0xc4b0,
-            (0x160..=0x16f, _) => 0xc4b7,
-            (_, Self::Nvdec0) => 0xc6b0,
-            (_, _) => 0xc7b7,
+    /// Architecture-parameterized RM class ID for `arch_id` and `implementation` (Maxwell
+    /// `0xb0b0`, Pascal `0xc1b0`/`0xc2b0`, Volta `0xc3b0`/`0xc3b7`, Turing `0xc4b0`/`0xc4b7`
+    /// and TU117 `0xb4b7`, Ampere+ `0xc6b0`/`0xc7b7`).
+    pub const fn class_id_for_chip(self, arch_id: u32, implementation: u32) -> u32 {
+        match (arch_id, implementation, self) {
+            (_, _, Self::Sec2) => 0xb6b9,
+            (0x110..=0x12f, _, Self::Nvdec0) => 0xb0b0,
+            (0x110..=0x12f, _, _) => 0xb0b7,
+            (0x130, 0, Self::Nvdec0) => 0xc1b0,
+            (0x130, 0, _) => 0xc1b7,
+            (0x130..=0x13f, _, Self::Nvdec0) => 0xc2b0,
+            (0x130..=0x13f, _, _) => 0xc2b7,
+            (0x140..=0x14f, _, Self::Nvdec0) => 0xc3b0,
+            (0x140..=0x14f, _, _) => 0xc3b7,
+            (0x160..=0x16f, 7, Self::Nvdec0) => 0xc4b0,
+            (0x160..=0x16f, 7, _) => 0xb4b7,
+            (0x160..=0x16f, _, Self::Nvdec0) => 0xc4b0,
+            (0x160..=0x16f, _, _) => 0xc4b7,
+            (_, _, Self::Nvdec0) => 0xc6b0,
+            (_, _, _) => 0xc7b7,
         }
+    }
+
+    /// Architecture-parameterized RM class ID when the implementation is not supplied
+    /// (Maxwell `0xb0b0`, Pascal `0xc1b0`/`0xc2b0`, Volta `0xc3b0`/`0xc3b7`, Turing
+    /// `0xc4b0`/`0xc4b7`, Ampere+ `0xc6b0`/`0xc7b7`).
+    pub const fn class_id_for_arch(self, arch_id: u32) -> u32 {
+        self.class_id_for_chip(arch_id, 0)
     }
 
     /// PFIFO runlist ID on GV100.
@@ -270,6 +280,48 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn pascal_video_class_ids_distinguish_gp100_from_gp10x() {
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_chip(0x130, 0), 0xc1b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_chip(0x130, 0), 0xc1b7);
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(0x130), 0xc1b7);
+        for impl_id in [2u32, 4, 6, 7, 8] {
+            assert_eq!(
+                VideoEngine::Nvdec0.class_id_for_chip(0x130, impl_id),
+                0xc2b0
+            );
+            assert_eq!(
+                VideoEngine::Nvenc0.class_id_for_chip(0x130, impl_id),
+                0xc2b7
+            );
+            assert_eq!(
+                VideoEngine::Nvenc1.class_id_for_chip(0x130, impl_id),
+                0xc2b7
+            );
+            assert_eq!(VideoEngine::Sec2.class_id_for_chip(0x130, impl_id), 0xb6b9);
+        }
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(0x132), 0xc2b7);
+    }
+
+    #[test]
+    fn turing_video_class_ids_follow_580_descriptor_lists() {
+        for impl_id in [2u32, 4, 6, 8] {
+            assert_eq!(
+                VideoEngine::Nvdec0.class_id_for_chip(0x160, impl_id),
+                0xc4b0
+            );
+            assert_eq!(
+                VideoEngine::Nvenc0.class_id_for_chip(0x160, impl_id),
+                0xc4b7
+            );
+        }
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_chip(0x160, 7), 0xc4b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_chip(0x160, 7), 0xb4b7);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(0x160), 0xc4b7);
     }
 
     #[test]

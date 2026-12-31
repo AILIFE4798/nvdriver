@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+TASK_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 export TASK_ROOT
 cd "$TASK_ROOT"
 if [ -z "${RUSTC:-}" ]; then
@@ -36,17 +36,17 @@ OUT := $(ROOT)/target/gpu-arch-codegen
 COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes
 KERNEL_RLIB_DIR := $(RUST_KERNEL_RLIB_DIR)
 .PHONY: audit
-audit:
+audit: $(NV_RS_ARM_SYSROOT_READY)
 	@mkdir -p $(OUT)
 	@rm -f $(OUT)/audit.a $(OUT)/audit.o
 ifeq ($(strip $(RUST_KERNEL_EXTRA_FLAGS)),)
 	@$(MAKE) --no-print-directory -C $(ROOT)/src/nvidia KERNEL_OUTPUT="$(abspath $(KERNEL_OUTPUT))" RUSTC="$(RUSTC)" rlibs
-	"$(RUSTC)" $(COMMON) --crate-name nv_arch_audit --crate-type=staticlib -C lto=fat $(ROOT)/tests/gpu-arch-codegen.rs --extern nv_rs_abi=$(KERNEL_RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(KERNEL_RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(KERNEL_RLIB_DIR) -o $(OUT)/audit.a
+	$(nv_rs_rustc_jobs)"$(RUSTC)" $(COMMON) --crate-name nv_arch_audit --crate-type=staticlib -C lto=fat $(ROOT)/tests/gpu-arch-codegen.rs --extern nv_rs_abi=$(KERNEL_RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(KERNEL_RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(KERNEL_RLIB_DIR) -o $(OUT)/audit.a
 else
 	@rm -f $(OUT)/libnv_rs_abi.rlib $(OUT)/libnv_rs_core.rlib
-	"$(RUSTC)" $(COMMON) --crate-name nv_rs_abi --crate-type=rlib $(ROOT)/src/common/abi/src/lib.rs -o $(OUT)/libnv_rs_abi.rlib
-	"$(RUSTC)" $(COMMON) --crate-name nv_rs_core --crate-type=rlib $(ROOT)/src/nvidia/src/lib.rs --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib -o $(OUT)/libnv_rs_core.rlib
-	"$(RUSTC)" $(COMMON) --crate-name nv_arch_audit --crate-type=staticlib -C lto=fat $(ROOT)/tests/gpu-arch-codegen.rs --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $(OUT)/audit.a
+	$(nv_rs_rustc_jobs)"$(RUSTC)" $(COMMON) --crate-name nv_rs_abi --crate-type=rlib $(ROOT)/src/common/abi/src/lib.rs -o $(OUT)/libnv_rs_abi.rlib
+	$(nv_rs_rustc_jobs)"$(RUSTC)" $(COMMON) --crate-name nv_rs_core --crate-type=rlib $(ROOT)/src/nvidia/src/lib.rs --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib -o $(OUT)/libnv_rs_core.rlib
+	$(nv_rs_rustc_jobs)"$(RUSTC)" $(COMMON) --crate-name nv_arch_audit --crate-type=staticlib -C lto=fat $(ROOT)/tests/gpu-arch-codegen.rs --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $(OUT)/audit.a
 endif
 	$(LD) -r --gc-sections --whole-archive $(OUT)/audit.a --no-whole-archive -u NV_RS_AUDIT_ARCH_GET -u NV_RS_AUDIT_ARCH_NEW -u NV_RS_AUDIT_ARCH_CLOSE -u NV_RS_AUDIT_ARCH_REFERENCES -u NV_RS_AUDIT_ARCH_IMAGE -o $(OUT)/audit.o
 	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $(OUT)/audit.o

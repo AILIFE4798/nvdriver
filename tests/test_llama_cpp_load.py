@@ -28,7 +28,7 @@ def write_gguf(path, *, size=4096, split=None, active=8, experts=352, tensors=1,
                    ("step5.expert_used_count", 4, struct.pack("<I", active))]
     if split:
         values.extend((key, 2, struct.pack("<H", value))
-                      for key, value in zip(("split.no", "split.count"), split))
+                      for key, value in zip(("split.no", "split.count"), split, strict=True))
         if total_tensors is not None:
             values.append(("split.tensors.count", 5, struct.pack("<i", total_tensors)))
     with path.open("wb") as stream:
@@ -54,7 +54,7 @@ class ModelLoadTests(unittest.TestCase):
     def invoke(self, *args, model=None, gpu="8,12", env=None):
         return subprocess.run([sys.executable, str(TOOL), str(model or self.model), "--gpu-mib", gpu,
                                "--reserve-mib", "2", "--binary", str(self.binary), *args],
-                              capture_output=True, text=True, timeout=10, env=env)
+                              check=False, capture_output=True, text=True, timeout=10, env=env)
 
     def mock_runtime(self, help_flags="--fit --fit-target --cpu-moe --n-cpu-moe --load-mode --prompt-cache --prompt-cache-ro "
                                       "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True, needs_trace=False):
@@ -245,6 +245,7 @@ if '--help' in sys.argv:
 print('load_tensors: CUDA0 model buffer size = 8.00 MiB', file=sys.stderr)
 if '--prompt-cache' in sys.argv:
     Path(sys.argv[sys.argv.index('--prompt-cache') + 1]).write_bytes(b'partial')
+sys.stdout.write(os.environ.get('FIXTURE_STDOUT', ''))
 if os.environ.get('FIXTURE_EOS'):
     print('llama_perf_context_print: prompt eval time = 2 ms / 1 tokens (2 ms per token, 500.0 tokens per second)', file=sys.stderr)
 """)
@@ -252,13 +253,19 @@ if os.environ.get('FIXTURE_EOS'):
         prompt = self.root / "prompt.txt"
         prompt.write_text("Test")
         cache = self.root / "prompt-cache"
-        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(cache))
-        result = self.invoke(*args)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("inference", " ".join(json.loads(result.stdout)["errors"]))
-        self.assertEqual(list(cache.glob("*.cache")), [])
+        args = ("--run", "--prompt-file", str(prompt))
+        marker = " [end of text]\n\n\n"
+        for index, stdout in enumerate(("", marker, "[end of text]\n\n", "[end of text]" + marker)):
+            with self.subTest(stdout=stdout):
+                directory = cache / str(index)
+                result = self.invoke(*args, "--prompt-cache-dir", str(directory), env={"FIXTURE_STDOUT": stdout})
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("inference", " ".join(json.loads(result.stdout)["errors"]))
+                self.assertEqual(list(directory.glob("*.cache")), [])
         self.assertEqual(self.invoke("--run").returncode, 0)
-        self.assertEqual(self.invoke(*args, env={"FIXTURE_EOS": "1"}).returncode, 0)
+        self.assertEqual(self.invoke(*args, "--prompt-cache-dir", str(cache / "eos"), env={"FIXTURE_EOS": "1"}).returncode, 0)
+        self.assertEqual(self.invoke(*args, env={"FIXTURE_EOS": "1", "FIXTURE_STDOUT": marker}).returncode, 0)
+        self.assertEqual(self.invoke(*args, env={"FIXTURE_STDOUT": "answer" + marker}).returncode, 0)
 
     def test_profiles_inference_and_reuses_only_matching_prompt_cache(self):
         self.mock_runtime()

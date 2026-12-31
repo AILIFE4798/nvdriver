@@ -94,13 +94,29 @@ impl PromSelection {
             GV100_MAX_BYTES
         } else if let (Ok(arch), Ok(imp)) =
             (u8::try_from(architecture), u8::try_from(implementation))
-            && chip::profile_for_arch_impl(arch, imp).is_some()
+            && chip::profile_for_arch_impl(arch, imp).is_some_and(|p| !p.id.is_kepler())
         {
             MAXWELL_PASCAL_MAX_BYTES
         } else {
             return Err(NvStatus::NOT_SUPPORTED);
         };
         Ok(Self { max_bytes })
+    }
+    /// Maxwell and Pascal InfoROM descriptor walks may extend beyond the initial
+    /// 0x40000-byte capture bound. Keep them inside the BAR0 PROM window, whose
+    /// hard limit is 1 MiB, without widening ordinary VBIOS callers.
+    pub fn select_for_inforom(
+        architecture: u32,
+        implementation: u32,
+        runtime: RuntimeVariant,
+    ) -> Result<Self, NvStatus> {
+        if !super::inforom_locate::mounts_ri_inforom(architecture << 4) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Self::select(architecture, implementation, runtime)?;
+        Ok(Self {
+            max_bytes: GV100_VBIOS_CAPACITY,
+        })
     }
     pub const fn max_bytes(self) -> usize {
         self.max_bytes
@@ -195,7 +211,7 @@ impl PromSelection {
     ) -> Result<(), NvStatus> {
         for (index, chunk) in destination.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let value = io.read32(PROM_BASE + offset + (index as u32) * 4)?;
-            chunk.copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(chunk, 0, value);
         }
         Ok(())
     }
@@ -260,6 +276,30 @@ mod tests {
                 assert!(PromSelection::select(architecture, implementation, runtime).is_err());
             }
         }
+    }
+    #[test]
+    fn inforom_descriptor_walk_is_bounded_by_the_prom_window() {
+        let ordinary = PromSelection::select(0x13, 0, RuntimeVariant::PfMonolithic).unwrap();
+        let inforom =
+            PromSelection::select_for_inforom(0x13, 0, RuntimeVariant::PfMonolithic).unwrap();
+        assert!(ordinary.max_bytes() < GV100_VBIOS_CAPACITY);
+        assert!(ordinary.max_bytes() < 0x45000);
+        assert_eq!(inforom.max_bytes(), GV100_VBIOS_CAPACITY);
+        for (architecture, implementation) in [(0x11, 7), (0x12, 0), (0x12, 4), (0x12, 6)] {
+            assert_eq!(
+                PromSelection::select_for_inforom(
+                    architecture,
+                    implementation,
+                    RuntimeVariant::PfMonolithic,
+                )
+                .unwrap()
+                .max_bytes(),
+                GV100_VBIOS_CAPACITY,
+                "{architecture:#x}/{implementation}"
+            );
+        }
+        assert!(PromSelection::select_for_inforom(0x16, 2, RuntimeVariant::PfMonolithic).is_err());
+        assert!(PromSelection::select_for_inforom(0x14, 0, RuntimeVariant::PfMonolithic).is_err());
     }
     #[test]
     fn chips_outside_the_recorded_hal_indexes_are_not_admitted() {

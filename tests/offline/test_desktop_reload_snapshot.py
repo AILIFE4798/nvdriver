@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +19,7 @@ for cmd in rmmod insmod modprobe sv systemctl install depmod udevadm; do
 done
 modinfo() {
     case "$*" in
+        *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -61,13 +63,14 @@ class ReloadSnapshotTests(unittest.TestCase):
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
-                 "--bind", tmp, "/work",
+                 "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+                 "--bind", tmp, "/work", *profile_registry_binds(),
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "CP_VANISH", "1" if vanish else "0",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/reload_stage1.sh"],
-                capture_output=True, text=True, timeout=15,
+                check=False, capture_output=True, text=True, timeout=15,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
             return result, ops, (work / "stock/nvidia-drm.ko").exists()

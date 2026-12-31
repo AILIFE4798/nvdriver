@@ -1,10 +1,14 @@
 """Run the scatter probe with CPU buffers and a configurable CUDA VMM granularity."""
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -17,14 +21,15 @@ class ScatterGranularityTests(unittest.TestCase):
         cls.library_dir = directory.name
         lib = Path(directory.name) / "libcuda.so.1"
         source = Path(__file__).with_name("scatter_runtime.c")
-        subprocess.run([os.environ.get("CC", "cc"), "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-                        str(source), "-o", str(lib)], check=True)
+        cc = cc_cmd()
+        subprocess.run([*cc, "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                        str(source), "-o", str(lib)], check=True, timeout=60)
         (lib.parent / "libcublas.so.12").symlink_to(lib.name)
 
     def run_probe(self, gran, **env):
         return subprocess.run([sys.executable, str(ROOT / "tools/vm/vram_scatter_probe.py")],
                               env={"LD_LIBRARY_PATH": self.library_dir, "TEST_GRAN_MIB": str(gran), **env},
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, check=False, timeout=30)
 
     def test_scatter_sizes_remain_larger_than_one_hole(self):
         for gran, expected in ((2, 44), (8, 48), (16, 48), (128, None)):
@@ -46,3 +51,7 @@ class ScatterGranularityTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("VMM SGEMM mismatch", result.stderr)
                 self.assertNotIn("VRAM_SCATTER_PROBE_PASS", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,150 @@
+{
+ "rpc:boot:guest_system_info": {
+  "evidence": "fb02a80e5a691e94",
+  "note": "[S] 580 `kgspInitRm_IMPL` (kernel_gsp.c:3984) sends NV_RM_RPC_SET_GUEST_SYSTEM_INFO at 580:4263; 615 `kgspInitRm_IMPL` (615:5521-5842) sends no RPC, and the remaining senders (vgpu/rpc.c:1054,1071,1767) are the vGPU-guest/plugin paths, as in 580 (rpc.c:1026,1043,1699). nvidia_rs sends SET_GUEST_SYSTEM_INFO on no release (no sender in src/nvidia/kernel), so 615 already matches."
+ },
+ "rpc:dispatch:ECC_POSSIBLE_ERR_FAST_PATH": {
+  "evidence": "9cec2f5fb215a4d7",
+  "note": "[S] `_kgspRpcEccPossibleErrFastPath` (kernel_gsp.c 615:1145-1155; not dispatched by 580): sends NV_RM_RPC_ECC_NOTIFIER_WRITE_ACK; 580 did this inside `_kgspRpcRCTriggered` for `ROBUST_CHANNEL_FAST_PATH_ERROR` (580:603-610). Ported: `Event::EccPossibleErrFastPath` sets `ecc_ack_pending` (ga10x_gsp.rs `Ga10xGsp::event`), `flush_async` sends the ack without waiting; the `RC_TRIGGERED` arm keeps the 580 fast path only when the release has no such event."
+ },
+ "rpc:dispatch:EXTDEV_INTR_SERVICE": {
+  "evidence": "ab385491f083469f",
+  "note": "[S] `_kgspRpcGspExtdevIntrService` (kernel_gsp.c 580:1262-1273 / 615:1339-1350): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:FECS_ERROR": {
+  "evidence": "a39196d90a055c34",
+  "note": "[S] `_kgspRpcGspEventFecsError` (kernel_gsp.c 580:1684-1723 / 615:1776-1816): besides the RPC_PARAMS expansion, the work-item flags moved from the `OS_QUEUE_WORKITEM_FLAGS_LOCK_*` bit mask to the `OsQueueWorkItemFlags` struct with the same locks (API lock read-only + GPU group subdevice): no behaviour change. nvidia_rs handles it in `Event::FecsError` (ga10x_gsp.rs): types 1/2 reset the FECS trace buffer in stock, which nvidia_rs does not keep; unchanged."
+ },
+ "rpc:dispatch:FORCED_DRIVER_SHUTDOWN": {
+  "evidence": "9aec43338e7761ea",
+  "note": "[S] `_kgspRpcGspForcedDriverShutdown` (kernel_gsp.c 615:1873-1886; not dispatched by 580): `gpuMarkDeviceForReset` + `bFatalError`. Ported: `Event::ForcedDriverShutdown` (ga10x_gsp.rs) sets NV_PBUS_SW_SCRATCH(30) bit 0 and `fatal`."
+ },
+ "rpc:dispatch:GPUACCT_PERFMON_UTIL_SAMPLES": {
+  "evidence": "e721fe337b636c17",
+  "note": "[S] `_kgspRpcGpuacctPerfmonUtilSamples` (kernel_gsp.c 580:847-902 / 615:892-947): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:GPU_GFM_STATE_CHANGE": {
+  "evidence": "3a89d7f084c31f2d",
+  "note": "[S] `_kgspRpcEventGfmStateChangeCallback` (kernel_gsp.c 615:1122-1137; not dispatched by 580): `knvlinkHandleGfmStateChange` when KernelNvlink exists. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs). Re-bound after #1978 added the layouts: the 615 structure (`params`, 4 B) comes with the newly dispatched event; the decision does not read it (subsystem absent)."
+ },
+ "rpc:dispatch:GSP_LOCKDOWN_NOTICE": {
+  "evidence": "83398aeaed294aa7",
+  "note": "[S] `_kgspRpcGspLockdownNotice` (kernel_gsp.c 580:1425-1443 / 615:1503-1521): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. Handled by `Event::LockdownNotice` (ga10x_gsp.rs: in_lockdown), unchanged."
+ },
+ "rpc:dispatch:GSP_POST_NOCAT_RECORD": {
+  "evidence": "685efd452a44cd75",
+  "note": "[S] `_kgspRpcGspPostNocatRecord` (kernel_gsp.c 580:1352-1381 / 615:1430-1459): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. Handled by `Event::NocatRecord` (ga10x_gsp.rs: noted; nvidia_rs keeps no NOCAT journal), unchanged."
+ },
+ "rpc:dispatch:MIG_CI_CONFIG_UPDATE": {
+  "evidence": "b722a5c3043cd70f",
+  "note": "[S] `_kgspRpcMigCiConfigUpdate` (kernel_gsp.c 580:1294-1331 / 615:1371-1409): besides the RPC_PARAMS expansion, the work-item flags moved from the `OS_QUEUE_WORKITEM_FLAGS_LOCK_*` bit mask to the `OsQueueWorkItemFlags` struct with the same locks (API lock read-write + all GPUs): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE": {
+  "evidence": "b64f5818719bd8c3",
+  "note": "[S] `_kgspRpcNvlinkAbmFabricHealthMaskUpdate` (kernel_gsp.c 580:464-477 / 615:575-590): work-item flags `LOCK_SEMA | LOCK_API_RO | LOCK_GPUS` became `OsQueueWorkItemFlags{.bLockSema, .bLockGpus, .apiLock = READ_ONLY}`, the same locks: no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_FATAL_ERROR_RECOVERY": {
+  "evidence": "afc7053312c701a7",
+  "note": "[S] `_kgspRpcNvlinkFatalErrorRecoveryCallback` (kernel_gsp.c 580:1061-1071 / 615:1106-1116): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_FAULT_UP": {
+  "evidence": "753236006f2bd9d0",
+  "note": "[S] `_kgspRpcNvlinkFaultUpCallback` (kernel_gsp.c 580:952-963 / 615:997-1008): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_INBAND_RECEIVED_DATA_1024": {
+  "evidence": "1a95bb81edf3963e",
+  "note": "[S] `_kgspRpcNvlinkInbandReceivedData1024Callback` (kernel_gsp.c 580:996-1008 / 615:1041-1053): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_INBAND_RECEIVED_DATA_2048": {
+  "evidence": "4910a2d49176d6b7",
+  "note": "[S] `_kgspRpcNvlinkInbandReceivedData2048Callback` (kernel_gsp.c 580:1011-1023 / 615:1056-1068): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_INBAND_RECEIVED_DATA_256": {
+  "evidence": "ace4b148cb097b8d",
+  "note": "[S] `_kgspRpcNvlinkInbandReceivedData256Callback` (kernel_gsp.c 580:966-978 / 615:1011-1023): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_INBAND_RECEIVED_DATA_4096": {
+  "evidence": "4ca4227bbdec30cf",
+  "note": "[S] `_kgspRpcNvlinkInbandReceivedData4096Callback` (kernel_gsp.c 580:1026-1038 / 615:1071-1083): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_INBAND_RECEIVED_DATA_512": {
+  "evidence": "ee5994c0840199a2",
+  "note": "[S] `_kgspRpcNvlinkInbandReceivedData512Callback` (kernel_gsp.c 580:981-993 / 615:1026-1038): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_IS_GPU_DEGRADED": {
+  "evidence": "f20de2dc1c891adf",
+  "note": "[S] `_kgspRpcEventIsGpuDegradedCallback` (kernel_gsp.c 580:1044-1058 / 615:1089-1103): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:NVLINK_TRAFFIC_QUIESCE_NOTIFY": {
+  "evidence": "83fb2ee6f872fc61",
+  "note": "[S] `_kgspRpcNvlinkTrafficQuiesceNotifyCallback` (kernel_gsp.c 615:1158-1168; not dispatched by 580): `knvlinkTrafficQuiesceAction`. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs). Re-bound after #1978 added the layouts: the 615 structure (`params`, 4 B) comes with the newly dispatched event; the decision does not read it (subsystem absent)."
+ },
+ "rpc:dispatch:OS_ERROR_LOG": {
+  "evidence": "55eaaae82f5d7846",
+  "note": "[S] `_kgspRpcOsErrorLog` (kernel_gsp.c 580:804-840 / 615:849-885): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. Handled by the kernel's `Event::OsErrorLog` arm (ga10x_gsp.rs), unchanged."
+ },
+ "rpc:dispatch:PERF_BRIDGELESS_INFO_UPDATE": {
+  "evidence": "1f3147ea1c98d50b",
+  "note": "[S] `_kgspRpcPerfBridgelessInfoUpdate` (kernel_gsp.c 580:940-949 / 615:985-994): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:PERF_GPU_BOOST_SYNC_LIMITS_CALLBACK": {
+  "evidence": "653f425f69b29400",
+  "note": "[S] `_kgspRpcPerfGpuBoostSyncLimitsCallback` (kernel_gsp.c 580:910-934 / 615:955-979): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:PFM_REQ_HNDLR_STATE_SYNC_CALLBACK": {
+  "evidence": "99ce1a3007e3c72f",
+  "note": "[S] `_kgspRpcEventPlatformRequestHandlerStateSyncCallback` (kernel_gsp.c 580:1384-1422 / 615:1462-1500): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:PMU_HALTED": {
+  "evidence": "b6916561a37b0746",
+  "note": "[S] `_kgspRpcGspEventPmuHalted` (kernel_gsp.c 615:1819-1829; not dispatched by 580): sets `bFatalError`. Ported: `Event::PmuHalted` (ga10x_gsp.rs) sets `fatal`."
+ },
+ "rpc:dispatch:POST_EVENT": {
+  "evidence": "2a6f736f4d2a3375",
+  "note": "[S] `_kgspRpcPostEvent` (kernel_gsp.c 580:519-573 / 615:632-708): 615 dispatches by the notifier's class: a Subdevice notifier keeps the 580 path (ECC DBE -> `_kgspProcessEccNotifier`, `gpuNotifySubDeviceEvent`, 615:655-680), any other notifier posts `osEventNotificationWithInfo` on its own list (615:683-690; 580 sent every post through the subdevice path, 580:541-566). Ported: `gsp_route::deliver_gsp_post` (the one hEvent without bNotifyList; with it the subdevices by CPU-RM's actions, and from 615 - every driver profile - the notifier's own list for a non-Subdevice notifier). `osNotifyEvent`'s new `bDoRefCount` (615 os.c:1542-1549) is OS-event lifetime only; the NULL check moving from the list to the share only changes which NULL returns NV_ERR_INVALID_POINTER."
+ },
+ "rpc:dispatch:RC_TRIGGERED": {
+  "evidence": "032c2b004183c88c",
+  "note": "[S] `_kgspRpcRCTriggered` (kernel_gsp.c 580:582-712 / 615:717-840): 615 drops the fast-path special case (now ECC_POSSIBLE_ERR_FAST_PATH), looks the chid manager up for a PF record only and before either channel lookup (615:734-744), finds the channel by chid or, by `rcChannelInfoType`, by instance block (`kfifoConvertInstToKernelChannel_HAL`, 615:746-768), writes the error notifier of every PF channel (580: only with CC, 580:691-700) and then `krcErrorNotifyClients_HAL`, else returns NV_OK without notifying (615:819-839). Ported: the `RC_TRIGGERED` arm (ga10x_gsp.rs) queues the record with `handler_615` from `rcChannelInfoType`; `ga10x_objects::rc_triggered` stops a 615 VF record, requires the engine's runlist (chid manager) before either lookup, finds the channel by chid or instance block (`Objects::rc_channel`, test `rc_channel_by_chid_or_by_instance_block`), writes its error notifiers (`write_error_notifiers`) and wakes its clients; `gsp_route` then notifies the subdevices (`notify_subdevices`). Re-bound after #1978 added the layouts: 580 is 48 B with `rcJournalBufferSize` at +44; 615 is 64 B with `rcChannelInfoType` +44, `instblkAddrLo`/`Hi` +48/+52 and `instblkAperture` +56 before the journal (+60), the fields the decoder's optional 615 rows read (`gsp_event.rs`)."
+ },
+ "rpc:dispatch:RECOVERY_ACTION": {
+  "evidence": "37afcc379cf57a2e",
+  "note": "[S] `_kgspRpcGspEventRecoveryAction` (kernel_gsp.c 580:1730-1761 / 615:1836-1870): `GPU_RECOVERY_EVENT_TYPE` renamed GPU_REBOOT -> GPU_BUS_RESET, SYS_REBOOT -> SYS_OS_REBOOT and added SYS_SYSTEM_REBOOT (580:1742-1753 / 615:1848-1862). Ported: `Ga10xGsp::recovery_action` (ga10x_gsp.rs) matches the release's member name from the profile (`abi.recovery_type`); `gsp_event::RECOVERY_TYPES` lists the names it knows (`gsp_event::unported`)."
+ },
+ "rpc:dispatch:SEMAPHORE_SCHEDULE_CALLBACK": {
+  "evidence": "fad09d09956c63a4",
+  "note": "[S] `_kgspRpcSemaphoreScheduleCallback` (kernel_gsp.c 580:1144-1169 / 615:1237-1262): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:SIM_READ": {
+  "evidence": "6f98800824229eee",
+  "note": "[S] `_kgspRpcSimRead` (kernel_gsp.c 580:1093-1121 / 615:1186-1214): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:SIM_WRITE": {
+  "evidence": "b3d682436332d9fd",
+  "note": "[S] `_kgspRpcSimWrite` (kernel_gsp.c 580:1124-1141 / 615:1217-1234): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:TIMED_SEMAPHORE_RELEASE": {
+  "evidence": "a4910690a99fe4d6",
+  "note": "[S] `_kgspRpcTimedSemaphoreRelease` (kernel_gsp.c 580:1172-1197 / 615:1265-1290): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ },
+ "rpc:dispatch:TRIGGER_BUGCHECK": {
+  "evidence": "9e2319ac8815a438",
+  "note": "[S] `_kgspRpcGspTriggerBugcheck` (kernel_gsp.c 615:1889-1903; not dispatched by 580): `osBugCheck(bugCode)`. Ported: `Event::TriggerBugcheck` (ga10x_gsp.rs) -> `nv_rs_ga10x_bug_check` with the profile's bug-code string. Re-bound after #1978 added the layouts: the 615 structure is `bugCode` (NvU32, +0, 4 B), which is the field the decoder reads (`gsp_event.rs`, TRIGGER_BUGCHECK row)."
+ },
+ "rpc:dispatch:UCODE_LIBOS_PRINT": {
+  "evidence": "d26b7e9342bd6788",
+  "note": "[S] `_kgspRpcUcodeLibosPrint` (kernel_gsp.c 580:1201-1226 / 615:1294-1319): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. Handled by `Event::LibosPrint` (ga10x_gsp.rs), unchanged."
+ },
+ "rpc:dispatch:UPDATE_GRID_DISPLAYLESS_PARAMS": {
+  "evidence": "aa31b1cbb7af7a62",
+  "note": "[S] `_kgspRpcGspUpdateGridDisplaylessParams` (kernel_gsp.c 615:1906-1925; not dispatched by 580): OBJGRIDDISPLAYLESS heads/resolution + NV2080_NOTIFIERS_HOTPLUG. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs). Re-bound after #1978 added the layouts: the 615 structure (24 B, `maxPixels` NvU64 at +16) comes with the newly dispatched event; the decision does not read it (subsystem absent)."
+ },
+ "rpc:dispatch:UPDATE_GSP_TRACE": {
+  "evidence": "a17c5f2f5404ba69",
+  "note": "[S] `_kgspRpcGspUpdateTrace` (kernel_gsp.c 580:1334-1349 / 615:1412-1427): besides the RPC_PARAMS expansion the records are `NV_RATS_RECORD` logged with `gspRatsEventBufferLogRecord` (was `NV_RATS_GSP_TRACE_RECORD`/`gspTraceEventBufferLogRecord`), into the trace event buffer a client bound. nvidia_rs binds none and drops the records (`Event::UpdateGspTrace`, ga10x_gsp.rs): unchanged."
+ },
+ "rpc:dispatch:VGPU_CONFIG": {
+  "evidence": "5dac18211cdf8fde",
+  "note": "[S] `_kgspRpcGspVgpuConfig` (kernel_gsp.c 580:1245-1259 / 615:1322-1336): the only change is `RPC_PARAMS(x, _vNN)` written out as `&rpcGetVgpuMessageData(pRpc)->x_v`; `rpcGetVgpuMessageData(pRpc)` is `((rpc_message_header_v*)pRpc->message_buffer)->rpc_message_data` (615 objrpc.h:111-112), the same pointer as 580's `RPC_HDR->rpc_message_data` (580 kernel_gsp.c:100,141): no behaviour change. nvidia_rs does not construct this subsystem: `gsp_event::ABSENT` (gsp_event.rs), noted once by the kernel's `Event::Absent` arm (ga10x_gsp.rs)."
+ }
+}

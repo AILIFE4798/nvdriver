@@ -10,10 +10,20 @@ mod stock {
     include!("uvm_push_vectors.rs");
 }
 
-/// A push over a buffer of the stock push size filled with the oracle's fill word, with `flags` set.
+/// [`run_on`] an Ada channel, the one most of the oracle's vectors are for.
 fn run(flags: u8, f: impl FnOnce(&mut Push<&mut [u32]>) -> Result<()>) -> (Vec<u32>, u8) {
+    run_on(stock::CE_CLASS, flags, f)
+}
+
+/// A push of a GPU with CE class `class` over a buffer of the stock push size filled with the oracle's fill word, with
+/// `flags` set.
+fn run_on(
+    class: u32,
+    flags: u8,
+    f: impl FnOnce(&mut Push<&mut [u32]>) -> Result<()>,
+) -> (Vec<u32>, u8) {
     let mut buf = vec![stock::FILL; stock::MAX_PUSH_DWORDS];
-    let mut push = Push::new(buf.as_mut_slice(), MAX_PUSH_DWORDS);
+    let mut push = Push::new(buf.as_mut_slice(), MAX_PUSH_DWORDS, class);
     push.set_flag(flags);
     f(&mut push).unwrap();
     let (n, after) = (push.dwords() as usize, push.flags());
@@ -53,8 +63,24 @@ fn membar(m: u8) -> Membar {
 fn constants_match_the_stock_build() {
     assert_eq!(stock::MAX_PUSH_DWORDS, MAX_PUSH_DWORDS as usize);
     assert_eq!(stock::CE_CLASS, 0xc7b5);
+    assert_eq!(stock::TURING_CE_CLASS, ce::TURING_DMA_COPY_A);
     assert_eq!(stock::SEMAPHORE_MAX_JUMP, SEMAPHORE_MAX_JUMP);
     assert_eq!(stock::GPFIFO_NOOP, GPFIFO_NOOP);
+}
+
+/// The rows of `ce_table` (uvm_hal.c), from MAXWELL_DMA_COPY_A to BLACKWELL_DMA_COPY_B; a GPU without a class gets no bit.
+#[test]
+fn plc_mode_is_disabled_from_ampere_b_on() {
+    for class in [0, 0xb0b5, 0xc0b5, 0xc1b5, 0xc3b5, 0xc5b5, 0xc6b5] {
+        assert_eq!(ce::plc_mode(class), 0, "{class:#x}");
+    }
+    for class in [0xc7b5, 0xc8b5, 0xc9b5, 0xcab5] {
+        assert_eq!(
+            ce::plc_mode(class),
+            ce::LAUNCH_DMA_DISABLE_PLC,
+            "{class:#x}"
+        );
+    }
 }
 
 /// SET_OBJECT of the CE class on subchannel 0, and GP100_UVM_SW's on the SW subchannel 5.
@@ -64,20 +90,30 @@ fn init_methods_match_stock() {
         run(0, |p| p.ce_init(stock::CE_CLASS)),
         (stock::CE_INIT.to_vec(), 0)
     );
+    let turing = stock::TURING_CE_CLASS;
+    assert_eq!(
+        run_on(turing, 0, |p| p.ce_init(turing)),
+        (stock::TURING_CE_INIT.to_vec(), 0)
+    );
     assert_eq!(run(0, |p| p.host_init()), (stock::HOST_INIT.to_vec(), 0));
 }
 
-/// The CE semaphore release, its flush from the push membar (NONE before GPU before SYS), DISABLE_PLC; the flags it
-/// leaves.
+/// The CE semaphore release, its flush from the push membar (NONE before GPU before SYS), DISABLE_PLC on Ada and
+/// not on Turing; the flags it leaves.
 #[test]
 fn ce_semaphore_release_matches_stock() {
-    for &(va, payload, flags, after, words) in stock::CE_SEMAPHORE_RELEASE {
-        let got = run(flags, |p| p.ce_semaphore_release(va, payload));
-        assert_eq!(
-            got,
-            (words.to_vec(), after),
-            "{va:#x} {payload:#x} {flags:#x}"
-        );
+    for (class, cases) in [
+        (stock::CE_CLASS, stock::CE_SEMAPHORE_RELEASE),
+        (stock::TURING_CE_CLASS, stock::TURING_CE_SEMAPHORE_RELEASE),
+    ] {
+        for &(va, payload, flags, after, words) in cases {
+            let got = run_on(class, flags, |p| p.ce_semaphore_release(va, payload));
+            assert_eq!(
+                got,
+                (words.to_vec(), after),
+                "{class:#x} {va:#x} {payload:#x} {flags:#x}"
+            );
+        }
     }
 }
 
@@ -96,38 +132,51 @@ fn ce_offsets_match_stock() {
 }
 
 /// Every source and destination kind (virtual, VID, SYS), sizes from 0 to past 8 GiB (several LAUNCH_DMAs), every
-/// flag combination.
+/// flag combination, on Ada and Turing.
 #[test]
 fn memcopy_matches_stock() {
     assert!(stock::MEMCOPY.len() > 300);
-    for &((dk, d), (sk, s), size, flags, after, words) in stock::MEMCOPY {
-        let got = run(flags, |p| p.memcopy(address(dk, d), address(sk, s), size));
-        assert_eq!(
-            got,
-            (words.to_vec(), after),
-            "{dk} {d:#x} {sk} {s:#x} {size:#x} {flags:#x}"
-        );
+    for (class, cases) in [
+        (stock::CE_CLASS, stock::MEMCOPY),
+        (stock::TURING_CE_CLASS, stock::TURING_MEMCOPY),
+    ] {
+        for &((dk, d), (sk, s), size, flags, after, words) in cases {
+            let got = run_on(class, flags, |p| {
+                p.memcopy(address(dk, d), address(sk, s), size)
+            });
+            assert_eq!(
+                got,
+                (words.to_vec(), after),
+                "{class:#x} {dk} {d:#x} {sk} {s:#x} {size:#x} {flags:#x}"
+            );
+        }
     }
 }
 
-/// memset_1 / memset_4 / memset_8 on every destination kind, sizes past 2^32 elements, the flag combinations.
+/// memset_1 / memset_4 / memset_8 on every destination kind, sizes past 2^32 elements, the flag combinations, on Ada
+/// and Turing.
 #[test]
 fn memset_matches_stock() {
     for width in [1u8, 4, 8] {
         assert!(stock::MEMSET.iter().any(|c| c.0 == width));
     }
-    for &(width, (dk, d), value, size, flags, after, words) in stock::MEMSET {
-        let dst = address(dk, d);
-        let got = run(flags, |p| match width {
-            1 => p.memset_1(dst, value as u8, size),
-            4 => p.memset_4(dst, value as u32, size),
-            _ => p.memset_8(dst, value, size),
-        });
-        assert_eq!(
-            got,
-            (words.to_vec(), after),
-            "memset_{width} {dk} {d:#x} {value:#x} {size:#x} {flags:#x}"
-        );
+    for (class, cases) in [
+        (stock::CE_CLASS, stock::MEMSET),
+        (stock::TURING_CE_CLASS, stock::TURING_MEMSET),
+    ] {
+        for &(width, (dk, d), value, size, flags, after, words) in cases {
+            let dst = address(dk, d);
+            let got = run_on(class, flags, |p| match width {
+                1 => p.memset_1(dst, value as u8, size),
+                4 => p.memset_4(dst, value as u32, size),
+                _ => p.memset_8(dst, value, size),
+            });
+            assert_eq!(
+                got,
+                (words.to_vec(), after),
+                "{class:#x} memset_{width} {dk} {d:#x} {value:#x} {size:#x} {flags:#x}"
+            );
+        }
     }
 }
 
@@ -290,7 +339,7 @@ fn ring_and_payload_math_wraps_without_trapping() {
 #[test]
 fn refusals_leave_the_push_unchanged() {
     let mut buf = [0u32; 64];
-    let mut p = Push::new(&mut buf[..], 64);
+    let mut p = Push::new(&mut buf[..], 64, stock::CE_CLASS);
     p.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
     let vid = |a| Phys {
         address: a,
@@ -324,7 +373,7 @@ fn refusals_leave_the_push_unchanged() {
     assert_eq!(p.flags(), flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
     // a memcopy that does not fit: nothing pushed, the flags it would have taken still set
     let mut small = [0u32; 8];
-    let mut p = Push::new(&mut small[..], 8);
+    let mut p = Push::new(&mut small[..], 8, stock::CE_CLASS);
     p.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
     assert_eq!(
         p.memcopy(
@@ -337,12 +386,12 @@ fn refusals_leave_the_push_unchanged() {
     assert_eq!(p.dwords(), 0);
     assert_eq!(p.flags(), flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
     // a NOP run past the push's end
-    let mut p = Push::new(&mut small[..], 8);
+    let mut p = Push::new(&mut small[..], 8, stock::CE_CLASS);
     assert_eq!(p.noop(36), Err(PushError::Full));
     assert_eq!(p.dwords(), 0);
     // a sink shorter than the push's limit fails the write, and the push stays empty
     let mut tiny = [0u32; 1];
-    let mut p = Push::new(&mut tiny[..], 64);
+    let mut p = Push::new(&mut tiny[..], 64, stock::CE_CLASS);
     assert_eq!(p.wait_for_idle(), Err(PushError::Full));
     assert_eq!(p.dwords(), 0);
 }
@@ -369,4 +418,382 @@ fn end_of_push_release_uses_a_sys_membar() {
         ce::LAUNCH_DMA_FLUSH_ENABLE
     );
     assert_eq!(sys[5] & ce::LAUNCH_DMA_FLUSH_TYPE_GL, 0);
+}
+
+#[test]
+fn wfi_membar_matches_stock_and_rolls_back_atomically() {
+    assert_eq!(
+        run(0, |p| p.wfi_membar(Membar::None)).0,
+        stock::WAIT_FOR_IDLE
+    );
+    let mut want_gpu = stock::WAIT_FOR_IDLE.to_vec();
+    want_gpu.extend_from_slice(stock::MEMBAR_GPU);
+    assert_eq!(run(0, |p| p.wfi_membar(Membar::Gpu)).0, want_gpu);
+    let mut want_sys = stock::WAIT_FOR_IDLE.to_vec();
+    want_sys.extend_from_slice(stock::MEMBAR_SYS);
+    assert_eq!(run(0, |p| p.wfi_membar(Membar::Sys)).0, want_sys);
+
+    // WFI takes 2 dwords and MEMBAR takes 5 (total 7); limits 0..7 must roll back cleanly,
+    // leaving prior dwords and flags untouched.
+    for mb in [Membar::Gpu, Membar::Sys] {
+        for room in 0..want_gpu.len() as u32 {
+            let mut words = [0u32; 16];
+            let mut p = Push::new(&mut words[..], 2 + room, stock::CE_CLASS);
+            p.wait_for_idle().unwrap();
+            p.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
+            assert_eq!(p.wfi_membar(mb), Err(PushError::Full), "{mb:?} room={room}");
+            assert_eq!(p.dwords(), 2);
+            assert_eq!(p.flags(), flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
+        }
+    }
+}
+
+#[test]
+fn invalidate_pdb_checks_nonzero_alignment_and_width() {
+    for ap in [Aperture::Vid, Aperture::Sys] {
+        assert_eq!(
+            invalidate_pdb(0x1000, ap),
+            Some(Phys {
+                address: 0x1000,
+                aperture: ap,
+            })
+        );
+        let max_valid = (1u64 << 59) - 0x1000;
+        assert_eq!(
+            invalidate_pdb(max_valid, ap),
+            Some(Phys {
+                address: max_valid,
+                aperture: ap,
+            })
+        );
+        assert_eq!(invalidate_pdb(0, ap), None);
+        assert_eq!(invalidate_pdb(0x1800, ap), None);
+        assert_eq!(invalidate_pdb(1 << 59, ap), None);
+        assert_eq!(invalidate_pdb(!0xfffu64, ap), None);
+    }
+}
+
+#[test]
+fn map_2m_encodes_stock_merge_order_for_vid_and_sys_and_validates() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Ev {
+        Wfi,
+        Membar(Membar),
+        Fill {
+            dst: u64,
+            val: u64,
+            elems: u32,
+            ap: Aperture,
+            pipelined: bool,
+            flushed: bool,
+            disable_plc: bool,
+        },
+        InvalVa {
+            pdb: Phys,
+            at: u64,
+            bytes: u64,
+            level: u32,
+            membar: Membar,
+        },
+    }
+    let decode = |words: &[u32]| -> Vec<Ev> {
+        let mut evs = Vec::new();
+        let mut regs = [0u32; 0x1000];
+        let mut at = 0usize;
+        while at < words.len() {
+            let (hdr, cnt) = (words[at], ((words[at] >> 16) & 0x1fff) as usize);
+            for (i, &w) in words[at + 1..][..cnt].iter().enumerate() {
+                let m = ((hdr & 0xfff) + i as u32) << 2;
+                regs[(m >> 2) as usize] = w;
+                let r = |reg: u32| regs[(reg >> 2) as usize];
+                let pair = |reg: u32| u64::from(r(reg)) << 32 | u64::from(r(reg + 4));
+                match m {
+                    host::WFI => evs.push(Ev::Wfi),
+                    host::MEM_OP_D if w == host::MEM_OP_D_OPERATION_MEMBAR => {
+                        evs.push(Ev::Membar(
+                            if r(host::MEM_OP_C) & host::MEM_OP_C_MEMBAR_TYPE_MEMBAR != 0 {
+                                Membar::Gpu
+                            } else {
+                                Membar::Sys
+                            },
+                        ));
+                    }
+                    host::MEM_OP_D
+                        if w >> 27
+                            == host::MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE_TARGETED >> 27 =>
+                    {
+                        let a = r(host::MEM_OP_A);
+                        let c = r(host::MEM_OP_C);
+                        let mb = if a & host::MEM_OP_A_SYSMEMBAR_EN != 0 {
+                            Membar::Sys
+                        } else if c & host::MEM_OP_C_ACK_TYPE_GLOBALLY != 0 {
+                            Membar::Gpu
+                        } else {
+                            Membar::None
+                        };
+                        let pdb_ap = if c & host::MEM_OP_C_PDB_APERTURE_SYS_MEM_COHERENT != 0 {
+                            Aperture::Sys
+                        } else {
+                            Aperture::Vid
+                        };
+                        let pdb_addr = u64::from(w & 0x07ff_ffff) << 32 | u64::from(c & !0xfff);
+                        evs.push(Ev::InvalVa {
+                            pdb: Phys {
+                                address: pdb_addr,
+                                aperture: pdb_ap,
+                            },
+                            at: u64::from(r(host::MEM_OP_B)) << 32 | u64::from(a & !0xfff),
+                            bytes: 0x1000 << (a & 0x3f),
+                            level: (c >> host::MEM_OP_C_PAGE_TABLE_LEVEL_SHIFT) & 0x7,
+                            membar: mb,
+                        });
+                    }
+                    ce::LAUNCH_DMA if w & ce::LAUNCH_DMA_REMAP_ENABLE != 0 => {
+                        let ap = if r(ce::SET_DST_PHYS_MODE) == ce::PHYS_MODE_TARGET_COHERENT_SYSMEM
+                        {
+                            Aperture::Sys
+                        } else {
+                            Aperture::Vid
+                        };
+                        evs.push(Ev::Fill {
+                            dst: pair(ce::OFFSET_OUT_UPPER),
+                            val: u64::from(r(ce::SET_REMAP_CONST_A + 4)) << 32
+                                | u64::from(r(ce::SET_REMAP_CONST_A)),
+                            elems: r(ce::LINE_LENGTH_IN),
+                            ap,
+                            pipelined: (w & 3) == ce::LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED,
+                            flushed: w & ce::LAUNCH_DMA_FLUSH_ENABLE != 0,
+                            disable_plc: w & ce::LAUNCH_DMA_DISABLE_PLC != 0,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            at += 1 + cnt;
+        }
+        evs
+    };
+
+    let window = 0x7f00_0000_0000;
+    let slot_addr = 0x17_b0a0_1020;
+    let pte = 0x0000_0001_2340_0003;
+    let expected_level = host::PAGE_TABLE_LEVEL_UP_TO_PDE3 - INVALIDATE_DEPTH;
+
+    for class in [stock::CE_CLASS, stock::TURING_CE_CLASS] {
+        let disable_plc = ce::plc_mode(class) != 0;
+        for pdb_ap in [Aperture::Vid, Aperture::Sys] {
+            let pdb = Phys {
+                address: 0x2000_0000,
+                aperture: pdb_ap,
+            };
+            for ap in [Aperture::Vid, Aperture::Sys] {
+                let slot_mb = match ap {
+                    Aperture::Vid => Membar::Gpu,
+                    Aperture::Sys => Membar::Sys,
+                };
+                for after_copy in [false, true] {
+                    let mut words = [0u32; 128];
+                    let mut p = Push::new(&mut words[..], 128, class);
+                    let m = Map2M {
+                        pdb,
+                        window,
+                        slot: Phys {
+                            address: slot_addr,
+                            aperture: ap,
+                        },
+                        pte,
+                    };
+                    m.encode(&mut p, after_copy).unwrap();
+                    let used = p.dwords() as usize;
+                    assert_eq!(p.flags(), 0);
+                    let mut want = Vec::new();
+                    if after_copy {
+                        want.push(Ev::Wfi);
+                        want.push(Ev::Membar(Membar::Gpu));
+                    }
+                    want.extend([
+                        Ev::Fill {
+                            dst: slot_addr,
+                            val: 0,
+                            elems: 2,
+                            ap,
+                            pipelined: true,
+                            flushed: false,
+                            disable_plc,
+                        },
+                        Ev::Wfi,
+                        Ev::Membar(slot_mb),
+                        Ev::InvalVa {
+                            pdb,
+                            at: window,
+                            bytes: WINDOW_2M,
+                            level: expected_level,
+                            membar: Membar::None,
+                        },
+                        Ev::Fill {
+                            dst: slot_addr,
+                            val: pte,
+                            elems: 1,
+                            ap,
+                            pipelined: true,
+                            flushed: false,
+                            disable_plc,
+                        },
+                        Ev::Wfi,
+                        Ev::Membar(slot_mb),
+                        Ev::InvalVa {
+                            pdb,
+                            at: window,
+                            bytes: WINDOW_2M,
+                            level: expected_level,
+                            membar: Membar::None,
+                        },
+                    ]);
+                    assert_eq!(
+                        decode(&words[..used]),
+                        want,
+                        "{class:#x} pdb={pdb_ap:?} slot={ap:?} after_copy={after_copy}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Invalid inputs leave the push and its flags untouched.
+    let pdb = Phys {
+        address: 0x2000_0000,
+        aperture: Aperture::Vid,
+    };
+    let mut words = [0u32; 128];
+    let bad = [
+        Map2M {
+            pdb,
+            window: window + 0x1000,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: slot_addr + 8,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: 0,
+                aperture: Aperture::Sys,
+            },
+            pte,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: 1 << 49,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb: Phys {
+                address: 0,
+                aperture: Aperture::Vid,
+            },
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb: Phys {
+                address: 0x1800,
+                aperture: Aperture::Sys,
+            },
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb: Phys {
+                address: 1 << 59,
+                aperture: Aperture::Vid,
+            },
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte: 0,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte: pte & !1,
+        },
+    ];
+    for b in bad {
+        let mut p = Push::new(&mut words[..], 128, stock::CE_CLASS);
+        p.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
+        assert_eq!(b.encode(&mut p, true), Err(PushError::Invalid));
+        assert_eq!(
+            (p.dwords(), p.flags()),
+            (0, flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU)
+        );
+    }
+
+    // Atomic rollback on PushError::Full across every partial-method boundary.
+    let good = Map2M {
+        pdb,
+        window,
+        slot: Phys {
+            address: slot_addr,
+            aperture: Aperture::Vid,
+        },
+        pte,
+    };
+    for after_copy in [false, true] {
+        let mut full_probe = Push::new(&mut words[..], 128, stock::CE_CLASS);
+        good.encode(&mut full_probe, after_copy).unwrap();
+        let needed = full_probe.dwords();
+        for room in 0..needed {
+            let mut p_full = Push::new(&mut words[..], 2 + room, stock::CE_CLASS);
+            p_full.wait_for_idle().unwrap();
+            p_full.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
+            assert_eq!(
+                good.encode(&mut p_full, after_copy),
+                Err(PushError::Full),
+                "after_copy={after_copy} room={room}"
+            );
+            assert_eq!(
+                (p_full.dwords(), p_full.flags()),
+                (2, flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU)
+            );
+        }
+    }
 }

@@ -4,6 +4,11 @@ import os
 import subprocess
 import tempfile
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -15,28 +20,36 @@ def must(cond, msg):
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "probe")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
-                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True)
+        cc = cc_cmd()
+        subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
+                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True, timeout=60)
 
-        def run(*a):
-            cp = subprocess.run([exe, "--dry-run", *a], capture_output=True, text=True, timeout=10)
-            return cp.returncode, cp.stdout.strip()
+        def run(*args):
+            cp = subprocess.run([exe, "--dry-run", *args], capture_output=True, text=True, check=False, timeout=10)
+            return cp.returncode, cp.stdout
 
-        # a bare run and a lone render node stay GBM GLES only (the merge-base behaviour)
-        must(run() == (0, "plan: gles=1 vk=0 egl_device=0 node=/dev/dri/renderD128"), f"bare: {run()}")
-        must(run("/dev/dri/renderD129")[0] == 0 and run("/dev/dri/renderD129")[1].startswith("plan: gles=1 vk=0 egl_device=0 node=/dev/dri/renderD129"), "node")
-        must(run("--only-gles")[0] == 0 and run("--only-gles")[1].startswith("plan: gles=1 vk=0"), "only-gles")
-        must(run("--egl-device")[0] == 0 and run("--egl-device")[1] == "plan: gles=1 vk=0 egl_device=1 node=-", "egl-device")
-        # Vulkan only when asked
-        must(run("--only-vk")[0] == 0 and run("--only-vk")[1].startswith("plan: gles=0 vk=1"), "only-vk")
-        must(run("--with-vk")[0] == 0 and run("--with-vk")[1].startswith("plan: gles=1 vk=1"), "with-vk")
+        # Each exit status and the complete plan must come from the same run.
+        default = "gles=1 vk=0 egl_device=0 node=/dev/dri/renderD128"
+        for args, plan in (
+            ((), default),
+            (("/dev/dri/renderD129",), "gles=1 vk=0 egl_device=0 node=/dev/dri/renderD129"),
+            (("--only-gles",), default),
+            (("--egl-device",), "gles=1 vk=0 egl_device=1 node=-"),
+            (("--only-vk",), "gles=0 vk=1 egl_device=0 node=-"),
+            (("--with-vk",), "gles=1 vk=1 egl_device=0 node=/dev/dri/renderD128"),
+            (("--egl-device", "--with-vk"), "gles=1 vk=1 egl_device=1 node=-"),
+        ):
+            result = run(*args)
+            must(result == (0, f"plan: {plan}\n"), f"{args}: {result}")
+
         # a render node cannot be honored by Vulkan or the EGL device path
         for bad in (("/dev/dri/renderD129", "--only-vk"), ("/dev/dri/renderD129", "--with-vk"),
                     ("/dev/dri/renderD129", "--egl-device"), ("--bogus",), ("a", "b"),
                     ("--with-vk", "--only-gles"), ("--only-gles", "--only-vk"), ("--only-vk", "--egl-device"),
                     ("--expect-renderer", "NVIDIA", "--expect-renderer", "llvmpipe"),
                     ("--expect-renderer=NVIDIA", "--expect-renderer=llvmpipe")):
-            must(run(*bad)[0] == 2, f"accepted {bad}")
+            result = run(*bad)
+            must(result == (2, ""), f"{bad}: {result}")
     print("gl_vk_probe args: ok")
 
 

@@ -85,13 +85,17 @@ kernel-side pool was ~11 MiB (llama.cpp-class workload).
 
 ## Legacy pre-GSP path (e.g. Tesla P100, GP100)
 
-`legacy_vram_window(vram_bytes)` (`src/nvidia/src/mmu/vram.rs`)
+`legacy_vram_window(chip, vram_bytes)` (`src/nvidia/src/mmu/vram.rs`)
 applies to Maxwell and Pascal boards and reserves, for boards
 >= 512 MiB:
 
-- `min(total / 8, 512 MiB)` at the top, **including** a 48 MiB top
-  guard inside that window, hosting the downward internal allocator
-  (page tables, dummy page, runlists);
+- `min(total / 8, 512 MiB)` at the top, or the stock reserve where it was
+  measured (`0x050a_0000` at 7,680 MiB on an ECC-enabled GP104 Tesla P4;
+  `0x04bf_0000` at 6 GiB, from a GP106 P106-090; on a GM107 `0x0475_0000`
+  at 8 GiB, `0x03cc_0000` at 4 GiB and `0x0365_0000` at 2 GiB), hosting the downward internal
+  allocator (page tables, dummy page, runlists, GR group contexts) below a
+  top guard that is capped at 48 MiB and shrinks inside the reserve when
+  needed so the internal window stays at least 48 MiB wide;
 - the RM user video heap ends at `video_last` (below the reserved
   region); NVML reports the reserved window size correspondingly.
 
@@ -106,21 +110,47 @@ the same purpose.
 | stock 580.196.07 | 16384 MiB | 115 MiB |
 | nvdriver | 16384 MiB | 512 MiB |
 
+### Physical evidence (GM107: Tesla M10 die and Quadro K1200, bare metal)
+
+CUDA total memory:
+
+| | Tesla M10 (8 GiB a die) | Quadro K1200 (4 GiB) |
+|---|---|---|
+| stock 580.178.04 | 8,515,158,016 B | 4,231,266,304 B |
+| nvdriver before | 8,053,063,680 B | 3,758,096,384 B |
+| nvdriver now | 8,515,158,016 B | 4,231,266,304 B |
+
+On a GeForce GTX 750 Ti (2 GiB), stock 580.178.04 answers `HEAP_SIZE` with 2,090,532,864 B;
+the `total / 8` rule gives 1,879,048,192 B.
+
+### Physical evidence (GP104: Tesla P4, 8 GiB ECC-enabled, VFIO guest)
+
+CUDA total memory (`LOCAL_MEMORY_RANGE` usable size 7,680 MiB = 8,053,063,680 B):
+
+| | Tesla P4 (`10de:1bb3`) |
+|---|---|
+| stock 580.178.04 | 7,968,522,240 B (7,599 MiB) |
+| nvdriver before | 7,516,192,768 B (7,168 MiB) |
+| nvdriver now | 7,968,522,240 B (7,599 MiB) |
+
 Small `vram_limit_mb` / `vram_limit_mb_map` clamps scale the reserved
 region proportionally inside the clamped limit; they never enlarge it.
 
 Volta (GV100) uses a separate window, `gv100_vram_window` / `gv100_vram_window_with_reserve`:
 a configurable top-of-VRAM reservation controlled by the read-only module parameter
-`v100_internal_vram_mb` (default `512` MiB, clamped to `192..1024` MiB and rounded up to an even
-MiB for 2 MiB BAR1 huge-page alignment, with a 48 MiB top guard inside it) regardless of board
-size, so the Maxwell/Pascal formula above must not be applied to GV100 boards. Setting
-`v100_internal_vram_mb=256` reduces `memory.reserved` from 512 MiB to 256 MiB (+256 MiB available
-to CUDA per card); bring-up notes `0x4957_0001` / `0x4957_0002` report the internal allocator
-window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `475136 KiB` =
-`464 MiB` at `512`, `212992 KiB` = `208 MiB` at `256`, `147456 KiB` = `144 MiB` at `192`) and
-bump-cursor KiB consumed at activate/deactivate. Below a 1 GiB effective `vram_limit_mb` clamp the
-GV100 window ignores `v100_internal_vram_mb` and scales proportionally (a 512 MiB effective limit
-reserves 160 MiB) instead of the fixed reserve.
+`v100_internal_vram_mb` (default `0` = automatic stock-aligned FB-scaled reserve
+`212 MiB + FB / 512`, i.e. `276` MiB on 32 GiB matching stock 580.178.04's `273.875` MiB within
+`2.125` MiB and `244` MiB on 16 GiB — see `docs/STOCK_DIVERGENCES.md` `SD-31`; explicit non-zero values are clamped to `192..1024` MiB and
+rounded up to an even MiB for 2 MiB BAR1 huge-page alignment, with a 48 MiB top guard inside it),
+so the Maxwell/Pascal formula above must not be applied to GV100 boards. Setting
+`v100_internal_vram_mb=512` restores the historical 512 MiB layout, while
+`v100_internal_vram_mb=192` trims `memory.reserved` to the 192 MiB floor; bring-up notes
+`0x4957_0001` / `0x4957_0002` report the internal allocator window size excluding the 48 MiB top
+guard (`effective_reserve - 48 MiB`, e.g. `233472 KiB` = `228 MiB` at `276`, `200704 KiB` =
+`196 MiB` at `244`, `147456 KiB` = `144 MiB` at `192`) and bump-cursor KiB consumed at
+activate/deactivate. Below a 1 GiB effective `vram_limit_mb` clamp the GV100 window ignores
+`v100_internal_vram_mb` and scales proportionally (a 512 MiB effective limit reserves 160 MiB)
+instead of the fixed reserve.
 
 ## Practical implications
 

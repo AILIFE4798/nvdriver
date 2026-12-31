@@ -129,7 +129,10 @@ pub fn resource(class: u32) -> Option<&'static ResourceDescriptor> {
 }
 
 pub fn resource_in(abi: Abi, class: u32) -> Option<&'static ResourceDescriptor> {
-    tables(abi).resources.iter().find(|r| r.class == class)
+    match abi {
+        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class),
+        Abi::Gmc => tables(abi).resources.iter().find(|r| r.class == class),
+    }
 }
 
 /// `NV2080_CTRL_GR_INFO_MAX_SIZE` (= `NV0080_CTRL_GR_INFO_MAX_SIZE`): the longest GR_GET_INFO list the
@@ -153,6 +156,39 @@ pub fn gpu_info_max_list_size() -> usize {
     match current() {
         Abi::R580 => 0x46,
         Abi::Gmc => crate::profile::current().layout.rm.gpu_info_max_list_size as usize,
+    }
+}
+
+/// Longest list of 4-byte entries behind a pointer in a control's parameters: the parameter copy of
+/// stock (`_nv026822rm` -> `_nv054260rm`) takes at most 1 MiB.
+pub const EMBEDDED_WORDS_MAX: u32 = 0x10_0000 / 4;
+
+/// Whether that copy refuses the list with `INVALID_ARGUMENT` before the control runs: a count
+/// without a list, a list without a count, or a list that is too long.
+pub const fn embedded_words_refused(count: u32, list: u64) -> bool {
+    embedded_entries_refused(count, list, 4)
+}
+
+/// [`embedded_words_refused`] for a list of `entry_bytes`-byte entries. `rmapiParamsAcquire` refuses a size
+/// without a pointer, a pointer without a size, a size that wrapped (`count * entry_bytes` in 32 bits divided by
+/// `count` is not `entry_bytes`) and a size above 1 MiB; a count above `0x10_0000 / entry_bytes` covers the last two.
+pub const fn embedded_entries_refused(count: u32, list: u64, entry_bytes: u32) -> bool {
+    (count == 0) != (list == 0) || count > 0x10_0000 / entry_bytes
+}
+
+/// Check the embedded list before either the server or a direct GSP route answers the control.
+pub const fn control_list_refused(
+    count: u32,
+    list: u64,
+    entry_bytes: u32,
+    skip_copy: bool,
+) -> bool {
+    if skip_copy {
+        // stock divergence SD-124: Node::nested_plan does not map a longer word list.
+        // The list of encoder sessions is never mapped.
+        entry_bytes == 4 && list != 0 && count > EMBEDDED_WORDS_MAX
+    } else {
+        embedded_entries_refused(count, list, entry_bytes)
     }
 }
 
@@ -284,11 +320,16 @@ pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
         // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body.
         // `0x2080_01a3` (`GET_GPU_FABRIC_PROBE_INFO`, flags 0x118, CPU-RM local) grew from 56 to
         // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`
-        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's zero-and-OK body matches both.
+        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's body (`gpu::fabric_probe_info`: `state` only)
+        // matches both.
+        // `0x0041_0103` (`GET_SURFACE_PHYS_ATTR`, CPU-RM local) is not in 580's table; nvdriver's body is the
+        // 620.85.02 one (`gpu::surface_phys_attr`).
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
                 && if cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE {
                     size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
+                } else if cmd == crate::rmapi::memory::CMD_MEM_SURFACE_PHYS_ATTR {
+                    size == crate::rmapi::memory::SURFACE_PHYS_ATTR_PARAMS
                 } else {
                     crate::rmapi::server::control_info_in(Abi::R580, cmd)
                         .is_some_and(|m| m.param_size == size)

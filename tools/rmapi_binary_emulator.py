@@ -6,11 +6,13 @@ a harness installs fixtures on the ones its path reaches and every other one
 raises. No hardware and no kernel are involved.
 """
 import bisect
-import hashlib
-import os
-from pathlib import Path
 import struct
 import warnings
+from pathlib import Path
+
+from _file_digest import (PINNED_RM_OBJECT_SHA256, pinned_object_snapshot,
+                          pinned_object_path, selected_object_override,
+                          stock_object_candidates)
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -68,61 +70,34 @@ except ImportError as _exc:
     THUNKS = {}
 
 ROOT = Path(__file__).resolve().parents[1]
-DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+DIGEST = PINNED_RM_OBJECT_SHA256
 SHT_NOBITS = 8
 
 
 def _candidate_originals() -> list[Path]:
-    candidates: list[Path] = []
-    for var in ("NV_KERNEL_O_BINARY", "NV_RS_RM_OBJECT"):
-        val = os.environ.get(var)
-        if val:
-            candidates.append(Path(val).expanduser())
-    env_kernel = os.environ.get("NV_RS_KERNEL_SRC")
-    if env_kernel:
-        candidates.append(Path(env_kernel).expanduser() / "nvidia/nv-kernel.o_binary")
-    env_analysis = os.environ.get("NV_RS_ANALYSIS_ROOT")
-    if env_analysis:
-        candidates.append(
-            Path(env_analysis).expanduser() / "extracted/kernel/nvidia/nv-kernel.o_binary"
-        )
-    candidates.extend(
-        [
-            Path.home()
-            / "nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary",
-            Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
-            Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
-        ]
-    )
-    return candidates
-
-
-def _matches_digest(path: Path) -> bool:
-    try:
-        hasher = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1 << 20), b""):
-                hasher.update(chunk)
-        return hasher.hexdigest() == DIGEST
-    except OSError:
-        return False
+    return stock_object_candidates()
 
 
 def _resolve_original() -> Path:
-    for var in ("NV_KERNEL_O_BINARY", "NV_RS_RM_OBJECT"):
-        override = os.environ.get(var)
-        if override:
-            return Path(override).expanduser()
-    candidates = _candidate_originals()
-    first_existing = None
-    for path in candidates:
-        if not path.is_file():
-            continue
-        if first_existing is None:
-            first_existing = path
-        if _matches_digest(path):
-            return path
-    return first_existing or candidates[0]
+    global ORIGINAL, ORIGINAL_BYTES, ORIGINAL_SHA256
+    try:
+        override = selected_object_override()
+        candidates = [] if override else _candidate_originals()
+        path, ORIGINAL_BYTES, ORIGINAL_SHA256 = pinned_object_snapshot(
+            candidates, DIGEST)
+        ORIGINAL = path
+    except (FileNotFoundError, ValueError) as error:
+        raise RuntimeError(str(error)) from error
+    return path
+
+
+def _matches_digest(path: Path) -> bool:
+    """Compatibility check through the shared bounded stock-object resolver."""
+    try:
+        pinned_object_snapshot([Path(path)], DIGEST, {})
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def read_elf64_sections(raw: bytes) -> tuple[dict[str, int], dict[str, tuple[int, int, bytes]]]:
@@ -154,7 +129,7 @@ def read_elf64_sections(raw: bytes) -> tuple[dict[str, int], dict[str, tuple[int
         for i in range(e_shnum)
     ]
     _, _, _, _, shstr_off, shstr_size, _, _, _, _ = headers[e_shstrndx]
-    shstr = raw[shstr_off : shstr_off + shstr_size]
+    shstr = bytes(raw[shstr_off : shstr_off + shstr_size])
 
     index_by_name: dict[str, int] = {}
     sections_by_name: dict[str, tuple[int, int, bytes]] = {}
@@ -163,20 +138,49 @@ def read_elf64_sections(raw: bytes) -> tuple[dict[str, int], dict[str, tuple[int
         end = shstr.find(b"\0", sh_name)
         name = shstr[sh_name : end if end != -1 else len(shstr)].decode("utf-8", errors="replace")
         index_by_name[name] = number
-        data = b"" if sh_type == SHT_NOBITS else raw[sh_offset : sh_offset + sh_size]
+        data = b"" if sh_type == SHT_NOBITS else bytes(raw[sh_offset : sh_offset + sh_size])
         sections_by_name[name] = (sh_type, sh_size, data)
     return index_by_name, sections_by_name
 
 
 def read_elf64_section(path: Path, section_name: str) -> bytes:
-    """Read a single named section from an ELF64 file without pyelftools."""
-    _, sections = read_elf64_sections(path.read_bytes())
+    """Read a section from a pinned object snapshot without reopening it later."""
+    _selected, raw, _digest = pinned_object_snapshot([Path(path)], DIGEST, {})
+    _, sections = read_elf64_sections(raw)
     if section_name not in sections:
         raise KeyError(f"Section {section_name!r} not found in {path}")
     return sections[section_name][2]
 
 
-ORIGINAL = _resolve_original()
+def read_original_section(section_name: str) -> bytes:
+    """Read metadata from the same verified bytes the emulator consumes."""
+    if not ORIGINAL_BYTES:
+        _resolve_original()
+    _, sections = read_elf64_sections(ORIGINAL_BYTES)
+    if section_name not in sections:
+        raise KeyError(f"Section {section_name!r} not found in pinned stock object")
+    return sections[section_name][2]
+
+
+ORIGINAL_BYTES = b""
+ORIGINAL_SHA256 = None
+
+
+_ORIGINAL_MISSING = Path("/nonexistent/nv-kernel.o_binary")
+
+
+def __getattr__(name):
+    """Resolve ORIGINAL on first access; it is verified or a missing sentinel."""
+    if name != "ORIGINAL":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        override = selected_object_override()
+        candidates = [] if override else _candidate_originals()
+        path = pinned_object_path(candidates, DIGEST)
+    except (OSError, ValueError):
+        path = _ORIGINAL_MISSING
+    globals()[name] = path
+    return path
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, STACK, STOP = 0x08000000, 0x40000000, 0x4c000000, 0x4d000000
 HEAP_SIZE = 0xb000000
@@ -190,12 +194,9 @@ class Emulator:
             raise RuntimeError(
                 "Unicorn (`unicorn`) is required to run Emulator"
             ) from _UNICORN_IMPORT_ERROR
-        raw = ORIGINAL.read_bytes()
-        got_digest = hashlib.sha256(raw).hexdigest()
-        if got_digest != DIGEST:
-            raise ValueError(
-                f"SHA-256 mismatch for {ORIGINAL}: expected {DIGEST}, got {got_digest}"
-            )
+        if not ORIGINAL_BYTES:
+            _resolve_original()
+        raw = ORIGINAL_BYTES
         index, sec_map = read_elf64_sections(raw)
         sections = {}
         for name in BASES:
@@ -337,7 +338,7 @@ class Emulator:
         self.cpu.reg_write(UC_X86_REG_RIP, self.q(rsp))
 
     def call(self, target, *arguments, stack=()):
-        for register, argument in zip(ARGS, arguments):
+        for register, argument in zip(ARGS, arguments, strict=False):
             self.cpu.reg_write(register, argument & MASK)
         rsp = (STACK + 0xf0000 - 8 * len(stack)) & ~0xf
         rsp -= 8
@@ -367,7 +368,7 @@ class Emulator:
         rsp = self.cpu.reg_read(UC_X86_REG_RSP) - 8
         self.cpu.reg_write(UC_X86_REG_RSP, rsp)
         self.wq(rsp, CONTINUE)
-        for register, argument in zip(ARGS, arguments):
+        for register, argument in zip(ARGS, arguments, strict=False):
             self.cpu.reg_write(register, argument & MASK)
         self.cpu.reg_write(
             UC_X86_REG_RIP, target if isinstance(target, int) else self.by_name[target]

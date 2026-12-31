@@ -266,7 +266,7 @@ impl PreGspDisplayTopology {
 
     /// Returns the bitmask of all physical connector outputs (excluding virtual WFD writeback).
     pub fn physical_display_mask(&self) -> u32 {
-        self.board.physical_display_mask()
+        self.board.supported_display_mask()
     }
 
     /// Returns the bitmask of physical outputs supported by the pre-GSP PMGR I2C/TMDS path.
@@ -279,9 +279,10 @@ impl PreGspDisplayTopology {
         let mut i = 0usize;
         while i < self.board.outputs.output_count() && i < 32 {
             if let Some(out) = self.board.outputs.get(i) {
-                let gop = pascal && (self.gop_dp_mask >> i) & 1 != 0;
+                let id = self.board.display_id_for_output(i).unwrap_or(0);
+                let gop = pascal && self.gop_dp_mask & id != 0;
                 if out.is_tmds() || (gop && out.is_dp()) {
-                    mask |= 1u32 << i;
+                    mask |= id;
                 }
             }
             i += 1;
@@ -300,7 +301,7 @@ impl PreGspDisplayTopology {
         }
     }
 
-    /// Pascal GOP takeover: the native DP output (dpy bit = DCB output index) the GOP lit. The
+    /// Pascal GOP takeover: the display ID of the native DP output the GOP lit. The
     /// DCB OR mask names a GOP SOR the GOP armed for DP (`GopTakeover::dp_sors`), and the
     /// output's CCB AUX pad is the pad macro the GOP routed to its SOR (`GopTakeover::pad`).
     /// A DP output whose TMDS sibling (same SOR and AUX pad) is what the GOP armed does not
@@ -317,7 +318,7 @@ impl PreGspDisplayTopology {
                     && u32::from(out.entry.or_mask) & gop.dp_sors != 0
                     && self.board.aux_port_for_output(i).map(u32::from) == Some(gop.pad - 1)
                 {
-                    mask |= 1 << i;
+                    mask |= self.board.display_id_for_output(i).unwrap_or(0);
                 }
             }
             i += 1;
@@ -370,7 +371,7 @@ impl PreGspDisplayTopology {
             let mut port_needed = false;
             let mut i = 0usize;
             while i < self.board.outputs.output_count() && i < 32 {
-                if ((target_mask >> i) & 1) != 0
+                if target_mask & self.board.display_id_for_output(i).unwrap_or(0) != 0
                     && self.board.pmgr_i2c_port_for_output(i) == Some(port as u8)
                 {
                     if let Some(out) = self.board.outputs.get(i) {
@@ -427,7 +428,7 @@ impl PreGspDisplayTopology {
                 // its TMDS sibling's DDC read returned.
                 let mut out_idx = 0usize;
                 while out_idx < self.board.outputs.output_count() && out_idx < 32 {
-                    let bit = 1u32 << out_idx;
+                    let bit = self.board.display_id_for_output(out_idx).unwrap_or(0);
                     let gop_dp = matches!(self.family, ArchFamily::Pascal)
                         && (self.gop_dp_mask & bit) != 0
                         && self.board.outputs.get(out_idx).is_some_and(|o| o.is_dp());
@@ -463,7 +464,7 @@ impl PreGspDisplayTopology {
         if matches!(self.family, ArchFamily::Pascal) {
             let mut out_idx = 0usize;
             while out_idx < self.board.outputs.output_count() && out_idx < 32 {
-                let bit = 1u32 << out_idx;
+                let bit = self.board.display_id_for_output(out_idx).unwrap_or(0);
                 if let Some(out) = self.board.outputs.get(out_idx) {
                     if (target_mask & bit) != 0 && out.is_dp() && (self.gop_dp_mask & bit) != 0 {
                         updated_mask |= bit;
@@ -2116,15 +2117,22 @@ mod tests {
         );
         topo.finalize_init(0x0000_0800, ArchFamily::Maxwell2, 4);
 
-        // Physical mask excludes output 9 (WFD writeback), keeping outputs 0..=8 (0x1ff).
-        assert_eq!(topo.physical_display_mask(), 0x1ff);
-        // Supported pre-GSP EVO mask advertises only TMDS outputs (bits 0, 3, 5, 6, 8 = 0x169),
-        // excluding CRT (bit 1), native DP (bits 2, 4, 7), and WFD (bit 9).
+        // Display IDs as stock numbers them: the CRT (output 1) from bit 0, the others from bit 8
+        // in I2C port order.
+        let id = |i: usize| topo.board.display_id_for_output(i).unwrap();
+        let (out0, crt, out3, out5) = (id(0), id(1), id(3), id(5));
+        let (out6, out7) = (id(6), id(7));
+        assert_eq!((out0, crt), (1 << 8, 1));
+
+        // Physical mask excludes output 9 (WFD writeback), keeping outputs 0..=8.
+        assert_eq!(topo.physical_display_mask(), 0xff01);
+        // Supported pre-GSP EVO mask advertises only TMDS outputs (0, 3, 5, 6, 8), excluding CRT
+        // (output 1), native DP (outputs 2, 4, 7), and WFD (output 9).
         let sup_mask = topo.supported_display_mask();
-        assert_eq!(sup_mask, 0x169);
-        assert_ne!(sup_mask & 0x0001, 0); // DVI-I TMDS
-        assert_eq!(sup_mask & 0x0002, 0); // DVI-I CRT excluded until DAC modeset is implemented
-        assert_eq!(sup_mask & ((1 << 2) | (1 << 4) | (1 << 7)), 0); // native DP bits excluded
+        assert_eq!(sup_mask, out0 | out3 | out5 | out6 | id(8));
+        assert_ne!(sup_mask & out0, 0); // DVI-I TMDS
+        assert_eq!(sup_mask & crt, 0); // DVI-I CRT excluded until DAC modeset is implemented
+        assert_eq!(sup_mask & (id(2) | id(4) | out7), 0); // native DP excluded
 
         let mut io = MockEdidI2c::new(0, EIZO_S2431W_EDID);
         let mut delay = |_us: u32| {};
@@ -2142,7 +2150,7 @@ mod tests {
         );
         assert_eq!(idx::u32(&sup, 4), sup_mask);
 
-        // GET_CONNECT_STATE (0x00730108): only bit 0 (DVI-I TMDS) connects; bit 1 (CRT on same
+        // GET_CONNECT_STATE (0x00730108): only output 0 (DVI-I TMDS) connects; output 1 (CRT on same
         // I2C port 0) stays disconnected because EIZO S2431W EDID byte 20 has digital bit 7 set.
         let mut conn = [0u8; 16];
         idx::put_u32(&mut conn, 8, sup_mask);
@@ -2155,14 +2163,14 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(idx::u32(&conn, 8), 0x0001);
+        assert_eq!(idx::u32(&conn, 8), out0);
 
-        // Shared DDC port sibling invalidation: if bit 1 (CRT) had stale cached state and only
-        // bit 0 (TMDS on port 0) is queried, probing port 0 clears sibling bit 1 too.
-        topo.connected_mask |= 0x0002;
+        // Shared DDC port sibling invalidation: if output 1 (CRT) had stale cached state and only
+        // output 0 (TMDS on port 0) is queried, probing port 0 clears its sibling too.
+        topo.connected_mask |= crt;
         topo.edids[1].len = 128;
         let mut single_conn = [0u8; 16];
-        idx::put_u32(&mut single_conn, 8, 0x0001);
+        idx::put_u32(&mut single_conn, 8, out0);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
@@ -2172,13 +2180,13 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(idx::u32(&single_conn, 8), 0x0001);
-        assert_eq!(topo.connected_mask & 0x0002, 0);
+        assert_eq!(idx::u32(&single_conn, 8), out0);
+        assert_eq!(topo.connected_mask & crt, 0);
         assert!(topo.cached_edid(1).is_none());
 
-        // GET_CONNECTOR_DATA for bit 0 reports DVI-I (0x30), connector index 0.
+        // GET_CONNECTOR_DATA for output 0 reports DVI-I (0x30), connector index 0.
         let mut cd = [0u8; 80];
-        idx::put_u32(&mut cd, 4, 1);
+        idx::put_u32(&mut cd, 4, out0);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_CONNECTOR_DATA,
@@ -2193,7 +2201,7 @@ mod tests {
 
         // GET_EDID_V2 returns the exact 128-byte EIZO S2431W EDID and honors caller buffer_size.
         let mut edid_req = [0u8; 16 + 256];
-        idx::put_u32(&mut edid_req, 4, 1);
+        idx::put_u32(&mut edid_req, 4, out0);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2,
@@ -2207,7 +2215,7 @@ mod tests {
         assert_eq!(&edid_req[16..16 + 128], &EIZO_S2431W_EDID);
 
         let mut edid_small = [0u8; 16 + 256];
-        idx::put_u32(&mut edid_small, 4, 1);
+        idx::put_u32(&mut edid_small, 4, out0);
         idx::put_u32(&mut edid_small, 8, 64);
         assert_eq!(
             topo.handle_nv0073_ctrl(
@@ -2221,10 +2229,10 @@ mod tests {
         assert_eq!(idx::u32(&edid_small, 8), 64);
         assert_eq!(&edid_small[16..16 + 64], &EIZO_S2431W_EDID[..64]);
 
-        // DFP_ASSIGN_SOR assigns SOR 0 for output 0 (`or_mask = 0x1`), rejects CRT (bit 1),
+        // DFP_ASSIGN_SOR assigns SOR 0 for output 0 (`or_mask = 0x1`), rejects the CRT,
         // and returns NV_ERR_INSUFFICIENT_RESOURCES when all candidate SORs are excluded.
         let mut assign = [0u8; 80];
-        idx::put_u32(&mut assign, 4, 1);
+        idx::put_u32(&mut assign, 4, out0);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
@@ -2234,11 +2242,11 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(idx::u32(&assign, 0x28), 1);
+        assert_eq!(idx::u32(&assign, 0x28), out0);
         assert_eq!(idx::u32(&assign, 0x2c), 1);
 
         let mut assign_crt = [0u8; 80];
-        idx::put_u32(&mut assign_crt, 4, 2); // bit 1 = CRT
+        idx::put_u32(&mut assign_crt, 4, crt);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
@@ -2250,7 +2258,7 @@ mod tests {
         );
 
         let mut assign_excl = [0u8; 80];
-        idx::put_u32(&mut assign_excl, 4, 1);
+        idx::put_u32(&mut assign_excl, 4, out0);
         assign_excl[8] = 0x0f; // exclude all SORs (u8 at +8)
         assert_eq!(
             topo.handle_nv0073_ctrl(
@@ -2273,15 +2281,15 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(idx::u32(&assign_query, 0x28), 1);
+        assert_eq!(idx::u32(&assign_query, 0x28), out0);
 
-        // Active SOR exclusivity (#17): GM200 supported TMDS outputs 3 (bit 3, 0x08) and
-        // 5 (bit 5, 0x20) share or_mask 0x4. Activate output 3 on SOR 2, then assign output 5 ->
+        // Active SOR exclusivity (#17): GM200 supported TMDS outputs 3 and 5
+        // share or_mask 0x4. Activate output 3 on SOR 2, then assign output 5 ->
         // must pick a free crossbar SOR rather than clobbering active SOR 2!
-        assert_ne!(sup_mask & (1 << 3), 0);
-        assert_ne!(sup_mask & (1 << 5), 0);
+        assert_ne!(sup_mask & out3, 0);
+        assert_ne!(sup_mask & out5, 0);
         let mut assign_out3 = [0u8; 80];
-        idx::put_u32(&mut assign_out3, 4, 1 << 3);
+        idx::put_u32(&mut assign_out3, 4, out3);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
@@ -2291,10 +2299,10 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(topo.sor_assign[2], 1 << 3);
-        assert_eq!(idx::u32(&assign_out3, 0x18 + 2 * 4), 1 << 3);
-        assert_eq!(idx::u32(&assign_out3, 0x28 + 2 * 8), 1 << 3);
-        topo.set_head_active(1, 1 << 3, true);
+        assert_eq!(topo.sor_assign[2], out3);
+        assert_eq!(idx::u32(&assign_out3, 0x18 + 2 * 4), out3);
+        assert_eq!(idx::u32(&assign_out3, 0x28 + 2 * 8), out3);
+        topo.set_head_active(1, out3, true);
         let mut boot_dpys = [0u8; 8];
         assert_eq!(
             topo.handle_nv0073_ctrl(
@@ -2305,9 +2313,9 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(idx::u32(&boot_dpys, 4), 1 << 3);
+        assert_eq!(idx::u32(&boot_dpys, 4), out3);
         let mut assign_out5 = [0u8; 80];
-        idx::put_u32(&mut assign_out5, 4, 1 << 5);
+        idx::put_u32(&mut assign_out5, 4, out5);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
@@ -2317,8 +2325,8 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(topo.sor_assign[2], 1 << 3); // active owner preserved!
-        assert!(topo.sor_assign.contains(&(1 << 5)));
+        assert_eq!(topo.sor_assign[2], out3); // active owner preserved!
+        assert!(topo.sor_assign.contains(&out5));
         // Detaching head 1 releases SOR 2 ownership.
         topo.set_head_active(1, 0, false);
         assert_eq!(topo.sor_assign[2], 0);
@@ -2326,7 +2334,7 @@ mod tests {
         // Failed in-place enable (`clear_head_active_keep_sor`) clears GET_ACTIVE / active_mask
         // while keeping SOR 2 reserved against reuse by output 5 until confirmed detach clears it.
         let mut assign_out3_retry = [0u8; 80];
-        idx::put_u32(&mut assign_out3_retry, 4, 1 << 3);
+        idx::put_u32(&mut assign_out3_retry, 4, out3);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
@@ -2336,16 +2344,16 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(topo.sor_assign[2], 1 << 3);
-        topo.set_head_active(0, 1 << 3, true);
+        assert_eq!(topo.sor_assign[2], out3);
+        topo.set_head_active(0, out3, true);
         topo.clear_head_active_keep_sor(0);
         assert_eq!(topo.active_head_mask, 0);
         assert_eq!(topo.active_mask, 0);
-        assert_eq!(topo.pending_detach_mask, 1 << 3);
-        assert_eq!(topo.sor_assign[2], 1 << 3);
+        assert_eq!(topo.pending_detach_mask, out3);
+        assert_eq!(topo.sor_assign[2], out3);
         // Output 5 also prefers SOR 2, but SOR 2 stays reserved while head 0 is pending detach.
         let mut assign_out5_pending = [0u8; 80];
-        idx::put_u32(&mut assign_out5_pending, 4, 1 << 5);
+        idx::put_u32(&mut assign_out5_pending, 4, out5);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
@@ -2355,12 +2363,12 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(topo.sor_assign[2], 1 << 3);
+        assert_eq!(topo.sor_assign[2], out3);
         assert!(topo
             .sor_assign
             .iter()
             .enumerate()
-            .any(|(s, &d)| s != 2 && d == (1 << 5)));
+            .any(|(s, &d)| s != 2 && d == out5));
         // Confirmed detach of head 0 releases SOR 2 so DFP_ASSIGN_SOR(displayId == 0) clears it.
         topo.set_head_active(0, 0, false);
         assert_eq!(topo.pending_detach_mask, 0);
@@ -2378,15 +2386,15 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(topo.sor_assign[2], 1 << 3);
-        topo.clear_head_active_keep_attempted_sor(0, 1 << 3);
+        assert_eq!(topo.sor_assign[2], out3);
+        topo.clear_head_active_keep_attempted_sor(0, out3);
         assert_eq!(topo.active_mask, 0);
-        assert_eq!(topo.pending_detach_mask, 1 << 3);
-        assert_eq!(topo.sor_assign[2], 1 << 3);
+        assert_eq!(topo.pending_detach_mask, out3);
+        assert_eq!(topo.sor_assign[2], out3);
         // A second failed attempt on the same head for another display adds to the pending
         // record instead of replacing it: both SORs stay reserved.
         let mut assign_out5_again = [0u8; 80];
-        idx::put_u32(&mut assign_out5_again, 4, 1 << 5);
+        idx::put_u32(&mut assign_out5_again, 4, out5);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
@@ -2396,16 +2404,16 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        let sor5 = topo.sor_assign.iter().position(|&d| d == 1 << 5).unwrap();
+        let sor5 = topo.sor_assign.iter().position(|&d| d == out5).unwrap();
         assert_ne!(sor5, 2);
-        topo.clear_head_active_keep_attempted_sor(0, 1 << 5);
-        assert_eq!(topo.pending_detach_mask, (1 << 3) | (1 << 5));
-        assert_eq!(topo.sor_assign[2], 1 << 3);
-        assert_eq!(topo.sor_assign[sor5], 1 << 5);
+        topo.clear_head_active_keep_attempted_sor(0, out5);
+        assert_eq!(topo.pending_detach_mask, out3 | out5);
+        assert_eq!(topo.sor_assign[2], out3);
+        assert_eq!(topo.sor_assign[sor5], out5);
         // A failed attempt on a head with an active display keeps both displays.
-        topo.set_head_active(1, 1 << 7, true);
-        topo.clear_head_active_keep_attempted_sor(1, 1 << 6);
-        assert_eq!(topo.head_pending_detach_dpy[1], (1 << 7) | (1 << 6));
+        topo.set_head_active(1, out7, true);
+        topo.clear_head_active_keep_attempted_sor(1, out6);
+        assert_eq!(topo.head_pending_detach_dpy[1], out7 | out6);
         assert_eq!(topo.active_mask, 0);
         topo.set_head_active(1, 0, false);
         // The confirmed detach of head 0 releases both of its SORs.

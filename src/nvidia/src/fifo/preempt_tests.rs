@@ -192,3 +192,36 @@ fn compare_original_runlist_preempt() {
     }
     assert_eq!(count, 144);
 }
+
+/// The engine status words stock 580.178.04 read on an idle V100 at load (CTX_STATUS 0, the ids of
+/// the last contexts left in place) hold nobody, and a word for each unit that does is found.
+#[test]
+fn gv100_group_is_on_the_gpu_while_a_status_word_names_it() {
+    let status = |unit: Option<(u32, u32)>| {
+        move |reg: u32| match unit {
+            Some((busy, raw)) if busy == reg => Some(raw),
+            _ if reg >= 0x3080 => Some(0),
+            _ => {
+                Some([0x1002_1002, 0x1182_154a, 0x1404_1280, 0x1050_10a0][(reg as usize >> 3) & 3])
+            }
+        }
+    };
+    for group in [0, 2, 0x54a, 0x280, 0xa0] {
+        assert_eq!(gv100_group_on_gpu(group, status(None)), Some(false));
+    }
+    let units = (0..14)
+        .map(|p| 0x3080 + 4 * p)
+        .chain((0..15).map(|e| 0x2640 + 8 * e));
+    for reg in units {
+        // Group 5 valid, saving, and loading in place of group 9.
+        for raw in [0x3005, 0xd005, 0x1005_b009] {
+            assert_eq!(gv100_group_on_gpu(5, status(Some((reg, raw)))), Some(true));
+            assert_eq!(gv100_group_on_gpu(6, status(Some((reg, raw)))), Some(false));
+        }
+        assert_eq!(
+            gv100_group_on_gpu(5, |r| if r == reg { None } else { Some(0) }),
+            None
+        );
+    }
+    assert_eq!(gv100_group_on_gpu(4096, |_| Some(0)), None);
+}

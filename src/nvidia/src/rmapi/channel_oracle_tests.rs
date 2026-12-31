@@ -263,7 +263,9 @@ impl OsMemory for OracleOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::INSUFFICIENT_RESOURCES
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)
     }
@@ -475,7 +477,7 @@ impl Engine for OracleEngine {
         self.0.borrow_mut().write(0x80_0000 + 8 * channel, word);
         status::OK
     }
-    fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, channel: u32, _: Instance) -> NvStatus {
         let mut fixture = self.0.borrow_mut();
         let register = Fixture::ccsr(channel) + 4;
         let value = fixture.read(register);

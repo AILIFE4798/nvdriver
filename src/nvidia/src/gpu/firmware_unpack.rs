@@ -90,11 +90,16 @@ impl<const N: usize> Table<N> {
             bits: 0,
         }
     }
-    fn build(&mut self, lengths: &[u8]) -> Result<(), Kind> {
+    /// Canonical Huffman table from code lengths (RFC 1951 3.2.2), with zlib's
+    /// `inflate_table` acceptance rule: an over-subscribed set is invalid, and so
+    /// is an incomplete one, except an empty set and, when `single` is set
+    /// (literal/length and distance codes, not the code-length code), a set
+    /// whose longest code is one bit.
+    fn build(&mut self, lengths: &[u8], single: bool) -> Result<(), Kind> {
         if lengths.len() > N {
             return Err(Kind::InvalidTree);
         }
-        self.count.fill(0);
+        crate::mmu::fill_slice(&mut self.count, 0);
         self.bits = 0;
         for &length in lengths {
             if length > 15 {
@@ -115,6 +120,12 @@ impl<const N: usize> Table<N> {
             self.first[bits] = code as u16;
             self.offset[bits] = position;
             position += self.count[bits];
+        }
+        // After the 15-bit row, `code + count[15]` is the number of 15-bit code
+        // slots the set uses; a complete set uses all 1 << 15 of them.
+        let incomplete = code + u32::from(self.count[15]) < 1u32 << 15;
+        if self.bits != 0 && incomplete && !(single && self.bits == 1) {
+            return Err(Kind::InvalidTree);
         }
         let mut next = self.offset;
         for (symbol, &length) in lengths.iter().enumerate() {
@@ -226,9 +237,11 @@ impl Decoder<'_, '_> {
                     _ => 8,
                 };
             }
-            workspace.lengths[288..320].fill(5);
-            workspace.literal.build(&workspace.lengths[..288])?;
-            workspace.distance.build(&workspace.lengths[288..320])?;
+            crate::le::idx::fill(&mut workspace.lengths[288..320], 5);
+            workspace.literal.build(&workspace.lengths[..288], true)?;
+            workspace
+                .distance
+                .build(&workspace.lengths[288..320], true)?;
             return Ok(());
         }
         let literals = self.input.take(5)? as usize + 257;
@@ -237,11 +250,13 @@ impl Decoder<'_, '_> {
         if literals > 286 {
             return Err(Kind::InvalidTree);
         }
-        workspace.lengths[..19].fill(0);
+        crate::le::idx::zero(&mut workspace.lengths[..19]);
         for &position in &ORDER[..codes] {
             workspace.lengths[position] = self.input.take(3)? as u8;
         }
-        workspace.length_code.build(&workspace.lengths[..19])?;
+        workspace
+            .length_code
+            .build(&workspace.lengths[..19], false)?;
         let total = literals + distances;
         let mut index = 0;
         while index < total {
@@ -265,20 +280,18 @@ impl Decoder<'_, '_> {
                 .checked_add(count)
                 .filter(|n| *n <= total)
                 .ok_or(Kind::InvalidRepeat)?;
-            // Keep this bounded scalar write usable in a kernel build without
-            // compiler-generated GOT calls to memory intrinsics.
-            for byte in &mut workspace.lengths[index..end] {
-                *byte = core::hint::black_box(value);
-            }
+            crate::le::idx::fill(&mut workspace.lengths[index..end], value);
             index = end;
         }
         if workspace.lengths[256] == 0 {
             return Err(Kind::InvalidTree);
         }
-        workspace.literal.build(&workspace.lengths[..literals])?;
+        workspace
+            .literal
+            .build(&workspace.lengths[..literals], true)?;
         workspace
             .distance
-            .build(&workspace.lengths[literals..total])?;
+            .build(&workspace.lengths[literals..total], true)?;
         Ok(())
     }
     fn compressed(&mut self, workspace: &Workspace) -> Result<(), Kind> {
@@ -382,9 +395,7 @@ pub fn unpack(
         let source = storage
             .get(..expected)
             .ok_or_else(|| fail(Kind::InputBounds))?;
-        for (destination, value) in output[..expected].iter_mut().zip(source) {
-            *destination = core::hint::black_box(*value);
-        }
+        crate::le::idx::copy(&mut output[..expected], source);
         return Ok(Decoded {
             bytes: expected,
             consumed: expected,
@@ -419,3 +430,7 @@ pub fn unpack(
         }),
     }
 }
+
+#[cfg(test)]
+#[path = "firmware_unpack_tests.rs"]
+mod tests;

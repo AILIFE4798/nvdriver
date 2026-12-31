@@ -9,6 +9,7 @@
 //! The ACR runs once on the PMU falcon with no bootloader. It copies a sysmem
 //! blob of `wpr_header_v1[] | lsb_header_v1 | [BL|inst|data] | bl_dmem_desc_v2`
 //! into the firmware-carved WPR1 and boots FECS/GPCCS from it.
+use super::falcon_imem::{load_blocks, Relative};
 use super::gv11b_bringup::{GV11B_DMA_BITS, GV11B_WPR_ALIGN_BYTES};
 use super::gv11b_fw::{self, read_u32_le, AcrHeader, FalconCtxswDesc};
 use super::registers::RegisterIo;
@@ -29,6 +30,7 @@ const WPR_INFO_WPR1_HI: u32 = 3;
 /// WPR1 hi register reads 128 KiB short of the real limit.
 const WPR_HI_ADJUST: u64 = 0x2_0000;
 
+const PMU_BASE: u32 = 0x10_a000;
 const PMU_MAILBOX0: u32 = 0x10_a040;
 const PMU_MAILBOX1: u32 = 0x10_a044;
 const PMU_ITFEN: u32 = 0x10_a048;
@@ -40,13 +42,9 @@ const PMU_BOOTVEC: u32 = 0x10_a104;
 const PMU_HWCFG: u32 = 0x10_a108;
 const PMU_DMACTL: u32 = 0x10_a10c;
 const DMACTL_SCRUBBING: u32 = 0x6;
-const PMU_IMEMC: u32 = 0x10_a180;
-const PMU_IMEMD: u32 = 0x10_a184;
-const PMU_IMEMT: u32 = 0x10_a188;
 const PMU_DMEMC: u32 = 0x10_a1c0;
 const PMU_DMEMD: u32 = 0x10_a1c4;
 const MEMC_AINCW: u32 = 1 << 24;
-const IMEMC_SECURE: u32 = 1 << 28;
 const PMU_ENGINE: u32 = 0x10_a3c0;
 const ENGINE_RESET: u32 = 1;
 const PMU_NEW_INSTBLK: u32 = 0x10_a480;
@@ -171,10 +169,7 @@ impl SecurityState {
 
 const GENERIC: NvStatus = NvStatus(0xffff);
 
-/// Returns `true` if `val` is a PRI bus fault or unpowered all-ones readback.
-pub const fn is_pri_error(v: u32) -> bool {
-    v == u32::MAX || (v >> 20) == 0xbad
-}
+pub use super::bar0_poll::is_pri_fault_word as is_pri_error;
 
 fn read_checked_status<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, NvStatus> {
     let val = io.read32(reg)?;
@@ -847,31 +842,16 @@ fn setup_boot_config_with_publish<R: RegisterIo, P: FnMut()>(
     Ok(())
 }
 
-fn write_words<R: RegisterIo>(io: &mut R, reg: u32, bytes: &[u8]) -> Result<(), Error> {
-    for chunk in bytes.as_chunks::<4>().0 {
-        io.write32(reg, u32::from_le_bytes(*chunk))?;
-    }
-    Ok(())
-}
-
 /// PIO IMEM load: one tag per 256-B block, last block zero-padded.
-fn load_imem<R: RegisterIo>(
+pub(super) fn load_imem<R: RegisterIo>(
     io: &mut R,
     dst: u32,
     tag: u32,
     secure: bool,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let sec = if secure { IMEMC_SECURE } else { 0 };
-    io.write32(PMU_IMEMC, MEMC_AINCW | sec | (dst & 0xffff))?;
-    for (tag, block) in (tag..).zip(bytes.chunks(BLOCK as usize)) {
-        io.write32(PMU_IMEMT, tag)?;
-        write_words(io, PMU_IMEMD, block)?;
-        for _ in 0..(BLOCK as usize - block.len()) / 4 {
-            io.write32(PMU_IMEMD, 0)?;
-        }
-    }
-    Ok(())
+    let mut pmu = Relative { io, base: PMU_BASE };
+    Ok(load_blocks(&mut pmu, bytes, dst, secure, tag)?)
 }
 
 fn check_hwcfg<R: RegisterIo>(io: &mut R, img: &HsAcrImage) -> Result<(), Error> {
@@ -909,7 +889,7 @@ fn write_dmem_patched<R: RegisterIo>(
                 *byte = sig[pos - patch_off];
             }
         }
-        io.write32(PMU_DMEMD, u32::from_le_bytes(word))?;
+        io.write32(PMU_DMEMD, crate::le::idx::u32(&word, 0))?;
     }
     Ok(())
 }

@@ -9,13 +9,14 @@ run_vfio_guest.py guests default to the guest's /usr/lib/x86_64-linux-gnu and /u
 and checks, against whichever driver owns the GPU:
 
   nvml_*      NVML identity/PCI/PCIe/memory/clocks/pstate/util/fan/thermal/power
-              telemetry plus SetPowerManagementLimit round trip (original restored)
+              telemetry plus SetPowerManagementLimit round trip (original restored;
+              opt-in via --allow-power-limit-test or GA10X_ALLOW_POWER_LIMIT_TEST=1)
   cuda_*      vec_add + FP64/INT32 + warp shuffle, pinned memory + multi-stream +
               events, stream-ordered alloc, managed memory + advise + prefetch,
               CUDA graph capture/replay/update, VMM, cross-process IPC (memory + event)
   rc_*        Xid-31 style illegal-address kernel in a child (cuCtxSynchronize must
               return 700), then fresh-process and surviving-parent compute
-  hwmon_*     /sys/class/hwmon/hwmon*(name == nvdriver) channels (SKIP when module nvidia_rs is not loaded: stock)
+  hwmon_*     /sys/class/hwmon/hwmon*(name == nvdriver) channels (SKIP on a GPU bound to stock nvidia)
   proc_*      /proc/driver/nvidia/version and gpus/<bdf>/power (fresh proc mount when
               the guest bind-mounts a stub over /proc/driver)
 
@@ -23,7 +24,8 @@ Prints GA10X_CORE_PARITY_PASS and exits 0 only if no non-optional check FAILs an
 requested lane ran: the power-limit opt-in (flag or GA10X_ALLOW_POWER_LIMIT_TEST=1) needs a power PASS.
 Suspend/resume lanes (pm_test, rtcwake, RAM staging) were removed from this suite and live on a separate branch.
 SKIP means a check did not run: the capability is absent (NOT_SUPPORTED, missing symbol) or
-an opt-in is off (the power-limit round trip needs GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
+an opt-in is off (the power-limit round trip needs --allow-power-limit-test or
+GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
 """
 import argparse
 import array
@@ -467,7 +469,7 @@ def check_streams_pinned(g):
         return f"{S} streams, event_ms={ms.value:.3f}"
     finally:
         cleanup_errors = []
-        for st in ([final] if final is not None else []) + streams:
+        for st in ([final] if final is not None and final.value else []) + streams:
             _cleanup_cuda(cleanup_errors, c, "cuStreamSynchronize", st)
             _cleanup_cuda(cleanup_errors, c, "cuStreamDestroy_v2", st)
         for ev in evs:
@@ -662,7 +664,7 @@ def check_graph(g):
         return note
     finally:
         errs = []
-        if st is not None:
+        if st is not None and st.value:
             _cleanup_cuda(errs, c, "cuStreamSynchronize", st)
         if ex is not None and ex.value:
             _cleanup_cuda(errs, c, "cuGraphExecDestroy", ex)
@@ -719,8 +721,13 @@ def check_vmm(g):
 
 
 def run_child(args, timeout=120):
-    return subprocess.run([sys.executable, os.path.abspath(__file__), "--child"] + args,
-                          capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--child"] + args,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
 
 
 def tail(cp):
@@ -881,7 +888,11 @@ def check_nvml_identity(nv, st):
     pci = NvmlPci()
     nv.call("nvmlDeviceGetPciInfo_v3", nv.h, ctypes.byref(pci))
     busid = pci.busId.decode()
-    if not busid or pci.pciDeviceId & 0xFFFF != 0x10DE:
+    # NVML supplies the PCI function only in busId. Cross-check the other fields before
+    # using this address to select a sysfs or procfs entry (four or eight domain digits).
+    slot = f"{pci.domain:04x}:{pci.bus:02x}:{pci.device:02x}"
+    address = re.fullmatch(r"(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f])\.[0-7]", busid.lower())
+    if not address or address[1] != slot or pci.pciDeviceId & 0xFFFF != 0x10DE:
         raise RuntimeError(f"bad PCI info busId={busid!r} pciDeviceId={pci.pciDeviceId:#x}")
     b = ctypes.create_string_buffer(80)
     nv.call("nvmlSystemGetDriverVersion", b, ctypes.c_uint(80))
@@ -891,7 +902,7 @@ def check_nvml_identity(nv, st):
     gb = ctypes.create_string_buffer(80)
     if nv.opt("nvmlDeviceGetGspFirmwareVersion", nv.h, gb):
         gsp = gb.value.decode()
-    st.update(busid=busid, domain=pci.domain, bus=pci.bus, device=pci.device, nvml_name=name)
+    st.update(busid=busid, nvml_name=name)
     note = f"{name} {uuid} pci={busid} (dom={pci.domain:#x} bus={pci.bus:#x} dev={pci.device:#x}) drv={drv}"
     if vbios is not None:
         note += f" vbios={vbios}"
@@ -923,7 +934,8 @@ MEM_V2_TOLERANCE = 2 << 20
 
 
 def memory_v2_consistent(total, reserved, used, free):
-    if total <= 0 or reserved > total:
+    # Under either reading, used and free are disjoint byte counts.
+    if total <= 0 or reserved > total or used + free > total:
         return False
     near = lambda v: abs(v - total) <= MEM_V2_TOLERANCE
     # reading 1: total = reserved + used + free; reading 2: used already includes reserved (so used >= reserved)
@@ -933,7 +945,8 @@ def memory_v2_consistent(total, reserved, used, free):
 def check_nvml_memory(nv, st):
     m = NvmlMem()
     nv.call("nvmlDeviceGetMemoryInfo", nv.h, ctypes.byref(m))
-    if not (m.total > 0 and m.used + m.free <= m.total + (1 << 20) and m.used <= m.total):
+    # nvmlMemory_t v1 counts reserved bytes in used and reports exact byte counts.
+    if not m.total or m.used + m.free != m.total:
         raise RuntimeError(f"inconsistent memory total={m.total} used={m.used} free={m.free}")
     note = f"fb_total={m.total >> 20}MiB used={m.used >> 20}MiB free={m.free >> 20}MiB"
     missing = []
@@ -947,7 +960,7 @@ def check_nvml_memory(nv, st):
         missing.append("memory_v2")
     b = NvmlBar1()
     if nv.opt("nvmlDeviceGetBAR1MemoryInfo", nv.h, ctypes.byref(b)):
-        if b.total == 0 or b.used > b.total or b.free > b.total:
+        if b.total == 0 or b.used + b.free > b.total:
             raise RuntimeError(f"inconsistent BAR1 total={b.total} used={b.used} free={b.free}")
         note += f" bar1_total={b.total >> 20}MiB bar1_used={b.used >> 20}MiB"
     else:
@@ -960,7 +973,9 @@ def check_nvml_clocks_pstate_util(nv, st):
     for nm, t in (("graphics", 0), ("sm", 1), ("mem", 2), ("video", 3)):
         cur = nv.uint("nvmlDeviceGetClockInfo", ctypes.c_int(t), required=False)
         mx = nv.uint("nvmlDeviceGetMaxClockInfo", ctypes.c_int(t), required=False)
-        if cur is not None and mx and cur > mx + 50:
+        if mx == 0:
+            raise RuntimeError(f"{nm} max clock is 0 MHz")
+        if cur is not None and mx is not None and cur > mx + 50:
             raise RuntimeError(f"{nm} clock {cur} MHz above max {mx} MHz")
         parts.append(f"{nm}={cur}/{mx}MHz")
         if cur is None and nm != "video":
@@ -977,12 +992,15 @@ def check_nvml_clocks_pstate_util(nv, st):
     else:
         missing.append("pstate")
     u = NvmlUtil()
-    nv.call("nvmlDeviceGetUtilizationRates", nv.h, ctypes.byref(u))
-    if u.gpu > 100 or u.memory > 100:
-        raise RuntimeError(f"utilization out of range gpu={u.gpu} mem={u.memory}")
-    parts.append(f"util gpu={u.gpu}% mem={u.memory}%")
+    if nv.opt("nvmlDeviceGetUtilizationRates", nv.h, ctypes.byref(u)):
+        if u.gpu > 100 or u.memory > 100:
+            raise RuntimeError(f"utilization out of range gpu={u.gpu} mem={u.memory}")
+        parts.append(f"util gpu={u.gpu}% mem={u.memory}%")
+    else:
+        missing.append("utilization")
     fan = nv.uint("nvmlDeviceGetFanSpeed", required=False)
-    if fan is not None and fan > 100:
+    # nvmlDeviceGetFanSpeed is relative to the noise target and may exceed 100%.
+    if fan == 0xFFFFFFFF:  # NVML_VALUE_NOT_AVAILABLE in an unsigned int
         raise RuntimeError(f"fan speed {fan}% out of range")
     parts.append(f"fan={fan}%" if fan is not None else "fan=NOT_SUPPORTED(informational, not a SKIP)")
     return skip_if_unsupported(" ".join(parts), missing)
@@ -1023,10 +1041,11 @@ def require_same_gpu(st, cuda_busid):
 
 def check_nvml_power(nv, st):
     use = nv.uint("nvmlDeviceGetPowerUsage", required=False)
-    if use is not None and use > 2_000_000:  # mW: 2 kW is beyond any board
+    if use is not None and not (0 < use <= 2_000_000):  # mW: 0 = unfilled buffer, >2 kW implausible
         raise RuntimeError(f"power usage {use} mW implausible")
     mn, mx = ctypes.c_uint(), ctypes.c_uint()
-    if use is None or not nv.opt("nvmlDeviceGetPowerManagementLimitConstraints", nv.h, ctypes.byref(mn), ctypes.byref(mx)):
+    have_constraints = nv.opt("nvmlDeviceGetPowerManagementLimitConstraints", nv.h, ctypes.byref(mn), ctypes.byref(mx))
+    if use is None or not have_constraints:
         raise Skip(f"usage={use} NOT_SUPPORTED: power usage or limit constraints (not checked)")
     lim = nv.uint("nvmlDeviceGetPowerManagementLimit", required=False)
     enf = nv.uint("nvmlDeviceGetEnforcedPowerLimit", required=False)
@@ -1058,6 +1077,8 @@ def check_nvml_power(nv, st):
                 changed = True
             raise NvmlError("nvmlDeviceSetPowerManagementLimit", rc, "unexpected")
         now = nv.uint("nvmlDeviceGetPowerManagementLimit")
+        if not mn.value <= now <= mx.value:
+            raise RuntimeError(f"after set {target} mW the limit reads {now} mW outside constraints [{mn.value}, {mx.value}]")
         if abs(now - target) > 1000 or now == orig:
             raise RuntimeError(f"after set {target} mW the limit reads {now} mW (original {orig} mW)")
         note += f" set {target}mW verified"
@@ -1103,7 +1124,16 @@ def nvdriver_loaded(root="/sys/bus/pci/drivers"):
 
 
 def check_hwmon_if_nvdriver(nv, st):
-    if not nvdriver_loaded():
+    # A different GPU may be using nvidia_rs. A missing/unreadable binding is not evidence of stock.
+    bdf = bdf_key(st.get("busid", ""))
+    if bdf:
+        driver = os.path.basename(os.readlink(f"/sys/bus/pci/devices/{bdf}/driver"))
+        if driver not in ("nvidia", "nvidia_rs"):
+            raise RuntimeError(f"unexpected PCI driver {driver!r} for {bdf}")
+        is_nvdriver = driver == "nvidia_rs"
+    else:
+        is_nvdriver = nvdriver_loaded()
+    if not is_nvdriver:
         raise Skip("stock driver: it registers no `nvdriver` hwmon node")
     return check_hwmon(nv, st)
 
@@ -1116,41 +1146,60 @@ def check_hwmon(nv, st):
     if not d:
         raise RuntimeError("no /sys/class/hwmon/hwmon* with name == nvdriver" + (f" bound to {bdf}" if bdf else ""))
 
-    def rd(f):
+    def rd(f, *, missing_ok=False):
         try:
-            return open(os.path.join(d, f)).read().strip()
+            with open(os.path.join(d, f)) as handle:
+                return handle.read().strip()
         except OSError as e:
+            if missing_ok and isinstance(e, FileNotFoundError):
+                return None
             raise RuntimeError(f"{d}/{f}: {e}") from e
 
-    ints = {f: int(rd(f)) for f in ("temp1_input", "temp1_max", "temp1_crit", "power1_average", "power1_cap",
+    # This standalone guest payload requires a positive power observation.
+    # Only an absent new attribute selects the legacy statistic.
+    power_text = rd("power1_input", missing_ok=True)
+    power_field, power_source = "power1_input", "instantaneous"
+    if power_text is None:
+        power_field, power_source = "power1_average", "legacy_unqualified"
+        power_text = rd(power_field)
+    if not re.fullmatch(r"-?[0-9]+", power_text):
+        raise RuntimeError(f"{power_field}={power_text!r} is not an integer")
+    power_uw = int(power_text)
+
+    ints = {f: int(rd(f)) for f in ("temp1_input", "temp1_max", "temp1_crit", "power1_cap",
                                     "in0_input", "gpc_clock_mhz", "mem_clock_mhz", "gpu_util_pct", "mem_util_pct")}
     pstate = rd("pstate")
     if not re.fullmatch(r"P(?:\d|1[0-5])", pstate):
         raise RuntimeError(f"pstate {pstate!r} is not P0..P15")
-    for f in ("power1_average", "in0_input", "gpc_clock_mhz", "mem_clock_mhz"):
-        if ints[f] < 0:
-            raise RuntimeError(f"{f}={ints[f]} negative")
     if not 0 < ints["temp1_input"] < 120000:
         raise RuntimeError(f"temp1_input={ints['temp1_input']} mC implausible")
-    for f in ("temp1_max", "temp1_crit", "power1_cap"):
+    for f in ("temp1_max", "temp1_crit", "power1_cap",
+              "in0_input", "gpc_clock_mhz", "mem_clock_mhz"):
         if ints[f] <= 0:
             raise RuntimeError(f"{f}={ints[f]} not positive")
+    if power_uw <= 0:
+        raise RuntimeError(f"{power_field}={power_uw} not positive")
+    if power_uw > 2_000_000_000:  # uW: 2 kW matches NVML power ceiling
+        raise RuntimeError(f"{power_field}={power_uw} uW implausible")
     if ints["temp1_crit"] < ints["temp1_max"]:
         raise RuntimeError(f"temp1_crit {ints['temp1_crit']} < temp1_max {ints['temp1_max']}")
     for f in ("gpu_util_pct", "mem_util_pct"):
         if not 0 <= ints[f] <= 100:
             raise RuntimeError(f"{f}={ints[f]} out of range")
     note = " ".join(f"{k}={v}" for k, v in ints.items()) + f" pstate={pstate}"
-    if nv is not None:
-        t = nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
-        if abs(t - ints["temp1_input"] / 1000) > 15:
-            raise RuntimeError(f"hwmon temp {ints['temp1_input'] / 1000}C disagrees with NVML {t}C by >15C")
-        note += f" nvml_temp={t}C"
-    return note
+    note += f" {power_field}={power_uw} power_source={power_source} power1_cap_kind=reported"
+    if nv is None:
+        raise Skip(f"{note}: NVML temperature unavailable (comparison not checked)")
+    t = nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
+    if abs(t - ints["temp1_input"] / 1000) > 15:
+        raise RuntimeError(f"hwmon temp {ints['temp1_input'] / 1000}C disagrees with NVML {t}C by >15C")
+    return f"{note} nvml_temp={t}C"
 
 
 class ProcView:
     """Yields a directory whose driver/nvidia tree shows the module's real procfs entries."""
+
+    MOUNT_TIMEOUT = 30
 
     def __enter__(self):
         self.mnt = None
@@ -1159,11 +1208,20 @@ class ProcView:
             return self
         self.mnt = tempfile.mkdtemp(prefix="procview.")
         try:
-            r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt], capture_output=True, text=True)
-        except OSError as e:  # mount missing: __exit__ never runs after a failed __enter__
+            r = subprocess.run(
+                ["mount", "-t", "proc", "proc", self.mnt],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self.MOUNT_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:  # mount missing/timed out: __exit__ never runs
             r = subprocess.CompletedProcess([], 127, "", str(e))
         if r.returncode:
-            os.rmdir(self.mnt)
+            try:
+                os.rmdir(self.mnt)
+            except OSError:
+                pass
             self.mnt = None
             raise RuntimeError(f"/proc/driver/nvidia missing and fresh proc mount failed: {r.stderr.strip()}")
         self.root = self.mnt
@@ -1171,7 +1229,16 @@ class ProcView:
 
     def __exit__(self, *exc):
         if self.mnt:
-            u = subprocess.run(["umount", self.mnt], capture_output=True, text=True)
+            try:
+                u = subprocess.run(
+                    ["umount", self.mnt],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self.MOUNT_TIMEOUT,
+                )
+            except (OSError, subprocess.TimeoutExpired) as e:
+                u = subprocess.CompletedProcess([], 127, "", str(e))
             if u.returncode:
                 # still mounted: do not rmdir under a live mount; always report it
                 msg = f"umount {self.mnt} failed rc={u.returncode}: {u.stderr.strip()}"
@@ -1193,9 +1260,7 @@ def check_proc(nv, st):
         if "NVRM version" not in ver:
             raise RuntimeError(f"{base}/version lacks 'NVRM version': {ver[:200]!r}")
         gpus = sorted(os.listdir(os.path.join(base, "gpus")))
-        bdf = st.get("busid", "").lower()
-        bdf = bdf[-12:] if len(bdf) >= 12 else bdf
-        want = f"{st['domain']:04x}:{st['bus']:02x}:{st['device']:02x}.0" if "domain" in st else bdf
+        want = bdf_key(st["busid"])
         pick = next((g for g in gpus if g.lower() == want), None)
         if pick is None:
             raise RuntimeError(f"no gpus/<bdf> dir for {want} (have {gpus})")

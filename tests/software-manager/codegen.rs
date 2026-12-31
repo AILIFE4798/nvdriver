@@ -30,5 +30,13 @@ pub static SM_WITH: fn() -> Result<u32, i32> = scoped_key;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
+    // Match the kernel target's trap in this standalone no_std audit crate.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn, nostack))
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("brk #0", options(noreturn, nostack))
+    }
 }

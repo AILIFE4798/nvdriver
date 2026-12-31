@@ -35,8 +35,7 @@
 #![forbid(unsafe_code)]
 
 use super::r620_faults::{
-    decode, lookup, zero_bytes_u64, Access, Aperture, DecodeCtx, EngineType, Fault, FaultType,
-    Lookup,
+    decode, lookup, Access, Aperture, DecodeCtx, EngineType, Fault, FaultType, Lookup,
 };
 use super::r620_service::{InstanceTable, Serviced, INSTANCE_TABLE_ENTRIES};
 use crate::le;
@@ -121,7 +120,7 @@ impl ShadowGeometry {
 /// addresses are the caller's ([`register_pte`]). `None`: `p` is too short.
 pub fn register_header(p: &mut [u8], queue_dma: u64, geo: &ShadowGeometry) -> Option<()> {
     let p = p.get_mut(..REGISTER_SHADOW_PARAMS)?;
-    zero_bytes_u64(p);
+    le::idx::zero(p);
     le::idx::put_u64(p, REGISTER_QUEUE_OFFSET, queue_dma);
     le::idx::put_u32(p, REGISTER_SIZE_OFFSET, geo.size);
     le::idx::put_u32(p, REGISTER_METADATA_SIZE_OFFSET, geo.metadata_size);
@@ -472,7 +471,8 @@ pub fn service_one(
                 (f, NrOutcome::ClearFailed(ch, e, ks))
             }
         },
-        Serviced::NotManaged => {
+        // a deferred address needs a replay, which a non-replayable fault does not get: as one outside any VA range
+        Serviced::NotManaged | Serviced::Deferred => {
             let ks = schedule_kill(io, table, i, &ch, w);
             (f, kill_outcome(ch, ks))
         }
@@ -510,7 +510,7 @@ fn schedule_kill(
 // ---- the kill queue (schedule_kill_channel / kill_channel_delayed, uvm_gpu_non_replayable_faults.c:549-603) ----
 
 /// The fatal non-replayable faults queued for the kill work at most: matches [`INSTANCE_TABLE_ENTRIES`]
-/// (512, matching `ga10x_objects::MAX_CHAN`), as stock embeds one `kill_channel_q_item` per live
+/// (every channel `ga10x_objects` can hold), as stock embeds one `kill_channel_q_item` per live
 /// `uvm_user_channel_t` (`uvm_user_channel.h:206-215`, `uvm_gpu_non_replayable_faults.c:572-603`) so
 /// every live channel can have a pending kill without overflowing; the instance table's `killed` flag
 /// keeps it to at most one per channel life.
@@ -797,15 +797,6 @@ mod r13_tests {
             if !in_header {
                 assert_eq!(b, 0, "non-zero stale byte at offset {i}");
             }
-        }
-    }
-
-    #[test]
-    fn zero_bytes_u64_clears_aligned_and_tail_lengths() {
-        for len in [0usize, 1, 7, 8, 9, 15, 16, 23] {
-            let mut buf = vec![0x5au8; len];
-            zero_bytes_u64(&mut buf);
-            assert!(buf.iter().all(|&b| b == 0), "stale byte in len={len}");
         }
     }
 }

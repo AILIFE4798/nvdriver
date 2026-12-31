@@ -44,7 +44,10 @@ def main(argv=None):
             stage = s['stage']
             if not isinstance(stage, str) or not stage:
                 raise ValueError(f"site missing valid string 'stage': {s!r}")
-            sites[int(s['runtime_ip'], 16)] = s
+            ip = int(s['runtime_ip'], 16)
+            if ip in sites and sites[ip]['stage'] != stage:
+                raise ValueError(f"conflicting stages for runtime IP {ip:#x}")
+            sites[ip] = s
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"invalid sites file {a.sites}: {error}") from error
 
@@ -104,7 +107,7 @@ def main(argv=None):
                 'engine_owner_count': len(set(e['engine_owner'] for e in es)),
                 'stage_counts': dict(collections.Counter(e['stage'] for e in es)),
                 'timestamp_ordered': (
-                    all(x['perf_time_ns'] <= y['perf_time_ns'] for x, y in zip(es, es[1:]))
+                    all(x['perf_time_ns'] <= y['perf_time_ns'] for x, y in zip(es, es[1:], strict=False))
                     if all(e['perf_time_ns'] is not None for e in es)
                     else None
                 ),

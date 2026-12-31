@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 CAPTURE_ENV_KEYS = {
@@ -26,6 +27,7 @@ CAPTURE_ENV_KEYS = {
     "NV_CAPTURE_LIBRARY_PATH",
     "NV_CAPTURE_PCI_BUS_ID",
     "NV_CAPTURE_ROOT",
+    "NV_CAPTURE_UVM_ABI",
     "NV_RS_CAPTURE_BDF",
     "STOCK_SRC",
 }
@@ -77,6 +79,40 @@ class TestBringupVerdict(unittest.TestCase):
 
 
 class TestRunNativeHello(unittest.TestCase):
+    def test_signal_exit_cannot_pass_even_with_success_json(self) -> None:
+        mod = load_module("run_native_hello", "tools/run_native_hello.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            binary = root / "target/hardware-hello/native-hello"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            cubin = root / "fixture.cubin"
+            cubin.touch()
+            result = subprocess.CompletedProcess(
+                ["strace"], -15,
+                json.dumps({"passed": True, "seed": 0x12F04321, "verified_words": 64,
+                            "context_destroyed": True}),
+                "terminated",
+            )
+            with mock.patch.object(mod, "ROOT", root), \
+                    mock.patch.object(mod, "binding", return_value="fixture"), \
+                    mock.patch.object(mod, "digest", return_value="synthetic"), \
+                    mock.patch.object(mod, "resolve_libcuda", return_value=root / "libcuda.so.1"), \
+                    mock.patch.object(Path, "exists", return_value=False), \
+                    mock.patch.object(mod.subprocess, "check_output", return_value="synthetic"), \
+                    mock.patch.object(mod.subprocess, "run", return_value=result) as run, \
+                    mock.patch("builtins.print"):
+                rc = mod.main(["--pci", "0000:01:00.0", "--expect-pci-driver", "fixture",
+                               "--label", "test", "--cubin", str(cubin)])
+            report = json.loads((root / "reports/native-hello-test/validation.json").read_text())
+        self.assertEqual(rc, 1)
+        run.assert_called_once()
+        self.assertFalse(report["passed"])
+        self.assertEqual(len(report["runs"]), 1)
+        self.assertFalse(report["runs"][0]["passed"])
+        self.assertEqual(report["runs"][0]["exit_code"], -15)
+        self.assertEqual(report["runs"][0]["stderr"], "terminated")
+
     def test_import_has_no_side_effects_and_helpers_handle_missing(self) -> None:
         mod = load_module("run_native_hello", "tools/run_native_hello.py")
         with tempfile.TemporaryDirectory() as td:
@@ -90,43 +126,106 @@ class TestRunNativeHello(unittest.TestCase):
             mod.main(["--pci", "ffff:ff:ff.0", "--expect-pci-driver", "nvidia_rs", "--label", "test"])
         self.assertIn("refusing mismatched PCI driver: None", str(ctx.exception))
 
+    def test_make_builds_and_runs_the_kernel_for_the_named_architecture(self) -> None:
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "NATIVE_HELLO_ARCH")}
+        for options, arch, name in (([], "sm_70", "native_hello.sm70.cubin"),
+                                    (["NATIVE_HELLO_ARCH=sm_60"], "sm_60", "native_hello.sm60.cubin")):
+            plan = subprocess.run(
+                ["make", "-n", "-B", "-C", str(ROOT), "test-native-hello", "PCI_BDF=0000:01:00.0",
+                 "EXPECT_PCI_DRIVER=nvidia", "EVIDENCE_LABEL=test", *options],
+                env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+            cubin = str(ROOT / "target/hardware-hello" / name)
+            nvcc = [line.split() for line in plan if line.startswith("nvcc ")]
+            self.assertEqual([(line[2], line[-1]) for line in nvcc], [(f"-arch={arch}", cubin)])
+            runs = [line for line in plan if "run_native_hello.py" in line]
+            self.assertEqual(len(runs), 1)
+            self.assertIn(f'--cubin "{cubin}"', runs[0])
+
+    def test_main_runs_and_records_the_given_kernel(self) -> None:
+        mod = load_module("run_native_hello", "tools/run_native_hello.py")
+        commands = []
+
+        def strace(command, **_kwargs):
+            commands.append(command)
+            seed = int(command[-1])
+            return subprocess.CompletedProcess(command, 0, json.dumps(
+                {"passed": True, "seed": seed, "verified_words": 64, "context_destroyed": True}), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for name in ("target/hardware-hello/native-hello", "tests/hardware/native_hello.rs",
+                         "tests/hardware/native_hello.cu", "libcuda.so.1", "p100.cubin"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(name)
+            with mock.patch.object(mod, "ROOT", root), \
+                    mock.patch.object(mod, "binding", return_value="nvidia"), \
+                    mock.patch.object(mod.subprocess, "check_output",
+                                      return_value=f"\tlibcuda.so.1 => {root}/libcuda.so.1 (0x0)\n"), \
+                    mock.patch.object(mod.subprocess, "run", side_effect=strace), \
+                    mock.patch("builtins.print"):
+                rc = mod.main(["--pci", "0000:01:00.0", "--expect-pci-driver", "nvidia", "--label", "test",
+                               "--cubin", str(root / "p100.cubin")])
+            report = json.loads((root / "reports/native-hello-test/validation.json").read_text())
+        self.assertEqual(rc, 0)
+        self.assertEqual([command[-3] for command in commands], [str(root / "p100.cubin")] * 2)
+        self.assertIn(str(root / "p100.cubin"), report["artifacts"])
+        self.assertIn("p100.cubin", report["scope"])
+
 
 class TestCaptureAndReplayScripts(unittest.TestCase):
     def test_shell_syntax_clean(self) -> None:
         for script in ("tools/ioctl_capture/capture_stock.sh", "tools/ioctl_capture/replay_live.sh"):
-            res = subprocess.run(["sh", "-n", str(ROOT / script)], capture_output=True, text=True)
+            res = subprocess.run(["sh", "-n", str(ROOT / script)], check=False, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"{script}: {res.stderr}")
 
     def test_capture_stock_rejects_bad_bdf_and_path_traversal(self) -> None:
         script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")
         for bad_bdf in ("", "0000:01:00.0;id", "0000:01:00.8", "0000:01:00.A", "ffff:ff:ff.0"):
             env = capture_env(NV_RS_CAPTURE_BDF=bad_bdf)
-            res = subprocess.run(["sh", script, "swap"], env=env, capture_output=True, text=True)
+            res = subprocess.run(["sh", script, "swap"], check=False, env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 2, f"bdf={bad_bdf!r}: {res.stdout}{res.stderr}")
 
         for bad_name in ("../escape", "/abs", "a/../b", "bad name", "trailing/"):
             res = subprocess.run(
                 ["sh", script, "run", bad_name, "--", "true"],
-                env=capture_env(), capture_output=True, text=True)
+                check=False, env=capture_env(), capture_output=True, text=True)
             self.assertEqual(res.returncode, 2, f"name={bad_name!r}: {res.stdout}{res.stderr}")
 
         res_nocmd = subprocess.run(
             ["sh", script, "run", "okname", "--"],
-            env=capture_env(), capture_output=True, text=True)
+            check=False, env=capture_env(), capture_output=True, text=True)
         self.assertEqual(res_nocmd.returncode, 2, res_nocmd.stdout + res_nocmd.stderr)
 
         res_extra = subprocess.run(
             ["sh", script, "restore", "extra"],
-            env=capture_env(), capture_output=True, text=True)
+            check=False, env=capture_env(), capture_output=True, text=True)
         self.assertEqual(res_extra.returncode, 2, res_extra.stdout + res_extra.stderr)
 
+    def test_capture_invalid_uvm_abi_preserves_existing_trace(self) -> None:
+        script = ROOT / "tools/ioctl_capture/capture_stock.sh"
+        with tempfile.TemporaryDirectory() as td:
+            trace = Path(td) / "sample.jsonl"
+            trace.write_text("previous capture")
+            marker = Path(td) / "ran"
+            for value in ("580x", "0620", "unknown"):
+                with self.subTest(value=value):
+                    res = subprocess.run(
+                        ["sh", str(script), "run", "sample", "--", "touch", str(marker)],
+                        check=False, env=capture_env(NV_CAPTURE_ROOT=td, NV_CAPTURE_UVM_ABI=value),
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                    self.assertIn("NV_CAPTURE_UVM_ABI", res.stderr)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(trace.read_text(), "previous capture")
+
     def test_capture_stock_run_propagates_exit_code_and_creates_subdir(self) -> None:
-        script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")
         with tempfile.TemporaryDirectory() as td:
             # Run inside a temporary copy layout so repo captures/ stays clean.
             tmp_root = Path(td)
             (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 (tmp_root / "tools/ioctl_capture" / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
@@ -137,14 +236,17 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
                 artifact.write_text("old private data\n")
                 artifact.chmod(0o644)
-            ok = subprocess.run(
-                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
-                env=capture_env(),
-                capture_output=True,
-                text=True,
-            )
+            # A previous writer can still roll back a short write on its open descriptor.
+            with (tmp_root / "captures/sub/ok_case.jsonl").open("r+b") as previous:
+                ok = subprocess.run(
+                    ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                    check=False, env=capture_env(),
+                    capture_output=True,
+                    text=True,
+                )
+                previous.truncate(8)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-            self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
+            self.assertEqual((tmp_root / "captures/sub/ok_case.jsonl").read_bytes(), b"")
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
             self.assertEqual(
                 (tmp_root / "captures/sub/ok_case.verdict").read_text(),
@@ -158,7 +260,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             private_root = tmp_root / "private-run"
             isolated = subprocess.run(
                 ["sh", tmp_script, "run", "isolated", "--", "sh", "-c", "echo isolated"],
-                env=capture_env(NV_CAPTURE_ROOT=str(private_root)),
+                check=False, env=capture_env(NV_CAPTURE_ROOT=str(private_root)),
                 capture_output=True,
                 text=True,
             )
@@ -185,7 +287,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 name = f"special-{index}"
                 special = subprocess.run(
                     ["sh", tmp_script, "run", name, "--", "true"],
-                    env=capture_env(NV_CAPTURE_ROOT=str(special_root)),
+                    check=False, env=capture_env(NV_CAPTURE_ROOT=str(special_root)),
                     capture_output=True,
                     text=True,
                 )
@@ -200,13 +302,13 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             space_checkout = tmp_root / "checkout with space"
             space_tools = space_checkout / "tools/ioctl_capture"
             space_tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 (space_tools / name).write_text(
                     (tmp_root / "tools/ioctl_capture" / name).read_text()
                 )
             unsafe_build = subprocess.run(
                 ["sh", str(space_tools / "capture_stock.sh"), "run", "unsafe", "--", "true"],
-                env=capture_env(),
+                check=False, env=capture_env(),
                 capture_output=True,
                 text=True,
             )
@@ -220,7 +322,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact.chmod(0o644)
             refused = subprocess.run(
                 ["sh", tmp_script, "run", "sub/preflight_case", "--", "true"],
-                env=capture_env(CAPTURE_TIMEOUT="0"),
+                check=False, env=capture_env(CAPTURE_TIMEOUT="0"),
                 capture_output=True,
                 text=True,
             )
@@ -232,7 +334,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
-                env=capture_env(),
+                check=False, env=capture_env(),
                 capture_output=True,
                 text=True,
             )
@@ -257,7 +359,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "-c",
                     'printf "{}\\n" >> "$NV_CAPTURE_OUT"; exit 7',
                 ],
-                env=allow_env,
+                check=False, env=allow_env,
                 capture_output=True,
                 text=True,
             )
@@ -268,7 +370,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             empty_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/empty_fail", "--", "sh", "-c", "exit 7"],
-                env=allow_env,
+                check=False, env=allow_env,
                 capture_output=True,
                 text=True,
             )
@@ -276,7 +378,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             sudo_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/sudo_fail", "--", "true"],
-                env=capture_env(
+                check=False, env=capture_env(
                     NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1", CAPTURE_SUDO="false"),
                 capture_output=True,
                 text=True,
@@ -285,7 +387,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             missing = subprocess.run(
                 ["sh", tmp_script, "run", "sub/missing_bin", "--", "/nonexistent/capture_bin"],
-                env=allow_env,
+                check=False, env=allow_env,
                 capture_output=True,
                 text=True,
             )
@@ -293,7 +395,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             timed = subprocess.run(
                 ["sh", tmp_script, "run", "sub/timeout_case", "--", "sleep", "5"],
-                env={**allow_env, "CAPTURE_TIMEOUT": "1"},
+                check=False, env={**allow_env, "CAPTURE_TIMEOUT": "1"},
                 capture_output=True,
                 text=True,
             )
@@ -334,7 +436,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "-c",
                     'touch "$FAKE_CHMOD_FAIL_MARKER"; exec sleep 5',
                 ],
-                env=capture_env(
+                check=False, env=capture_env(
                     PATH=f"{fake_bin}:{os.environ['PATH']}",
                     CAPTURE_TIMEOUT="1",
                     FAKE_CHMOD_FAIL_MARKER=str(chmod_marker),
@@ -349,10 +451,25 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertIn("could not persist the capture verdict", status_preserved.stderr)
 
+            # A signal between mktemp and the rename must not leave the temporary file behind.
+            interrupt_bin = tmp_root / "interrupt-bin"
+            interrupt_bin.mkdir()
+            fake_mv = interrupt_bin / "mv"
+            fake_mv.write_text("#!/bin/sh\nkill -TERM $PPID\n")
+            fake_mv.chmod(0o755)
+            interrupted = subprocess.run(
+                ["sh", tmp_script, "run", "sub/interrupted", "--", "true"],
+                check=False, env=capture_env(PATH=f"{interrupt_bin}:{os.environ['PATH']}"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(interrupted.returncode, 143, interrupted.stdout + interrupted.stderr)
+            self.assertEqual(list((tmp_root / "captures").rglob(".capture.*")), [])
+
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
                     ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
-                    env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},
+                    check=False, env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},
                     capture_output=True,
                     text=True,
                 )
@@ -454,7 +571,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             diff_log = root / "diff.jsonl"
             normal = subprocess.run(
                 ["sh", str(script), "--update"],
-                cwd=root,
+                check=False, cwd=root,
                 env=capture_env(FAKE_DIFF_LOG=str(diff_log)),
                 capture_output=True,
                 text=True,
@@ -498,7 +615,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     self.assertTrue(marker.exists(), "fake capture did not start")
 
                     overlap = subprocess.run(
-                        ["sh", str(script)], cwd=root, env=block_env,
+                        ["sh", str(script)], check=False, cwd=root, env=block_env,
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(overlap.returncode, 2, overlap.stdout + overlap.stderr)
                     self.assertIn("another live replay", overlap.stderr)
@@ -506,7 +623,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     first.terminate()
                     first.wait(timeout=5)
                     after_parent = subprocess.run(
-                        ["sh", str(script)], cwd=root, env=block_env,
+                        ["sh", str(script)], check=False, cwd=root, env=block_env,
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(
                         after_parent.returncode, 2,
@@ -528,7 +645,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             deadline = time.monotonic() + 6
             while True:
                 released = subprocess.run(
-                    ["sh", str(script)], cwd=root,
+                    ["sh", str(script)], check=False, cwd=root,
                     env=capture_env(FAKE_DIFF_LOG=str(root / "released-diff.jsonl")),
                     capture_output=True, text=True, timeout=10)
                 if released.returncode == 0:
@@ -551,7 +668,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             def run(*args):
                 return subprocess.run(
-                    ["sh", script, *args], env=capture_env(),
+                    ["sh", script, *args], check=False, env=capture_env(),
                     capture_output=True, text=True, timeout=5)
 
             for flag in ("-h", "--help"):
@@ -571,7 +688,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             for args in ((), ("--update",)):
                 result = subprocess.run(
                     ["sh", script, *args],
-                    env=pinned_env,
+                    check=False, env=pinned_env,
                     capture_output=True,
                     text=True,
                     timeout=5,

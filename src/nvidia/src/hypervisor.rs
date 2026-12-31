@@ -73,6 +73,63 @@ const _: () = {
     assert!(core::mem::offset_of!(VgpuVfPciInfo, is_mdev_attached) == 8);
 };
 
+/// Result of `_nv036615rm`: detected hypervisor type (`+0x4c`), HVM flag (`+0x49`),
+/// and passthrough capability (`+0x4a`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HypervisorDetection {
+    pub kind: HypervisorType,
+    pub is_hvm: bool,
+    pub is_passthru_capable: bool,
+}
+
+impl HypervisorDetection {
+    /// Builds a detection record from a bare `HypervisorType` without probing Hyper-V leaves.
+    pub const fn from_kind(kind: HypervisorType) -> Self {
+        let detected = !matches!(kind, HypervisorType::Unknown);
+        Self {
+            kind,
+            is_hvm: detected,
+            is_passthru_capable: detected,
+        }
+    }
+
+    /// Whether `_nv031028rm` sees both `is_hvm` (`+0x49`) and `is_passthru_capable` (`+0x4a`).
+    pub const fn allows_passthru(self) -> bool {
+        self.is_hvm && self.is_passthru_capable
+    }
+}
+
+/// Exact `_nv012298rm` (`0xc7530`) Hyper-V passthrough-capability check from
+/// CPUID leaves `0x4000_0000` (max leaf), `0x4000_0003.ebx`, and `0x4000_0004.eax`.
+/// Returns `(is_hvm, is_passthru_capable)`.
+pub const fn hyperv_passthru_capable(
+    max_hv_leaf: u32,
+    cpuid_40000003_ebx: u32,
+    cpuid_40000004_eax: u32,
+) -> (bool, bool) {
+    if max_hv_leaf < 0x4000_0004 {
+        return (false, false);
+    }
+    let capable = (cpuid_40000003_ebx & 0x1001) == 1
+        || (cpuid_40000003_ebx & 0x1000) == 0
+        || (cpuid_40000004_eax & 0x1000) != 0;
+    (true, capable)
+}
+
+fn hypervisor_kind_from_signature(signature: &[u8; 12]) -> Option<HypervisorType> {
+    if crate::le::idx::eq(signature, b"XenVMMXenVMM") {
+        Some(HypervisorType::Xen)
+    } else if crate::le::idx::eq(signature, b"VMwareVMware") {
+        Some(HypervisorType::VMware)
+    } else if crate::le::idx::eq(signature, b"Microsoft Hv") {
+        Some(HypervisorType::HyperV)
+    } else if crate::le::idx::eq(signature, b"KVMKVMKVM\0\0\0") {
+        Some(HypervisorType::Kvm)
+    } else {
+        None
+    }
+}
+
 /// Initial type detection in _nv036615rm. The highest recognized leaf takes
 /// precedence when a hypervisor exposes more than one vendor interface.
 pub fn detect_x86(vgx_build: bool, mut signature: impl FnMut(u32) -> [u8; 12]) -> HypervisorType {
@@ -81,15 +138,73 @@ pub fn detect_x86(vgx_build: bool, mut signature: impl FnMut(u32) -> [u8; 12]) -
     }
     let mut detected = HypervisorType::Unknown;
     for leaf in (0x4000_0000..0x4000_1000).step_by(0x100) {
-        detected = match &signature(leaf) {
-            b"XenVMMXenVMM" => HypervisorType::Xen,
-            b"VMwareVMware" => HypervisorType::VMware,
-            b"Microsoft Hv" => HypervisorType::HyperV,
-            b"KVMKVMKVM\0\0\0" => HypervisorType::Kvm,
-            _ => continue,
-        };
+        if let Some(kind) = hypervisor_kind_from_signature(&signature(leaf)) {
+            detected = kind;
+        }
     }
     detected
+}
+
+/// Full `_nv036615rm` hypervisor and passthrough capability probe on x86-64.
+pub fn detect_with_passthru_x86(
+    vgx_build: bool,
+    mut cpuid: impl FnMut(u32) -> [u32; 4],
+) -> HypervisorDetection {
+    if vgx_build {
+        // `_nv036615rm`: `os_is_vgx_hyper()` sets `+0x49` (`is_hvm`), leaves `+0x4c` at default,
+        // and never sets `+0x4a` (`is_passthru_capable = false`).
+        return HypervisorDetection {
+            kind: HypervisorType::Unknown,
+            is_hvm: true,
+            is_passthru_capable: false,
+        };
+    }
+    let mut detected = HypervisorType::Unknown;
+    let mut base_max_leaf = 0u32;
+    for leaf in (0x4000_0000..0x4000_1000).step_by(0x100) {
+        let regs = cpuid(leaf);
+        if leaf == 0x4000_0000 {
+            base_max_leaf = regs[0];
+        }
+        let signature = pack_cpuid_signature(regs[1], regs[2], regs[3]);
+        if let Some(kind) = hypervisor_kind_from_signature(&signature) {
+            detected = kind;
+        }
+    }
+    match detected {
+        HypervisorType::Unknown => HypervisorDetection {
+            kind: HypervisorType::Unknown,
+            is_hvm: false,
+            is_passthru_capable: false,
+        },
+        HypervisorType::Xen | HypervisorType::VMware | HypervisorType::Kvm => HypervisorDetection {
+            kind: detected,
+            is_hvm: true,
+            is_passthru_capable: true,
+        },
+        HypervisorType::HyperV => {
+            let (is_hvm, is_passthru_capable) = if base_max_leaf < 0x4000_0004 {
+                (false, false)
+            } else {
+                let ebx3 = cpuid(0x4000_0003)[1];
+                let eax4 = cpuid(0x4000_0004)[0];
+                hyperv_passthru_capable(base_max_leaf, ebx3, eax4)
+            };
+            HypervisorDetection {
+                kind: HypervisorType::HyperV,
+                is_hvm,
+                is_passthru_capable,
+            }
+        }
+    }
+}
+
+fn pack_cpuid_signature(ebx: u32, ecx: u32, edx: u32) -> [u8; 12] {
+    let mut signature = [0u8; 12];
+    crate::le::idx::put_u32(&mut signature, 0, ebx);
+    crate::le::idx::put_u32(&mut signature, 4, ecx);
+    crate::le::idx::put_u32(&mut signature, 8, edx);
+    signature
 }
 
 /// Read the x86-64 CPU signatures at module startup, before PCI registration.
@@ -98,11 +213,16 @@ pub fn detect_x86(vgx_build: bool, mut signature: impl FnMut(u32) -> [u8; 12]) -
 pub fn detect_current_x86(vgx_build: bool) -> HypervisorType {
     detect_x86(vgx_build, |leaf| {
         let registers = core::arch::x86_64::__cpuid_count(leaf, 0);
-        let mut signature = [0; 12];
-        signature[..4].copy_from_slice(&registers.ebx.to_le_bytes());
-        signature[4..8].copy_from_slice(&registers.ecx.to_le_bytes());
-        signature[8..].copy_from_slice(&registers.edx.to_le_bytes());
-        signature
+        pack_cpuid_signature(registers.ebx, registers.ecx, registers.edx)
+    })
+}
+
+/// Read the x86-64 hypervisor type and passthrough capability at module startup.
+#[cfg(target_arch = "x86_64")]
+pub fn detect_current_with_passthru_x86(vgx_build: bool) -> HypervisorDetection {
+    detect_with_passthru_x86(vgx_build, |leaf| {
+        let r = core::arch::x86_64::__cpuid_count(leaf, 0);
+        [r.eax, r.ebx, r.ecx, r.edx]
     })
 }
 
@@ -111,6 +231,16 @@ pub fn detect_current_x86(vgx_build: bool) -> HypervisorType {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn detect_current_x86(_vgx_build: bool) -> HypervisorType {
     HypervisorType::Unknown
+}
+
+/// Non-x86_64 fallback for hypervisor + passthrough capability detection.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn detect_current_with_passthru_x86(vgx_build: bool) -> HypervisorDetection {
+    HypervisorDetection {
+        kind: HypervisorType::Unknown,
+        is_hvm: vgx_build,
+        is_passthru_capable: false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -901,6 +1031,83 @@ mod tests {
             detect_x86(true, |_| panic!("VGX must skip CPUID")),
             HypervisorType::Unknown
         );
+    }
+
+    #[test]
+    fn detect_with_passthru_matches_580_rm_hypervisor_rules() {
+        let leaf_sig = |sig: &[u8; 12], max_leaf: u32| -> [u32; 4] {
+            [
+                max_leaf,
+                u32::from_le_bytes(sig[0..4].try_into().unwrap()),
+                u32::from_le_bytes(sig[4..8].try_into().unwrap()),
+                u32::from_le_bytes(sig[8..12].try_into().unwrap()),
+            ]
+        };
+
+        // Bare metal / VGX host build.
+        let bare = detect_with_passthru_x86(false, |_| [0; 4]);
+        assert!(!bare.is_hvm && !bare.is_passthru_capable && !bare.allows_passthru());
+        assert_eq!(bare.kind, HypervisorType::Unknown);
+
+        let vgx = detect_with_passthru_x86(true, |_| panic!("VGX must skip CPUID"));
+        assert!(vgx.is_hvm && !vgx.is_passthru_capable && !vgx.allows_passthru());
+        assert_eq!(vgx.kind, HypervisorType::Unknown);
+
+        // KVM / Xen / VMware always advertise passthrough capability in 580.178.04.
+        for (sig, kind) in [
+            (b"XenVMMXenVMM", HypervisorType::Xen),
+            (b"VMwareVMware", HypervisorType::VMware),
+            (b"KVMKVMKVM\0\0\0", HypervisorType::Kvm),
+        ] {
+            let det = detect_with_passthru_x86(false, |leaf| match leaf {
+                0x4000_0000 => leaf_sig(sig, 0x4000_0001),
+                _ => [0; 4],
+            });
+            assert_eq!(det.kind, kind);
+            assert!(det.allows_passthru());
+        }
+
+        // Hyper-V `_nv012298rm` (`0xc7530`) rules:
+        // 1. max_leaf < 0x4000_0004 fails CPUID check -> neither HVM nor passthru.
+        let hv_short = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0003),
+            _ => [0; 4],
+        });
+        assert_eq!(hv_short.kind, HypervisorType::HyperV);
+        assert!(!hv_short.is_hvm && !hv_short.allows_passthru());
+
+        // 2. Non-isolated partition (`ebx & 0x1000 == 0`): passthru capable.
+        let hv_plain = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0005),
+            _ => [0; 4],
+        });
+        assert!(hv_plain.is_hvm && hv_plain.allows_passthru());
+
+        // 3. Isolated partition without enlightened device-passthru bit (`eax4 & 0x1000 == 0`): not capable.
+        let hv_isolated = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0005),
+            0x4000_0003 => [0, 0x1000, 0, 0],
+            0x4000_0004 => [0, 0, 0, 0],
+            _ => [0; 4],
+        });
+        assert!(hv_isolated.is_hvm && !hv_isolated.allows_passthru());
+
+        // 4. Isolated partition with enlightened passthru bit (`0x4000_0004.eax & 0x1000 != 0`): capable.
+        let hv_iso_vpci = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0005),
+            0x4000_0003 => [0, 0x1000, 0, 0],
+            0x4000_0004 => [0x1000, 0, 0, 0],
+            _ => [0; 4],
+        });
+        assert!(hv_iso_vpci.is_hvm && hv_iso_vpci.allows_passthru());
+
+        // 5. `0x4000_0003.ebx & 0x1001 == 1` (`CreatePartitions`, not `Isolation`): capable.
+        let hv_root = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0005),
+            0x4000_0003 => [0, 0x0001, 0, 0],
+            _ => [0; 4],
+        });
+        assert!(hv_root.is_hvm && hv_root.allows_passthru());
     }
 
     #[test]

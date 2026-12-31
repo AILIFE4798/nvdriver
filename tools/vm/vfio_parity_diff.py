@@ -5,8 +5,9 @@ Runs the exact same workload inside disposable QEMU/KVM VFIO VMs on the same GPU
 under `--driver stock` and `--driver rust` via `tools/vm/run_vfio_guest.py`,
 collects `nvidia-smi -q -x`, `/sys/class/hwmon`, VRAM overhead, power, and workload
 results, and diffs the fields into a JSON report. `gsp_init_ms` is read from the
-Rust driver's `ga10x: GSP-RM up` line only (first GPU, and only on the code path
-that prints it); no stock figure is compared.
+Rust driver's first GSP-RM result line only if the initialization status
+is zero. `gsp_init_status` carries the numeric status even on failure. Neither
+metric is compared to stock.
 
 Supports `--compare-only` to diff previously captured VFIO guest logs/reports
 offline without touching any GPU.
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import signal
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -37,11 +40,17 @@ HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
 
 # ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
-SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
+# Custom workloads can also report `NAME: FAIL ...` (including mixed-case or punctuation in NAME).
+SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
+NAMED_FAIL_RE = re.compile(r"^([A-Za-z0-9_.-]+):\s+FAIL(?=\s|$)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
-GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
+GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
+GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
+# `PASS: <name>[ - <detail>]` as cuda_dmabuf_uvm_export_test.c prints it: the name may hold spaces. `FAIL: ...`
+# stays with the unparsed failures, its text is often an expression.
+COLON_LINE_RE = re.compile(r"^\s*(PASS|SKIP):\s+(.+?)(?: -(?: (.*))?)?$")
 
 # driver_version / cuda_version are NOT here: both arms run the same host userspace (580.178.04), so any difference is real.
 VOLATILE_SMI_FIELDS = {
@@ -153,8 +162,9 @@ def parse_nvidia_smi_xml(xml_text: str) -> dict[str, Any]:
     }
 
 
-def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
-    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest."""
+def parse_hwmon_block(block: str, duplicates: list[str] | None = None) -> dict[str, dict[str, str]]:
+    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest. The probe prints each channel
+    of a device once; the first reading is kept and every repeated `device:channel` is added to `duplicates`."""
     devices: dict[str, dict[str, str]] = {}
     for raw_line in block.splitlines():
         line = raw_line.strip()
@@ -164,53 +174,71 @@ def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
         if ":" not in lhs:
             continue
         dev_key, chan = lhs.rsplit(":", 1)
-        devices.setdefault(dev_key.strip(), {})[chan.strip()] = val.strip()
+        dev_key, chan = dev_key.strip(), chan.strip()
+        channels = devices.setdefault(dev_key, {})
+        if chan not in channels:
+            channels[chan] = val.strip()
+        elif duplicates is not None:
+            duplicates.append(f"{dev_key}:{chan}")
     return devices
 
 
 def parse_workload_summary(log_text: str) -> dict[str, Any]:
     """Extract JSON suite results and PASS/FAIL/SKIP status lines from a guest serial log."""
     rvg = _rvg()
-    suite_jsons = rvg.parse_suite_summaries(log_text)
+    rejected: list[int] = []
+    suite_jsons = rvg.parse_suite_summaries(log_text, rejected=rejected)
     suite_json = suite_jsons[-1] if suite_jsons else None
     checks: dict[str, dict[str, str]] = {}
-    for raw_line in log_text.splitlines():
+    occurrences: dict[str, int] = {}
+    for raw_line in rvg.serial_lines(log_text):
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
         sm = None if m else SMOKE_LINE_RE.match(s)
+        if not (m or sm):
+            m = COLON_LINE_RE.match(s)
         if sm:
             name = sm.group(1) or sm.group(3) or sm.group(4)
-            status, detail = ("FAIL" if sm.group(4) else "PASS"), sm.group(5).strip()
+            status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
+            detail = sm.group(5).strip()
+            # The producer sorts and prints exactly one successful reply from each worker.
+            if name == "MULTIPROC_2X" and status == "PASS" and detail != "[(1, 'OK'), (2, 'OK')]":
+                status = "FAIL"
             m = None
-        unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
-        dm = DEVICE_LINE_RE.match(s)
-        if dm and not (m or sm):
-            m, sm = None, None
-            checks["DEVICE" if "DEVICE" not in checks else f"DEVICE#{sum(k.startswith('DEVICE') for k in checks) + 1}"] = {
-                "status": "INFO", "detail": dm.group(1).strip()}
-            continue
-        if m or sm or unparsed:
+        dm = None if (m or sm) else DEVICE_LINE_RE.match(s)
+        nf = None if (m or sm or dm) else NAMED_FAIL_RE.match(s)
+        unparsed = not (m or sm or dm or nf) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
+        if dm:
+            name, status, detail = "DEVICE", "INFO", dm.group(1).strip()
+        if m or sm or nf or unparsed or dm:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
             # overwrite each other): name, name#2, name#3 ... in log order.
             if m:
                 name, status, detail = m.group(2), m.group(1), (m.group(3) or "").strip()
+            elif nf:
+                name, status, detail = nf.group(1), "FAIL", nf.group(2).strip()
             elif unparsed:
                 name, status, detail = "FAIL_UNPARSED", "FAIL", s
-            key = name
-            n = 1
-            while key in checks:
-                n += 1
-                key = f"{name}#{n}"
+            n = occurrences[name] = occurrences.get(name, 0) + 1
+            # Reserve # for occurrence suffixes, including in literal colon-form names.
+            escaped = name.replace("%", "%25").replace("#", "%23")
+            key = escaped if n == 1 else f"{escaped}#{n}"
             checks[key] = {"status": status, "detail": detail}
-    gsp_match = GSP_UP_RE.search(log_text)
-    gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
+    gsp_match = GSP_INIT_RE.search(log_text)
+    # Older logs used "up" even on failure. Require both the success label
+    # and a zero GSP_INIT_DONE status, without falling through to another GPU.
+    result = GSP_RESULT_RE.search(gsp_match.group()) if gsp_match else None
+    gsp_status = int(result.group(2), 16) if result else None
+    gsp_init_ms = int(result.group(1), 16) if gsp_match and gsp_match[1] == "up" and result and gsp_status == 0 else None
     return {
         "suite_json": suite_json,
         "suite_jsons": suite_jsons,
+        "rejected_suites": rejected,
         # Any retained summary with passed=false fails parity (a later suite must not hide it).
         "suite_failed": not rvg.suites_passed(suite_jsons),
         "checks": checks,
         "gsp_init_ms": gsp_init_ms,
+        "gsp_init_status": gsp_status,
         "counts": {
             "pass": sum(1 for v in checks.values() if v["status"] == "PASS"),
             "fail": sum(1 for v in checks.values() if v["status"] == "FAIL"),
@@ -226,27 +254,52 @@ def _as_dict(v: Any) -> dict[str, Any]:
     return v if isinstance(v, dict) else {}
 
 
-def _parse_num_unit(val: Any) -> float | None:
+# The unit belongs to the value: keeping the digits alone made "512 MiB" and "512 GiB" one reading, and let
+# a watts or celsius figure land in a field whose name promises MiB. A bare number is already in that unit
+# (nvidia-smi has printed `8188` for `8188 MiB`), another accepted spelling of the same quantity is
+# converted onto it, and any other unit yields None - the same "missing telemetry" answer "N/A" gets, never
+# a guessed scale.
+_UNIT_FAMILIES: dict[str, dict[str, float]] = {
+    "mib": {"kib": 1 / 1024, "mib": 1.0, "gib": 1024.0, "tib": 1024.0 ** 2},
+    "w": {"mw": 0.001, "w": 1.0, "kw": 1000.0},
+}
+
+
+def _parse_num_unit(val: Any, family: str = "mib") -> float | None:
+    """The number of a "<number>[ unit]" reading, in `family`'s canonical unit; None when the value does not
+    parse or carries a unit the family does not know."""
     if not isinstance(val, str):
         return None
-    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*(?:MiB|GiB|W|C|MHz|%)?\s*$", val)
-    return float(m.group(1)) if m else None
+    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$", val)
+    if not m:
+        return None
+    scale = 1.0 if not m.group(2) else _UNIT_FAMILIES[family].get(m.group(2).lower())
+    if scale is None:
+        return None
+    value = float(m.group(1)) * scale
+    if not math.isfinite(value):
+        return None
+    rounded = round(value, 6)
+    return rounded if math.isfinite(rounded) else None
 
 
 POWER_KEYS = ("power_draw", "average_power_draw", "instant_power_draw")
 
 def _power_fields(pwr: dict[str, Any]) -> dict[str, float]:
-    """Every numeric power reading by its field name (a delta is taken from one field both arms report)."""
-    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k))) is not None}
+    """Every power reading in watts by its field name (a delta is taken from one field both arms report)."""
+    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k), "w")) is not None}
 
 def _power_diff(a: dict[str, float], b: dict[str, float]) -> float | None:
     """Delta of the first field both arms report; None when they share none (never average minus instantaneous)."""
-    return next((round(b[k] - a[k], 2) for k in POWER_KEYS if k in a and k in b), None)
+    for k in POWER_KEYS:
+        if k in a and k in b:
+            return _diff(a[k], b[k], 2)
+    return None
 
 def _power_w(pwr: dict[str, Any]) -> float | None:
-    """First numeric power reading; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
+    """First power reading in watts; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
     for key in POWER_KEYS:
-        v = _parse_num_unit(pwr.get(key))
+        v = _parse_num_unit(pwr.get(key), "w")
         if v is not None:
             return v
     return None
@@ -272,8 +325,17 @@ def _gpu_metrics(gpu: Any) -> dict[str, Any]:
 
 def _diff(a: Any, b: Any, digits: int) -> float | None:
     def num(x: Any) -> bool:
-        return isinstance(x, (int, float)) and not isinstance(x, bool)
-    return round(b - a, digits) if num(a) and num(b) else None
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    try:
+        if not (num(a) and num(b)):
+            return None
+        diff = b - a
+        if not math.isfinite(diff):
+            return None
+        delta = round(diff, digits)
+        return delta if math.isfinite(delta) else None
+    except OverflowError:
+        return None
 
 
 def extract_telemetry_metrics(
@@ -301,6 +363,7 @@ def extract_telemetry_metrics(
     return {
         "elapsed_ms": report.get("elapsed_ms"),
         "gsp_init_ms": summary["gsp_init_ms"],
+        "gsp_init_status": summary["gsp_init_status"],
         "reserved_vram_mib": _parse_num_unit(fb.get("reserved")),
         "total_vram_mib": _parse_num_unit(fb.get("total")),
         "power_draw_w": _power_w(pwr),
@@ -358,7 +421,11 @@ def diff_nested(
 
     if isinstance(stock, dict) and isinstance(rust, dict):
         for k in sorted(set(stock.keys()) | set(rust.keys())):
-            path = f"{prefix}.{k}" if prefix else k
+            # A literal suite key like "verified.elapsed_ms" is not a nested timing field.
+            if leaf_only and "." in k:
+                path = f"{prefix}[{json.dumps(k)}]"
+            else:
+                path = f"{prefix}.{k}" if prefix else k
             if k not in stock:
                 strict.append({"field": path, "stock": None, "rust": rust[k]})  # presence is never volatile
             elif k not in rust:
@@ -407,6 +474,8 @@ def verdict_problem(report: Any) -> str | None:
         return f"report state is {state!r}, not a final verdict (passed/failed): {report.get('error') or 'run not finished'}"
     if report.get("live_children"):
         return "report lists live children: the run did not end cleanly"
+    if report.get("teardown_unconfirmed"):
+        return "report marks teardown_unconfirmed: a child may still be running"
     if type(passed) is not bool:
         return f"report `passed` is {passed!r}, not a boolean"
     if passed != (state == "passed"):
@@ -472,6 +541,12 @@ def resolve_default_workload_cmd() -> str:
 
 REQUIRED_CONFIG = ("cmd", "kernel_sha256", "ignored_inputs", "host_firmware", "guest_devices")
 
+# The CLI options run_vfio_guest.py records for every arm whatever their value, so an absent name is a report
+# from an older runner rather than an option nobody used: REQUIRED_CONFIG cannot carry them (its empty-is-unknown
+# rule would refuse a legitimate `--modparams ""`), and the equality loop below only sees keys at least one arm
+# wrote, so a name missing from both reports would read as agreement.
+OPTION_CONFIG = ("modparams", "acpi_pr3", "with_companions", "pass_audio", "rombar_off", "home_mount", "extra_blk")
+
 
 def _has_unknown(v: Any) -> bool:
     """True when `v` is None or a dict or list holding a None anywhere below."""
@@ -497,8 +572,17 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
     s_bdfs, r_bdfs = (r.get("bdfs") for r in (stock_report, rust_report))
     if not s_bdfs or s_bdfs != r_bdfs:
         out.append({"field": "bdfs", "stock": s_bdfs, "rust": r_bdfs})
-    for k in sorted(set(s_cfg) | set(r_cfg)):
-        if s_cfg.get(k) != r_cfg.get(k):
+    # A report written before --acpi-rom existed carries neither key, and every runner since has written
+    # both, so an absent pair says exactly what the recorded false/null says. Comparing the raw dicts would
+    # turn that into a config.acpi_rom mismatch between an old arm and a new one - the same experiment,
+    # refused by the diff while the per-arm check below accepts it. Only these two keys read as their
+    # default: a value that is actually in a report is compared as it stands.
+    def _comparable(cfg: dict) -> dict:
+        return {"acpi_rom": False, "acpi_rom_sha256": None, **cfg}
+
+    s_cmp, r_cmp = _comparable(s_cfg), _comparable(r_cfg)
+    for k in sorted(set(s_cmp) | set(r_cmp)):
+        if s_cmp.get(k) != r_cmp.get(k):
             out.append({"field": f"config.{k}", "stock": s_cfg.get(k), "rust": r_cfg.get(k)})
     for arm, rep, cfg in (("stock", stock_report, s_cfg), ("rust", rust_report, r_cfg)):
         for where, holder in (("report", rep), ("config", cfg)):
@@ -508,6 +592,11 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             v = cfg.get(k)
             if v in (None, "", {}, []) or _has_unknown(v):
                 out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
+            elif k == "kernel_sha256" and not (isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)):  # a digest, not a name
+                out.append({"field": f"config.kernel_sha256.{arm}", "problem": "not a sha256 hex digest"})
+        for k in OPTION_CONFIG:  # "neither arm said" is not "the two arms agreed", and a missing home_mount would
+            if k not in cfg:     # also hide an unhashed host input from the --home-mount/--extra-blk refusal below
+                out.append({"field": f"config.{k}.{arm}", "problem": "the report does not record this option"})
         if not isinstance(cfg.get("cmd"), str) and cfg.get("cmd") is not None:  # the runner writes the command as one string
             out.append({"field": f"config.cmd.{arm}", "problem": "not a string (the runner never writes this)"})
         rom, rom_hash = cfg.get("romfile"), cfg.get("romfile_sha256")
@@ -517,6 +606,24 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
         elif not rom and rom_hash is not None:
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a hash is recorded although no ROM file was used"})
+        # --acpi-rom is recorded the same way and means the same thing: served implies a known digest, and a
+        # digest implies something was served. Unlike --romfile the field did not always exist, so a report
+        # carrying neither half of the pair stays comparable - a half-recorded pair is the doubt worth refusing.
+        # The exception is keyed on the keys being absent, not on their value: a report that writes
+        # "acpi_rom": null has said nothing, which is the very thing this check exists to catch.
+        acpi, acpi_hash = cfg.get("acpi_rom"), cfg.get("acpi_rom_sha256")
+        if "acpi_rom" not in cfg and "acpi_rom_sha256" not in cfg:
+            pass  # an older runner: no ACPI ROM was served, and the option it would have come from did not exist
+        elif ("acpi_rom" in cfg) != ("acpi_rom_sha256" in cfg):
+            # outside the legacy both-absent case both halves must be present: an image flag written without
+            # its digest (or a digest without the flag) is exactly the doubt this pair check exists to catch
+            out.append({"field": f"config.acpi_rom.{arm}", "problem": "only one half of the acpi_rom/acpi_rom_sha256 pair is recorded"})
+        elif type(acpi) is not bool:
+            out.append({"field": f"config.acpi_rom.{arm}", "problem": "the report does not say whether an ACPI ROM was served"})
+        elif acpi and not (isinstance(acpi_hash, str) and re.fullmatch(r"[0-9a-f]{64}", acpi_hash)):
+            out.append({"field": f"config.acpi_rom_sha256.{arm}", "problem": "an ACPI ROM was served but its hash is unknown"})
+        elif not acpi and acpi_hash is not None:
+            out.append({"field": f"config.acpi_rom_sha256.{arm}", "problem": "a hash is recorded although no ACPI ROM was served"})
         if not isinstance(cfg.get("host_userspace"), dict) or not cfg.get("host_userspace") or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
         tree = cfg.get("tree")
@@ -526,24 +633,22 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.host_inputs.{arm}", "problem": (
                 "--home-mount/--extra-blk contents are not hashed, so such reports are refused; only the two arms of one "
                 "parity invocation (which passes neither option) are accepted")})
-    # Verify the Rust report's staged rust_module.sha256 is present and matches
-    # config.ignored_inputs["kernel-open/nvidia_rs.ko"].
-    rust_mod = rust_report.get("rust_module")
-    r_ignored = r_cfg.get("ignored_inputs")
-    staged_sha = rust_mod.get("sha256") if isinstance(rust_mod, dict) else None
-    live_sha = r_ignored.get("kernel-open/nvidia_rs.ko") if isinstance(r_ignored, dict) else None
-    if (
-        not isinstance(staged_sha, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", staged_sha)
-        or not isinstance(live_sha, str)
-        or staged_sha != live_sha
-    ):
-        out.append({
-            "field": "rust_module.sha256",
-            "rust_module": staged_sha,
-            "ignored_inputs": live_sha,
-            "problem": "staged rust_module.sha256 missing or does not match config.ignored_inputs['kernel-open/nvidia_rs.ko']",
-        })
+    # Each module the rust guest loaded must be the live one its configuration names.
+    rvg = _rvg()
+    rust_mod, ignored = rust_report.get("rust_module"), r_cfg.get("ignored_inputs")
+    rust_mod = rust_mod if isinstance(rust_mod, dict) else {}
+    ignored = ignored if isinstance(ignored, dict) else {}
+    for rel, key in rvg.RUST_MODULE_DIGESTS.items():
+        if rel == rvg.LIVE_RUST_HELPER and key not in rust_mod and rel not in ignored:
+            continue  # an older runner: nvidia_rs.ko had no helper module
+        staged_sha, live_sha = rust_mod.get(key), ignored.get(rel)
+        if not isinstance(staged_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", staged_sha) or staged_sha != live_sha:
+            out.append({
+                "field": f"rust_module.{key}",
+                "rust_module": staged_sha,
+                "ignored_inputs": live_sha,
+                "problem": f"staged rust_module.{key} missing or does not match config.ignored_inputs[{rel!r}]",
+            })
     return out
 
 
@@ -552,7 +657,7 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
 # without a unit and all words must be equal.
 _VOLATILE_DETAIL = re.compile(
     r"\b(?P<key>elapsed_ms|duration_ms)=-?\d+(?:\.\d+)?"
-    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?P<unit>W|C|MHz|GHz|ms|us)(?!\w)")
+    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?P<unit>W|C|MHz|GHz|ms|us|ns|s)(?!\w)")
 
 
 def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
@@ -567,11 +672,39 @@ def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
     cfg = stock_report.get("config")
     cmd = cfg.get("cmd") if isinstance(cfg, dict) else ""
     cmd = cmd if isinstance(cmd, str) else ""  # a malformed field is just "not the default suite"
+    staged = rec.get("uvm_staged") is True
+    detail = (
+        "nvidia-uvm.ko was staged but the guest did not confirm loading it"
+        if staged
+        else "the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory)"
+    )
     if resolve_default_workload_cmd() in cmd:
-        return False, {"field": "stock.uvm_loaded", "problem": "the default suite needs UVM and the stock arm ran without nvidia-uvm.ko: refused"}
+        return False, {"field": "stock.uvm_loaded", "problem": f"the default suite needs UVM and {detail}: refused"}
     return False, {"field": "stock.uvm_loaded", "problem": (
-        "custom command: the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory), "
+        f"custom command: {detail}, "
         "so the rust arm was not compared against a stock baseline that could serve UVM: not a pass")}
+
+
+def _suite_skips(summaries: list[dict[str, Any]]) -> set[str]:
+    """Collect `suite.<path>` names for truthy `*_skipped` / `*_unsupported` keys."""
+    found: set[str] = set()
+
+    def walk(obj: Any, prefix: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                path = f"{prefix}.{k}" if prefix else str(k)
+                if isinstance(k, str) and (k.endswith("_skipped") or k.endswith("_unsupported")):
+                    if bool(v):
+                        found.add(f"suite.{path}")
+                if isinstance(v, (dict, list)):
+                    walk(v, path)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item, prefix)
+
+    for summary in summaries:
+        walk(summary, "")
+    return found
 
 
 def _detail_signature(detail: str) -> str:
@@ -603,19 +736,24 @@ def compare_artifacts(
             return ""
     stock_smi = parse_nvidia_smi_xml(block("stock", stock_log, "smi", SMI_XML_START, SMI_XML_END))
     rust_smi = parse_nvidia_smi_xml(block("rust", rust_log, "smi", SMI_XML_START, SMI_XML_END))
-    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
-    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
+    hwmon_dups: dict[str, list[str]] = {"stock": [], "rust": []}
+    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True), hwmon_dups["stock"])
+    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True), hwmon_dups["rust"])
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
-        h = next(iter(HWMON_TO_RE.findall(log[log.rfind(HWMON_END) + 1:] if HWMON_END in log else "")[-1:]), None)  # the record after the probe block, never one the workload printed  # the probe runs after the workload: its record is the last
-        if h is None:  # the probe always prints it: a missing or garbled record is not "no timeouts"
-            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": "the NV_PARITY_HWMON_TIMEOUTS record is missing or malformed"})
-        elif int(h) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
-            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": f"{h} hwmon read(s) timed out in the guest"})
-        m = next(iter(SMI_RC_RE.findall(log[log.rfind(SMI_XML_END) + 1:] if SMI_XML_END in log else "")[-1:]), None)
-        if m is None:
-            block_strict.append({"field": f"smi.rc.{arm}", "problem": "the NV_PARITY_SMI_RC record is missing or malformed"})
-        elif int(m) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
-            block_strict.append({"field": f"smi.rc.{arm}", "problem": f"nvidia-smi -q -x exited {m} in the guest"})
+        for field, marker, regex, label, nonzero_fmt in (
+            ("hwmon.timeouts", HWMON_END, HWMON_TO_RE, "NV_PARITY_HWMON_TIMEOUTS",
+             "{val} hwmon read(s) timed out in the guest"),
+            ("smi.rc", SMI_XML_END, SMI_RC_RE, "NV_PARITY_SMI_RC",
+             "nvidia-smi -q -x exited {val} in the guest"),
+        ):
+            tail = log[log.rfind(marker) + len(marker):] if marker in log else ""
+            matches = regex.findall(tail)
+            if not matches:  # the probe always prints it: a missing or garbled record is not a zero
+                block_strict.append({"field": f"{field}.{arm}", "problem": f"the {label} record is missing or malformed"})
+            elif len(matches) > 1:  # a later matching line must not overwrite an earlier probe record
+                block_strict.append({"field": f"{field}.{arm}", "problem": f"duplicate {label} records after the probe block"})
+            elif int(matches[0]) != 0:
+                block_strict.append({"field": f"{field}.{arm}", "problem": nonzero_fmt.format(val=matches[0])})
 
     stock_wl = parse_workload_summary(stock_log)
     rust_wl = parse_workload_summary(rust_log)
@@ -633,9 +771,10 @@ def compare_artifacts(
             if len(ids) != want or not want:  # one SMI GPU per selected card, in every arm
                 smi_strict.append({"field": f"smi.coverage.{arm}", "problem": f"{len(ids)} GPU(s) in nvidia-smi for {want} selected card(s)"})
         for arm, smi in (("stock", stock_smi), ("rust", rust_smi)):
-            dv = smi.get("driver_version")  # "missing in both", or "N/A" in both, must not read as "equal"
-            if not isinstance(dv, str) or not re.fullmatch(r"\d+(?:\.\d+)+", dv.strip()):
-                smi_strict.append({"field": f"smi.driver_version.{arm}", "problem": f"nvidia-smi reported no driver version number ({dv!r})"})
+            for field, label in (("driver_version", "driver"), ("cuda_version", "CUDA")):
+                version = smi.get(field)  # missing or N/A in both arms must not read as equal
+                if not isinstance(version, str) or not re.fullmatch(r"\d+(?:\.\d+)+", version.strip()):
+                    smi_strict.append({"field": f"smi.{field}.{arm}", "problem": f"nvidia-smi reported no {label} version number ({version!r})"})
         if ids_ok:
             # The ids are guest PCI addresses; config.guest_devices (compared in config_problems) says both arms gave
             # the same slot to the same card, so GPUs are matched by id, not by their order in the XML.
@@ -680,6 +819,9 @@ def compare_artifacts(
         elif s_d != r_d:
             volatile_details.append({"check": chk, "stock_detail": s_d, "rust_detail": r_d})
 
+    skipped = _suite_skips(stock_wl["suite_jsons"]) | _suite_skips(rust_wl["suite_jsons"])
+    not_exercised.extend(sorted(skipped.difference(not_exercised)))
+
     # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
     # empty output proves nothing, so the comparison fails rather than passing on nothing.
     def _exercised(wl: dict[str, Any]) -> bool:
@@ -692,6 +834,10 @@ def compare_artifacts(
         for arm, wl in (("stock", stock_wl), ("rust", rust_wl))
         if not _exercised(wl)
     ]
+    for arm, wl in (("stock", stock_wl), ("rust", rust_wl)):
+        for index in wl["rejected_suites"]:
+            evidence_strict.append({"field": f"workload_evidence.{arm}.suite_jsons[{index}]",
+                                    "problem": "invalid suite JSON"})
 
     stock_gpu_hw, rust_gpu_hw = _gpu_hwmon(stock_hwmon), _gpu_hwmon(rust_hwmon)
     if stock_gpu_hw and rust_gpu_hw:
@@ -717,10 +863,17 @@ def compare_artifacts(
     if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
         hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
 
-    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: an untagged reading cannot be tied to one of them
+    for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
+        repeated = sorted({d for d in hwmon_dups[arm] if d.rsplit(":", 1)[0] in gh})  # only the GPU's readings are compared
+        if repeated:  # which reading is the sensor's is unknown: neither may stand for it
+            hwmon_strict.append({"field": f"hwmon.duplicate.{arm}", "channels": repeated,
+                                 "problem": "a GPU hwmon channel is recorded more than once in the probe block"})
+
+    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: every reading must carry a PCI BDF tag (not bare or @hwmon0)
+        bdf_re = _rvg()._BDF_RE
         for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
-            if any("@" not in k for k in gh):
-                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no GPU id with several GPUs selected"})
+            if any("@" not in k or bdf_re.fullmatch(k.split("@", 1)[1]) is None for k in gh):
+                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no PCI BDF GPU id with several GPUs selected"})
 
     same_first_gpu = stock_metrics["gpu_id"] == rust_metrics["gpu_id"]
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
@@ -816,10 +969,10 @@ def _read_report(path: Path) -> dict[str, Any] | None:
     try:
         dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            rep = json.loads(_read_in(dfd, path.name))
+            rep = _rvg().strict_json_loads(_read_in(dfd, path.name))
         finally:
             os.close(dfd)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return rep if isinstance(rep, dict) else None
 
@@ -948,8 +1101,9 @@ def run_vfio_arm(
     # The child publishes "started" before its first unbind and a final state last, each atomically;
     # the parent reads only its own fresh per-arm directory (the runner refuses an existing one), so a stale
     # or foreign report never counts.
-    if driver == "stock" and not allow_stock_version:
-        cmd += ["--expect-stock-version", BASELINE_STOCK_VERSION]  # refused in the runner's host phase
+    if driver == "stock":
+        # Even an overridden baseline must identify the staged module in check_report_binding.
+        cmd += ["--require-stock-version"] if allow_stock_version else ["--expect-stock-version", BASELINE_STOCK_VERSION]
     report_out = arm_dir / "report.json"
     # Own session: a terminal Ctrl-C then reaches only this parent, which forwards the first signal and
     # gives the runner its full stop time (it stops QEMU and publishes its own state); it never KILLs the runner.
@@ -986,6 +1140,12 @@ def run_vfio_arm(
             stop_err = ""  # any other way out: ask a running runner to stop, never KILL it; an exited one is read as it is
             if proc.poll() is None:
                 _out, stop_err = _stop_runner(proc, signal.SIGTERM)
+            else:
+                # The runner exited before communicate() finished. A surviving child may
+                # still hold the write ends, so close both readers without waiting for EOF.
+                for pipe in (proc.stdout, proc.stderr):
+                    with suppress(OSError):  # a close error must not hide a live child
+                        pipe.close()
             runner = _read_report(report_out)  # what the runner says about its teardown outranks the error in flight
             outcome = runner_outcome(runner, proc.returncode, signal.SIGTERM)
             if outcome in ("live", "live_unknown"):
@@ -1083,8 +1243,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         for d in (s_dir, r_dir):
             try:
                 rb, lb = read_run_dir(d)
-                loaded.append((json.loads(rb), lb))
-            except (OSError, ValueError) as exc:
+                loaded.append((_rvg().strict_json_loads(rb), lb))
+            except (OSError, ValueError, RecursionError) as exc:
                 ap.error(f"{d}: cannot read report.json and serial.log ({exc})")
         (s_rep, s_logb), (r_rep, r_logb) = loaded
         for rep_, drv_ in ((s_rep, "stock"), (r_rep, "rust")):
@@ -1115,7 +1275,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
             ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
         if args.cmd is None and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
-        why = _rvg().root_refusal()
+        why = _rvg().root_refusal("tools/vm/vfio_parity_diff.py", "--compare-only")
         if why:
             ap.error(why)
         workload_cmd = resolve_default_workload_cmd() if args.cmd is None else args.cmd
@@ -1123,6 +1283,11 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         if args.cmd is None and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
             ap.error(f"the default workload needs {ROOT / _rvg().USERSPACE_DIR} (the stock 580.178.04 userspace libraries), "
                      "which is missing; install it there or pass --cmd")
+        for rust_ko in (ROOT / rel for rel in _rvg().RUST_MODULE_DIGESTS):
+            if rust_ko.is_file() and not rust_ko.is_symlink():  # staging for the rust arm does not follow links
+                continue
+            ap.error(f"Rust driver module {rust_ko} is missing or not a regular file; build it (`make modules`) "
+                     "before running live parity")
 
         def do_run() -> dict[str, Any]:
             arms = {}
@@ -1134,10 +1299,13 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                     with_companions=args.with_companions, modparams=args.modparams, pass_audio=args.pass_audio, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase,
                     require_uvm=args.cmd is None)
+                if driver == "stock" and not arms[driver][0]["passed"]:
+                    raise RuntimeError("stock workload failed; see stock/report.json in the parity directory")
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
+    flag.check()  # before any directory exists: an early signal leaves nothing on disk
     try:
         run_dir = _rvg().make_out_dir(args.out_dir, f"parity-{tag}")
     except ValueError as exc:
@@ -1145,14 +1313,18 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     print(f"run directory: {run_dir}", flush=True)
     out_path = run_dir / "parity.json"
     run_id = uuid.uuid4().hex
-    flag.check()
     phase_name = "compare_only" if args.compare_only else "hardware"  # a comparison of recorded runs touches no hardware
     _rvg().publish_json(out_path, {"run_id": run_id, "bdfs": bdfs, "phase": phase_name, "state": "started",
                                    "passed": False, "live_children": []})
+
+    def _run_checked() -> dict[str, Any]:
+        flag.check()
+        return {**do_run(), "bdfs": bdfs}
+
     diff_report = _rvg().run_lifecycle(
-        out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
+        out_path, run_id, {"bdfs": bdfs}, _run_checked,
         flag=flag, phase=phase, tool="vfio_parity_diff", phase_name=phase_name)
-    print(json.dumps(diff_report, indent=2))
+    print(json.dumps(diff_report, indent=2, allow_nan=False))
     return 0 if diff_report["passed"] else 1
 
 if __name__ == "__main__":

@@ -13,6 +13,8 @@
 //      quads (near green z=0.25 drawn before far red z=0.75), vkCmdCopyImageToBuffer readback,
 //      and bit-exact pixel + FNV-1a verification.
 //
+// Usage: vulkan_smoke [--no-kms] [/dev/dri/NODE]
+//
 // Zero external header dependencies: loads libvulkan.so.1 dynamically via dlopen.
 // Build: gcc -O2 -Wall -Wextra tools/vm/vulkan_smoke.c -ldl -o target/vk/vulkan_smoke
 
@@ -860,7 +862,7 @@ static int open_nvidia_drm_node(const char *explicit_path, char *out_path, size_
     return -1;
 }
 
-static int check_drm_uapi(const char *explicit_path, struct drm_target_info *out) {
+static int check_drm_uapi(const char *explicit_path, bool no_kms, struct drm_target_info *out) {
     char used[64] = {0};
     int fd = open_nvidia_drm_node(explicit_path, used, sizeof(used));
     if (fd < 0) {
@@ -905,8 +907,8 @@ static int check_drm_uapi(const char *explicit_path, struct drm_target_info *out
            info.supports_alloc, fence_err, dmabuf_err, cap_rc, cap_err, (unsigned long long)cap.value);
 
     if (info.gpu_id == 0 || !cap_ok ||
-        (fence_rc != 0 && fence_err != EOPNOTSUPP) ||
-        (dmabuf_rc != 0 && dmabuf_err != EOPNOTSUPP)) {
+        (fence_rc != 0 && fence_err != EOPNOTSUPP && !(no_kms && fence_err == EINVAL)) ||
+        (dmabuf_rc != 0 && dmabuf_err != EOPNOTSUPP && !(no_kms && dmabuf_err == EINVAL))) {
         fprintf(stderr, "DRM: unexpected UAPI values\n");
         return -1;
     }
@@ -1070,7 +1072,8 @@ static const uint32_t kFragSpv[] = {
 };
 
 static uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits, VkFlags req) {
-    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+    uint32_t count = mp->memoryTypeCount < 32u ? mp->memoryTypeCount : 32u;
+    for (uint32_t i = 0; i < count; i++) {
         if ((bits & (1u << i)) && ((mp->memoryTypes[i].propertyFlags & req) == req)) {
             return i;
         }
@@ -1135,13 +1138,22 @@ static bool same_pci_device(const struct drm_target_info *drm, const VkPhysicalD
            drm->sysfs_parent.st_dev == pci_stat.st_dev && drm->sysfs_parent.st_ino == pci_stat.st_ino;
 }
 
-#define VK_LOAD(name) fn_##name = dlsym(lib, #name); if (!fn_##name) { fprintf(stderr, "missing %s\n", #name); return 1; }
-#define VK_CHECK(expr) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); return 1; } } while (0)
+static int fail_vulkan(void (*destroy_inst)(VkInstance, const void *), VkInstance inst, void *lib) {
+    if (inst && destroy_inst) destroy_inst(inst, NULL);
+    if (lib) dlclose(lib);
+    return 1;
+}
+
+#define VK_LOAD(name) do { fn_##name = dlsym(lib, #name); if (!fn_##name) { fprintf(stderr, "missing %s\n", #name); return fail_vulkan(NULL, NULL, lib); } } while (0)
+#define VK_CHECK_FAIL(expr, destroy_fn, inst, lib) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); return fail_vulkan((destroy_fn), (inst), (lib)); } } while (0)
+#define VK_CHECK(expr) VK_CHECK_FAIL(expr, NULL, NULL, NULL)
 
 int main(int argc, char **argv) {
     struct drm_target_info drm_target = {0};
-    const char *explicit_drm = argc > 1 ? argv[1] : NULL;
-    if (check_drm_uapi(explicit_drm, &drm_target) != 0) {
+    // --no-kms: nvidia-drm loaded with modeset=0, where FENCE_SUPPORTED and DMABUF_SUPPORTED answer EINVAL (as stock does).
+    bool no_kms = argc > 1 && strcmp(argv[1], "--no-kms") == 0;
+    const char *explicit_drm = argc > 1 + no_kms ? argv[1 + no_kms] : NULL;
+    if (check_drm_uapi(explicit_drm, no_kms, &drm_target) != 0) {
         return 1;
     }
 
@@ -1252,13 +1264,13 @@ int main(int argc, char **argv) {
     VK_LOAD(vkCmdDispatch);
 
     uint32_t loader_ver = 0;
-    VK_CHECK(fn_vkEnumerateInstanceVersion(&loader_ver));
+    VK_CHECK_FAIL(fn_vkEnumerateInstanceVersion(&loader_ver), NULL, NULL, lib);
     // The device must be Vulkan 1.4 (checked below); the loader only needs 1.3, which is what
     // Ubuntu 24.04 / Debian 13 ship (1.3.275). Ask the instance for what the loader offers.
     if (loader_ver < VK_API_VERSION_1_3) {
         fprintf(stderr, "Vulkan loader version %u.%u.%u < 1.3.0\n",
                 (loader_ver >> 22) & 0x7f, (loader_ver >> 12) & 0x3ff, loader_ver & 0xfff);
-        return 1;
+        return fail_vulkan(NULL, NULL, lib);
     }
 
     VkApplicationInfo app = {
@@ -1271,15 +1283,16 @@ int main(int argc, char **argv) {
         .pApplicationInfo = &app,
     };
     VkInstance inst = NULL;
-    VK_CHECK(fn_vkCreateInstance(&ici, NULL, &inst));
+    VK_CHECK_FAIL(fn_vkCreateInstance(&ici, NULL, &inst), NULL, NULL, lib);
 
     uint32_t dev_count = 0;
     VkPhysicalDevice *pds = NULL;
-    VK_CHECK(enumerate_devices(fn_vkEnumeratePhysicalDevices, inst, &dev_count, &pds));
+    VK_CHECK_FAIL(enumerate_devices(fn_vkEnumeratePhysicalDevices, inst, &dev_count, &pds),
+                  fn_vkDestroyInstance, inst, lib);
     if (dev_count == 0) {
         free(pds);
         fprintf(stderr, "No Vulkan physical devices found\n");
-        return 1;
+        return fail_vulkan(fn_vkDestroyInstance, inst, lib);
     }
 
     VkPhysicalDevice pd = NULL, pci_match = NULL;
@@ -1295,7 +1308,7 @@ int main(int argc, char **argv) {
         if (r != VK_SUCCESS) {
             fprintf(stderr, "vkEnumerateDeviceExtensionProperties failed: %d\n", r);
             free(pds);
-            return 1;
+            return fail_vulkan(fn_vkDestroyInstance, inst, lib);
         }
         if (!has_drm && !has_pci) continue;
         VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {
@@ -1328,7 +1341,7 @@ int main(int argc, char **argv) {
     if (!pd) {
         fprintf(stderr, "No unique NVIDIA Vulkan 1.4+ physical device matched DRM node %lld:%lld\n",
                 (long long)drm_target.dev_major, (long long)drm_target.dev_minor);
-        return 1;
+        return fail_vulkan(fn_vkDestroyInstance, inst, lib);
     }
     fn_vkGetPhysicalDeviceProperties(pd, &props);
     printf("VK_DEVICE name=\"%s\" vendor=0x%04x device=0x%04x api=%u.%u.%u match=%s\n",
@@ -1338,32 +1351,33 @@ int main(int argc, char **argv) {
 
     uint32_t qf_count = 0;
     fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, NULL);
-    VkQueueFamilyProperties qfs[16];
-    if (qf_count > 16) qf_count = 16;
-    fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
     uint32_t qf_idx = UINT32_MAX;
     bool qf_has_graphics = false;
-    for (uint32_t i = 0; i < qf_count; i++) {
-        if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-            qf_idx = i;
-            qf_has_graphics = true;
-            break;
+    if (qf_count) {
+        VkQueueFamilyProperties *qfs = calloc(qf_count, sizeof(*qfs));
+        if (!qfs) {
+            fprintf(stderr, "Cannot allocate Vulkan queue family properties\n");
+            return fail_vulkan(fn_vkDestroyInstance, inst, lib);
         }
-    }
-    if (qf_idx == UINT32_MAX) {
+        fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
         for (uint32_t i = 0; i < qf_count; i++) {
-            if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
+            if (!qfs[i].queueCount || !(qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+            // Keep the first compute fallback while looking for a family that can also draw.
+            if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
                 qf_idx = i;
+                qf_has_graphics = true;
                 break;
             }
+            if (qf_idx == UINT32_MAX) qf_idx = i;
         }
+        free(qfs);
     }
     if (qf_idx == UINT32_MAX) {
         fprintf(stderr, "No compute queue family\n");
-        return 1;
+        return fail_vulkan(fn_vkDestroyInstance, inst, lib);
     }
 
+    printf("VK_QUEUE family=%u graphics=%d\n", qf_idx, qf_has_graphics);
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -2191,6 +2205,7 @@ gfx_cleanup:
         fn_vkFreeMemory(dev, dev_mem, NULL);
         fn_vkDestroyDevice(dev, NULL);
         fn_vkDestroyInstance(inst, NULL);
+        dlclose(lib);
     }
     if (gfx_rc != 0) return 1;
     printf("VK_SMOKE_PASS\n");

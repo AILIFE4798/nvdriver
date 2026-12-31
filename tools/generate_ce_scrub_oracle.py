@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Push-buffer words the original 580.178.04 `nv-kernel.o_binary` emits for a physical VRAM memset.
+
+Executes [E] the original instructions of three functions, one inside the other (open 580.178.04
+sources under `src/nvidia/src/kernel/gpu/mem_mgr/`):
+
+- `_nv019134rm` = `ceutilsMemset_IMPL` (`ce_utils.c:557-681`): splits the range, passes the caller's
+  PIPELINED flag for the first piece and TRUE for the others, and asks for the finish payload only
+  on the piece that completes the length.
+- `_nv012285rm` = `_ceutilsSubmitPushBuffer` (`ce_utils.c:465`).
+- `_nv019345rm` = `channelFillCePb` (`channel_utils.c:803`): writes the words recorded here.
+
+The request is the one `_scrubMemory` (`mem_scrub.c:1084`) makes: ASYNC | PIPELINED, pattern 0. The
+channel is an ordinary CE channel, not the Hopper+ fast scrubber. The memory descriptor accessors, the wait for a free entry and the GPFIFO write are fixtures; the last
+one records the push buffer. This shows which words stock sends. What the copy engine does with
+them is not modelled.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import struct
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+from _gr_rm_oracle_elf import write_or_check_text
+from rmapi_binary_emulator import DIGEST, Emulator
+
+RUST = ROOT / "src/nvidia/src/gpu/ce_scrub_vectors.rs"
+
+MEMSET = "_nv019134rm"  # ceutilsMemset_IMPL
+GET_ADDRESS_SPACE = "_nv043705rm"
+GET_CONTIGUITY = "_nv043707rm"
+GET_PHYS_ADDR = "_nv043721rm"
+GET_PTE_PHYS_ADDR = "_nv043729rm"
+WAIT_FOR_FREE_ENTRY = "_nv019374rm"
+FILL_GP_FIFO = "_nv019346rm"
+
+ADDR_FBMEM = 2
+# NV0050_CTRL_MEMSET_FLAGS_ASYNC | _PIPELINED (mem_scrub.c:1084).
+SCRUB_FLAGS = 0b101
+METHOD_BLOCK = 0x200
+PB_GPU_VA = 0x2_0000_0000
+SEMA_OFFSET = 0x2010
+FINISH_PAYLOAD_OFFSET = 0x2000
+LAST_PAYLOAD = 40
+
+# (copy class, physical address, bytes)
+CASES = [
+    # One launch: the shape of every PMA scrub item.
+    (0xC7B5, 0x2_0000_0000, 0x20_0000),
+    # Longer than CE_MAX_BYTES_PER_LINE (0xffffffff): several launches, one semaphore.
+    # The classes are the ones `Ga10xGpu::scrub_ce_classes` accepts.
+    (0xC5B5, 0x2_0000_0000, 0x2_4000_0000),
+    (0xC6B5, 0x2_0000_0000, 0x2_4000_0000),
+    (0xC7B5, 0x2_0000_0000, 0x2_4000_0000),
+    (0xC8B5, 0x2_0000_0000, 0x2_4000_0000),
+    (0xC9B5, 0x2_0000_0000, 0x2_4000_0000),
+    (0xCAB5, 0x2_0000_0000, 0x2_4000_0000),
+    # Volta: no DISABLE_PLC.
+    (0xC3B5, 0x2_0000_0000, 0x2_4000_0000),
+    # Shorter than any wide element, and an unaligned start.
+    (0xC7B5, 0x2_0000_0000, 3),
+    (0xC7B5, 0x2_0000_0003, 0x1005),
+]
+
+
+def record(emu: Emulator, copy_class: int, phys: int, size: int) -> list[tuple[int, ...]]:
+    """Run one memset and return the words of each push buffer it submits."""
+    emu.reset()
+    gpu = emu.allocate(0x2000)
+    memory_manager = emu.allocate(0x1000)
+    channel = emu.allocate(0x400)
+    ce_utils = emu.allocate(0x200)
+    memdesc = emu.allocate(0x200)
+    params = emu.allocate(0x80)
+    push_buffer = emu.allocate(METHOD_BLOCK * 8)
+
+    emu.wq(gpu + 0x1ED0, memory_manager)
+    emu.wd(channel + 0x48, METHOD_BLOCK)
+    emu.wd(channel + 0x4C, SEMA_OFFSET)
+    emu.wd(channel + 0x50, FINISH_PAYLOAD_OFFSET)
+    emu.wq(channel + 0xB8, PB_GPU_VA)
+    emu.wq(channel + 0xE8, push_buffer)
+    emu.wd(channel + 0x100, copy_class)
+    emu.wd(channel + 0x11C, copy_class)
+    emu.wq(channel + 0x178, gpu)
+    emu.wq(ce_utils + 0x50, channel)
+    emu.wq(ce_utils + 0x70, LAST_PAYLOAD)
+    emu.wq(memdesc, gpu)
+    emu.wq(memdesc + 0x30, size)
+    emu.wq(params, memdesc)
+    emu.wq(params + 0x10, size)
+    emu.wq(params + 0x20, SCRUB_FLAGS)
+
+    pushes: list[tuple[int, ...]] = []
+
+    def free_entry(args):
+        emu.wd(args[1], len(pushes))
+        return 0
+
+    def submit(args):
+        index, length = args[1] & 0xFFFFFFFF, args[2] & 0xFFFFFFFF
+        raw = emu.read(push_buffer + index * METHOD_BLOCK, length)
+        pushes.append(struct.unpack(f"<{length // 4}I", raw))
+        return 0
+
+    fixtures = {
+        GET_ADDRESS_SPACE: lambda _args: ADDR_FBMEM,
+        GET_CONTIGUITY: lambda _args: 1,
+        GET_PHYS_ADDR: lambda args: phys + args[2],
+        GET_PTE_PHYS_ADDR: lambda args: phys + args[2],
+        WAIT_FOR_FREE_ENTRY: free_entry,
+        FILL_GP_FIFO: submit,
+    }
+    hooks = [emu.install(name, handler) for name, handler in fixtures.items()]
+    try:
+        status = emu.call(MEMSET, ce_utils, params) & 0xFFFFFFFF
+    finally:
+        for hook in hooks:
+            emu.cpu.hook_del(hook)
+    if status != 0:
+        raise SystemExit(f"{MEMSET} returned {status:#x} for class {copy_class:#x}, {size:#x} bytes")
+    if emu.q(params + 0x28) != LAST_PAYLOAD + 1:
+        raise SystemExit(f"{MEMSET} did not report its payload as submittedWorkId")
+    return pushes
+
+
+def render(results: list[tuple[int, int, int, list[tuple[int, ...]]]]) -> str:
+    out = [
+        "// Generated by tools/generate_ce_scrub_oracle.py; do not edit.",
+        f"// nv-kernel.o_binary 580.178.04, sha256 {DIGEST}.",
+        "// Push buffers `ceutilsMemset_IMPL` (`_nv019134rm`) submits through `_ceutilsSubmitPushBuffer`",
+        "// (`_nv012285rm`) and `channelFillCePb` (`_nv019345rm`) for an ASYNC | PIPELINED zero-fill, under",
+        "// Unicorn. One slice of words per GPFIFO entry.",
+        "",
+        "/// One stock memset: copy class, physical address, bytes, and the words of each push buffer.",
+        "pub(super) struct StockMemset {",
+        "    pub copy_class: u32,",
+        "    pub phys: u64,",
+        "    pub bytes: u64,",
+        "    pub pushes: &'static [&'static [u32]],",
+        "}",
+        "",
+        f"pub(super) const SEM_VA: u64 = {PB_GPU_VA + FINISH_PAYLOAD_OFFSET:#x};",
+        f"pub(super) const PAYLOAD: u32 = {LAST_PAYLOAD + 1};",
+        "",
+        "#[rustfmt::skip]",
+        "pub(super) const STOCK_MEMSETS: &[StockMemset] = &[",
+    ]
+    for copy_class, phys, size, pushes in results:
+        out.append("    StockMemset {")
+        out.append(f"        copy_class: {copy_class:#x}, phys: {phys:#x}, bytes: {size:#x},")
+        out.append("        pushes: &[")
+        for words in pushes:
+            out.append("            &[")
+            for at in range(0, len(words), 8):
+                row = ", ".join(f"0x{word:08x}" for word in words[at : at + 8])
+                out.append(f"                {row},")
+            out.append("            ],")
+        out.append("        ],")
+        out.append("    },")
+    out.append("];")
+    return "\n".join(out) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="compare instead of writing")
+    options = parser.parse_args(argv)
+    emu = Emulator()
+    results = [(*case, record(emu, *case)) for case in CASES]
+    write_or_check_text(RUST, render(results), options.check, "CE scrub vectors")
+    print(f"{len(results)} stock memsets, {sum(len(r[3]) for r in results)} push buffers")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

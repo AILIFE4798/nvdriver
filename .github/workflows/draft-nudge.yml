@@ -1,0 +1,45 @@
+name: Draft nudge
+
+# Weekly: draft PRs with no update for 21 days get one friendly comment and the
+# label draft-stale (tools/draft_nudge.py, at most 20 per run). Nothing is ever
+# closed. Drafts labeled keep-open are skipped. The job runs from the default
+# branch, uses only the GitHub API and never checks out or runs PR code.
+# Manual run with dry=true only prints what would happen.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry:
+        description: "Only print, change nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: draft-nudge
+  cancel-in-progress: false
+
+jobs:
+  nudge:
+    name: nudge stale drafts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/draft_nudge.py
+          sparse-checkout-cone-mode: false
+      - name: Nudge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry && '1' || '0' }}
+        run: python3 tools/draft_nudge.py

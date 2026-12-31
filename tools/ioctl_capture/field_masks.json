@@ -24,6 +24,16 @@
     }
   },
   "allocs": {
+    "0x0005": {
+      "name": "NV01_EVENT",
+      "ignore_ranges": [[16, 8]],
+      "notes": "Opaque event data differs between drivers"
+    },
+    "0x0079": {
+      "name": "NV01_EVENT_OS_EVENT",
+      "ignore_ranges": [[16, 8]],
+      "notes": "Opaque event data differs between drivers"
+    },
     "0x0041": {
       "name": "NV01_ROOT_CLIENT",
       "ignore_ranges": [[0, 8], [112, 8]],

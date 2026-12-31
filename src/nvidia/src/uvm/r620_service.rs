@@ -31,11 +31,10 @@
 #![forbid(unsafe_code)]
 
 use super::r620_faults::{
-    lookup, zero_bytes_u64, Access, Aperture, Batch, DecodeCtx, Fault, FaultHw, FetchEnd,
-    FetchMode, Geometry, InstanceEntry, Lookup, Ring, FAULT_BUFFER_MAX_PAGES,
-    GMMU_REGISTER_FAULT_BUFFER_CMD, GMMU_REGISTER_FAULT_BUFFER_PARAMS,
-    GMMU_UNREGISTER_FAULT_BUFFER_CMD, MAX_BATCH, MAX_BATCHES_PER_SERVICE, PAGE_SIZE,
-    PRF_FILTER_MASK, PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
+    lookup, Access, Aperture, Batch, DecodeCtx, Fault, FaultHw, FetchEnd, FetchMode, Geometry,
+    InstanceEntry, Lookup, Ring, FAULT_BUFFER_MAX_PAGES, GMMU_REGISTER_FAULT_BUFFER_CMD,
+    GMMU_REGISTER_FAULT_BUFFER_PARAMS, GMMU_UNREGISTER_FAULT_BUFFER_CMD, MAX_BATCH,
+    MAX_BATCHES_PER_SERVICE, PAGE_SIZE, PRF_FILTER_MASK, PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
 };
 use crate::le;
 
@@ -159,8 +158,9 @@ pub enum RegisterFail {
     Params,
     /// GSP-RM refused the control (its status); freed, as stock frees on a refused control (kern_gmmu.c:1290-1295).
     Status(u32),
-    /// No answer (the transport's errno): GSP-RM may have taken the buffer, so its pages are kept (deviation:
-    /// stock's RPC either answers or fails the GPU).
+    /// No answer (an errno: the transport failed, or the reply carried no control status or `NV_ERR_TIMEOUT`, see
+    /// [`BufferIo::internal_control`]): GSP-RM may have taken the buffer, so its pages are kept (deviation: stock's
+    /// RPC either answers or fails the GPU).
     NoAnswer(i32),
 }
 
@@ -187,7 +187,8 @@ pub enum Unregistered {
 /// What the registration asks of the driver.
 pub trait BufferIo {
     /// `pRmApi->Control(pRmApi, hInternalClient, hInternalSubdevice, cmd, params, len)`: the RM status, or an errno
-    /// when nothing came back.
+    /// when nothing authoritative came back: no reply, a reply without its control status, or `NV_ERR_TIMEOUT` (the
+    /// request may still take effect). A status other than 0 is taken as a refusal and frees the pages.
     fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32>;
     /// `kgmmuFaultBufferAlloc` (kern_gmmu.c:1150-1192) for the replayable buffer: `pages` 4 KiB pages of system memory,
     /// CPU-cached, GPU-uncached (`kgmmuFaultBufferGetAddressSpace` ADDR_SYSMEM + NV_MEMORY_CACHED, kern_gmmu.c:
@@ -223,7 +224,7 @@ pub fn register_params(
         return None;
     }
     let p = &mut p[..GMMU_REGISTER_FAULT_BUFFER_PARAMS];
-    zero_bytes_u64(p);
+    le::idx::zero(p);
     le::idx::put_u32(p, 0, client);
     le::idx::put_u32(p, 4, object);
     le::idx::put_u32(p, 8, size);
@@ -355,14 +356,17 @@ pub fn unregister(io: &mut impl BufferIo) -> Unregistered {
 
 // ---- the instance table (uvm_gpu.c:3518-3631, 3779-3895; uvm_user_channel.c:684, 797-840) ----
 
-/// How many retained channels the table holds at once (stock's is a radix tree without bound). A channel past them
-/// is not entered ([`InstanceTable::insert`] answers false); its faults find no VA space and are cancelled
-/// globally.
-pub const INSTANCE_TABLE_ENTRIES: usize = 512;
+/// How many retained channels the table holds at once: every channel nvidia_rs can hold on a GA10x GPU (its object
+/// table's `MAX_CHAN`, asserted there to fit). A channel takes one entry (its token, [`InstanceTable::insert`]) and
+/// leaves when RM frees it, so the table does not run full while its channels are live, just as stock's
+/// `instance_ptr_table` (an rb tree) refuses no channel RM could allocate: `uvm_parent_gpu_add_user_channel` fails
+/// only in `parent_gpu_add_user_channel_subctx_info` (uvm_gpu.c:3736-3755, :3518). Past them
+/// [`InstanceTable::insert`] still answers false.
+pub const INSTANCE_TABLE_ENTRIES: usize = 2048;
 
 /// The fault handler's instance table of one GPU (`parent_gpu->instance_ptr_table`): every retained channel's
-/// [`InstanceEntry`] (its `va_space` is the PDB of its GPU VA space's page tree), keyed by the channel's token. Valid
-/// all-zero (empty); large, so it lives on the heap in the kernel.
+/// [`InstanceEntry`] (its `va_space` the [`va_space_key`] of its GPU VA space's page tree), keyed by the channel's
+/// token. Valid all-zero (empty); large, so it lives on the heap in the kernel.
 #[derive(Clone, Copy, Debug)]
 pub struct InstanceTable {
     pub tokens: [u64; INSTANCE_TABLE_ENTRIES],
@@ -469,6 +473,18 @@ impl InstanceTable {
         }
     }
 
+    /// Whether [`Self::insert`] of `token` with `entry` replaces live entry `i`.
+    fn replaces(&self, i: usize, token: u64, entry: &InstanceEntry) -> bool {
+        let e = &self.entries[i];
+        self.tokens[i] == token || (e.aperture == entry.aperture && e.inst_ptr == entry.inst_ptr)
+    }
+
+    /// Whether [`Self::insert`] of `token` with `entry` replaces a GR channel's entry: that channel's own release finds
+    /// no entry any more, so the replayable buffer is flushed at the replacement instead.
+    pub fn replaces_gr(&self, token: u64, entry: &InstanceEntry) -> bool {
+        (0..self.entries().len()).any(|i| self.gr[i] && self.replaces(i, token, entry))
+    }
+
     /// `uvm_parent_gpu_add_user_channel` (uvm_gpu.c:3736, called at uvm_user_channel.c:684): the channel `token`
     /// enters with `entry`. An entry with the same token, or with the same instance pointer (a channel that went
     /// without its release, its instance block reused), is replaced: the newest channel owns an instance pointer.
@@ -476,10 +492,7 @@ impl InstanceTable {
     pub fn insert(&mut self, token: u64, entry: InstanceEntry, gr: bool) -> bool {
         let mut i = 0;
         while i < self.len as usize {
-            let e = &self.entries[i];
-            if self.tokens[i] == token
-                || (e.aperture == entry.aperture && e.inst_ptr == entry.inst_ptr)
-            {
+            if self.replaces(i, token, &entry) {
                 self.swap_remove(i);
             } else {
                 i += 1;
@@ -513,20 +526,57 @@ impl InstanceTable {
         Some(out)
     }
 
+    /// `uvm_parent_gpu_remove_user_channel` for one registration (uvm_gpu.c:3944-3959 removes that
+    /// `uvm_user_channel_t`): the channel `token` registered in the GPU VA space `va_space` leaves.
+    /// An entry of the same token in another GPU VA space (RM freed the channel, and a newer
+    /// registration entered the reused handles and replaced this one's entry) stays. Its entry
+    /// and whether it ran on GR, `None` when the registration has none.
+    pub fn remove_registration(
+        &mut self,
+        token: u64,
+        va_space: u64,
+    ) -> Option<(InstanceEntry, bool)> {
+        let i = (0..self.len as usize)
+            .find(|&i| self.tokens[i] == token && self.entries[i].va_space == va_space)?;
+        let out = (self.entries[i], self.gr[i]);
+        self.swap_remove(i);
+        Some(out)
+    }
+
+    /// One registration leaves by identity: the entry for `token` whose instance block is
+    /// (`aperture`, `inst_ptr`). A deferred release whose handles a newer channel reused finds only its
+    /// own registration; the newer channel's entry under the same token stays.
+    pub fn remove_registration_inst(
+        &mut self,
+        token: u64,
+        aperture: Aperture,
+        inst_ptr: u64,
+    ) -> Option<(InstanceEntry, bool)> {
+        let i = (0..self.len as usize).find(|&i| {
+            self.tokens[i] == token
+                && self.entries[i].aperture == aperture
+                && self.entries[i].inst_ptr == inst_ptr
+        })?;
+        let out = (self.entries[i], self.gr[i]);
+        self.swap_remove(i);
+        Some(out)
+    }
+
     /// Every entry of the GPU VA space whose page tree is rooted at `pdb` leaves (a tree destroyed with channels still
-    /// entered); how many.
-    pub fn remove_pdb(&mut self, pdb: u64) -> u32 {
-        let mut n = 0;
+    /// entered); how many, and whether one of them ran on GR.
+    pub fn remove_pdb(&mut self, pdb: u64) -> (u32, bool) {
+        let (mut n, mut gr) = (0, false);
         let mut i = 0;
         while i < self.len as usize {
             if self.entries[i].va_space == pdb {
+                gr |= self.gr[i];
                 self.swap_remove(i);
                 n += 1;
             } else {
                 i += 1;
             }
         }
-        n
+        (n, gr)
     }
 
     /// Every channel of the RM client `client` leaves (tokens are `client << 32 | object`): RM freed the client, and with
@@ -624,9 +674,27 @@ pub const REENABLE_PREFETCH_FAULTS_LAPSE_MS: u64 = 1000;
 /// failure continues without counting a batch, uvm_gpu_replayable_faults.c:3026-3027). Deviation (bounded): stock's
 /// bottom half loops while such flushes keep finding entries; here the pass ends and the next one continues.
 pub const MAX_FETCHES_PER_PASS: u32 = 4 * MAX_BATCHES_PER_SERVICE;
-/// The aperture of UVM's page directories on the R620 GPU: its page trees are in coherent system memory
-/// (`uvm_channel::invalidate_pdb`), as the cancel's PDB needs it (uvm_turing_host.c:623-628).
-pub const PDB_APERTURE: PhysAperture = PhysAperture::Sys;
+/// The name a GPU VA space has in the instance table and the servicer ([`InstanceEntry::va_space`]): the PDB of its
+/// page tree, address and aperture. A cancel names the PDB with both (`uvm_page_tree_pdb_address`,
+/// uvm_gpu_replayable_faults.c:443; `TLB_INVALIDATE_PDB_APERTURE` VID_MEM or SYS_MEM_COHERENT,
+/// uvm_turing_host.c:620-628), and a tree's root is in video memory or system memory
+/// (`uvm_page_tree_init`, uvm_mmu.c:1064-1125). The PDB is 4 KiB aligned (uvm_turing_host.c:629), so bit 0 holds the
+/// aperture: set for video memory.
+pub const fn va_space_key(pdb: Phys) -> u64 {
+    pdb.address | matches!(pdb.aperture, PhysAperture::Vid) as u64
+}
+
+/// The PDB a [`va_space_key`] names.
+pub const fn va_space_pdb(key: u64) -> Phys {
+    Phys {
+        address: key & !1,
+        aperture: if key & 1 != 0 {
+            PhysAperture::Vid
+        } else {
+            PhysAperture::Sys
+        },
+    }
+}
 
 /// A push the servicer asks of the UVM kernel channel, for the kernel side's notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,6 +765,14 @@ pub enum Serviced {
     /// The block was written but its invalidate did not complete (the errno): the UVM kernel channel failed, so the
     /// pass ends and servicing stops ([`ServiceError::Push`]).
     Failed(i32),
+    /// A pageable (HMM) address the driver resolves outside this pass (nvidia_rs deviation, HMM H3): stock services it
+    /// in the pass (`service_fault_batch_dispatch` -> `uvm_hmm_va_block_find_create` and the block service, under the
+    /// mm's `mmap_lock` taken before the VA-space lock, uvm_gpu_replayable_faults.c:2028-2135), but this pass runs
+    /// under locks that must not be held across `mmap_lock` or `hmm_range_fault`. The fault is neither mapped nor
+    /// cancelled now: the batch's replay lets the GPU fault again, and the driver answers that fault [`Self::Mapped`]
+    /// once the page is resolved or [`Self::NotManaged`] once resolving it failed. A non-replayable fault cannot wait
+    /// for a replay, so the non-replayable servicer handles it as [`Self::NotManaged`].
+    Deferred,
 }
 
 /// What the servicer asks of the driver, beyond the ring ([`FaultHw`]). Every push is ended and waited for before the
@@ -801,6 +877,10 @@ pub struct ServiceState {
     /// Mode 3 (managed plan S4a): faults are serviced through [`ServiceIo::service_fault`] before anything is
     /// cancelled; false: cancel-only (S3b).
     pub servicing: bool,
+    /// A channel's release flush ([`buffer_flush`]) failed or could not run: the buffer may still hold packets of its
+    /// instance block, which RM may give to another channel. The next [`service_pass`] does the flush before it reads
+    /// any entry, and reads none while it fails.
+    pub flush_owed: bool,
 }
 
 impl Stats {
@@ -837,6 +917,7 @@ impl ServiceState {
             prefetch_disabled_at_ns: 0,
             stats: Stats::ZERO,
             servicing: false,
+            flush_owed: false,
         }
     }
 
@@ -847,6 +928,7 @@ impl ServiceState {
             utlb_per_gpc: 0,
             utlb_count: 0,
             cpu_va_bits: 48,
+            prefetch_fatal: false,
         },
     );
 }
@@ -872,6 +954,7 @@ pub const fn decode_ctx(max_gpc: u32, max_tpc_per_gpc: u32, cpu_va_bits: u32) ->
         } else {
             cpu_va_bits as u8
         },
+        prefetch_fatal: false,
     }
 }
 
@@ -891,15 +974,25 @@ pub struct Work {
     pub num_invalid_prefetch_faults: u32,
     pub num_duplicate_faults: u32,
     pub num_replays: u32,
+    /// Every replay START pushed since [`service_pass`] began (the release flush's and the precise cancel's included):
+    /// [`Pass::replays`]. Unlike `num_replays` it survives [`Work::reset_counters`].
+    pub starts: u32,
     pub has_fatal: bool,
     /// `fatal_va_space`, when `has_fatal`.
     pub fatal_va_space: u64,
+    /// Mode 3: faults of this batch the driver resolves outside the pass ([`Serviced::Deferred`]), duplicates
+    /// included. Kept here, not in [`Stats`], so that [`ServiceState`] keeps its size (a larger all-zero `Stats` is
+    /// written with `memset`, which the kernel object must not call).
+    pub num_deferred: u32,
 }
 
 pub const INVALID_PREFETCH: u8 = 1;
 pub const MARKED_FATAL: u8 = 2;
 /// Mode 3: the fault was serviced into its managed block ([`Serviced::Mapped`]).
 pub const SERVICED: u8 = 4;
+/// Mode 3: the driver resolves the fault outside the pass ([`Serviced::Deferred`]); set together with [`SERVICED`],
+/// which keeps it from being cancelled and lets a duplicate go with it.
+pub const DEFERRED: u8 = 8;
 
 impl Default for Work {
     fn default() -> Self {
@@ -912,8 +1005,10 @@ impl Default for Work {
             num_invalid_prefetch_faults: 0,
             num_duplicate_faults: 0,
             num_replays: 0,
+            starts: 0,
             has_fatal: false,
             fatal_va_space: 0,
+            num_deferred: 0,
         }
     }
 }
@@ -926,6 +1021,7 @@ impl Work {
         self.num_replays = 0;
         self.has_fatal = false;
         self.fatal_va_space = 0;
+        self.num_deferred = 0;
     }
 
     /// The cached fault at ordered position `k`.
@@ -1012,7 +1108,12 @@ pub struct Pass {
     pub batches: u32,
     /// Entries fetched in this pass: the poller runs again at once while this is not 0.
     pub fetched: u32,
+    /// Replay STARTs the pass pushed, whichever path pushed them (an owed release flush, a precise cancel, a batch's
+    /// flush, the closing replay), also when the pass ended with an error: as many as `Stats::replays` gained for them.
     pub replays: u32,
+    /// Mode 3: a batch deferred faults to the driver ([`Serviced::Deferred`]); the pass ended after that batch's replay
+    /// so that the driver resolves them before the GPU's next faults on them are fetched.
+    pub deferred: bool,
     pub result: Result<(), ServiceError>,
 }
 
@@ -1056,6 +1157,7 @@ pub fn flush(
     st.stats.replays = st.stats.replays.saturating_add(1);
     if replay == Replay::Start {
         w.num_replays = w.num_replays.saturating_add(1);
+        w.starts = w.starts.saturating_add(1);
     }
     Ok(())
 }
@@ -1090,10 +1192,7 @@ fn cancel_va(
     idx: usize,
 ) -> Result<(), ServiceError> {
     let f = &w.batch.faults[idx];
-    let pdb = Phys {
-        address: w.pdb[idx],
-        aperture: PDB_APERTURE,
-    };
+    let pdb = va_space_pdb(w.pdb[idx]);
     let mut offset = 0;
     while offset < super::r620_faults::PAGE_SIZE {
         io.cancel_va(
@@ -1119,6 +1218,53 @@ enum Pre {
     Flushed,
 }
 
+/// Before [`preprocess`] flushes for an instance that finds no VA space (ordered fault `first` on): every instance of
+/// the ordered batch from there on that finds none either is cancelled globally, once, when it has a real fault in
+/// the batch. Non-fatal prefetch faults are never cancelled (plan S3): an instance whose faults are all such prefetches
+/// is only flushed (they are not replayed, so they do not come back); a prefetch the release's rule marks fatal
+/// (`is_fatal`, `DecodeCtx::prefetch_fatal`) is a real fault, and would not come back after the flush either. An
+/// instance with a VA space is left to the next pass, as its faults come back with the flush's replay. The ordered
+/// batch holds each instance's faults together (sorted by instance when it has more than one). The instances are told
+/// apart with their VEID, as the lookup is, but the cancel names only the instance block ([`instance_phys`]): VEIDs
+/// of one instance block are cancelled once, by the first of them with a real fault (sorted by aperture and address
+/// before VEID, they are adjacent). A VEID with prefetch faults only cancels nothing, so a later one of the same
+/// instance block still can.
+fn cancel_unserviceable(
+    io: &mut impl ServiceIo,
+    st: &mut ServiceState,
+    w: &Work,
+    table: &[InstanceEntry],
+    first: usize,
+    n: usize,
+) -> Result<(), ServiceError> {
+    let mut head: Option<Fault> = None;
+    let mut cancelled: Option<Phys> = None;
+    for k in first..n {
+        let f = w.batch.faults[w.at(k)];
+        if head.is_some_and(|h| super::r620_faults::same_instance(&h, &f)) {
+            continue;
+        }
+        head = Some(f);
+        let how = match lookup(table, &f) {
+            Lookup::VaSpace(_) => continue,
+            how => how,
+        };
+        let real = w.order[..n].iter().any(|&j| {
+            let g = &w.batch.faults[j as usize];
+            super::r620_faults::same_instance(g, &f) && (g.access != Access::Prefetch || g.is_fatal)
+        });
+        if real {
+            let phys = instance_phys(&f);
+            if phys.is_some() && phys == cancelled {
+                continue;
+            }
+            cancel_global(io, st, w, k, how)?;
+            cancelled = phys;
+        }
+    }
+    Ok(())
+}
+
 /// `preprocess_fault_batch` (uvm_gpu_replayable_faults.c:1141-1185): the ordered view of the coalesced faults, sorted by
 /// instance pointer (aperture, address, VEID; `cmp_fault_instance_ptr` :679-688) when the batch has more than one,
 /// each translated to its VA space (`translate_instance_ptrs` :1035-1122, `uvm_parent_gpu_fault_entry_to_va_space`
@@ -1129,8 +1275,11 @@ enum Pre {
 /// when no channel has the instance pointer (NV_ERR_INVALID_CHANNEL, a stale entry, :1095-1114); here an unknown
 /// instance pointer is cancelled globally too (plan S3: a channel this table misses, U15, would otherwise replay
 /// forever; the SW method checks that the instance's TSG is still the one running, :1065-1071); and an instance
-/// whose faults in the batch are all prefetches is flushed without a cancel (plan S3: prefetch faults are never
-/// cancelled; they are not replayed, so the flush's replay drops them).
+/// whose faults in the batch are all non-fatal prefetches is flushed without a cancel (plan S3: such faults are never
+/// cancelled; they are not replayed, so the flush's replay drops them). A prefetch the release marks fatal
+/// ([`super::r620_faults::DecodeCtx::prefetch_fatal`], 615.71.09 :900) counts as a real fault and has its instance
+/// cancelled, as the release would cancel it. Every such instance of the batch is cancelled before the flush
+/// ([`cancel_unserviceable`]), not only the first: a fatal prefetch of a later one would not come back after it.
 fn preprocess(
     io: &mut impl ServiceIo,
     st: &mut ServiceState,
@@ -1158,7 +1307,7 @@ fn preprocess(
                 f.client_type as u8,
             )
         };
-        insertion_sort(&mut w.order[..n], |a, b| {
+        sort_fault_indices(&mut w.order[..n], |a, b| {
             key(&w.batch.faults[a as usize]) < key(&w.batch.faults[b as usize])
         });
     }
@@ -1177,17 +1326,8 @@ fn preprocess(
         }
         match lookup(table, &w.batch.faults[idx]) {
             Lookup::VaSpace(pdb) => w.pdb[idx] = pdb,
-            how => {
-                // prefetch faults are never cancelled (plan S3): an instance whose faults in this batch are all
-                // prefetches is only flushed (they are not replayed, so they do not come back)
-                let f = w.batch.faults[idx];
-                let real = w.order[..n].iter().any(|&j| {
-                    let g = &w.batch.faults[j as usize];
-                    super::r620_faults::same_instance(g, &f) && g.access != Access::Prefetch
-                });
-                if real {
-                    cancel_global(io, st, w, k, how)?;
-                }
+            _ => {
+                cancel_unserviceable(io, st, w, table, k, n)?;
                 flush(io, st, w, FlushMode::UpdatePut, Replay::Start)?;
                 return Ok(Pre::Flushed);
             }
@@ -1195,7 +1335,7 @@ fn preprocess(
     }
     let faults = &w.batch.faults;
     let pdb = &w.pdb;
-    insertion_sort(&mut w.order[..n], |a, b| {
+    sort_fault_indices(&mut w.order[..n], |a, b| {
         let (fa, fb) = (&faults[a as usize], &faults[b as usize]);
         (
             pdb[a as usize],
@@ -1210,15 +1350,48 @@ fn preprocess(
     Ok(Pre::Ready)
 }
 
-/// A stable insertion sort (at most [`MAX_BATCH`] entries; stock's `sort()` is not stable, so equal keys may come in
-/// another order there: only the order among faults with the same VA space, address and access differs).
-fn insertion_sort(v: &mut [u16], less: impl Fn(u16, u16) -> bool) {
-    for i in 1..v.len() {
-        let mut j = i;
-        while j > 0 && less(v[j], v[j - 1]) {
-            v.swap(j, j - 1);
-            j -= 1;
+/// Stable at both steps of [`preprocess`], including the instance order among equal VA space, address and access
+/// keys (stock's `sort()` can order ties differently). Limit insertion sort to short runs so a disordered batch
+/// takes O(n log n) comparisons. Already ordered runs need only the boundary comparison.
+fn sort_fault_indices(order: &mut [u16], mut less: impl FnMut(u16, u16) -> bool) {
+    const RUN: usize = 16;
+    for run in order.chunks_mut(RUN) {
+        for i in 1..run.len() {
+            let mut j = i;
+            while j > 0 && less(run[j], run[j - 1]) {
+                run.swap(j, j - 1);
+                j -= 1;
+            }
         }
+    }
+
+    // Every index is below MAX_BATCH, and a left run is at most half a batch. Keep just that run on the stack.
+    const _: () = assert!(MAX_BATCH.is_power_of_two() && MAX_BATCH <= 256);
+    let mut left = [0u8; MAX_BATCH / 2];
+    let mut width = RUN;
+    while width < order.len() {
+        for pair in order.chunks_mut(2 * width) {
+            if pair.len() <= width || !less(pair[width], pair[width - 1]) {
+                continue;
+            }
+            for i in 0..width {
+                left[i] = pair[i] as u8;
+            }
+            // Until the left run is spent, out < right. The remaining right suffix is already in place.
+            let mut right = width;
+            let mut out = 0;
+            for &idx in &left[..width] {
+                let idx = u16::from(idx);
+                while right < pair.len() && less(pair[right], idx) {
+                    pair[out] = pair[right];
+                    out += 1;
+                    right += 1;
+                }
+                pair[out] = idx;
+                out += 1;
+            }
+        }
+        width *= 2;
     }
 }
 
@@ -1326,9 +1499,14 @@ fn try_service(
     let idx = w.at(k);
     let dup = w.is_duplicate(k);
     if dup && w.flags[w.at(k - 1)] & SERVICED != 0 {
-        w.flags[idx] |= SERVICED;
+        let prev = w.flags[w.at(k - 1)] & (SERVICED | DEFERRED);
+        w.flags[idx] |= prev;
         w.count_duplicates(k, true);
-        st.stats.serviced = st.stats.serviced.saturating_add(1);
+        if prev & DEFERRED != 0 {
+            w.num_deferred = w.num_deferred.saturating_add(1);
+        } else {
+            st.stats.serviced = st.stats.serviced.saturating_add(1);
+        }
         return Ok(true);
     }
     let f = w.batch.faults[idx];
@@ -1338,6 +1516,14 @@ fn try_service(
             w.count_duplicates(k, dup);
             st.stats.serviced = st.stats.serviced.saturating_add(1);
             io.event(Event::Serviced(&f, w.pdb[idx]));
+            Ok(true)
+        }
+        // resolved outside the pass: not cancelled, replayed with the batch so the GPU faults again (a duplicate of it
+        // is deferred with it, as a duplicate of a serviced fault is serviced with it)
+        Serviced::Deferred => {
+            w.flags[idx] |= SERVICED | DEFERRED;
+            w.count_duplicates(k, dup);
+            w.num_deferred = w.num_deferred.saturating_add(1);
             Ok(true)
         }
         // a VA space being destroyed: cancelled as before (its channels are stopped by the thread destroying it)
@@ -1420,14 +1606,24 @@ pub fn stop(io: &mut impl ServiceIo, _lock: &ServiceLock, st: &mut ServiceState)
 
 /// `uvm_gpu_replayable_buffer_flush` (uvm_gpu_replayable_faults.c:660-677) under the service lock: every entry up to
 /// PUT skipped and a replay START, as a channel's release does before RM may reuse its instance pointer
-/// (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066).
+/// (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066). Stock ignores a failure there; here a failed flush
+/// stays owed ([`ServiceState::flush_owed`]), so no packet of the released instance block is read before a flush
+/// completes.
 pub fn buffer_flush(
     io: &mut impl ServiceIo,
     _lock: &ServiceLock,
     st: &mut ServiceState,
     w: &mut Work,
 ) -> Result<(), ServiceError> {
-    flush(io, st, w, FlushMode::WaitUpdatePut, Replay::Start)
+    let r = flush(io, st, w, FlushMode::WaitUpdatePut, Replay::Start);
+    st.flush_owed = r.is_err();
+    r
+}
+
+/// A channel's release could not flush the buffer now (GSP-RM does not hold it, or no channel can push the replay):
+/// the flush stays owed to the next [`service_pass`] ([`ServiceState::flush_owed`]).
+pub fn owe_flush(_lock: &ServiceLock, st: &mut ServiceState) {
+    st.flush_owed = true;
 }
 
 /// `service_fault_batch_for_cancel` (uvm_gpu_replayable_faults.c:2138-2318) for the VA space rooted at `va`: the
@@ -1504,10 +1700,11 @@ fn cancel_precise_body(
 /// cancel-only, the prefetch filter adjusted, then either the precise cancel of the first fatal VA space or the
 /// BATCH_FLUSH policy's flush (CACHED_PUT, or UPDATE_PUT past [`REPLAY_UPDATE_PUT_RATIO`] percent duplicates) with a
 /// replay START; and at least one replay START per pass (:3098-3101). Errors end the pass (stock breaks out of the
-/// loop too); the replay at the end is still pushed.
+/// loop too); the replay at the end is still pushed. An owed release flush ([`ServiceState::flush_owed`]) runs before
+/// anything else; while it fails the pass reads no entry.
 pub fn service_pass(
     io: &mut impl ServiceIo,
-    _lock: &ServiceLock,
+    lock: &ServiceLock,
     st: &mut ServiceState,
     w: &mut Work,
     table: &[InstanceEntry],
@@ -1517,13 +1714,29 @@ pub fn service_pass(
         batches: 0,
         fetched: 0,
         replays: 0,
+        deferred: false,
         result: Ok(()),
     };
+    // `Pass::replays` counts every START pushed from here on; `num_replays` below is stock's own count, which decides
+    // the closing replay
+    w.starts = 0;
+    if st.flush_owed {
+        // a release flush that failed or could not run first: no entry is read while it still fails
+        if let Err(e) = buffer_flush(io, lock, st, w) {
+            st.stats.errors = st.stats.errors.saturating_add(1);
+            pass.result = Err(e);
+            return pass;
+        }
+    }
     if !st.ring.pending(io) {
+        // an owed release flush's START does not stand in for the pass's at least one (:3098-3101): no fault was pending
+        pass.replays = w.starts;
         return pass;
     }
     pass.pending = true;
     st.stats.passes = st.stats.passes.saturating_add(1);
+    // stock's `num_replays` (:2990-3101): the precise cancel's STARTs are not added to it (:3051-3064), so a pass whose
+    // last batch was cancelled precisely still ends with the closing replay START
     let mut num_replays = 0u32;
     let mut fetches = 0u32;
     let result = loop {
@@ -1560,6 +1773,10 @@ pub fn service_pass(
         if let Err(e) = service_batch(io, st, w) {
             break Err(e);
         }
+        // a deferred fault comes back right after the replay while the driver has not resolved it: no further batch
+        // in this pass (nvidia_rs deviation, see [`Serviced::Deferred`]); the replay below still goes
+        let deferred = w.num_deferred != 0;
+        pass.deferred |= deferred;
         num_replays = num_replays.saturating_add(w.num_replays);
         enable_disable_prefetch_faults(io, st, w);
         st.stats.invalid_prefetch = st
@@ -1588,12 +1805,15 @@ pub fn service_pass(
         }
         num_replays = num_replays.saturating_add(1);
         pass.batches += 1;
+        if deferred {
+            break Ok(());
+        }
     };
     if num_replays == 0 {
         match io.replay(Replay::Start) {
             Ok(()) => {
                 st.stats.replays = st.stats.replays.saturating_add(1);
-                num_replays = 1;
+                w.starts = w.starts.saturating_add(1);
             }
             Err(e) => {
                 if result.is_ok() {
@@ -1615,8 +1835,33 @@ pub fn service_pass(
         st.stats.errors = st.stats.errors.saturating_add(1);
     }
     st.stats.batches = st.stats.batches.saturating_add(u64::from(pass.batches));
-    pass.replays = num_replays;
+    pass.replays = w.starts;
     pass
+}
+
+#[test]
+fn fault_indices_keep_ties_and_bound_comparisons() {
+    // A filtered batch can still contain index 255. Start in a different order from the index order, as the
+    // second sort in preprocess does, and compare every tail length against a stable host sort.
+    for n in 0..=MAX_BATCH {
+        let mut order: [u16; MAX_BATCH] =
+            core::array::from_fn(|i| ((197 * i + 255) % MAX_BATCH) as u16);
+        let mut expected = order;
+        expected[..n].sort_by_key(|i| i % 7);
+        sort_fault_indices(&mut order[..n], |a, b| a % 7 < b % 7);
+        assert_eq!(order, expected, "n={n}");
+    }
+
+    let mut order: [u16; MAX_BATCH] = core::array::from_fn(|i| (MAX_BATCH - 1 - i) as u16);
+    for limit in [12 * MAX_BATCH, MAX_BATCH - 1] {
+        let mut comparisons = 0;
+        sort_fault_indices(&mut order, |a, b| {
+            comparisons += 1;
+            a < b
+        });
+        assert_eq!(order, core::array::from_fn(|i| i as u16));
+        assert!(comparisons <= limit, "{comparisons} > {limit}");
+    }
 }
 
 #[cfg(test)]
@@ -1871,6 +2116,7 @@ mod r13_tests {
             utlb_per_gpc: 2,
             utlb_count: 8,
             cpu_va_bits: 48,
+            prefetch_fatal: false,
         };
 
         // Two distinct 2 MiB windows in one batch: both blocks run in Stage 1, then FinishBatch(false),

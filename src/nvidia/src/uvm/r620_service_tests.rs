@@ -4,10 +4,11 @@
 extern crate std;
 
 use super::r620_faults::{
-    self as rf, decode, Aperture, DecodeCtx, FaultHw, GmmuStaticInfo, InstanceEntry, Lookup,
-    ProbeIo, Unfit, ENTRY_BYTES, GMMU_REGISTER_FAULT_BUFFER_CMD, GMMU_REGISTER_FAULT_BUFFER_PARAMS,
-    GMMU_UNREGISTER_FAULT_BUFFER_CMD, INTR_GET_KERNEL_TABLE_PARAMS, PAGE_SIZE, PRF_FILTER_MASK,
-    PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
+    self as rf, decode, Aperture, DecodeCtx, FaultHw, FaultType, GmmuStaticInfo, InstanceEntry,
+    Lookup, ProbeIo, Unfit, ENTRY_BYTES, GMMU_REGISTER_FAULT_BUFFER_CMD,
+    GMMU_REGISTER_FAULT_BUFFER_PARAMS, GMMU_UNREGISTER_FAULT_BUFFER_CMD,
+    INTR_GET_KERNEL_TABLE_PARAMS, PAGE_SIZE, PRF_FILTER_MASK, PRF_FILTER_SEND_ALL,
+    PRF_FILTER_SEND_NONE,
 };
 use super::r620_faults_tests::ControlWire;
 use super::r620_service::*;
@@ -353,13 +354,55 @@ fn the_instance_table_keys_by_token_and_instance() {
     assert!(!t.has_pdb(0xb000));
     assert_eq!(t.remove(3), None);
     assert_eq!(t.remove(4), Some((entry(0x12_0000, 0xc000), true)));
-    assert_eq!(t.remove_pdb(0xa000), 2);
+    assert_eq!(t.remove_pdb(0xa000).0, 2);
     assert!(t.entries().is_empty());
     for i in 0..INSTANCE_TABLE_ENTRIES as u64 {
         assert!(t.insert(i + 1, entry(0x100_0000 + (i << 12), 0xd000), false));
     }
     assert!(!t.insert(0xffff, entry(0x1, 0xd000), false), "full");
     t.clear();
+    assert!(t.entries().is_empty());
+}
+
+/// A GR entry that a registration replaces (same token or same instance block) owes the buffer flush its own release
+/// can no longer trigger.
+#[test]
+fn a_replaced_gr_entry_owes_the_flush() {
+    let mut t = Box::<InstanceTable>::default();
+    assert!(t.insert(1, entry(0x10_0000, 0xa000), true));
+    assert!(t.insert(2, entry(0x11_0000, 0xa000), false));
+    assert!(t.replaces_gr(1, &entry(0x12_0000, 0xb000)), "same token");
+    assert!(t.replaces_gr(3, &entry(0x10_0000, 0xb000)), "same instance");
+    assert!(!t.replaces_gr(2, &entry(0x12_0000, 0xb000)), "not GR");
+    assert!(
+        !t.replaces_gr(3, &entry(0x12_0000, 0xb000)),
+        "nothing replaced"
+    );
+    // the replaced registration's own release finds nothing
+    assert!(t.insert(1, entry(0x12_0000, 0xb000), true));
+    assert_eq!(
+        t.remove_registration_inst(1, Aperture::Vid, 0x10_0000),
+        None
+    );
+    assert!(t.entry_of(1).is_some());
+}
+
+/// A UVM detach removes its own registration's entry only: after RM freed the channel and a registration in
+/// another GPU VA space entered the reused token (replacing the old entry), the old registration's removal leaves
+/// the newer entry, and the newer registration's own removal takes it.
+#[test]
+fn a_registration_removes_only_its_own_entry() {
+    let mut t = Box::<InstanceTable>::default();
+    assert!(t.insert(1, entry(0x10_0000, 0xa000), true));
+    // the reused token registered in the GPU VA space 0xb000
+    assert!(t.insert(1, entry(0x11_0000, 0xb000), false));
+    assert_eq!(t.remove_registration(1, 0xa000), None);
+    assert_eq!(t.entries(), [entry(0x11_0000, 0xb000)]);
+    assert_eq!(t.remove_registration(2, 0xb000), None);
+    assert_eq!(
+        t.remove_registration(1, 0xb000),
+        Some((entry(0x11_0000, 0xb000), false))
+    );
     assert!(t.entries().is_empty());
 }
 
@@ -414,6 +457,7 @@ const CTX: DecodeCtx = DecodeCtx {
     utlb_per_gpc: 13,
     utlb_count: 12 * 13,
     cpu_va_bits: 48,
+    prefetch_fatal: false,
 };
 
 /// `NV_PFAULT_ACCESS_TYPE_VIRT_*` (hwref/turing/tu102/dev_fault.h:378-392).
@@ -432,6 +476,12 @@ struct Pending {
     gpc: u32,
     /// The PTE became valid: the access succeeds at the next replay (a stale fault).
     stale: bool,
+    /// `NV_PFAULT_FAULT_TYPE_*` (hwref/turing/tu102/dev_fault.h:201-216): `INVALID_PTE` (0x2) unless a test asks
+    /// for a fatal type.
+    kind: u32,
+    /// The subcontext: `mmu_engine_id` is `NV_PFAULT_MMU_ENG_ID_GRAPHICS` (64) plus this
+    /// (`uvm_hal_turing_fault_buffer_get_ve_id`, uvm_turing_fault_buffer.c:136-151).
+    veid: u32,
 }
 
 impl Pending {
@@ -443,8 +493,9 @@ impl Pending {
             (self.addr >> 32) as u32,
             self.id,
             0,
-            64,
-            0x2 | (1 << 7)
+            64 + self.veid,
+            self.kind
+                | (1 << 7)
                 | (self.client << 8)
                 | (self.access << 16)
                 | (self.gpc << 24)
@@ -479,6 +530,8 @@ struct Gpu {
     held: Vec<Lock>,
     taken: BTreeSet<u8>,
     fail_pushes: bool,
+    /// Only the cancels by VA fail (-110).
+    fail_cancel_va: bool,
     // ---- mode 3 (managed plan S4a): the driver's block service ----
     /// The live managed blocks (2 MiB windows) of each tree's owner, by the tree's PDB; a tree not here is gone.
     managed: Vec<(u64, BTreeSet<u64>)>,
@@ -501,6 +554,8 @@ struct Gpu {
     /// If present for `(pdb, window)`, only pages set in `live_mask` are managed; a `faulted` mask
     /// not wholly inside `live_mask` returns `BlockServiced::FallbackPerFault`.
     block_live_masks: Vec<(u64, u64, BlockPageMask)>,
+    /// `(pdb, page)`s whose faults the driver defers ([`Serviced::Deferred`]), as HMM does for a pageable address.
+    deferred_pages: BTreeSet<(u64, u64)>,
     /// Recorded calls to `service_fault_block`: `(pdb, window, faulted, access_mask)`.
     block_calls: Vec<(u64, u64, BlockPageMask, u32)>,
     /// Recorded `Event::Serviced` emissions: `(pdb, fault_address)`.
@@ -542,6 +597,7 @@ impl Gpu {
             held: Vec::new(),
             taken: BTreeSet::new(),
             fail_pushes: false,
+            fail_cancel_va: false,
             managed: Vec::new(),
             ptes_written: BTreeSet::new(),
             mapped: BTreeSet::new(),
@@ -553,6 +609,7 @@ impl Gpu {
             fail_prefetch_write: false,
             block_coalesce: false,
             block_live_masks: Vec::new(),
+            deferred_pages: BTreeSet::new(),
             block_calls: Vec::new(),
             serviced_events: Vec::new(),
             read_put_calls: 0,
@@ -723,6 +780,12 @@ impl ServiceIo for Gpu {
             self.ptes_written.retain(|(p, _)| *p != gone);
             self.mapped.retain(|(p, _)| *p != gone);
         }
+        if self
+            .deferred_pages
+            .contains(&(pdb, f.fault_address & !(PAGE_SIZE - 1)))
+        {
+            return Serviced::Deferred;
+        }
         self.take(Lock::ManagedRead);
         self.take(Lock::Pt);
         assert_eq!(self.held.pop(), Some(Lock::Pt));
@@ -835,11 +898,11 @@ impl ServiceIo for Gpu {
             if g.fail_pushes {
                 return Err(-110);
             }
-            // the servicer cancels an instance only for a fault that is not a prefetch
+            // the servicer cancels an instance only for a fault that is not a prefetch, or a prefetch of a fatal type
+            // (only the tests that run the 615 rule, `DecodeCtx::prefetch_fatal`, give a fault such a type)
             assert!(
-                g.pending
-                    .iter()
-                    .any(|p| p.inst == instance.address && p.access != PREFETCH),
+                g.pending.iter().any(|p| p.inst == instance.address
+                    && (p.access != PREFETCH || FaultType::from_hw(p.kind).is_fatal_type())),
                 "a global cancel for prefetch faults only"
             );
             let (keep, gone): (Vec<Pending>, Vec<Pending>) =
@@ -863,7 +926,7 @@ impl ServiceIo for Gpu {
         self.producer(|g| {
             g.pushes
                 .push(Push::Va(pdb, fault_address, mmu_engine_id, mode));
-            if g.fail_pushes {
+            if g.fail_pushes || g.fail_cancel_va {
                 return Err(-110);
             }
             assert_eq!(pdb.aperture, PhysAperture::Sys);
@@ -957,8 +1020,12 @@ struct Harness {
 
 impl Harness {
     fn new(size: u32, table: Vec<InstanceEntry>) -> Self {
+        Self::with_ctx(size, table, CTX)
+    }
+
+    fn with_ctx(size: u32, table: Vec<InstanceEntry>, ctx: DecodeCtx) -> Self {
         let mut gpu = Gpu::new(size, table);
-        let mut st = ServiceState::new(size, CTX);
+        let mut st = ServiceState::new(size, ctx);
         gpu.locked(|g, l| assert!(start(g, l, &mut st)));
         Self {
             gpu,
@@ -983,6 +1050,8 @@ fn pending(id: u32, inst: u64, addr: u64, access: u32) -> Pending {
         client: 0x10,
         gpc: 0,
         stale: false,
+        kind: 0x2,
+        veid: 0,
     }
 }
 
@@ -1045,6 +1114,28 @@ fn a_known_instance_is_cancelled_by_va_with_its_pdb() {
     );
     assert!(h.gpu.pending.is_empty());
     assert_eq!(h.gpu.cancelled.len(), 1);
+    // `Pass::replays` counts all three STARTs, the precise cancel's two among them, as `Stats::replays` does
+    assert_eq!((p.replays, h.st.stats.replays), (3, 3));
+}
+
+/// A precise cancel whose cancel by VA fails ends the pass with the error; the STARTs pushed before it (the cancel's
+/// first flush) and the closing one stay counted in `Pass::replays`.
+#[test]
+fn a_failed_precise_cancel_keeps_its_replays_counted() {
+    let mut h = Harness::new(64, vec![entry(KNOWN, PDB)]);
+    h.gpu.fault(pending(1, KNOWN, 0x7f00_0000_1000, WRITE), 0);
+    h.gpu.fail_cancel_va = true;
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    let starts = h
+        .gpu
+        .pushes
+        .iter()
+        .filter(|p| **p == Push::Replay(Replay::Start))
+        .count();
+    assert_eq!(starts, 2);
+    assert_eq!(p.replays as usize, starts);
+    assert_eq!(h.st.stats.replays, 2);
 }
 
 /// A fault whose PTE became valid before the cancel (a stale one) is replayed, not cancelled: only what comes back
@@ -1097,6 +1188,112 @@ fn an_unknown_instance_with_prefetch_faults_only_is_not_cancelled() {
     h.gpu.fault(pending(4, UNKNOWN, 0x7f00_0000_4000, READ), 0);
     assert!(h.pass().result.is_ok());
     assert!(matches!(h.gpu.pushes[1], Push::Global(_)));
+}
+
+/// Under a release that marks a prefetch of a fatal type fatal (615.71.09, uvm_gpu_replayable_faults.c:900;
+/// `DecodeCtx::prefetch_fatal`), an unknown instance whose faults are all prefetches, one of them of a fatal type
+/// (VA_LIMIT_VIOLATION, 0x3), is cancelled globally; under 620's rule (a prefetch is never fatal) the same batch is
+/// only flushed.
+#[test]
+fn an_unknown_instance_with_a_fatal_prefetch_follows_the_release_rule() {
+    for (prefetch_fatal, cancelled) in [(true, true), (false, false)] {
+        let mut h = Harness::with_ctx(
+            64,
+            vec![entry(KNOWN, PDB)],
+            DecodeCtx {
+                prefetch_fatal,
+                ..CTX
+            },
+        );
+        h.gpu
+            .fault(pending(1, UNKNOWN, 0x7f00_0000_1000, PREFETCH), 0);
+        h.gpu.fault(
+            Pending {
+                kind: 0x3,
+                ..pending(2, UNKNOWN, 0x7f00_0000_2000, PREFETCH)
+            },
+            0,
+        );
+        assert!(h.pass().result.is_ok(), "prefetch_fatal {prefetch_fatal}");
+        assert_eq!(
+            h.gpu.pushes.iter().any(|p| matches!(p, Push::Global(_))),
+            cancelled,
+            "prefetch_fatal {prefetch_fatal}"
+        );
+    }
+}
+
+/// With more than one unknown instance in the batch, each is decided before the flush: under 615's rule an instance
+/// whose only faults are non-fatal prefetches (sorted first) is flushed, and a later one holding a fatal-type prefetch
+/// is still cancelled globally, since its prefetch would not come back after the flush's replay.
+#[test]
+fn every_unknown_instance_is_decided_before_the_flush() {
+    const UNKNOWN_LATER: u64 = 0x5_ff33_0000;
+    let mut h = Harness::with_ctx(
+        64,
+        vec![entry(KNOWN, PDB)],
+        DecodeCtx {
+            prefetch_fatal: true,
+            ..CTX
+        },
+    );
+    h.gpu
+        .fault(pending(1, UNKNOWN, 0x7f00_0000_1000, PREFETCH), 0);
+    h.gpu.fault(
+        Pending {
+            kind: 0x3,
+            ..pending(2, UNKNOWN_LATER, 0x7f00_0000_2000, PREFETCH)
+        },
+        0,
+    );
+    assert!(h.pass().result.is_ok());
+    let globals: Vec<u64> = h
+        .gpu
+        .pushes
+        .iter()
+        .filter_map(|p| match p {
+            Push::Global(phys) => Some(phys.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(globals, [UNKNOWN_LATER]);
+    assert!(h.gpu.pending.is_empty());
+}
+
+/// Two VEIDs of one unknown instance block are two instances to the lookup, but one target to the cancel: the instance
+/// block is cancelled globally once, also when the first VEID holds only non-fatal prefetches and the real fault comes
+/// with the second.
+#[test]
+fn veids_of_one_instance_block_are_cancelled_once() {
+    for first_real in [true, false] {
+        let mut h = Harness::new(64, vec![entry(KNOWN, PDB)]);
+        let first = pending(
+            1,
+            UNKNOWN,
+            0x7f00_0000_1000,
+            if first_real { READ } else { PREFETCH },
+        );
+        h.gpu.fault(first, 0);
+        h.gpu.fault(
+            Pending {
+                veid: 1,
+                ..pending(2, UNKNOWN, 0x7f00_0000_2000, READ)
+            },
+            0,
+        );
+        assert!(h.pass().result.is_ok(), "first_real {first_real}");
+        let globals: Vec<u64> = h
+            .gpu
+            .pushes
+            .iter()
+            .filter_map(|p| match p {
+                Push::Global(phys) => Some(phys.address),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(globals, [UNKNOWN], "first_real {first_real}");
+        assert_eq!(h.st.stats.cancels_global, 1, "first_real {first_real}");
+    }
 }
 
 /// More than 2/3 of `max_batch_size` invalid prefetch faults in a batch set PRF_FILTER to SEND_NONE (the rest of
@@ -1215,6 +1412,62 @@ fn a_buffer_flush_skips_every_entry_and_replays() {
     );
     assert_eq!(h.gpu.pushes, [Push::Replay(Replay::Start)]);
     assert!(h.gpu.mem.iter().all(|e| e[7] >> 31 == 0));
+}
+
+/// A release flush that failed or could not run stays owed: the next pass flushes before it reads an entry, so no
+/// packet of the released instance block reaches a channel that reuses it, and while the flush fails the pass reads
+/// nothing and the flush stays owed.
+#[test]
+fn an_owed_release_flush_runs_before_the_pass_reads_an_entry() {
+    // the released channel's instance block, already registered again by a new channel
+    let mut h = Harness::new(16, vec![entry(KNOWN, PDB)]);
+    for i in 0..3 {
+        h.gpu
+            .report(pending(i, KNOWN, 0x1000 * u64::from(i + 1), WRITE), 0);
+    }
+    // the release could not flush (no channel to push the replay)
+    h.gpu.locked(|_, l| owe_flush(l, &mut h.st));
+    // the owed flush fails: the pass ends there, reads no entry, and the flush stays owed
+    h.gpu.fail_pushes = true;
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    assert_eq!((p.fetched, p.batches), (0, 0));
+    assert!(h.st.flush_owed);
+    assert_eq!(h.st.stats.errors, 1);
+    // the flush succeeds on the next pass: every stale entry skipped, one replay START, nothing cancelled
+    h.gpu.fail_pushes = false;
+    h.gpu.pushes.clear();
+    let p = h.pass();
+    assert_eq!(p.result, Ok(()));
+    assert!(!h.st.flush_owed);
+    assert_eq!((p.fetched, p.replays), (0, 1));
+    assert_eq!(h.gpu.get, 3);
+    assert_eq!(h.gpu.pushes, [Push::Replay(Replay::Start)]);
+    assert!(h.gpu.cancelled.is_empty());
+    // with faults left after it, the owed flush's replay is counted beside the pass's own
+    h.gpu.locked(|_, l| owe_flush(l, &mut h.st));
+    h.gpu.fault(pending(9, UNKNOWN, 0x9000, WRITE), 0);
+    h.gpu.pushes.clear();
+    let p = h.pass();
+    assert_eq!(p.result, Ok(()));
+    assert!(!h.st.flush_owed);
+    let starts = h
+        .gpu
+        .pushes
+        .iter()
+        .filter(|p| **p == Push::Replay(Replay::Start))
+        .count();
+    assert_eq!(p.replays as usize, starts);
+    assert!(p.replays >= 2);
+    // a failed release flush is owed too; a completed one clears it
+    h.gpu.fail_pushes = true;
+    let (st, w) = (&mut h.st, &mut *h.w);
+    assert!(h.gpu.locked(|g, l| buffer_flush(g, l, st, w)).is_err());
+    assert!(h.st.flush_owed);
+    h.gpu.fail_pushes = false;
+    let (st, w) = (&mut h.st, &mut *h.w);
+    h.gpu.locked(|g, l| buffer_flush(g, l, st, w)).unwrap();
+    assert!(!h.st.flush_owed);
 }
 
 /// A full buffer drops faults and sets OVERFLOW; the uTLBs keep them; the servicer's GET writes clear OVERFLOW and its
@@ -1508,6 +1761,73 @@ fn a_fault_in_an_own_managed_block_is_mapped_invalidated_and_replayed() {
     );
     assert!(h.st.stats.serviced >= 2);
     assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
+}
+
+#[test]
+fn a_full_deferred_batch_preserves_service_order() {
+    // Two channels of one VA space fault on each page, highest page first. A write must lead a read, and
+    // equal accesses must keep the instance order from the first sort even across a merge boundary.
+    let mut h = harness3(512, vec![entry(KNOWN, PDB), entry(INST_B, PDB)], vec![]);
+    let pages = rf::MAX_BATCH as u32 / 2;
+    for page in (0..pages).rev() {
+        let address = BLOCK + u64::from(page) * PAGE_SIZE;
+        h.gpu.deferred_pages.insert((PDB, address));
+        let access = if page % 2 == 0 { READ } else { WRITE };
+        h.gpu.fault(pending(2 * page, INST_B, address, access), 0);
+        h.gpu.fault(pending(2 * page + 1, KNOWN, address, READ), 0);
+    }
+
+    let pass = h.pass();
+    assert!(pass.result.is_ok() && pass.deferred);
+    assert_eq!(h.w.num_deferred, 2 * pages);
+    assert_eq!(h.gpu.service_calls, pages);
+    assert_eq!(h.gpu.pushes, [Push::Replay(Replay::Start)]);
+    for (page, &[a, b]) in h.w.order.as_chunks::<2>().0.iter().enumerate() {
+        let first = &h.w.batch.faults[a as usize];
+        let second = &h.w.batch.faults[b as usize];
+        assert_eq!(first.fault_address, BLOCK + page as u64 * PAGE_SIZE);
+        assert_eq!(second.fault_address, first.fault_address);
+        assert_eq!(first.inst_ptr, if page % 2 == 0 { KNOWN } else { INST_B });
+        assert_ne!(second.inst_ptr, first.inst_ptr);
+    }
+}
+
+#[test]
+fn a_deferred_fault_is_replayed_neither_cancelled_nor_mapped() {
+    // HMM H3: the page outside every managed block is resolved outside the pass, and the managed fault in the same
+    // batch is serviced as before
+    const PAGEABLE: u64 = 0x5500_0000_0000;
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![(PDB, blocks(&[BLOCK]))]);
+    h.gpu.deferred_pages.insert((PDB, PAGEABLE));
+    h.gpu.fault(pending(1, KNOWN, PAGEABLE, WRITE), 0);
+    h.gpu.fault(pending(2, KNOWN, PAGEABLE, READ), 0);
+    h.gpu.fault(pending(3, KNOWN, BLOCK + 0x3000, READ), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(h.gpu.cancelled.is_empty(), "{:?}", h.gpu.cancelled);
+    // one batch: the two faults on the page are one entry (`fetch_fault_buffer_merge_entry`), and the pass ended after
+    // the batch's replay
+    assert!(p.deferred);
+    assert_eq!(p.batches, 1);
+    assert_eq!(h.w.num_deferred, 1);
+    assert!(h.st.stats.serviced >= 1);
+    assert!(!h
+        .gpu
+        .mapped
+        .iter()
+        .any(|(_, w)| *w == PAGEABLE & !(WINDOW - 1)));
+    assert!(h.gpu.pushes.contains(&Push::Replay(Replay::Start)));
+    // the replay let the deferred faults retry and fault again; once the driver gave up on the page, those and a new
+    // fault there are cancelled together, in the VA space
+    assert_eq!(h.gpu.pending.len(), 2);
+    h.gpu.deferred_pages.clear();
+    h.gpu.fault(pending(4, KNOWN, PAGEABLE, WRITE), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(!p.deferred);
+    assert_eq!(h.gpu.cancelled.len(), 3);
+    assert!(h.gpu.cancelled.iter().all(|(_, c)| *c == Cancel::Va(PDB)));
+    assert!(h.gpu.pending.is_empty());
 }
 
 #[test]
@@ -1995,4 +2315,26 @@ fn poller_safe_accepts_only_poller_locks() {
     ] {
         assert!(!poller_safe(&[l]), "{l:?}");
     }
+}
+
+#[test]
+fn a_va_space_key_names_its_pdb_with_the_aperture() {
+    for aperture in [PhysAperture::Vid, PhysAperture::Sys] {
+        let pdb = Phys {
+            address: 0x5_e95a_d000,
+            aperture,
+        };
+        let key = va_space_key(pdb);
+        assert_eq!(va_space_pdb(key), pdb);
+    }
+    // the same address in the two apertures is two VA spaces
+    let at = |aperture| {
+        va_space_key(Phys {
+            address: 0x1000,
+            aperture,
+        })
+    };
+    assert_ne!(at(PhysAperture::Vid), at(PhysAperture::Sys));
+    // a system-memory root keeps its address as its name, as the table's callers had it
+    assert_eq!(at(PhysAperture::Sys), 0x1000);
 }

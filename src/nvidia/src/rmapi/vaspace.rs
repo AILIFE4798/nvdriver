@@ -41,13 +41,15 @@
 //! still refused here on every chip.
 //!
 //! The big page size of a space that names none ([`default_big_page`]) is 128 KiB on
-//! GM10x: stock's 0x801806 replies on four Tesla M10 dies and a Quadro K1200 (all GM107,
-//! bare metal, #1185) give 128 KiB, 27 coverage bits and a 0x4_0000-byte 4 KiB table for
+//! GM10x and GM206: stock's 0x801806 replies on four Tesla M10 dies and a Quadro K1200
+//! (all GM107, bare metal, #1185) and on a Quadro M2200 Mobile (GM206, 10de:1436, bare
+//! metal 580.178.04) give 128 KiB, 27 coverage bits and a 0x4_0000-byte 4 KiB table for
 //! the device default and for a new space with `bigPageSize` 0. No such reply exists for
-//! GM20x; it keeps the 64 KiB of GV100. Stock also accepts an explicit 64 KiB request on
-//! GM107 and reports the 64 KiB geometry, as [`construct`] does; whether the MMU then
-//! walks that space with 64 KiB pages is not established (GM10x has no per-space big
-//! page bit in the instance block, `ChipProfile::supports_per_vas_big_page`).
+//! GM200 or GM204; they keep the 64 KiB of GV100. Stock also accepts an explicit 64 KiB
+//! request on GM107 and GM206 and reports the 64 KiB geometry, as [`construct`] does;
+//! whether the MMU then walks that space with 64 KiB pages is not established on GM10x
+//! (GM10x has no per-space big page bit in the instance block,
+//! `ChipProfile::supports_per_vas_big_page`).
 use crate::gpu::chip_arch::MmuFormat;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -132,10 +134,10 @@ fn quad(params: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(params[offset..offset + 8].try_into().unwrap())
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 fn put_quad(params: &mut [u8], offset: usize, value: u64) {
-    params[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(params, offset, value);
 }
 
 /// One address space (OBJGVASPACE): the range the client may use and how it is managed.
@@ -152,6 +154,13 @@ pub struct VaSpace {
     pub externally_owned: bool,
     /// Channels of the space run with replayable faults enabled.
     pub fault_capable: bool,
+    /// Explicit `GPU_NEW` space created on a pre-GSP native GPU with MMU v2 page tables
+    /// (Pascal P100 / Volta, no GSP-RM). DMA mapping and channels lazily allocate a
+    /// per-space root page directory (`Engine::native_space_pdb` /
+    /// `LiveEngine::ensure_native_space_pdb`), matching stock's one root per VA space.
+    /// Maxwell (MMU v1) and GSP-RM SplitVAS spaces keep this false; GSP-RM spaces still
+    /// require a registered page directory.
+    pub native_default_root: bool,
 }
 
 impl VaSpace {
@@ -162,6 +171,7 @@ impl VaSpace {
         big_page: BIG_PAGE_64K,
         externally_owned: false,
         fault_capable: false,
+        native_default_root: false,
     };
     /// [`Self::DEVICE_DEFAULT`] on a chip of this format, with the chip's
     /// [`default_big_page`].
@@ -268,6 +278,7 @@ pub fn construct(
                 big_page: if big == 0 { default_big } else { big },
                 externally_owned: flags & FLAG_EXTERNALLY_OWNED != 0,
                 fault_capable: flags & FLAG_PAGE_FAULTING != 0,
+                native_default_root: false,
             };
             (space, Constructed::New(space))
         }

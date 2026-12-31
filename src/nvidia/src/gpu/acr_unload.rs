@@ -50,7 +50,9 @@
 //! and +28c4, and OBJACR+38a or +380 (another Falcon for the status check).
 use super::{
     acr_load::{self, DescriptorRequest, Error, Unsupported},
-    acr_wpr_region, clock_gating, falcon_imem,
+    acr_wpr_region,
+    bar0_poll::is_pri_fault_word,
+    clock_gating, falcon_imem,
     firmware_pack::Pack,
     firmware_signature,
     firmware_unpack::Workspace,
@@ -101,6 +103,8 @@ const RESET_ALLOWED: u32 = 0x3c4;
 const DMA_WORDS: u32 = 0x10_ae00;
 const REG_10AE24: u32 = 0x10_ae24;
 const REG_1221FC: u32 = 0x12_21fc;
+/// Bit 24 is set before the PreOS image starts; its meaning is not known.
+const REG_137650: u32 = 0x13_7650;
 const BOOT0: u32 = 0;
 
 /// Services of other objects beyond those of the Load step. The PMU class
@@ -123,7 +127,7 @@ pub trait Services: acr_load::Services + acr_wpr_region::Services {
 /// The bytes of the PMU Falcon object the chain reads or keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PmuFalcon {
-    /// Saved, cleared for the run and restored.
+    /// The launcher runs with these two clear and leaves the caller's as they were.
     pub byte_3a7: bool,
     pub byte_3aa: bool,
     /// Set: no idle wait.
@@ -144,6 +148,12 @@ pub struct PmuState {
     pub byte_42f: bool,
     /// +f60: type of the image started last, `NO_IMAGE` afterwards.
     pub word_f60: u32,
+    /// Whether this launch began to send its descriptor, which holds the DMA addresses.
+    pub dma_addresses_published: bool,
+    /// This ACR image observed a reset and halted after launch.
+    pub stop_confirmed: bool,
+    /// Set right before writing the DMA boot descriptor into PMU DMEM.
+    pub descriptor_written: bool,
 }
 
 /// OBJACR bytes.
@@ -338,26 +348,50 @@ fn stopped(gpu: GpuFlags) -> bool {
     gpu.byte_917 || gpu.byte_918 || gpu.byte_919 || gpu.byte_926
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResetStep {
+    Confirmed,
+    Unconfirmed,
+    Failed(NvStatus),
+}
+
+impl ResetStep {
+    fn observed(word: u32) -> Self {
+        if is_pri_fault_word(word) {
+            Self::Unconfirmed
+        } else {
+            Self::Confirmed
+        }
+    }
+
+    fn status(self) -> NvStatus {
+        match self {
+            Self::Confirmed | Self::Unconfirmed => NvStatus::OK,
+            Self::Failed(status) => status,
+        }
+    }
+}
+
 /// _nv028516rm with Falcon+2a8 (_nv028520rm): the halt request.
 fn halt<S: Services>(
     io: &mut S,
     falcon: &Falcon,
     state: &PmuFalcon,
     inputs: &Inputs,
-) -> Result<NvStatus, Error> {
+) -> Result<ResetStep, Error> {
     io.gpu_section(true)?;
     let status = (|| {
         if stopped(inputs.gpu)
             || inputs.gpu_97c
             || (state.byte_3b6 && !super::vbios_devinit::is_gpu_posted(io)?)
         {
-            return Ok(NvStatus::OK);
+            return Ok(ResetStep::Unconfirmed);
         }
         // _nv041589rm.
         if inputs.gpu_e00 == 0 {
             let status = io.power_slot_160()?;
             if status != NvStatus::OK {
-                return Ok(status);
+                return Ok(ResetStep::Failed(status));
             }
         }
         let mut timeout = io.timeout_start(0, 0)?;
@@ -367,12 +401,13 @@ fn halt<S: Services>(
         }
         flcn::wr(io, falcon, ICD_COMMAND, 2)?;
         loop {
-            if flcn::rd(io, falcon, ICD_COMMAND)? & 0x200 != 0 {
-                return Ok(NvStatus::OK);
+            let command = flcn::rd(io, falcon, ICD_COMMAND)?;
+            if command & 0x200 != 0 {
+                return Ok(ResetStep::observed(command));
             }
             let status = io.timeout_check(&mut timeout, HALT_REQUEST_LINE)?;
             if status != NvStatus::OK {
-                return Ok(status);
+                return Ok(ResetStep::Failed(status));
             }
         }
     })();
@@ -405,48 +440,54 @@ fn idle_wait<S: Services>(
     falcon: &Falcon,
     state: &PmuFalcon,
     inputs: &Inputs,
-) -> Result<NvStatus, Error> {
+) -> Result<ResetStep, Error> {
     let gpu = inputs.gpu;
     if !gpu.byte_915 || gpu.byte_918 || state.byte_3af {
-        return Ok(NvStatus::OK);
+        return Ok(ResetStep::Unconfirmed);
     }
     let mut timeout = io.timeout_start(0, 0)?;
     let mut status = NvStatus::OK;
-    while flcn::rd(io, falcon, IDLE)? & 0xffff != 0 {
+    loop {
+        let idle = flcn::rd(io, falcon, IDLE)?;
+        if idle & 0xffff == 0 {
+            return Ok(ResetStep::observed(idle));
+        }
         io.interrupt_service()?;
         if status == flcn::TIMEOUT {
             io.pmu_slot_508()?;
-            return Ok(status);
+            return Ok(ResetStep::Failed(status));
         }
         if stopped(gpu) {
-            return Ok(NvStatus::OK);
+            return Ok(ResetStep::Unconfirmed);
         }
         status = io.timeout_check(&mut timeout, IDLE_CHECK_LINE)?;
     }
-    Ok(NvStatus::OK)
 }
 
 /// Falcon+1a0, _nv028785rm, with its status: 0x10 when one of the GPU bytes
 /// stops it, the status of a time check that ended the wait otherwise (a
 /// wait that ended by time is a success when the next reading is done).
-fn scrub_wait<S: Services>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> Result<NvStatus, Error> {
+fn scrub_wait<S: Services>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> Result<ResetStep, Error> {
     if stopped(gpu) {
-        return Ok(SCRUB_SKIPPED);
+        return Ok(ResetStep::Failed(SCRUB_SKIPPED));
     }
     io.gpu_section(true)?;
     let mailbox = flcn::rd(io, falcon, flcn::MAILBOX0)?;
     flcn::wr(io, falcon, flcn::MAILBOX0, mailbox)?;
     let mut timeout = io.timeout_start(0, 0)?;
+    let mut timed_out = false;
     let status = loop {
-        if flcn::scrub_done(io, falcon)? {
-            break NvStatus::OK;
+        let (word, done) = flcn::scrub_readback(io, falcon)?;
+        if done {
+            break ResetStep::observed(word);
+        }
+        if timed_out {
+            break ResetStep::Failed(flcn::TIMEOUT);
         }
         let status = io.timeout_check(&mut timeout, flcn::SCRUB_CHECK_LINE)?;
-        if status == flcn::TIMEOUT && flcn::scrub_done(io, falcon)? {
-            break NvStatus::OK;
-        }
-        if status != NvStatus::OK {
-            break status;
+        timed_out = status == flcn::TIMEOUT;
+        if status != NvStatus::OK && !timed_out {
+            break ResetStep::Failed(status);
         }
     };
     io.gpu_section(false)?;
@@ -460,65 +501,85 @@ fn reset<S: Services>(
     state: &PmuFalcon,
     inputs: &Inputs,
     release: bool,
-) -> Result<NvStatus, Error> {
+) -> Result<ResetStep, Error> {
     let gpu = inputs.gpu;
     if !gpu.byte_915 || gpu.byte_918 {
-        return Ok(NvStatus::OK);
+        return Ok(ResetStep::Unconfirmed);
     }
     if release {
         let status = reset_register(io, falcon, true)?;
         if status != NvStatus::OK {
-            return Ok(status);
+            return Ok(ResetStep::Failed(status));
         }
-        let status = scrub_wait(io, falcon, gpu)?;
-        if status != NvStatus::OK {
-            return Ok(status);
+        let scrub = scrub_wait(io, falcon, gpu)?;
+        if scrub.status() != NvStatus::OK {
+            return Ok(scrub);
         }
         // _nv052188rm; byte +f8 of the object is set on a GV100.
         clock_gating::load_slcg(io, inputs.clock, PMU_TABLE)?;
         clock_gating::load_blcg(io, inputs.clock, PMU_TABLE)?;
-        let status = idle_wait(io, falcon, state, inputs)?;
-        if status != NvStatus::OK {
-            return Ok(status);
+        let idle = idle_wait(io, falcon, state, inputs)?;
+        if idle.status() != NvStatus::OK {
+            return Ok(idle);
         }
         io.read32(BOOT0)?;
         interrupt_mask(io, falcon, true)?;
-        return Ok(NvStatus::OK);
+        return Ok(if scrub == ResetStep::Confirmed {
+            idle
+        } else {
+            ResetStep::Unconfirmed
+        });
     }
     // _nv052223rm: bit 0 set, the Falcon is already held.
-    if flcn::rd(io, falcon, RESET)? & 1 != 0 {
-        return Ok(NvStatus::OK);
+    let held = flcn::rd(io, falcon, RESET)?;
+    if held & 1 != 0 {
+        return Ok(ResetStep::observed(held));
     }
     interrupt_mask(io, falcon, false)?;
     if state.byte_3a7 {
-        return Ok(NvStatus::OK);
+        return Ok(ResetStep::Unconfirmed);
     }
     if inputs.gpu_4de4 {
         let status = idle_wait(io, falcon, state, inputs)?;
-        if status != NvStatus::OK {
+        if status.status() != NvStatus::OK {
             return Ok(status);
         }
     }
-    let status = halt(io, falcon, state, inputs)?;
-    if status != NvStatus::OK {
-        return Ok(status);
+    let stall = halt(io, falcon, state, inputs)?;
+    if stall.status() != NvStatus::OK {
+        return Ok(stall);
     }
     let status = reset_register(io, falcon, false)?;
     if status != NvStatus::OK {
-        return Ok(status);
+        return Ok(ResetStep::Failed(status));
     }
     let mut timeout = io.timeout_start(0, 0)?;
     let mut status = NvStatus::OK;
-    while flcn::rd(io, falcon, RESET)? & 1 == 0 {
+    loop {
+        let held = flcn::rd(io, falcon, RESET)?;
+        if held & 1 != 0 {
+            return Ok(if stall == ResetStep::Confirmed {
+                ResetStep::observed(held)
+            } else {
+                ResetStep::Unconfirmed
+            });
+        }
         if status == flcn::TIMEOUT {
-            return Ok(status);
+            return Ok(ResetStep::Failed(status));
         }
         if stopped(gpu) {
-            return Ok(NvStatus::OK);
+            return Ok(ResetStep::Unconfirmed);
         }
         status = io.timeout_check(&mut timeout, HOLD_CHECK_LINE)?;
     }
-    Ok(NvStatus::OK)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmuResetOutcome {
+    pub status: NvStatus,
+    /// Reset hold (or a valid already-held read), scrub and idle were observed.
+    /// This covers the reset fallback, before the separate ACR unload.
+    pub reset_confirmed: bool,
 }
 
 /// The PMU class's reset sequence _nv052253rm on a Falcon that is no longer
@@ -535,14 +596,19 @@ pub fn pmu_reset_sequence<S: Services>(
     io: &mut S,
     state: &PmuFalcon,
     inputs: &Inputs,
-) -> Result<NvStatus, Error> {
+) -> Result<PmuResetOutcome, Error> {
     let falcon = pmu();
     idle_wait(io, &falcon, state, inputs)?;
-    let status = reset(io, &falcon, state, inputs, false)?;
-    if status != NvStatus::OK {
-        return Ok(status);
-    }
-    reset(io, &falcon, state, inputs, true)
+    let hold = reset(io, &falcon, state, inputs, false)?;
+    let finish = if hold.status() == NvStatus::OK {
+        reset(io, &falcon, state, inputs, true)?
+    } else {
+        hold
+    };
+    Ok(PmuResetOutcome {
+        status: finish.status(),
+        reset_confirmed: hold == ResetStep::Confirmed && finish == ResetStep::Confirmed,
+    })
 }
 
 /// Existing GV100 PMU bootstrap entry point.
@@ -558,7 +624,7 @@ pub fn launch_hs<S: Services>(
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
     launch(
-        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, IMAGE_TYPE,
+        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, IMAGE_TYPE, true,
     )
 }
 
@@ -574,65 +640,13 @@ pub fn loader_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
         .ok_or(Error::Buffer)
 }
 
-/// _nv000286rm on a cold GP104 with both Devinit mappings present. The local
-/// Falcon configuration is the one used with Falcon+650 set to one.
-#[allow(clippy::too_many_arguments)]
-pub fn gp104_devinit_on_pmu<S: Services>(
-    io: &mut S,
+/// Unpack, decode, and bounds-check the PMU generic bootloader used by `launch_hs`.
+pub fn validate_loader<'a>(
     pack: &Pack<'_>,
     workspace: &mut Workspace,
-    scratch: &mut [u8],
-    state: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
-    inputs: &Inputs,
-    descriptor: &[u8; 0x54],
-) -> Result<NvStatus, Error> {
-    // Stock discards the PREOS status and checks the POST bit after every
-    // completed launch call, including a nonzero launch status. The GP104
-    // diagnostic callback at VBIOS+220 returns immediately.
-    super::vbios_devinit::gp104_preos(io)?;
-    let status = launch(
-        io,
-        pack,
-        workspace,
-        scratch,
-        state,
-        pmu_state,
-        inputs,
-        descriptor,
-        super::vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
-    )?;
-    let posted = super::vbios_devinit::is_gpu_posted(io);
-    pmu_state.word_f60 = NO_IMAGE;
-    Ok(if posted? { status } else { acr_load::GENERIC })
-}
-
-/// PMU+2e0, _nv052043rm(gpu, pmu, descriptor, 4, 1, 1, 0, 1, image_type, 0, 0).
-/// `scratch` holds the boot loader code and one small record.
-#[allow(clippy::too_many_arguments)]
-fn launch<S: Services>(
-    io: &mut S,
-    pack: &Pack<'_>,
-    workspace: &mut Workspace,
-    scratch: &mut [u8],
-    state: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
-    inputs: &Inputs,
-    descriptor: &[u8; 0x54],
-    image_type: u32,
-) -> Result<NvStatus, Error> {
-    let falcon = pmu();
-    if !inputs.mc_present {
-        return Ok(NvStatus::NOT_SUPPORTED);
-    }
-    if inputs.pmu_state > 1 {
-        return Ok(BUSY);
-    }
-    // PMU+2d0, _nv052261rm.
-    if pmu_state.saved_mailbox.is_none() {
-        pmu_state.saved_mailbox = Some(flcn::rd(io, &falcon, flcn::MAILBOX0)?);
-    }
-    // The records the constructor part _nv051982rm unpacked.
+    scratch: &'a mut [u8],
+    max_imem_words: u32,
+) -> Result<Result<(&'a [u8], u32, u32), NvStatus>, Error> {
     let header = pack.descriptor(LOADER_HEADER).ok_or(Error::Layout)?;
     let code = pack.descriptor(LOADER_CODE).ok_or(Error::Layout)?;
     let code_bytes = code.header.decoded_size as usize;
@@ -646,18 +660,205 @@ fn launch<S: Services>(
     flcn::decode(&code, code_area, code_bytes, workspace)?;
     let (entry, bytes) = (words[0], words[3]);
     if bytes & 0xff != 0 {
-        return Ok(NvStatus(0x40));
+        return Ok(Err(NvStatus(0x40)));
     }
-    if bytes as usize > code_bytes || bytes >> 2 > inputs.max_imem_words {
+    if bytes as usize > code_bytes || bytes >> 2 > max_imem_words {
         return Err(Error::Buffer);
     }
-    let saved = (state.byte_3a7, state.byte_3aa);
-    state.byte_3a7 = false;
-    state.byte_3aa = false;
+    Ok(Ok((code_area, entry, bytes)))
+}
+
+/// _nv000286rm on a cold GP104 with both Devinit mappings present. The local
+/// Falcon configuration is the one used with Falcon+650 set to one.
+#[allow(clippy::too_many_arguments)]
+pub fn gp104_devinit_on_pmu<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+) -> Result<NvStatus, Error> {
+    devinit_on_pmu(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::gp104_preos,
+        launch,
+    )
+}
+
+/// `_nv000286rm` on a cold GV100. Its PMU+2f0 callback is the GV100
+/// `_nv052403rm` hook, unlike the no-op GP104 callback.
+#[allow(clippy::too_many_arguments)]
+pub fn gv100_devinit_on_pmu<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+) -> Result<NvStatus, Error> {
+    devinit_on_pmu(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::gv100_preos,
+        launch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn devinit_on_pmu<S, L>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+    preos: impl FnOnce(&mut S) -> Result<NvStatus, NvStatus>,
+    launch_image: L,
+) -> Result<NvStatus, Error>
+where
+    S: Services,
+    L: FnOnce(
+        &mut S,
+        &Pack<'_>,
+        &mut Workspace,
+        &mut [u8],
+        &mut PmuFalcon,
+        &mut PmuState,
+        &Inputs,
+        &[u8; 0x54],
+        u32,
+        bool,
+    ) -> Result<NvStatus, Error>,
+{
+    // `_nv000286rm` ignores the return from its PMU+310 callback and proceeds
+    // to PMU+2e0. The callback's scalar register reads have no provider-error
+    // channel in stock, so discard adapter read errors with its status too.
+    let _ = preos(io);
+    let status = launch_image(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+        true,
+    )?;
+    let posted = super::vbios_devinit::is_gpu_posted(io);
+    pmu_state.word_f60 = NO_IMAGE;
+    Ok(if posted? { status } else { acr_load::GENERIC })
+}
+
+/// The register work of PMU PostUnload `_nv052515rm` (PMU+3a8) on a GV100: it starts the ROM's PreOS image, which then
+/// runs the fan, and leaves it running. `None`: a GPU flag makes stock leave the PMU alone (a1ab84-a1abdd). The caller
+/// must refuse other chips, GPU+90e and GPU+4de4's high byte, and wait for bit 8 of `MAILBOX0`: `OK` is only the start.
+/// `descriptor`: `build_preos_desc`. The image may read both buffers after the return.
+#[allow(clippy::too_many_arguments)]
+pub fn gv100_start_preos<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+) -> Result<Option<NvStatus>, Error> {
+    if inputs.gpu_69e4 == 1 || inputs.gpu_4de4 || !inputs.gpu.byte_915 || inputs.gpu.byte_918 {
+        return Ok(None);
+    }
+    // PMU+2d8, _nv052266rm: also forgets the word PMU+2d0 saved.
+    let falcon = pmu();
+    pmu_state.saved_mailbox = None;
+    let value = flcn::rd(io, &falcon, flcn::MAILBOX0)?;
+    flcn::wr(io, &falcon, flcn::MAILBOX0, value & !0x300)?;
+    // Slot +50 of the object at Pmgr+2d8, _nv049479rm on a GV100.
+    let value = io.read32(REG_137650)?;
+    io.write32(REG_137650, value | 1 << 24)?;
+    io.delay_us(10)?;
+    launch(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::PMU_IMAGE_TYPE_PREOS,
+        false,
+    )
+    .map(Some)
+}
+
+/// PMU+2e0, _nv052043rm(gpu, pmu, descriptor, 4, 1, 1, 0, wait, image_type, 0, 0).
+/// `scratch` holds the boot loader code and one small record. Without `wait_for_halt`
+/// (argument 8, a1b5bb) it returns after the start and leaves IRQSCLR alone.
+#[allow(clippy::too_many_arguments)]
+fn launch<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+    image_type: u32,
+    wait_for_halt: bool,
+) -> Result<NvStatus, Error> {
+    pmu_state.dma_addresses_published = false;
+    pmu_state.descriptor_written = false;
+    let falcon = pmu();
+    if !inputs.mc_present {
+        return Ok(NvStatus::NOT_SUPPORTED);
+    }
+    if inputs.pmu_state > 1 {
+        return Ok(BUSY);
+    }
+    // PMU+2d0, _nv052261rm.
+    if pmu_state.saved_mailbox.is_none() {
+        pmu_state.saved_mailbox = Some(flcn::rd(io, &falcon, flcn::MAILBOX0)?);
+    }
+    // The records the constructor part _nv051982rm unpacked.
+    let (code_area, entry, bytes) =
+        match validate_loader(pack, workspace, scratch, inputs.max_imem_words)? {
+            Ok(parsed) => parsed,
+            Err(status) => return Ok(status),
+        };
+    // Stock clears both for the run (a1b27c, a1b28d) and restores them on every exit after that
+    // (a1b5d6-a1b5e4). A copy does the same, also when a register access fails.
+    let state = &PmuFalcon {
+        byte_3a7: false,
+        byte_3aa: false,
+        ..*state
+    };
     acr_load::mc_gate(io, inputs.gpu_997)?;
-    // Both statuses are discarded.
-    reset(io, &falcon, state, inputs, false)?;
-    reset(io, &falcon, state, inputs, true)?;
+    // Keep the launcher status and MMIO order. Use the observations for teardown.
+    let hold = reset(io, &falcon, state, inputs, false)?;
+    let release = reset(io, &falcon, state, inputs, true)?;
     interrupt_mask(io, &falcon, false)?;
     // PMU+278 and +280: indexes 0 and 2 for the framebuffer, 1 unused, 3
     // and 4 for system memory.
@@ -669,7 +870,10 @@ fn launch<S: Services>(
     // _nv052291rm.
     let value = io.read32(REG_10AE24)?;
     io.write32(REG_10AE24, value | 0x80)?;
+    // Set first: a transfer that fails part-way may have sent an address.
+    pmu_state.dma_addresses_published = true;
     // The status of the descriptor transfer is only logged.
+    pmu_state.descriptor_written = true;
     acr_load::dmem(io, &falcon, 0, descriptor)?;
     let hardware = flcn::rd(io, &falcon, HWCFG)?;
     flcn::imem(
@@ -693,27 +897,42 @@ fn launch<S: Services>(
     flcn::wr(io, &falcon, flcn::CPUCTL, value | flcn::CPUCTL_STARTCPU)?;
     pmu_state.byte_42f = true;
     pmu_state.word_f60 = image_type;
+    let (status, stopped) = if wait_for_halt {
+        wait_acr_stop(io, &falcon, hold, release)?
+    } else {
+        (NvStatus::OK, false)
+    };
+    pmu_state.stop_confirmed = stopped;
+    if wait_for_halt && status == NvStatus::OK {
+        flcn::wr(io, &falcon, IRQSCLR, 0x10)?;
+        pmu_state.byte_42f = false;
+    }
+    Ok(status)
+}
+
+fn wait_acr_stop<S: Services>(
+    io: &mut S,
+    falcon: &Falcon,
+    hold: ResetStep,
+    release: ResetStep,
+) -> Result<(NvStatus, bool), Error> {
     // _nv052647rm with _nv052260rm: a status other than zero and 0x65 does
     // not end the wait and is returned once the Falcon halts.
     let mut timeout = io.timeout_start(0, 0)?;
     let mut status = NvStatus::OK;
-    loop {
-        if flcn::rd(io, &falcon, flcn::CPUCTL)? & flcn::CPUCTL_HALTED != 0 {
-            break;
+    let halted = loop {
+        let cpuctl = flcn::rd(io, falcon, flcn::CPUCTL)?;
+        if cpuctl & flcn::CPUCTL_HALTED != 0 {
+            break !is_pri_fault_word(cpuctl);
         }
         if status == flcn::TIMEOUT {
             io.pmu_slot_508()?;
-            break;
+            break false;
         }
         status = io.timeout_check(&mut timeout, RUN_CHECK_LINE)?;
-    }
-    if status == NvStatus::OK {
-        flcn::wr(io, &falcon, IRQSCLR, 0x10)?;
-        pmu_state.byte_42f = false;
-    }
-    state.byte_3a7 = saved.0;
-    state.byte_3aa = saved.1;
-    Ok(status)
+    };
+    let stopped = hold == ResetStep::Confirmed && release == ResetStep::Confirmed && halted;
+    Ok((status, stopped))
 }
 
 /// OBJACR+130, _nv016972rm.
@@ -835,6 +1054,7 @@ fn unlock<S: Services>(
             inputs,
             &descriptor,
             IMAGE_TYPE,
+            true,
         )?;
         if status != NvStatus::OK {
             break 'run status;
@@ -865,6 +1085,7 @@ pub fn unload<S: Services>(
     acr_37d: &mut bool,
     inputs: &Inputs,
 ) -> Result<NvStatus, Error> {
+    pmu_state.stop_confirmed = false;
     let mut status = NvStatus::OK;
     if !inputs.gpu_91d && (inputs.gpu_69e4 != 1 || inputs.gpu_22c0_1eb) {
         status = unlock(

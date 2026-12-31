@@ -7,7 +7,8 @@ Inputs (all on disk; no emulation here):
                                               the constructed GPU and the class slot tables
                                               (tools/check_gpu_engine_live_binary.py)
   src/nvidia/src/gpu/engine_bodies_more.rs    `CONNECTED`: what the dispatcher answers
-  reports/gv100-engine-callback-survey.json   each callback run alone as original code
+  reports/gv100-engine-callback-survey.json   each target callback with earlier same-class
+                                              callbacks as context
   reports/gv100-engine-call-trees.json        static call trees (decompiler-derived)
   reports/original-trace-b3-segment-map.json  transcript segments
   the original object's symbol table (nm)     body sizes
@@ -24,7 +25,7 @@ Statuses of a callback:
 restate the module headers under src/nvidia/src and
 analysis/closed-driver-580/first-open-integration-plan.md section 2; the compute path is the
 plan's level table (section 3.1) plus the engines whose state those bodies take; the
-transcript lines are the segment map's attribution (its confidence is carried along).
+segment-map candidate lines are label evidence, not proof of callback execution.
 
 Ranking. A missing body m (a stage callback up to PostLoad, or a ConstructEngine without a
 verified Rust constructor) of a compute-path engine blocks a verified callback v when
@@ -42,34 +43,100 @@ This is a planning aid derived from the tables in this file, not evidence about 
 `--check` verifies that the checked-in reports/first-open-coverage.json is what the inputs
 give. `--markdown` prints the tables for the integration plan.
 """
+import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+TOOLS = Path(__file__).resolve().parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+from _file_digest import (PINNED_RM_OBJECT_SHA256, private_object_copy,
+                          selected_object_override,
+                          pinned_object_snapshot, stock_object_candidates)
+from _gpu_bar1_engine_oracle_check import atomic_write_text, require
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class MissingCoverageInput(RuntimeError):
+    """An optional local input required to build coverage is unavailable."""
+
+
+def read_input(path: Path, label: str) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise MissingCoverageInput(f"coverage was not checked; {label} unreadable: {error}") from error
+
+
+def parse_json_input(raw: bytes, label: str):
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise MissingCoverageInput(f"coverage was not checked; {label} malformed JSON: {error}") \
+            from error
+
+
+def json_section(parsed, key: str, label: str, kind: type, required=None, members=None):
+    """Return a checked container of a parsed coverage input, or raise MissingCoverageInput.
+
+    `required` maps each field the consumer reads to the exact types it accepts (`bool` is
+    not an `int`). `members` maps a field to the exact types its mapping values must have;
+    the field itself may be absent.
+    """
+    try:
+        if not isinstance(parsed, dict):
+            raise TypeError(f"top-level value is {type(parsed).__name__}, not an object")
+        section = parsed[key]
+        if not isinstance(section, kind):
+            raise TypeError(f"{key} is {type(section).__name__}, not {kind.__name__}")
+        entries = section.values() if isinstance(section, dict) else section
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise TypeError(f"{key} entry is {type(entry).__name__}, not an object")
+            for name, accepted in (required or {}).items():
+                if name not in entry:
+                    raise KeyError(f"{key} entry lacks {name!r}")
+                if type(entry[name]) not in accepted:
+                    raise TypeError(f"{key} entry {name!r} is {type(entry[name]).__name__}")
+            for name, accepted in (members or {}).items():
+                if name not in entry:
+                    continue
+                nested = entry[name]
+                if not isinstance(nested, dict):
+                    raise TypeError(f"{key} entry {name!r} is {type(nested).__name__}, "
+                                    "not an object")
+                for member, value in nested.items():
+                    if type(value) not in accepted:
+                        raise TypeError(f"{key} entry {name!r} {member!r} is "
+                                        f"{type(value).__name__}")
+    except (KeyError, TypeError) as error:
+        raise MissingCoverageInput(f"coverage was not checked; {label} schema: {error}") from error
+    return section
+
+
 def find_original_rm_object():
-    candidates = []
-    if os.environ.get("NV_RS_RM_OBJECT"):
-        candidates.append(Path(os.environ["NV_RS_RM_OBJECT"]))
-    if os.environ.get("NV_RS_ANALYSIS_ROOT"):
-        candidates.append(
-            Path(os.environ["NV_RS_ANALYSIS_ROOT"]) / "extracted/kernel/nvidia/nv-kernel.o_binary"
-        )
-    candidates.extend([
-        Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
-        Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
-        Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/"
-             "nv-kernel.o_binary"),
-    ])
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise SystemExit("nv-kernel.o_binary not found (set NV_RS_RM_OBJECT or NV_RS_ANALYSIS_ROOT)")
+    """Return an explicit override, or the shared ordered automatic candidate list."""
+    override = selected_object_override()
+    if override:
+        return override[1]
+    return stock_object_candidates()
+
+
+def stock_object_snapshot():
+    """Resolve and capture the same verified bytes that RMAPI uses."""
+    try:
+        candidates = find_original_rm_object()
+        if isinstance(candidates, Path):
+            candidates = [candidates]
+        return pinned_object_snapshot(candidates, PINNED_RM_OBJECT_SHA256)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    except OSError as error:
+        raise MissingCoverageInput(f"pinned nv-kernel.o_binary is unreadable: {error}") from error
 
 
 LIVE = ROOT / "target/gpu-stage/original-engine-live.txt"
@@ -89,8 +156,9 @@ VERIFIED_CONSTRUCTORS = {"OBJMC": "gpu/mc_init.rs::construct_engine",
                          "OBJBUS": "gpu/bus_stage.rs::construct_engine"}
 
 # Verified bodies that cannot be connected yet: module, oracle report, and the producers of
-# their inputs that have no (complete) body. `survey` restates what the original callback
-# does when run alone on the constructed state (reports/gv100-engine-callback-survey.json).
+# their inputs that have no (complete) body. `survey` restates what the original target
+# callback does after earlier same-class callbacks as context on the constructed state
+# (reports/gv100-engine-callback-survey.json).
 BLOCKED = {
     ("OBJFIFO", "Load"): {
         "rust": "fifo/load.rs", "oracle": "gpu-fifo-load-validation.json",
@@ -218,46 +286,106 @@ def connected():
                                        r"\s*(\d+),?\s*\)", block):
         found[(constants[name], slot)] = int(body)
     declared = int(re.search(r"CONNECTED: \[\(u32, Slot, u32\); (\d+)\]", text).group(1))
-    assert len(found) == declared, (len(found), declared)
+    require(len(found) == declared,
+            f"CONNECTED declares {declared} callbacks but parser found {len(found)}")
     return found
 
 
-def walk():
+def walk(raw):
     """The first-open walk and the slot tables from the live oracle."""
+    try:
+        text = raw.decode()
+    except UnicodeDecodeError as error:
+        raise MissingCoverageInput(
+            f"coverage was not checked; callback walk is not UTF-8 text: {error}") from error
     callbacks, classes = [], {}
-    for line in LIVE.read_text().splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
         fields = line.split(" ")
-        if fields[0] == "class":
-            slots = {}
-            for item in fields[3:]:
-                if item != "-":
-                    name, value = item.split("=")
-                    slots[name] = int(value.split(":")[1])
-            classes[int(fields[1], 16)] = slots
-        elif fields[0] == "callback":
-            callbacks.append((int(fields[1], 16), fields[2], int(fields[4])))
+        try:
+            if fields[0] == "class":
+                slots = {}
+                for item in fields[3:]:
+                    if item != "-":
+                        name, value = item.split("=")
+                        slots[name] = int(value.split(":")[1])
+                classes[int(fields[1], 16)] = slots
+            elif fields[0] == "callback":
+                callbacks.append((int(fields[1], 16), fields[2], int(fields[4])))
+        except (IndexError, ValueError) as error:
+            raise MissingCoverageInput(
+                f"coverage was not checked; callback walk line {number} malformed: "
+                f"{line!r}") from error
     return callbacks, classes
 
 
-def sizes():
-    original = find_original_rm_object()
+def sizes(original):
     listing = subprocess.run(["nm", "-S", "--defined-only", str(original)], capture_output=True,
-                             text=True, check=True).stdout
+                             text=True, check=True, timeout=60).stdout
     return {fields[3]: int(fields[1], 16) for fields in map(str.split, listing.splitlines())
             if len(fields) == 4}
 
 
+def survey_row_incomplete(observed):
+    """A missing worker context/record is incomplete, even without a worker-state marker."""
+    return bool(observed.get("incomplete") or
+                observed.get("earlier_callbacks_context") is None or
+                observed.get("worker_result_state") in
+                    ("timeout", "harness_error", "missing_identity"))
+
+
+def survey_incomplete_projection(observed):
+    """Project the shared incomplete-row rule into the coverage JSON schema."""
+    return {"incomplete": survey_row_incomplete(observed)}
+
+
 def build():
-    spine = json.loads(SPINE_PATH.read_text())
-    names = {child["class_id"]: child["name"] for child in spine["children"]}
-    callbacks, classes = walk()
+    _original, original_bytes, original_digest = stock_object_snapshot()
+    if not LIVE.is_file():
+        raise MissingCoverageInput(
+            f"missing callback walk {LIVE}; coverage was not checked; generate it with "
+            "python3 tools/check_gpu_engine_live_binary.py")
+    walk_bytes = read_input(LIVE, "callback walk")
+    walk_digest = hashlib.sha256(walk_bytes).hexdigest()
+    spine_bytes = read_input(SPINE_PATH, "first-open spine")
+    spine = parse_json_input(spine_bytes, "first-open spine")
+    names = {child["class_id"]: child["name"] for child in
+             json_section(spine, "children", "first-open spine", list,
+                          {"class_id": (int,), "name": (str, type(None))})}
+    callbacks, classes = walk(walk_bytes)
     answered = connected()
-    size = sizes()
-    survey = {(entry["class"], entry["slot"]): entry for entry in json.loads(
-        (ROOT / "reports/gv100-engine-callback-survey.json").read_text())["callbacks"]}
-    trees = json.loads((ROOT / "reports/gv100-engine-call-trees.json").read_text())["classes"]
-    segments = {segment["id"]: segment for segment in json.loads(
-        (ROOT / "reports/original-trace-b3-segment-map.json").read_text())["segments"]}
+    object_copy = None
+    try:
+        object_copy = private_object_copy(original_bytes)
+        size = sizes(object_copy)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise MissingCoverageInput(f"coverage was not checked; nm input unavailable: {error}") from error
+    finally:
+        if object_copy is not None:
+            object_copy.unlink(missing_ok=True)
+    survey_bytes = read_input(ROOT / "reports/gv100-engine-callback-survey.json",
+                              "callback survey")
+    survey_report = parse_json_input(survey_bytes, "callback survey")
+    callbacks_json = json_section(survey_report, "callbacks", "callback survey", list,
+                                  {"class": (str,), "slot": (str,)})
+    survey = {(entry["class"], entry["slot"]): entry for entry in callbacks_json}
+    timeout_rows = [{key: entry.get(key) for key in
+                     ("class", "slot", "stopped", "context_state",
+                      "transcript_identity_verified")}
+                    for entry in callbacks_json
+                    if entry.get("worker_result_state") == "timeout"]
+    incomplete_jobs = [{key: entry.get(key) for key in
+                        ("class", "slot", "worker_result_state", "stopped",
+                         "context_state", "transcript_identity_verified")}
+                       for entry in callbacks_json
+                       if entry.get("completed") is False or survey_row_incomplete(entry)]
+    trees_bytes = read_input(ROOT / "reports/gv100-engine-call-trees.json", "call trees")
+    trees = json_section(parse_json_input(trees_bytes, "call trees"), "classes", "call trees",
+                         dict, members={"stages": (dict,)})
+    segment_map_bytes = read_input(ROOT / "reports/original-trace-b3-segment-map.json",
+                                   "segment map")
+    segments = {segment["id"]: segment for segment in
+                json_section(parse_json_input(segment_map_bytes, "segment map"),
+                             "segments", "segment map", list, {"id": (int,)})}
     by_name = {name: class_id for class_id, name in names.items()}
 
     def status_of(name, slot, class_id, body):
@@ -302,7 +430,7 @@ def build():
             row["inputs"] = BLOCKED[key]["inputs"]
         if key in PART:
             row["part"] = PART[key]
-    assert not used, f"CONNECTED names callbacks outside the walk: {used}"
+    require(not used, f"CONNECTED names callbacks outside the walk: {used}")
 
     counts = {}
     for row in rows.values():
@@ -333,6 +461,22 @@ def build():
             if producer in BLOCKED and producer not in seen:
                 found |= needs(producer, seen + (key,))
         return found
+
+    def transcript_of(window):
+        """The segment-map evidence of one transcript window, checked before use."""
+        for number in window[2]:
+            segment = segments.get(number)
+            if segment is None:
+                raise MissingCoverageInput(
+                    f"coverage was not checked; segment map has no segment {number}")
+            if type(segment.get("confidence")) is not str:
+                raise MissingCoverageInput(
+                    f"coverage was not checked; segment map segment {number} has no "
+                    f"string confidence: {segment.get('confidence')!r}")
+        return {"first_line": window[0], "last_line": window[1],
+                "segments": list(window[2]),
+                "confidence": sorted({segments[number]["confidence"]
+                                      for number in window[2]})}
 
     walk_verified = [position for position, (descriptor, slot, _body) in enumerate(callbacks)
                      if (names[descriptor >> 8], slot) in verified
@@ -368,19 +512,30 @@ def build():
                           "unresolved_hal_slots": tree.get("unresolved_hal_slots")}
             if tree else None,
             "survey": {"completed": observed.get("completed"),
+                       **survey_incomplete_projection(observed),
+                       "target_attempted": observed.get("target_attempted"),
+                       "target_dispatched": observed.get("target_dispatched"),
+                       "target_statuses": observed.get("target_statuses"),
+                       "target_error": observed.get("target_error"),
+                       "instances": observed.get("instances"),
+                       "instances_expected": observed.get("instances_expected"),
+                       "instances_dispatched": observed.get("instances_dispatched"),
+                       "worker_result_state": observed.get("worker_result_state"),
+                       "context_state": observed.get("context_state"),
+                       "transcript_identity_verified": observed.get(
+                           "transcript_identity_verified"),
+                       "mode": observed.get("mode"),
                        "statuses": observed.get("statuses"),
                        "stopped": observed.get("stopped"),
+                       "stopped_in": observed.get("stopped_in"),
+                       "earlier_callbacks_context": observed.get("earlier_callbacks_context"),
                        "reads": observed.get("reads"), "writes": observed.get("writes"),
                        "callee_calls": observed.get("callee_calls"),
                        "body_state_changes": observed.get("body_state_changes"),
                        "registers_read": observed.get("registers_read"),
                        "registers_written": observed.get("registers_written")}
             if observed else None,
-            "transcript": {"first_line": window[0], "last_line": window[1],
-                           "segments": list(window[2]),
-                           "confidence": sorted({segments[number]["confidence"]
-                                                 for number in window[2]})}
-            if window else None,
+            "transcript": transcript_of(window) if window else None,
         }
         ranking.append(entry)
     ranking.sort(key=lambda entry: (-entry["blocks_count"],
@@ -394,9 +549,25 @@ def build():
                              "oracle; statuses and dependencies restate module headers and "
                              "the integration plan; the ranking is a planning aid",
         "tool": "tools/first_open_coverage.py",
+        "input_identity": {
+            "stock_object_sha256": original_digest,
+            "callback_walk_sha256": walk_digest,
+            "spine_sha256": hashlib.sha256(spine_bytes).hexdigest(),
+            "survey_sha256": hashlib.sha256(survey_bytes).hexdigest(),
+            "call_trees_sha256": hashlib.sha256(trees_bytes).hexdigest(),
+            "segment_map_sha256": hashlib.sha256(segment_map_bytes).hexdigest(),
+        },
         "walk": "target/gpu-stage/original-engine-live.txt (189 callbacks on the emulated "
                 "attach) plus KernelNvlink's three on a physical V100",
         "counts_by_pass": counts, "total": total,
+        "survey_worker_results": {
+            "totals": survey_report.get("worker_result_totals", {}),
+            "completion_totals": survey_report.get("completion_totals", {}),
+            "timeouts": timeout_rows,
+            "incomplete_jobs": incomplete_jobs,
+            "incomplete_jobs_visibility": "Every target callback that did not complete, plus "
+                                         "every worker-incomplete result, is listed here, "
+                                         "including jobs outside the missing-body ranking."},
         "connected": [f"{row['class']} {row['slot']} {row['body']}" for row in rows.values()
                       if row["status"] == "connected"],
         "verified_blocked": [rows[key] for key in order
@@ -415,7 +586,38 @@ def build():
 
 
 def markdown(report):
-    lines = ["| Pass | rows | dispatched | connected | verified, blocked | part | no body |",
+    worker_results = report.get("survey_worker_results", {})
+    worker_totals = worker_results.get("totals", {})
+    completion = worker_results.get("completion_totals", {})
+    timeout_limit = worker_totals.get("timeout_seconds_per_job", "unknown")
+    returned = worker_totals.get("returned_identity_verified", 0)
+    completed = completion.get("completed", 0)
+    returned_stopped = max(0, returned - completed)
+    lines = [f"Survey workers: {worker_totals.get('requested', 'unknown')} requested; "
+             f"{completed} completed; "
+             f"{worker_totals.get('returned_identity_verified', 'unknown')} returned "
+             f"identity-verified; {worker_totals.get('timed_out', 'unknown')} timed out "
+             f"at {timeout_limit} s per job; "
+             f"{worker_totals.get('harness_error', 'unknown')} harness errors; "
+             f"{worker_totals.get('missing_identity', 'unknown')} missing identities; "
+             f"{worker_totals.get('incomplete', 'unknown')} incomplete worker rows; "
+             f"{returned_stopped} returned jobs did not complete their target callback.",
+             f"Timeout cause: {worker_totals.get('timeout_cause', 'unknown')}; callback progress "
+             "is unknown because no partial worker diagnostics are returned.", ""]
+    incomplete_jobs = worker_results.get("incomplete_jobs", worker_results.get("timeouts", []))
+    if incomplete_jobs:
+        lines.extend(["Incomplete survey jobs (all, including jobs outside the ranking):",
+                      "| class | slot | worker result | context | identity verified |",
+                      "|---|---|---|---|---|"])
+        for row in incomplete_jobs:
+            state = row.get("worker_result_state") or "incomplete"
+            detail = (f"timed out at {timeout_limit} s; no worker record returned"
+                      if state == "timeout" else row.get("stopped") or state)
+            lines.append(f"| {row['class']} | {row['slot']} | {detail} | "
+                         f"{row.get('context_state')} | "
+                         f"{str(row['transcript_identity_verified']).lower()} |")
+        lines.append("")
+    lines += ["| Pass | rows | dispatched | connected | verified, blocked | part | no body |",
              "|---|---|---|---|---|---|---|"]
     for name in ("PreInit", "Init", "PreLoad", "Load", "PostLoad"):
         entry = report["counts_by_pass"][name]
@@ -431,7 +633,7 @@ def markdown(report):
                      f"{'; '.join(row['blocked_by'])} | {row['inputs']} |")
     lines += ["", "| rank | missing body | symbol | bytes (body / tree) | blocks | later in "
               "walk | registers (static tree; survey run: reads / writes / callees) | "
-              "transcript lines | survey [E] |",
+              "segment-map candidate lines | survey [E] |",
               "|---|---|---|---|---|---|---|---|---|"]
     for entry in report["ranking"]:
         tree = entry["call_tree"] or {}
@@ -447,10 +649,31 @@ def markdown(report):
                       f"({', '.join(window['confidence'])})" if window else "-")
         if not observed:
             outcome = "not a stage callback" if entry["slot"] == "ConstructEngine" else "-"
+        elif survey_row_incomplete(observed):
+            context = observed.get("earlier_callbacks_context")
+            state = observed.get("worker_result_state")
+            detail = ("timeout" if state == "timeout" else state
+                      if state in ("harness_error", "missing_identity") else
+                      "context unknown" if context is None else
+                      state or "worker record incomplete")
+            outcome = (f"incomplete ({detail}; earlier-callback context not returned): "
+                       + (observed.get("stopped") or "")[:70])
         elif observed.get("completed"):
-            outcome = "completes, status " + ",".join(observed.get("statuses") or [])
+            context = observed.get("earlier_callbacks_context") or []
+            qualifier = (" with earlier same-class callbacks as context" if context else
+                         " without earlier same-class callbacks")
+            outcome = "completes" + qualifier + ", status " + ",".join(
+                observed.get("statuses") or [])
         else:
-            outcome = "stops: " + (observed.get("stopped") or "")[:70]
+            context = observed.get("earlier_callbacks_context")
+            stopped_in = observed.get("stopped_in") or {}
+            if stopped_in and stopped_in.get("slot") != entry["slot"]:
+                outcome = ("stops in earlier same-class callback " + stopped_in["slot"] + ": "
+                           + (observed.get("stopped") or "")[:70])
+            else:
+                qualifier = (" after earlier same-class callbacks as context" if context else
+                             " without earlier same-class callbacks")
+                outcome = "stops" + qualifier + ": " + (observed.get("stopped") or "")[:70]
         lines.append(
             f"| {entry['rank']} | {entry['class']} {entry['slot']}"
             + (" (part)" if entry["part"] else "")
@@ -461,7 +684,13 @@ def markdown(report):
 
 
 def main():
-    report = build()
+    try:
+        report = build()
+    except MissingCoverageInput as error:
+        if "--check" in sys.argv:
+            print(f"SKIP (coverage report not checked): {error}")
+            return 2
+        raise SystemExit(str(error)) from error
     text = json.dumps(report, indent=1) + "\n"
     if "--check" in sys.argv:
         if not REPORT.is_file() or REPORT.read_text() != text:
@@ -469,7 +698,7 @@ def main():
             return 1
         print("reports/first-open-coverage.json is current")
         return 0
-    REPORT.write_text(text)
+    atomic_write_text(REPORT, text)
     if "--markdown" in sys.argv:
         print(markdown(report))
     else:

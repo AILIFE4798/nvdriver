@@ -191,6 +191,8 @@ def main(argv=None):
     p.add_argument("--sys-root", default="/sys", help=argparse.SUPPRESS)
     p.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
     a = p.parse_args(argv)
+    if a.pcm_test and (a.sys_root, a.proc_root) != ("/sys", "/proc"):
+        p.error("--pcm-test plays on the live ALSA devices; it cannot be combined with --sys-root/--proc-root")
     try:
         r = probe(a.bdf, a.sys_root, a.proc_root, a.pcm_test)
     except ValueError as e:

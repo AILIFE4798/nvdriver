@@ -20,7 +20,8 @@ typedef uintptr_t dma_addr_t;
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
 #define GFP_KERNEL 0
 #define __GFP_ZERO 1
-#define DMA_TO_DEVICE 0
+enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE };
+#define IMAGE_DIR (expected_fw ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL)
 #define DMA_MAPPING_ERROR UINTPTR_MAX
 #define BUILD_BUG_ON(x) _Static_assert(!(x), "invalid page size")
 #define min_t(type,a,b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
@@ -82,7 +83,7 @@ static struct page *alloc_page(int flags) {
 #define page_address(p) ((p)->bytes)
 static dma_addr_t dma_map_page(struct device *d, struct page *p, size_t off,
                                size_t n, int dir) {
-    (void)d; assert(off == 0 && n == PAGE_SIZE && dir == DMA_TO_DEVICE);
+    (void)d; assert(off == 0 && n == PAGE_SIZE && dir == IMAGE_DIR);
     /* Check content at map time, before firmware can see the address. */
     if (expected_fw) {
         assert(mapped_bytes < expected_len);
@@ -98,7 +99,7 @@ static bool dma_mapping_error(struct device *d, dma_addr_t a) {
     (void)d; return a == DMA_MAPPING_ERROR;
 }
 static void dma_unmap_page(struct device *d, dma_addr_t a, size_t n, int dir) {
-    (void)d; assert(a != DMA_MAPPING_ERROR && n == PAGE_SIZE && dir == DMA_TO_DEVICE);
+    (void)d; assert(a != DMA_MAPPING_ERROR && n == PAGE_SIZE && dir == IMAGE_DIR);
     --mappings;
 }
 static void *dma_alloc_coherent(struct device *d, size_t n, dma_addr_t *a, int f) {
@@ -110,6 +111,13 @@ static void dma_free_coherent(struct device *d, size_t n, void *p, dma_addr_t a)
     (void)d; (void)n; assert((uintptr_t)p == a); release(p);
 }
 #define dma_wmb() (check_prefix(), ++published)
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+struct nv_rs_retained { void (*free)(struct nv_rs_retained *); };
+static struct nv_rs_retained *retained;
+static void nv_rs_retain(struct nv_rs_retained *r, struct device *d,
+                         void (*free_it)(struct nv_rs_retained *)) {
+    (void)d; assert(!retained && leases == 1); r->free = free_it; retained = r;
+}
 """
 MAIN = r"""
 #undef memcpy
@@ -170,18 +178,55 @@ static int exercise(size_t len, int injected) {
             u64 *l2 = (u64 *)(uintptr_t)l1[(i>>9)&511];
             assert(l2[i&511] == r->data_dmas[(i*4096)/PAGE_SIZE]+(i*4096)%PAGE_SIZE);
         }
-        nv_rs_gsp_radix3_free(handle);
+        if (!strcmp(mode, "retained")) {
+            int kept = allocations;
+            nv_rs_gsp_radix3_abandon_pci(handle);
+            assert(leases == 0 && allocations == kept && mappings && retained);
+            retained->free(retained);
+            retained = NULL;
+        } else {
+            nv_rs_gsp_radix3_free(handle);
+        }
     }
     assert(leases == 0 && allocations == 0 && mappings == 0);
     expected_fw = NULL;
     free(fw);
     return calls;
 }
+/* Without an image: zeroed pages that the device may write (GSP-RM saves itself there). */
+static void save_area(size_t len) {
+    struct nv_rs_pci pci = {0};
+    u64 dma = 0; void *handle = NULL;
+    calls = fail_at = zero_pages = full_pages = 0; bulk_calls = 0; expected_fw = NULL;
+    assert(nv_rs_gsp_radix3_alloc(&pci, NULL, len, &dma, &handle) == 0);
+    radix_state = NULL;
+    struct nv_rs_gsp_radix3 *r = handle;
+    assert(full_pages == 0 && zero_pages == (int)r->num_data && bulk_calls == 0);
+    for (size_t i = 0; i < r->num_data * (PAGE_SIZE / 4096); ++i)
+        assert(nv_rs_gsp_radix3_page(r, i) == r->data_dmas[i*4096/PAGE_SIZE] + i*4096%PAGE_SIZE);
+    assert(nv_rs_gsp_radix3_page(r, r->num_data * (PAGE_SIZE / 4096)) == 0);
+    nv_rs_gsp_radix3_free(r);
+    assert(leases == 0 && allocations == 0 && mappings == 0);
+}
+static void retained_queue(void) {
+    struct nv_rs_pci pci = {0};
+    struct nv_rs_gsp_queue *q = calloc(1, sizeof(*q));
+    assert(q); allocations = 1; leases = 1; calls = 0; fail_at = 0;
+    q->pci = &pci; q->dev = &pci.dev; q->total_bytes = PAGE_SIZE;
+    q->coherent_cpu = dma_alloc_coherent(q->dev, PAGE_SIZE, &q->coherent_dma, 0);
+    nv_rs_gsp_queue_abandon_pci(q);
+    assert(leases == 0 && allocations == 2 && retained);
+    retained->free(retained);
+    retained = NULL;
+    assert(allocations == 0);
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     mode = argv[1];
+    retained_queue();
     exercise(1,0); exercise(PAGE_SIZE,0); exercise(PAGE_SIZE+1,0);
     exercise(2*1024*1024+7,0);
+    if (strcmp(mode, "prefix")) save_area(3*PAGE_SIZE+1);
     /* Large planned image, failure before any data page exists. */
     exercise(72*1024*1024+7,9);
 
@@ -200,7 +245,7 @@ class Radix3AdapterTests(unittest.TestCase):
             "NV_GSP_RADIX3_SOURCE", ROOT / "kernel-open/nvidia/gsp_dma_adapter.c"))
         source = source_path.read_text()
         source = source[source.index("#define NV_GSP_PAGE_SHIFT"):
-                        source.index("struct nv_rs_gsp_queue {")]
+                        source.index("int nv_rs_gsp_queue_alloc(")]
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             (p / "fixture.c").write_text(PRELUDE + source + MAIN)
@@ -208,8 +253,8 @@ class Radix3AdapterTests(unittest.TestCase):
                 with self.subTest(host_page_shift=shift):
                     subprocess.run([os.environ.get("CC", "cc"), "-std=c11",
                                     "-O2", f"-DPAGE_SHIFT={shift}", str(p / "fixture.c"),
-                                    "-o", str(p / "fixture")], check=True)
-                    subprocess.run([str(p / "fixture"), mode], check=True)
+                                    "-o", str(p / "fixture")], check=True, timeout=60)
+                    subprocess.run([str(p / "fixture"), mode], check=True, timeout=30)
 
     def test_page_layout_copy_and_all_partial_failures(self):
         self.run_fixture("semantics")
@@ -219,6 +264,9 @@ class Radix3AdapterTests(unittest.TestCase):
 
     def test_only_partial_page_requests_zeroing(self):
         self.run_fixture("zero")
+
+    def test_abandoned_image_and_queue_stay_until_freed(self):
+        self.run_fixture("retained")
 
     def test_acquired_prefix_counts_at_allocation_boundaries(self):
         self.run_fixture("prefix")

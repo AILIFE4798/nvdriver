@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 #define MAX_GPUS 16
 
@@ -190,6 +191,12 @@ static void *must_calloc(size_t nmemb, size_t size) {
     return p;
 }
 
+static void record_first_rc(CUresult *dst, CUresult rc) {
+    if (rc != 0 && *dst == 0) {
+        *dst = rc;
+    }
+}
+
 #define LOAD_SYM(handle, name, ret, args) \
     typedef ret (*fn_##name##_t) args; \
     fn_##name##_t p_##name = (fn_##name##_t)dlsym(handle, #name); \
@@ -351,11 +358,15 @@ int main(void) {
     int all_kernels_ok = all_ctx_ok;
     if (all_ctx_ok) {
         for (int g = 0; g < ngpus; g++) {
+            /* One copy per GPU: their architectures can differ. */
+            char ptx[sizeof(PTX_MODULE)];
+            memcpy(ptx, PTX_MODULE, sizeof(ptx));
+            ptx_retarget_for_device(ptx, devs[g]);
             CUresult r = p_cuCtxSetCurrent(ctxs[g]);
             if (r == 0) r = p_cuMemAlloc_v2(&d_in[g], BYTES);
             if (r == 0) r = p_cuMemAlloc_v2(&d_out[g], BYTES);
             if (r == 0) r = p_cuMemcpyHtoD_v2(d_in[g], h_in[g], BYTES);
-            if (r == 0) r = p_cuModuleLoadData(&mods[g], PTX_MODULE);
+            if (r == 0) r = p_cuModuleLoadData(&mods[g], ptx);
             if (r == 0) r = p_cuModuleGetFunction(&fn_transform[g], mods[g], "vec_transform");
             if (r == 0) r = p_cuModuleGetFunction(&fn_add[g], mods[g], "vec_add");
             if (r == 0) r = p_cuModuleGetFunction(&fn_p2p_accum[g], mods[g], "p2p_ring_accum");
@@ -397,19 +408,13 @@ int main(void) {
     uint64_t expected_allreduce_digest = fnv1a_64(h_expected_sum, BYTES);
 
     /* Bidirectional ring P2P setup: i -> (i+1)%N and (i+1)%N -> i. */
-    int can_fwd[MAX_GPUS], can_bwd[MAX_GPUS];
-    CUresult rc_can_fwd[MAX_GPUS], rc_can_bwd[MAX_GPUS];
-    CUresult rc_en_fwd[MAX_GPUS], rc_en_bwd[MAX_GPUS];
-    int peer_enabled[MAX_GPUS][MAX_GPUS];
-    memset(can_fwd, -1, sizeof(can_fwd));
-    memset(can_bwd, -1, sizeof(can_bwd));
-    memset(peer_enabled, 0, sizeof(peer_enabled));
-    for (int g = 0; g < MAX_GPUS; g++) {
-        rc_can_fwd[g] = -1;
-        rc_can_bwd[g] = -1;
-        rc_en_fwd[g] = -1;
-        rc_en_bwd[g] = -1;
-    }
+    struct peer_setup {
+        int can;
+        CUresult query, ctx, enable;
+    } peer_setup[MAX_GPUS][MAX_GPUS];
+    for (int src = 0; src < ngpus; src++)
+        for (int dst = 0; dst < ngpus; dst++)
+            peer_setup[src][dst] = (struct peer_setup){-1, -1, -1, -1};
 
     /* A skipped call has rc -1. Keep the allocation status separate from the
      * copy: the first allocation after enabling peer access can itself fail. */
@@ -450,35 +455,27 @@ int main(void) {
 
     int all_peer_enabled = 0;
     int all_ring_cpy_ok = 0;
+    CUresult rc_teardown = 0;
 
     if (all_kernels_ok) {
         all_peer_enabled = 1;
         for (int g = 0; g < ngpus; g++) {
             int next = (g + 1) % ngpus;
-            rc_can_fwd[g] = p_cuDeviceCanAccessPeer(&can_fwd[g], devs[g], devs[next]);
-            rc_can_bwd[g] = p_cuDeviceCanAccessPeer(&can_bwd[g], devs[next], devs[g]);
-
-            if (rc_can_fwd[g] == 0 && can_fwd[g]) {
-                if (!peer_enabled[g][next]) {
-                    p_cuCtxSetCurrent(ctxs[g]);
-                    rc_en_fwd[g] = p_cuCtxEnablePeerAccess(ctxs[next], 0);
-                    if (rc_en_fwd[g] == 0) peer_enabled[g][next] = 1;
-                } else {
-                    rc_en_fwd[g] = 0;
+            /* In a two-device ring the second edge repeats the first in reverse.
+             * Keep both original results, including failures. */
+            if (ngpus == 2 && g == 1) break;
+            struct peer_setup *fwd = &peer_setup[g][next], *bwd = &peer_setup[next][g];
+            fwd->query = p_cuDeviceCanAccessPeer(&fwd->can, devs[g], devs[next]);
+            bwd->query = p_cuDeviceCanAccessPeer(&bwd->can, devs[next], devs[g]);
+            for (int back = 0; back < 2; back++) {
+                int src = back ? next : g;
+                int dst = back ? g : next;
+                struct peer_setup *p = &peer_setup[src][dst];
+                if (p->query == 0 && p->can == 1) {
+                    p->ctx = p_cuCtxSetCurrent(ctxs[src]);
+                    if (p->ctx == 0) p->enable = p_cuCtxEnablePeerAccess(ctxs[dst], 0);
                 }
-            }
-            if (rc_can_bwd[g] == 0 && can_bwd[g]) {
-                if (!peer_enabled[next][g]) {
-                    p_cuCtxSetCurrent(ctxs[next]);
-                    rc_en_bwd[g] = p_cuCtxEnablePeerAccess(ctxs[g], 0);
-                    if (rc_en_bwd[g] == 0) peer_enabled[next][g] = 1;
-                } else {
-                    rc_en_bwd[g] = 0;
-                }
-            }
-            if (rc_can_fwd[g] != 0 || !can_fwd[g] || rc_en_fwd[g] != 0 ||
-                rc_can_bwd[g] != 0 || !can_bwd[g] || rc_en_bwd[g] != 0) {
-                all_peer_enabled = 0;
+                if (p->enable != 0) all_peer_enabled = 0;
             }
         }
 
@@ -556,8 +553,9 @@ int main(void) {
             if (r == 0) {
                 memcpy_allreduce_ok = 1;
                 for (int g = 0; g < ngpus; g++) {
-                    p_cuCtxSetCurrent(ctxs[g]);
-                    if (p_cuMemcpyDtoH_v2(h_tmp, d_acc[g], BYTES) == 0) {
+                    CUresult vr = p_cuCtxSetCurrent(ctxs[g]);
+                    if (vr == 0) vr = p_cuMemcpyDtoH_v2(h_tmp, d_acc[g], BYTES);
+                    if (vr == 0) {
                         int bad = 0;
                         for (uint32_t i = 0; i < N; i++) {
                             if (h_tmp[i] != h_expected_sum[i]) bad++;
@@ -567,15 +565,21 @@ int main(void) {
                         if (bad != 0) memcpy_allreduce_ok = 0;
                     } else {
                         memcpy_allreduce_ok = 0;
+                        record_first_rc(&rc_memcpy_allreduce, vr);
                     }
                 }
             }
 
             for (int g = 0; g < ngpus; g++) {
-                p_cuCtxSetCurrent(ctxs[g]);
-                if (d_acc[g]) p_cuMemFree_v2(d_acc[g]);
-                if (d_cur[g]) p_cuMemFree_v2(d_cur[g]);
-                if (d_nxt[g]) p_cuMemFree_v2(d_nxt[g]);
+                if (d_acc[g] || d_cur[g] || d_nxt[g]) {
+                    CUresult tr = p_cuCtxSetCurrent(ctxs[g]);
+                    record_first_rc(&rc_teardown, tr);
+                    if (tr == 0) {
+                        if (d_acc[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_acc[g]));
+                        if (d_cur[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_cur[g]));
+                        if (d_nxt[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_nxt[g]));
+                    }
+                }
             }
         }
 
@@ -624,8 +628,9 @@ int main(void) {
             if (r == 0) {
                 direct_p2p_allreduce_ok = 1;
                 for (int g = 0; g < ngpus; g++) {
-                    p_cuCtxSetCurrent(ctxs[g]);
-                    if (p_cuMemcpyDtoH_v2(h_tmp, d_acc[g], BYTES) == 0) {
+                    CUresult vr = p_cuCtxSetCurrent(ctxs[g]);
+                    if (vr == 0) vr = p_cuMemcpyDtoH_v2(h_tmp, d_acc[g], BYTES);
+                    if (vr == 0) {
                         int bad = 0;
                         for (uint32_t i = 0; i < N; i++) {
                             if (h_tmp[i] != h_expected_sum[i]) bad++;
@@ -635,6 +640,7 @@ int main(void) {
                         if (bad != 0) direct_p2p_allreduce_ok = 0;
                     } else {
                         direct_p2p_allreduce_ok = 0;
+                        record_first_rc(&rc_direct_p2p_allreduce, vr);
                     }
                 }
             }
@@ -660,8 +666,9 @@ int main(void) {
                 if (rs == 0) {
                     direct_p2p_store_ok = 1;
                     for (int g = 0; g < ngpus; g++) {
-                        p_cuCtxSetCurrent(ctxs[g]);
-                        if (p_cuMemcpyDtoH_v2(h_tmp, d_store_recv[g], BYTES) == 0) {
+                        CUresult vr = p_cuCtxSetCurrent(ctxs[g]);
+                        if (vr == 0) vr = p_cuMemcpyDtoH_v2(h_tmp, d_store_recv[g], BYTES);
+                        if (vr == 0) {
                             int bad = 0;
                             for (uint32_t i = 0; i < N; i++) {
                                 if (h_tmp[i] != h_expected_sum[i]) bad++;
@@ -671,26 +678,35 @@ int main(void) {
                             if (bad != 0) direct_p2p_store_ok = 0;
                         } else {
                             direct_p2p_store_ok = 0;
+                            record_first_rc(&rc_direct_p2p_store, vr);
                         }
                     }
                 }
             }
 
             for (int g = 0; g < ngpus; g++) {
-                p_cuCtxSetCurrent(ctxs[g]);
-                if (d_acc[g]) p_cuMemFree_v2(d_acc[g]);
-                if (d_buf_a[g]) p_cuMemFree_v2(d_buf_a[g]);
-                if (d_buf_b[g]) p_cuMemFree_v2(d_buf_b[g]);
-                if (d_store_recv[g]) p_cuMemFree_v2(d_store_recv[g]);
+                if (d_acc[g] || d_buf_a[g] || d_buf_b[g] || d_store_recv[g]) {
+                    CUresult tr = p_cuCtxSetCurrent(ctxs[g]);
+                    record_first_rc(&rc_teardown, tr);
+                    if (tr == 0) {
+                        if (d_acc[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_acc[g]));
+                        if (d_buf_a[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_buf_a[g]));
+                        if (d_buf_b[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_buf_b[g]));
+                        if (d_store_recv[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_store_recv[g]));
+                    }
+                }
             }
         }
 
         /* Disable all enabled peer access links cleanly. */
         for (int i = 0; i < ngpus; i++) {
             for (int j = 0; j < ngpus; j++) {
-                if (peer_enabled[i][j]) {
-                    p_cuCtxSetCurrent(ctxs[i]);
-                    p_cuCtxDisablePeerAccess(ctxs[j]);
+                if (peer_setup[i][j].enable == 0) {
+                    CUresult tr = p_cuCtxSetCurrent(ctxs[i]);
+                    record_first_rc(&rc_teardown, tr);
+                    if (tr == 0) {
+                        record_first_rc(&rc_teardown, p_cuCtxDisablePeerAccess(ctxs[j]));
+                    }
                 }
             }
         }
@@ -698,20 +714,24 @@ int main(void) {
 
     for (int g = 0; g < ngpus; g++) {
         if (ctxs[g]) {
-            p_cuCtxSetCurrent(ctxs[g]);
-            if (d_in[g]) p_cuMemFree_v2(d_in[g]);
-            if (d_out[g]) p_cuMemFree_v2(d_out[g]);
-            if (mods[g]) p_cuModuleUnload(mods[g]);
-            p_cuCtxDestroy_v2(ctxs[g]);
+            CUresult tr = p_cuCtxSetCurrent(ctxs[g]);
+            record_first_rc(&rc_teardown, tr);
+            if (tr == 0) {
+                if (d_in[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_in[g]));
+                if (d_out[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_out[g]));
+                if (mods[g]) record_first_rc(&rc_teardown, p_cuModuleUnload(mods[g]));
+            }
+            record_first_rc(&rc_teardown, p_cuCtxDestroy_v2(ctxs[g]));
         }
     }
 
     int passed = enum_ok && uuids_distinct && all_kernels_ok && all_peer_enabled &&
                  all_ring_cpy_ok && memcpy_allreduce_ok &&
-                 direct_p2p_allreduce_ok && direct_p2p_store_ok;
+                 direct_p2p_allreduce_ok && direct_p2p_store_ok &&
+                 rc_teardown == 0;
 
-    printf("{\"passed\":%s,\"rc_init\":%d,\"rc_count\":%d,\"device_count\":%d,\"uuids_distinct\":%s,",
-           passed ? "true" : "false", rc_init, rc_count, dev_count,
+    printf("{\"passed\":%s,\"rc_init\":%d,\"rc_count\":%d,\"rc_teardown\":%d,\"device_count\":%d,\"uuids_distinct\":%s,",
+           passed ? "true" : "false", rc_init, rc_count, rc_teardown, dev_count,
            uuids_distinct ? "true" : "false");
 
     printf("\"gpus\":[");
@@ -731,14 +751,12 @@ int main(void) {
     for (int g = 0; g < ngpus; g++) {
         int next = (g + 1) % ngpus;
         if (g > 0) printf(",");
-        printf("{\"src\":%d,\"dst\":%d,"
-               "\"rc_can_fwd\":%d,\"can_fwd\":%d,\"rc_en_fwd\":%d,"
-               "\"rc_can_bwd\":%d,\"can_bwd\":%d,\"rc_en_bwd\":%d",
-               g, next,
-               rc_can_fwd[g], can_fwd[g], rc_en_fwd[g],
-               rc_can_bwd[g], can_bwd[g], rc_en_bwd[g]);
+        printf("{\"src\":%d,\"dst\":%d", g, next);
         for (int back = 0; back < 2; back++) {
             const char *dir = back ? "bwd" : "fwd";
+            const struct peer_setup *p = back ? &peer_setup[next][g] : &peer_setup[g][next];
+            printf(",\"rc_can_%s\":%d,\"can_%s\":%d,\"rc_en_ctx_%s\":%d,\"rc_en_%s\":%d",
+                   dir, p->query, dir, p->can, dir, p->ctx, dir, p->enable);
             const struct ring_copy *r = &ring[g][back];
             printf(",\"rc_ctx_%s\":%d,\"rc_alloc_%s\":%d,\"rc_memcpy_%s\":%d,"
                    "\"rc_sync_%s\":%d,\"rc_dtoh_%s\":%d,\"rc_free_%s\":%d,"

@@ -838,7 +838,7 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     // the 615 path adds the stock CPU-RM heap size of the region table, which the 580 parser does not know
     want.pma = crate::gpu::fb_heap_gmc::PmaRegions::of(&s.fb_regions[..s.num_fb_regions as usize])
         .unwrap();
-    assert_ne!(want.pma.total(0, 0), 0);
+    assert_ne!(want.pma.total(0, 0, 0), 0);
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
     // the 580 layout: bIsMobile 0x674 (kgspInitRm reads +0x674 into PDB_PROP_GPU_IS_MOBILE)
@@ -855,6 +855,15 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     assert!(static_info_for_ga10x(&s).unwrap().is_mobile);
     s.branding[6] = false;
     assert!(!static_info_for_ga10x(&s).unwrap().is_mobile);
+    // MIG support: the 580 byte 0x679 and MISC_FEATURES bit 0
+    assert!(!want.mig_supported);
+    wr8(&mut b, 0x679, 1).unwrap();
+    assert!(parse_static_info(&b).unwrap().mig_supported);
+    wr8(&mut b, 0x679, 0).unwrap();
+    s.misc = [true; 11];
+    assert!(static_info_for_ga10x(&s).unwrap().mig_supported);
+    s.misc[0] = false;
+    assert!(!static_info_for_ga10x(&s).unwrap().mig_supported);
     // GC6 / GC-OFF: the 580 bytes 0x675 / 0x677 / 0x678 and POWER_FEATURES bits 0 / 2 / 3 (bit 1 and 0x676 are GC8)
     let gcx = |b: &[u8]| parse_static_info(b).unwrap().gcx;
     assert_eq!(gcx(&b), Default::default());
@@ -994,11 +1003,34 @@ fn reserved_console_size_is_the_stock_console_reservation() {
 }
 
 #[test]
+fn legacy_vga_console_is_the_boot_vga_device_without_a_firmware_console() {
+    assert!(legacy_vga_console(0, true));
+    assert!(!legacy_vga_console(0, false));
+    assert!(!legacy_vga_console(0x30_0000, true));
+}
+
+#[test]
+fn r580_console_reservation_ignores_primary_vga_under_passthrough() {
+    // Bare metal: the same as `reserved_console_size`.
+    assert_eq!(reserved_console_size_r580(0, true, false), 0x4_0000);
+    assert_eq!(reserved_console_size_r580(0, false, false), 0);
+    assert_eq!(
+        reserved_console_size_r580(0x30_0000, true, false),
+        0x30_0000
+    );
+    // Passed through: no VGA text reservation, but a firmware console on the GPU keeps its size.
+    assert_eq!(reserved_console_size_r580(0, true, true), 0);
+    assert_eq!(reserved_console_size_r580(0x30_0000, true, true), 0x30_0000);
+}
+
+#[test]
 fn zero_fb_address_region_is_the_hal_default() {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
     // g_mem_mgr_nvoc.c (615.71.09): TU102..TU117, GA102..GA107, AD102..AD107
     for f in [F::Tu10x, F::Tu11x, F::Ga10x, F::Ad10x] {
-        assert!(reserve_zero_fb_addr_as_region(f), "{f:?}");
+        assert!(reserve_zero_fb_addr_as_region(f, false), "{f:?}");
+        // The legacy VGA console's reservation covers offset 0.
+        assert!(!reserve_zero_fb_addr_as_region(f, true), "{f:?}");
     }
     for f in [
         F::Null,
@@ -1009,6 +1041,7 @@ fn zero_fb_address_region_is_the_hal_default() {
         F::Gb10y,
         F::Gb20y,
     ] {
-        assert!(!reserve_zero_fb_addr_as_region(f), "{f:?}");
+        assert!(!reserve_zero_fb_addr_as_region(f, false), "{f:?}");
+        assert!(!reserve_zero_fb_addr_as_region(f, true), "{f:?}");
     }
 }

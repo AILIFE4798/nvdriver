@@ -33,7 +33,16 @@ int cuCtxCreate_v2(void **ctx, unsigned flags, int device) {
     *ctx = (void *)(uintptr_t)(device + 1);
     return flags != 0;
 }
-int cuCtxSetCurrent(void *ctx) { return inject("ctx") ? 201 : ctx == NULL; }
+static int queried, failed_selection, injected_selection;
+int cuCtxSetCurrent(void *ctx) {
+    const char *fail = getenv("FAIL_PEER_CONTEXT");
+    failed_selection = queried && !injected_selection && fail && (uintptr_t)ctx == strtoul(fail, NULL, 10);
+    if (failed_selection) {
+        injected_selection = 1;  /* Fail a single setup call. */
+        return 201;
+    }
+    return inject("ctx") ? 201 : ctx == NULL;
+}
 int cuCtxDestroy_v2(void *ctx) { return ctx == NULL; }
 int cuCtxSynchronize(void) { return inject("sync") ? 719 : 0; }
 int cuModuleLoadData(void **module, const void *source) { *module = (void *)source; return 0; }
@@ -82,10 +91,13 @@ int cuMemcpyPeer(uint64_t dst, void *dc, uint64_t src, void *sc, size_t n) {
     return inject("memcpy") ? 217 : cuMemcpyDtoD_v2(dst, src, n);
 }
 int cuDeviceCanAccessPeer(int *can, int dev, int peer) {
+    queried = 1;
     *can = dev != peer && (dev == 0 ? !getenv("MISSING_FORWARD_LINK") : !getenv("MISSING_RETURN_LINK"));
     return getenv("QUERY_ERROR") ? 101 : 0;
 }
 int cuCtxEnablePeerAccess(void *peer, unsigned flags) {
+    if (failed_selection) fprintf(stderr, "enable after failed context selection\n");
+    if (getenv("PEER_UNSUPPORTED")) return 217;
     if (getenv("ENABLE_ERROR")) return 704;
     if (!peer || flags) return 1;
     enabled++;

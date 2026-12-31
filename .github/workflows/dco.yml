@@ -1,0 +1,52 @@
+name: dco
+
+# Advisory DCO check: reads the commit messages of a PR through the API and
+# prints a hint when a commit has no Signed-off-by line. It checks out nothing
+# and runs no PR code. It always ends with exit 0 and is not a required check.
+# Remove the `exit 0` only when the maintainers decide to make it required
+# (after CONTRIBUTING.md, the PR template and the open PRs were re-checked).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    name: dco
+    # Dependabot commits carry no sign-off and are exempt.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require a Signed-off-by line on every commit (advisory)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          bad=0
+          if ! commits=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate -q '.[].sha'); then
+            echo "::warning::DCO check incomplete: could not list commits"
+            exit 0
+          fi
+          for sha in $commits; do
+            if ! msg=$(gh api "repos/$REPO/commits/$sha" -q .commit.message); then
+              echo "::warning::DCO check incomplete: could not read commit $sha"
+              continue
+            fi
+            if ! grep -qiE '^Signed-off-by: .+ <.+>' <<<"$msg"; then
+              echo "::warning::no Signed-off-by line: $sha"
+              bad=1
+            fi
+          done
+          if [ "$bad" = 1 ]; then
+            echo "ADVISORY: add a sign-off with: git rebase --signoff origin/master"
+            echo "then: git push --force-with-lease (to your own branch). See CONTRIBUTING.md."
+          fi
+          exit 0   # advisory: remove this line only when the check becomes required

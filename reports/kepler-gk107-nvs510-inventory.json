@@ -1,0 +1,70 @@
+{
+  "date": "2026-12-20",
+  "host": "z420",
+  "kernel": "7.3.5-arch1-1",
+  "pci": "0000:07:00.0",
+  "device": "10de:0ffd",
+  "subsystem": "103c:0967",
+  "scope": "read-only hardware inventory on NVS 510 via isolated renamed test module; no BAR0 writes",
+  "boot": {
+    "pmc_boot_0": "0x0e73d0a2",
+    "pmc_boot_1": "0x00000000",
+    "pmc_boot_42_0xa00": "0x0e7a203d",
+    "legacy_0xa8": "0xbad0011f",
+    "pmc_intr_en_0": "0x00000000",
+    "pmc_intr_en_1": "0x00000000",
+    "pmc_enable": "0xfc37b1ff"
+  },
+  "topology": {
+    "0x22430": "0x00000001",
+    "0x22434": "0x00000002",
+    "0x22438_num_fbps": "0x00000002",
+    "0x2243c_num_fbpas": "0x00000002",
+    "0x22540_to_0x2255c": [
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000"
+    ],
+    "0x22554_fbpa_override": "0x00000000"
+  },
+  "vram": {
+    "0x100ce0": "0xbadf1000",
+    "0x1183a4": "0xbadf1100",
+    "0x10f20c_broadcast": "0x00000400",
+    "0x11020c_fbpa0": "0x00000400",
+    "0x11120c_fbpa1": "0x00000400",
+    "0x11220c_beyond_count": "0xbadf2012",
+    "0x11d20c_mirror": "0x00000400",
+    "0x11e20c_mirror": "0x00000400",
+    "0x11f20c_mirror": "0x00000400",
+    "computed_bytes": 2147483648,
+    "bringup_note_4c470009_lo": "0x80000000",
+    "bringup_note_4c47000a_hi": "0x00000000"
+  },
+  "pfb_mmu": {
+    "0x100c80": "0x00208000",
+    "0x100cac": "0x82e304d1",
+    "0x100cb0": "0x00000018"
+  },
+  "falcons": {
+    "0x10a100_pmu_cpuctl": "0x00000020",
+    "0x409100_fecs_cpuctl": "0x00000010",
+    "0x41a100_gpccs_cpuctl": "0x00000010",
+    "0x087100_sec2_cpuctl": "0xbadf1100"
+  },
+  "first_open": {
+    "errno": 95,
+    "errno_name": "EOPNOTSUPP"
+  },
+  "post_test": {
+    "tainted": 12292,
+    "rebound_nouveau": true,
+    "glstress": "DONE iters=40 bad=0 sum=5477170.500000",
+    "v100_still_on_nvidia_rs": true
+  }
+}

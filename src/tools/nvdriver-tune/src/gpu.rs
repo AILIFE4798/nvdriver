@@ -1,6 +1,7 @@
 //! Hardware discovery, PCIe Device Serial Number (DSN) extraction, and per-family clock ladders.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Tunable GPU silicon families supported by `nvdriver-tune`.
@@ -36,22 +37,34 @@ impl GpuFamily {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
+    pub fn try_parse(s: &str) -> Option<Self> {
         match s.trim() {
-            "gv100" => Self::Gv100,
-            "gp100" => Self::Gp100,
-            "ga100" => Self::Ga100,
-            _ => Self::Other,
+            "gv100" => Some(Self::Gv100),
+            "gp100" => Some(Self::Gp100),
+            "ga100" => Some(Self::Ga100),
+            "other" => Some(Self::Other),
+            _ => None,
         }
     }
 
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or(Self::Other)
+    }
+
+    /// True if the kernel exposes a live-applied clock control AND live clock readback path
+    /// suitable for runtime calibration. GP100 and GA100 only consume `*_hbm_ndiv_map` at
+    /// bring-up, so they remain inventory-only for calibration until live apply + readback exist.
+    pub const fn supports_live_calibration(self) -> bool {
+        matches!(self, Self::Gv100)
+    }
+
     /// Descending HBM2/HBM2e NDIV ladder (highest unlock -> stock baseline).
-    /// Matches `hbm_clock::HBM_BACKOFF_LADDER` on GV100.
+    /// Matches `hbm_clock::{HBM_BACKOFF_LADDER, GP100_BACKOFF_LADDER, GA100_BACKOFF_LADDER}`.
     pub const fn hbm_ladder(self) -> &'static [u16] {
         match self {
             Self::Gv100 => &[82, 78, 74, 70, 67, 65],
-            Self::Gp100 => &[62, 58, 56, 53],
-            Self::Ga100 => &[56, 52, 48, 45],
+            Self::Gp100 => &[66, 62, 58, 55, 53],
+            Self::Ga100 => &[80, 76, 72, 70, 67, 64],
             Self::Other => &[],
         }
     }
@@ -61,7 +74,7 @@ impl GpuFamily {
         match self {
             Self::Gv100 => 65,
             Self::Gp100 => 53,
-            Self::Ga100 => 45,
+            Self::Ga100 => 64,
             Self::Other => 0,
         }
     }
@@ -143,6 +156,18 @@ impl GpuFamily {
         None
     }
 
+    /// Returns the closest HBM ladder rung matching `measured_mhz` within `tol_mhz`.
+    pub fn hbm_rung_for_mhz(self, measured_mhz: u32, tol_mhz: f32) -> Option<u16> {
+        let mut best: Option<(u16, f32)> = None;
+        for &ndiv in self.hbm_ladder() {
+            let diff = (measured_mhz as f32 - self.hbm_ndiv_to_mhz(ndiv)).abs();
+            if diff <= tol_mhz && best.is_none_or(|(_, d)| diff < d) {
+                best = Some((ndiv, diff));
+            }
+        }
+        best.map(|(n, _)| n)
+    }
+
     /// Returns the next lower GPC rung strictly below `current`, or `None` if already at floor.
     pub const fn next_lower_gpc(self, current: u16, pmu_volt_enabled: bool) -> Option<u16> {
         let ladder = self.gpc_ladder(pmu_volt_enabled);
@@ -157,6 +182,14 @@ impl GpuFamily {
     }
 }
 
+/// Diagnostic board power in milliwatts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardPower {
+    Instantaneous(u32),
+    /// The kernel exposes only `power1_average`, whose statistic and window are unqualified.
+    LegacyUnqualified(u32),
+}
+
 /// Live hwmon telemetry snapshot for a GPU (read without opening `/dev/nvidia*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HwmonSample {
@@ -165,7 +198,7 @@ pub struct HwmonSample {
     pub gpu_util_pct: Option<u32>,
     pub mem_util_pct: Option<u32>,
     pub temp_c: Option<u32>,
-    pub power_mw: Option<u32>,
+    pub power: Option<BoardPower>,
 }
 
 /// Discovered NVIDIA GPU bound to `nvidia_rs`.
@@ -186,29 +219,78 @@ pub struct DiscoveredGpu {
     pub family: GpuFamily,
 }
 
-/// Normalizes a PCI BDF string to lowercase `"dddd:bb:dd.f"` (assuming domain 0 if omitted).
-pub fn normalize_bdf(raw: &str) -> Option<String> {
+impl DiscoveredGpu {
+    /// True when the card exposes a hardware-bound identity (PCIe DSN or GPU UUID) rather than
+    /// falling back to its PCIe slot (`bdf:...`), so saved silicon ceilings can safely follow the
+    /// physical card across reboots and slot swaps.
+    pub fn has_stable_identity(&self) -> bool {
+        self.dsn.is_some() || self.uuid.is_some()
+    }
+
+    /// True when `recorded_id` matches this GPU's hardware identity, including when a previously
+    /// UUID-bound event is re-checked after PCIe DSN discovery recovers (so `self.id` changed from
+    /// `"uuid:..."` to `"dsn:..."` while `self.uuid` still matches). Never matches solely by BDF
+    /// when a hardware identity was recorded.
+    pub fn matches_recorded_id(&self, recorded_id: &str) -> bool {
+        if self.id == recorded_id {
+            return true;
+        }
+        if let Some(uuid) = recorded_id.strip_prefix("uuid:") {
+            return self.uuid.as_deref() == Some(uuid);
+        }
+        if let Some(dsn_hex) = recorded_id.strip_prefix("dsn:") {
+            return self.dsn.is_some_and(|d| format!("{d:016x}") == dsn_hex);
+        }
+        false
+    }
+}
+
+/// Parses a PCI BDF selector into `(domain_opt, bus, dev, func)`.
+/// `domain_opt` is `Some(dom)` for explicit `dddd:bb:dd.f` and `None` for domainless `bb:dd.f`
+/// (which matches any PCI domain in `hbm_clock::parse_bdf_clock_override_bytes`).
+pub fn parse_bdf_parts(raw: &str) -> Option<(Option<u16>, u8, u8, u8)> {
     let s = raw.trim().to_ascii_lowercase();
     let parts: Vec<&str> = s.split(':').collect();
-    let (dom, bus, devfn) = match parts.as_slice() {
-        [d, b, df] => (*d, *b, *df),
-        [b, df] => ("0000", *b, *df),
+    let (dom_opt, bus, devfn) = match parts.as_slice() {
+        [d, b, df] => (Some(u16::from_str_radix(d, 16).ok()?), *b, *df),
+        [b, df] => (None, *b, *df),
         _ => return None,
     };
     let (dev, func) = devfn.split_once('.')?;
-    let dom = u16::from_str_radix(dom, 16).ok()?;
     let bus = u8::from_str_radix(bus, 16).ok()?;
     let dev = u8::from_str_radix(dev, 16).ok()?;
     let func = u8::from_str_radix(func, 16).ok()?;
     if dev > 31 || func > 7 {
         return None;
     }
+    Some((dom_opt, bus, dev, func))
+}
+
+/// Normalizes a PCI BDF string to lowercase `"dddd:bb:dd.f"` (assuming domain 0 if omitted).
+pub fn normalize_bdf(raw: &str) -> Option<String> {
+    let (dom_opt, bus, dev, func) = parse_bdf_parts(raw)?;
+    let dom = dom_opt.unwrap_or(0);
     Some(format!("{dom:04x}:{bus:02x}:{dev:02x}.{func:x}"))
 }
 
-/// Compact domain-0 BDF form (`"bb:dd.f"`) for dense sysfs `*_map` strings; full form otherwise.
-pub fn compact_bdf(bdf: &str) -> &str {
-    bdf.strip_prefix("0000:").unwrap_or(bdf)
+/// True when a fault-event PCI address matches `gpu_bdf`. Explicit `dddd:bb:dd.f` addresses match
+/// exactly; functionless stock/GSP-RM Xid addresses (`dddd:bb:dd`) match any function on that
+/// device. Callers with a GPU inventory must only resolve functionless addresses when unique.
+pub fn fault_bdf_matches(fault_bdf: &str, gpu_bdf: &str) -> bool {
+    if fault_bdf.contains('.') {
+        return fault_bdf == gpu_bdf;
+    }
+    gpu_bdf
+        .rsplit_once('.')
+        .is_some_and(|(device, _)| device == fault_bdf)
+}
+
+/// Computes the driver's `nv_rs_pci_gpu_id` encoding (`(domain << 16) | (bus << 8) | dev`)
+/// from a canonical BDF string, used to match `NVRM: Xid (GPU:0x%08x)` records.
+pub fn pci_gpu_id_of_bdf(bdf: &str) -> Option<u32> {
+    let (dom_opt, bus, dev, _func) = parse_bdf_parts(bdf)?;
+    let dom = dom_opt?;
+    Some((u32::from(dom) << 16) | (u32::from(bus) << 8) | u32::from(dev))
 }
 
 /// Extracts the 64-bit PCIe Device Serial Number from PCIe Extended Capability `0x0003`
@@ -288,8 +370,22 @@ fn read_hex_u16(path: &Path) -> Option<u16> {
     u16::from_str_radix(hex, 16).ok()
 }
 
-fn read_u32_file(path: &Path) -> Option<u32> {
-    fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+fn read_u32_file(path: &Path) -> io::Result<u32> {
+    fs::read_to_string(path)?
+        .trim()
+        .parse()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn read_board_power(mut read: impl FnMut(&str) -> io::Result<u32>) -> Option<BoardPower> {
+    match read("power1_input") {
+        Ok(uw) => Some(BoardPower::Instantaneous(uw / 1000)),
+        // ENODATA (including expiry) and failed reads preserve an instantaneous gap.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(BoardPower::LegacyUnqualified(
+            read("power1_average").ok()? / 1000,
+        )),
+        Err(_) => None,
+    }
 }
 
 /// Discovers all NVIDIA GPUs currently bound to `nvidia_rs` under `sys_pci_root`
@@ -363,18 +459,73 @@ pub fn read_hwmon_sample(sys_pci_root: &Path, bdf: &str) -> HwmonSample {
         return HwmonSample::default();
     };
     HwmonSample {
-        gpc_clock_mhz: read_u32_file(&dir.join("gpc_clock_mhz")),
-        mem_clock_mhz: read_u32_file(&dir.join("mem_clock_mhz")),
-        gpu_util_pct: read_u32_file(&dir.join("gpu_util_pct")),
-        mem_util_pct: read_u32_file(&dir.join("mem_util_pct")),
-        temp_c: read_u32_file(&dir.join("temp1_input")).map(|mc| mc / 1000),
-        power_mw: read_u32_file(&dir.join("power1_average")).map(|uw| uw / 1000),
+        gpc_clock_mhz: read_u32_file(&dir.join("gpc_clock_mhz")).ok(),
+        mem_clock_mhz: read_u32_file(&dir.join("mem_clock_mhz")).ok(),
+        gpu_util_pct: read_u32_file(&dir.join("gpu_util_pct")).ok(),
+        mem_util_pct: read_u32_file(&dir.join("mem_util_pct")).ok(),
+        temp_c: read_u32_file(&dir.join("temp1_input"))
+            .ok()
+            .map(|mc| mc / 1000),
+        power: read_board_power(|file| read_u32_file(&dir.join(file))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_reader_prefers_input_and_only_falls_back_on_absence() {
+        use BoardPower::{Instantaneous, LegacyUnqualified};
+
+        let missing = || Err(io::ErrorKind::NotFound.into());
+        let legacy = || Ok(166_000_000);
+        let cases = [
+            (missing(), legacy(), Some(LegacyUnqualified(166_000)), true),
+            (
+                Ok(211_300_999),
+                missing(),
+                Some(Instantaneous(211_300)),
+                false,
+            ),
+            (
+                Ok(211_300_000),
+                legacy(),
+                Some(Instantaneous(211_300)),
+                false,
+            ),
+            (Ok(0), legacy(), Some(Instantaneous(0)), false),
+            (
+                Err(io::ErrorKind::InvalidData.into()),
+                legacy(),
+                None,
+                false,
+            ),
+            (Err(io::Error::from_raw_os_error(61)), legacy(), None, false), // Linux ENODATA
+            (
+                Err(io::ErrorKind::PermissionDenied.into()),
+                legacy(),
+                None,
+                false,
+            ),
+            (missing(), Err(io::Error::from_raw_os_error(61)), None, true),
+            (missing(), missing(), None, true),
+        ];
+        for (input, average, expected, uses_legacy) in cases {
+            let mut input = Some(input);
+            let mut average = Some(average);
+            assert_eq!(
+                read_board_power(|file| match file {
+                    "power1_input" => input.take().unwrap(),
+                    "power1_average" => average.take().unwrap(),
+                    _ => panic!("unexpected channel {file}"),
+                }),
+                expected,
+            );
+            assert!(input.is_none());
+            assert_eq!(average.is_none(), uses_legacy);
+        }
+    }
 
     #[test]
     fn parse_pcie_dsn_walks_ext_cap_chain() {
@@ -404,11 +555,30 @@ mod tests {
         );
         assert_eq!(normalize_bdf("bad"), None);
         assert_eq!(GpuFamily::from_pci_device(0x1db5), GpuFamily::Gv100);
+        assert!(GpuFamily::Gv100.supports_live_calibration());
+        assert!(!GpuFamily::Gp100.supports_live_calibration());
+        assert!(!GpuFamily::Ga100.supports_live_calibration());
+        assert_eq!(GpuFamily::Ga100.stock_hbm_ndiv(), 64);
+        assert_eq!(GpuFamily::Ga100.hbm_ladder(), &[80, 76, 72, 70, 67, 64]);
+        assert_eq!(GpuFamily::Gp100.stock_hbm_ndiv(), 53);
+        assert_eq!(GpuFamily::Gp100.hbm_ladder(), &[66, 62, 58, 55, 53]);
         assert_eq!(GpuFamily::Gv100.next_lower_hbm(82), Some(78));
         assert_eq!(GpuFamily::Gv100.next_lower_hbm(65), None);
         assert_eq!(GpuFamily::Gv100.next_lower_gpc(190, true), Some(184));
         assert_eq!(GpuFamily::Gv100.next_lower_gpc(172, true), None);
         assert_eq!(GpuFamily::Gv100.gpc_ladder(false), &[172]);
+        assert_eq!(pci_gpu_id_of_bdf("0000:81:00.0"), Some(0x0000_8100));
+        assert_eq!(pci_gpu_id_of_bdf("0001:b3:04.0"), Some(0x0001_b304));
+        assert_eq!(parse_bdf_parts("81:00.0"), Some((None, 0x81, 0, 0)));
+        assert_eq!(parse_bdf_parts("0000:81:00.0"), Some((Some(0), 0x81, 0, 0)));
+    }
+
+    #[test]
+    fn fault_bdf_matches_explicit_and_functionless_devices() {
+        assert!(fault_bdf_matches("0000:81:00.1", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00.1", "0000:81:00.0"));
+        assert!(fault_bdf_matches("0000:81:00", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00", "0000:81:01.0"));
     }
 
     #[test]
@@ -422,5 +592,15 @@ mod tests {
             Some("GPU-11223344-5566-7788-99aa-bbccddeeff00")
         );
         assert_eq!(minor, Some(3));
+    }
+
+    #[test]
+    fn parse_proc_info_ignores_uninitialized_placeholder_uuid() {
+        let txt = "Model: \t\t Tesla V100-SXM2-32GB\n\
+                   GPU UUID: \t GPU-????????-????-????-????-????????????\n\
+                   Device Minor: \t 0\n";
+        let (uuid, minor) = parse_proc_gpu_info(txt);
+        assert_eq!(uuid, None);
+        assert_eq!(minor, Some(0));
     }
 }

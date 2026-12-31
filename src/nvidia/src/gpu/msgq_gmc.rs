@@ -40,13 +40,13 @@ pub const fn gsp_msgq_tail(i: u32) -> u32 {
 /// `READ_REG` / `WRITE_REG` (`osGpuReadReg032` / `osGpuWriteReg032`).
 pub trait Regs {
     fn read(&mut self, reg: u32) -> u32;
-    fn write(&mut self, reg: u32, value: u32);
-    /// Fallible register write for hosts whose BAR0 write can be refused before hitting hardware
-    /// (e.g., PCI device removed or suspend-revoked). Returns `true` when the write was issued.
-    fn try_write(&mut self, reg: u32, value: u32) -> bool {
-        self.write(reg, value);
-        true
-    }
+    /// Runs `before_write` only after the write is authorized and before publishing the register.
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32>;
 }
 
 /// `msgqTxHeader`
@@ -63,12 +63,12 @@ pub struct TxHeader {
 impl TxHeader {
     pub fn to_bytes(&self) -> [u8; TX_HEADER_BYTES] {
         let mut b = [0u8; TX_HEADER_BYTES];
-        b[0..2].copy_from_slice(&self.version_major.to_le_bytes());
-        b[2..4].copy_from_slice(&self.version_minor.to_le_bytes());
-        b[4..8].copy_from_slice(&self.size.to_le_bytes());
-        b[8..12].copy_from_slice(&self.msg_size.to_le_bytes());
-        b[12..16].copy_from_slice(&self.msg_count.to_le_bytes());
-        b[16..20].copy_from_slice(&self.entry_off.to_le_bytes());
+        crate::le::idx::put_u16(&mut b, 0, self.version_major);
+        crate::le::idx::put_u16(&mut b, 2, self.version_minor);
+        crate::le::idx::put_u32(&mut b, 4, self.size);
+        crate::le::idx::put_u32(&mut b, 8, self.msg_size);
+        crate::le::idx::put_u32(&mut b, 12, self.msg_count);
+        crate::le::idx::put_u32(&mut b, 16, self.entry_off);
         b
     }
 
@@ -76,10 +76,10 @@ impl TxHeader {
         if b.len() < TX_HEADER_BYTES {
             return None;
         }
-        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let u32_at = |o: usize| crate::le::idx::u32(b, o);
         Some(Self {
-            version_major: u16::from_le_bytes([b[0], b[1]]),
-            version_minor: u16::from_le_bytes([b[2], b[3]]),
+            version_major: crate::le::idx::u16(b, 0),
+            version_minor: crate::le::idx::u16(b, 2),
             size: u32_at(4),
             msg_size: u32_at(8),
             msg_count: u32_at(12),
@@ -109,6 +109,28 @@ pub struct Msgq {
     rx_read_ptr: u32,
     rx_avail: u32,
     rx_linked: bool,
+}
+
+pub struct PreparedTx<'a>(&'a mut Msgq);
+
+impl PreparedTx<'_> {
+    pub fn header(&self) -> [u8; TX_HEADER_BYTES] {
+        self.0.tx.to_bytes()
+    }
+
+    pub fn link(self, regs: &mut impl Regs, reg_head: u32, reg_tail: u32) -> Result<(), i32> {
+        regs.write_checked(reg_head, 0, || self.commit(reg_head, reg_tail))
+    }
+
+    fn commit(self, reg_head: u32, reg_tail: u32) {
+        let queue = self.0;
+        queue.tx_linked = true;
+        queue.tx_write_ptr = 0;
+        queue.rx_avail = 0;
+        queue.tx_free = queue.tx.msg_count;
+        queue.reg_tx_head = reg_head;
+        queue.reg_tx_tail = reg_tail;
+    }
 }
 
 impl Msgq {
@@ -163,16 +185,33 @@ impl Msgq {
         reg_tail: u32,
         write_header: impl FnOnce(&[u8; TX_HEADER_BYTES]) -> bool,
     ) -> i32 {
-        if self.tx_linked {
-            return -1;
+        let tx = match self.prepare_tx(size, msg_size, hdr_align, entry_align) {
+            Ok(tx) => tx,
+            Err(err) => return err,
+        };
+        if write_header(&tx.header()) {
+            tx.link(regs, reg_head, reg_tail)
+                .map_or_else(|err| err, |()| 0)
+        } else {
+            tx.commit(reg_head, reg_tail);
+            -1
         }
-        if msg_size < MSG_SIZE_MIN || msg_size > size {
-            return -1;
+    }
+
+    pub fn prepare_tx(
+        &mut self,
+        size: u32,
+        msg_size: u32,
+        hdr_align: u32,
+        entry_align: u32,
+    ) -> Result<PreparedTx<'_>, i32> {
+        if self.tx_linked || msg_size < MSG_SIZE_MIN || msg_size > size {
+            return Err(-1);
         }
         if !(META_MIN_ALIGN..=META_MAX_ALIGN).contains(&hdr_align)
             || !(META_MIN_ALIGN..=META_MAX_ALIGN).contains(&entry_align)
         {
-            return -1;
+            return Err(-1);
         }
         // portMemSet(&tx) and entryOff happen before the size check, as in the reference
         let entry_off = align_up(TX_HEADER_BYTES as u32, 1 << entry_align);
@@ -181,7 +220,7 @@ impl Msgq {
             ..TxHeader::default()
         };
         if size < entry_off.wrapping_add(msg_size) {
-            return -1;
+            return Err(-1);
         }
         self.tx = TxHeader {
             version_major: VERSION_MAJOR,
@@ -191,17 +230,7 @@ impl Msgq {
             msg_count: (size - entry_off) / msg_size,
             entry_off,
         };
-        self.tx_linked = true;
-        self.tx_write_ptr = 0;
-        self.rx_avail = 0;
-        self.tx_free = self.tx.msg_count;
-        self.reg_tx_head = reg_head;
-        self.reg_tx_tail = reg_tail;
-        if !write_header(&self.tx.to_bytes()) {
-            return -1;
-        }
-        regs.write(reg_head, 0);
-        0
+        Ok(PreparedTx(self))
     }
 
     /// `msgqRxLink` with the peer's header already read from its backing store (`their`); 0 or the reference's
@@ -251,11 +280,13 @@ impl Msgq {
         if self.rx.entry_off < TX_HEADER_BYTES as u32 || self.rx.entry_off > size - msg_size {
             return -12;
         }
-        self.rx_linked = true;
+        if let Err(err) = regs.write_checked(reg_tail, 0, || {}) {
+            return err;
+        }
         self.reg_rx_head = reg_head;
         self.reg_rx_tail = reg_tail;
         self.rx_read_ptr = 0;
-        regs.write(reg_tail, 0);
+        self.rx_linked = true;
         0
     }
 
@@ -309,22 +340,17 @@ impl Msgq {
         )
     }
 
-    /// `msgqTxSubmitBuffers`. Returns `-2` (leaving `tx_write_ptr` and `tx_free` unchanged) when
-    /// [`Regs::try_write`] confirms the head-register write was refused before reaching hardware.
-    pub fn tx_submit(&mut self, regs: &mut impl Regs, n: u32) -> i32 {
-        if !self.tx_linked {
-            return -1;
+    /// `msgqTxSubmitBuffers`
+    pub fn tx_submit(&mut self, regs: &mut impl Regs, n: u32) -> Result<(), QueueError> {
+        if !self.tx_linked || (n > self.tx_free && n > self.tx_free_space(regs)) {
+            return Err(QueueError::InvalidState);
         }
-        if n > self.tx_free && n > self.tx_free_space(regs) {
-            return -1;
-        }
-        let next = self.tx_write_ptr.wrapping_add(n);
-        if !regs.try_write(self.reg_tx_head, next) {
-            return -2;
-        }
-        self.tx_write_ptr = next;
+        let head = self.tx_write_ptr.wrapping_add(n);
+        regs.write_checked(self.reg_tx_head, head, || {})
+            .map_err(QueueError::Register)?;
+        self.tx_write_ptr = head;
         self.tx_free = self.tx_free.wrapping_sub(n);
-        0
+        Ok(())
     }
 
     /// `msgqTxGetPending`
@@ -386,17 +412,25 @@ impl Msgq {
     }
 
     /// `msgqRxMarkConsumed`
-    pub fn rx_mark_consumed(&mut self, regs: &mut impl Regs, n: u32) -> i32 {
-        if !self.rx_linked {
-            return -1;
+    pub fn rx_mark_consumed(&mut self, regs: &mut impl Regs, n: u32) -> Result<(), QueueError> {
+        self.rx_retire(regs, n, || {})
+    }
+
+    fn rx_retire(
+        &mut self,
+        regs: &mut impl Regs,
+        n: u32,
+        mark_seen: impl FnOnce(),
+    ) -> Result<(), QueueError> {
+        if !self.rx_linked || (n > self.rx_avail && n > self.rx_available(regs)) {
+            return Err(QueueError::Generic);
         }
-        if n > self.rx_avail && n > self.rx_available(regs) {
-            return -1;
-        }
-        self.rx_read_ptr = self.rx_read_ptr.wrapping_add(n);
-        regs.write(self.reg_rx_tail, self.rx_read_ptr);
+        let tail = self.rx_read_ptr.wrapping_add(n);
+        regs.write_checked(self.reg_rx_tail, tail, mark_seen)
+            .map_err(QueueError::Register)?;
+        self.rx_read_ptr = tail;
         self.rx_avail = self.rx_avail.wrapping_sub(n);
-        0
+        Ok(())
     }
 }
 
@@ -442,8 +476,8 @@ pub enum QueueError {
     Generic,
     /// nvdriver only: a copy to or from the queue memory failed (`QueueMem`); nothing was published or consumed.
     Memory,
-    /// nvdriver only: the command-head BAR0 write was refused before publishing; queue pointers are unchanged.
-    RegWrite,
+    /// A register write was refused before publication.
+    Register(i32),
 }
 
 impl QueueError {
@@ -454,7 +488,7 @@ impl QueueError {
             QueueError::InvalidState => 0x40,
             QueueError::NotReady => 0x55,
             QueueError::InvalidData => 0x25,
-            QueueError::Generic | QueueError::Memory | QueueError::RegWrite => 0xffff,
+            QueueError::Generic | QueueError::Memory | QueueError::Register(_) => 0xffff,
         }
     }
 }
@@ -476,8 +510,21 @@ pub fn send_command(
     staging: &mut [u8],
     nvdm_type: u8,
     size: u32,
-    mut wait: impl FnMut() -> bool,
+    wait: impl FnMut() -> bool,
 ) -> Result<(), QueueError> {
+    let elements = stage_command(q, regs, mem, staging, nvdm_type, size, wait)?;
+    q.tx_submit(regs, elements)
+}
+
+fn stage_command(
+    q: &mut Msgq,
+    regs: &mut impl Regs,
+    mem: &mut impl QueueMem,
+    staging: &mut [u8],
+    nvdm_type: u8,
+    size: u32,
+    mut wait: impl FnMut() -> bool,
+) -> Result<u32, QueueError> {
     use crate::gpu::gsp_rpc::{mctp_create_nvdm_header, mctp_create_transport_header};
     if u64::from(ELEMENT_HDR_BYTES) + u64::from(size) > u64::from(ELEMENT_SIZE_MAX) {
         return Err(QueueError::InvalidParamStruct);
@@ -509,11 +556,7 @@ pub fn send_command(
             return Err(QueueError::Memory);
         }
     }
-    match q.tx_submit(regs, n) {
-        0 => Ok(()),
-        -2 => Err(QueueError::RegWrite),
-        _ => Err(QueueError::InvalidState),
-    }
+    Ok(n)
 }
 
 /// `GspMsgQueueReceiveStatus` (`message_queue_cpu.c:634`): copies the next status record into `staging`
@@ -537,10 +580,9 @@ pub fn receive_status(
     staging: &mut [u8],
 ) -> Result<Option<u8>, QueueError> {
     let mut max_retries = 3u32;
-    let mut seen_ignores = 16u32;
+    let mut seen_ignores = MAX_STALE_STATUS_RECORDS;
     let mut n_elements = 1u32;
     let mut status: Result<(), QueueError> = Ok(());
-    let mut nvdm_type = 0u8;
     let mut retries = 0u32;
     'retry: while retries < max_retries {
         status = Ok(());
@@ -578,24 +620,26 @@ pub fn receive_status(
         let magic = idx::u32(staging, 0);
         let mctp_header = idx::u32(staging, 8);
         let nvdm_header = idx::u32(staging, 12);
-        if mctp_header & 0xf != 1                                       // MCTP_HEADER_VERSION 3:0
-            || (nvdm_header >> 8) & 0xffff != MCTP_MSG_HEADER_VENDOR_ID_NV // MCTP_MSG_HEADER_VENDOR_ID 23:8
+        if !mctp_nvdm_header_valid(mctp_header, nvdm_header)
             || (magic != MCTP_MAGIC && magic != MCTP_MAGIC_SEEN)
         {
             status = Err(QueueError::InvalidData);
             retries += 1;
             continue;
         }
-        nvdm_type = (nvdm_header >> 24) as u8; // MCTP_MSG_HEADER_NVDM_TYPE 31:24
+        let nvdm_type = (nvdm_header >> 24) as u8; // MCTP_MSG_HEADER_NVDM_TYPE 31:24
         if magic == MCTP_MAGIC_SEEN {
             // a stale record: skip it
             status = Err(QueueError::InvalidData);
             if seen_ignores > 0 {
                 seen_ignores -= 1;
                 max_retries += 1;
-                if q.rx_mark_consumed(regs, n_elements) < 0 {
-                    status = Err(QueueError::Generic);
-                    break 'retry;
+                match q.rx_mark_consumed(regs, n_elements) {
+                    Err(QueueError::Generic) => {
+                        status = Err(QueueError::Generic);
+                        break 'retry;
+                    }
+                    result => result?,
                 }
             } else {
                 max_retries = 0;
@@ -604,14 +648,14 @@ pub fn receive_status(
             continue;
         }
         // the record was read whole; a failed seen-mark only loses the stale-record hint, as the tail moves past it
-        let _ = mem.write_status_u32(first_off, MCTP_MAGIC_SEEN);
-        break;
+        q.rx_retire(regs, n_elements, || {
+            let _ = mem.write_status_u32(first_off, MCTP_MAGIC_SEEN);
+        })?;
+        return Ok(Some(nvdm_type));
     }
     // exit:
-    if q.rx_mark_consumed(regs, n_elements) < 0 {
-        status = Err(QueueError::Generic);
-    }
-    status.map(|()| Some(nvdm_type))
+    q.rx_mark_consumed(regs, n_elements)?;
+    status.map(|()| None)
 }
 
 /// What [`peek_status`] found at the head of the status queue.
@@ -626,6 +670,48 @@ pub enum StatusPeek {
     Stale(u32),
     /// The head record is whole, or its size is out of range (then `receive_status` refuses and retires it).
     Ready,
+}
+
+/// Classification of a status queue head element after reading at least its 16-byte MCTP/NVDM header.
+enum HeadStatus {
+    /// Declared `mctpPayloadSize` exceeds the published element count.
+    Incomplete,
+    /// Whole record already marked `MCTP_MAGIC_SEEN` with a valid MCTP/NVDM header (`n` elements).
+    Stale(u32),
+    /// Whole 1-element fresh record with a valid MCTP/NVDM header: its NVDM type.
+    Single(u8),
+    /// Multi-element fresh record, out-of-range size, or invalid header needing `receive_status`.
+    Fallback,
+}
+
+#[inline]
+fn mctp_nvdm_header_valid(mctp_header: u32, nvdm_header: u32) -> bool {
+    mctp_header & 0xf == 1 // MCTP_HEADER_VERSION 3:0
+        && (nvdm_header >> 8) & 0xffff == MCTP_MSG_HEADER_VENDOR_ID_NV // MCTP_MSG_HEADER_VENDOR_ID 23:8
+}
+
+/// Validates a head element header (`hdr.len() >= 16`) against the queue's published element count,
+/// refreshing `reg_rx_head` only when the declared element count exceeds the cached `q.rx_avail`.
+fn inspect_head(q: &mut Msgq, regs: &mut impl Regs, hdr: &[u8]) -> HeadStatus {
+    let payload = idx::u32(hdr, 4);
+    if !(ELEMENT_HDR_BYTES..=ELEMENT_SIZE_MAX).contains(&payload) {
+        return HeadStatus::Fallback;
+    }
+    let n = bytes_to_elements(payload);
+    if n > q.rx_avail && n > q.rx_available(regs) {
+        return HeadStatus::Incomplete;
+    }
+    // the reference's header checks, then its stale-record test
+    let (magic, mctp_header, nvdm_header) = (idx::u32(hdr, 0), idx::u32(hdr, 8), idx::u32(hdr, 12));
+    if mctp_nvdm_header_valid(mctp_header, nvdm_header) {
+        if magic == MCTP_MAGIC_SEEN {
+            return HeadStatus::Stale(n);
+        }
+        if n == 1 && magic == MCTP_MAGIC {
+            return HeadStatus::Single((nvdm_header >> 24) as u8);
+        }
+    }
+    HeadStatus::Fallback
 }
 
 /// Not part of the reference: whether the record at the head of the status queue can be handed to
@@ -644,66 +730,60 @@ pub fn peek_status(
     if !mem.read_status(off, &mut hdr) {
         return Err(QueueError::Memory);
     }
-    let payload = idx::u32(&hdr, 4);
-    if !(ELEMENT_HDR_BYTES..=ELEMENT_SIZE_MAX).contains(&payload) {
-        return Ok(StatusPeek::Ready);
-    }
-    let n = bytes_to_elements(payload);
-    if n > q.rx_available(regs) {
-        return Ok(StatusPeek::Incomplete);
-    }
-    // the reference's header checks, then its stale-record test
-    let (magic, mctp_header, nvdm_header) =
-        (idx::u32(&hdr, 0), idx::u32(&hdr, 8), idx::u32(&hdr, 12));
-    if magic == MCTP_MAGIC_SEEN
-        && mctp_header & 0xf == 1
-        && (nvdm_header >> 8) & 0xffff == MCTP_MSG_HEADER_VENDOR_ID_NV
-    {
-        return Ok(StatusPeek::Stale(n));
-    }
-    Ok(StatusPeek::Ready)
+    Ok(match inspect_head(q, regs, &hdr) {
+        HeadStatus::Incomplete => StatusPeek::Incomplete,
+        HeadStatus::Stale(n) => StatusPeek::Stale(n),
+        HeadStatus::Single(_) | HeadStatus::Fallback => StatusPeek::Ready,
+    })
 }
+
+pub const MAX_STALE_STATUS_RECORDS: u32 = 16;
 
 /// What [`receive_status_whole`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Received {
     /// A record was read into `staging` and retired: its NVDM type.
     Record(u8),
+    /// A previously seen record was retired.
+    Stale,
     /// The queue is empty.
     Empty,
     /// The head record is not yet published whole: left queued, nothing consumed.
     Incomplete,
 }
 
-/// Not part of the reference: [`receive_status`] for production callers. Every new head of the queue is checked with
-/// [`peek_status`] before anything of it is consumed: stale (`MCTP_MAGIC_SEEN`) records are retired here, as the
-/// reference retires them (16 skipped, the 17th retired with `InvalidData`), and `receive_status` is called only for
-/// a whole, unseen head, so it neither skips into nor retires a record whose elements are still being published.
+/// Checks the head element and retires at most one record into `staging` (`ELEMENT_SIZE_MAX` bytes).
+/// A partially published record remains queued, and the caller can cancel after retiring a stale record.
+///
+/// Single-element valid records are read once and retired directly without re-reading `reg_rx_head`
+/// or the status element; multi-element, out-of-range, or invalid-header records delegate to
+/// [`receive_status`].
 pub fn receive_status_whole(
     q: &mut Msgq,
     regs: &mut impl Regs,
     mem: &mut impl QueueMem,
     staging: &mut [u8],
 ) -> Result<Received, QueueError> {
-    let mut seen_ignores = 16u32;
-    loop {
-        match peek_status(q, regs, mem)? {
-            StatusPeek::Empty => return Ok(Received::Empty),
-            StatusPeek::Incomplete => return Ok(Received::Incomplete),
-            StatusPeek::Stale(n) => {
-                if q.rx_mark_consumed(regs, n) < 0 {
-                    return Err(QueueError::Generic);
-                }
-                if seen_ignores == 0 {
-                    return Err(QueueError::InvalidData);
-                }
-                seen_ignores -= 1;
-            }
-            StatusPeek::Ready => {
-                return receive_status(q, regs, mem, staging)
-                    .map(|r| r.map_or(Received::Empty, Received::Record));
-            }
+    let Some(off) = q.rx_read_buffer(regs, 0) else {
+        return Ok(Received::Empty);
+    };
+    if !mem.read_status(off, &mut staging[..ELEMENT_SIZE_MIN as usize]) {
+        return Err(QueueError::Memory);
+    }
+    match inspect_head(q, regs, staging) {
+        HeadStatus::Incomplete => Ok(Received::Incomplete),
+        HeadStatus::Stale(n) => {
+            q.rx_mark_consumed(regs, n)?;
+            Ok(Received::Stale)
         }
+        HeadStatus::Single(nvdm_type) => {
+            q.rx_retire(regs, 1, || {
+                let _ = mem.write_status_u32(off, MCTP_MAGIC_SEEN);
+            })?;
+            Ok(Received::Record(nvdm_type))
+        }
+        HeadStatus::Fallback => receive_status(q, regs, mem, staging)
+            .map(|r| r.map_or(Received::Empty, Received::Record)),
     }
 }
 

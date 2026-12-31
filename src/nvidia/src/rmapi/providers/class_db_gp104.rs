@@ -1,6 +1,10 @@
 //! GP104 class descriptors in stock attach order. Captured from GPU+0xd90
 //! (count at +0xd98) after `_nv031364rm` in the P4 Unicorn board fixture,
 //! using 580.178.04 nv-kernel.o_binary (SHA-256 5269a23f…6f4b).
+//!
+//! GP102 uses the same stock lists (`_nv030504rm`, `_nv030663rm`). Those of GP106 and GP107
+//! (`_nv030505rm`, `_nv030664rm`) leave out 0xc0e1 and NVENC1; those of GP108 (`_nv030506rm`,
+//! `_nv030665rm`) leave out NVENC0 as well. `class_db` drops those records.
 
 #[rustfmt::skip]
 pub(super) static DESCRIPTORS: &[(u32, u32)] = &[

@@ -5,13 +5,17 @@
 #include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
+#include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/pci.h>
 #include <linux/sched.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/utsname.h>
@@ -37,9 +41,28 @@ MODULE_PARM_DESC(ga10x_gsp, "GA10x: boot GSP-RM and run the kernel-side RM in ga
 static bool ga10x_events = true;
 module_param(ga10x_events, bool, 0444);
 MODULE_PARM_DESC(ga10x_events, "GA10x and GV100: RM events from the engines' non-stall interrupts (default: 1)");
+static bool uvm_kchan;
+module_param(uvm_kchan, bool, 0444);
+MODULE_PARM_DESC(uvm_kchan, "GA10x/AD10x on GSP-RM: build the UVM kernel channel (replays and cancels of the replayable fault servicer) once GSP-RM is up (default: 0)");
+static uint uvm_r620_faults;
+module_param(uvm_r620_faults, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_faults, "GA10x/AD10x on GSP-RM: 2 registers the replayable fault buffer with GSP-RM and services it cancel-only on the UVM kernel channel (needs uvm_kchan=1); 3 also services faults on pageable (HMM) addresses once HMM is on; 0 off (default: 0)");
 static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
-MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
+MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and each cancel the UVM R620 servicer issues, with one representative fault for a cancel that covers several (default: 0)");
+
+/* Off by default, as stock: on, failures stock RM only logs stop the GMCAPI boot or transport at their cause. */
+static bool gsp_strict;
+module_param(gsp_strict, bool, 0444);
+MODULE_PARM_DESC(gsp_strict,
+                 "GMCAPI GSP-RM: fail where stock only logs: an OOMRPT region that cannot be set up fails the boot "
+                 "(default: 0, as stock)");
+
+bool nv_rs_gsp_strict_enabled(void);
+bool nv_rs_gsp_strict_enabled(void)
+{
+    return gsp_strict;
+}
 
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
@@ -47,6 +70,69 @@ MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178
                  "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_ga10x.bin); "
                  "its major (615: the newest profile of it); or auto (the newest profile whose firmware is "
                  "installed). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
+
+u32 nv_rs_uvm_r620_faults_param(void);
+u32 nv_rs_uvm_r620_faults_param(void)
+{
+    return uvm_r620_faults;
+}
+
+bool nv_rs_uvm_kchan_enabled(void);
+bool nv_rs_uvm_kchan_enabled(void)
+{
+    return uvm_kchan;
+}
+
+/* Off by default. probe: after GSP-RM is up, send only the read-only internal NVLink queries stock's CPU-RM sends
+ * (device and IOCTRL info, ARE_LINKS_TRAINED, link and clock info) and log the answers (nvlink_gsp.rs). */
+static char *ga10x_nvlink = "off";
+module_param(ga10x_nvlink, charp, 0444);
+MODULE_PARM_DESC(ga10x_nvlink, "GA10x path on GSP-RM: probe = after GSP-RM is up, send only the read-only internal "
+                 "NVLink queries (discovery, IOCTRL info, links trained, link state and clocks) and log what GSP-RM "
+                 "answers; nothing is trained or kept. status = discover NVLink as stock does and answer the "
+                 "NVLINK_GET_NVLINK_CAPS/STATUS controls from it on the kernel side (GA102-GA107). off (default) "
+                 "sends none. See docs/MODULE_PARAMETERS.md");
+
+const char *nv_rs_ga10x_nvlink(void);
+const char *nv_rs_ga10x_nvlink(void)
+{
+    return ga10x_nvlink ? ga10x_nvlink : "off";
+}
+
+/* The UVM kernel channel's producer mutexes (uvm_kchan.rs), one per push port (MAX_GPUS in ga10x.rs), as stock has one
+ * lock per channel pool: held for each push's submit and wait on that port, and while the port is claimed, published
+ * or withdrawn. Leaves: nothing holding one takes another lock that may wait, another port's included. One entry per
+ * port: tests/offline/test_uvm_kchan_ports.py checks the table against MAX_GPUS. */
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex0);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex1);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex2);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex3);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex4);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex5);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex6);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex7);
+
+static struct mutex *const nv_rs_uvm_kchan_mutex[] = {
+    &nv_rs_uvm_kchan_mutex0, &nv_rs_uvm_kchan_mutex1, &nv_rs_uvm_kchan_mutex2, &nv_rs_uvm_kchan_mutex3,
+    &nv_rs_uvm_kchan_mutex4, &nv_rs_uvm_kchan_mutex5, &nv_rs_uvm_kchan_mutex6, &nv_rs_uvm_kchan_mutex7,
+};
+
+/* False, and nothing taken, for a port without a mutex here: that port takes no push. */
+bool nv_rs_uvm_kchan_lock(u32 port);
+bool nv_rs_uvm_kchan_lock(u32 port)
+{
+    if (port >= ARRAY_SIZE(nv_rs_uvm_kchan_mutex))
+        return false;
+    mutex_lock(nv_rs_uvm_kchan_mutex[port]);
+    return true;
+}
+
+void nv_rs_uvm_kchan_unlock(u32 port);
+void nv_rs_uvm_kchan_unlock(u32 port)
+{
+    if (port < ARRAY_SIZE(nv_rs_uvm_kchan_mutex))
+        mutex_unlock(nv_rs_uvm_kchan_mutex[port]);
+}
 
 bool nv_rs_ga10x_gsp_enabled(void);
 bool nv_rs_ga10x_gsp_enabled(void)
@@ -68,17 +154,72 @@ const char *nv_rs_ga10x_gsp_rm(void)
     return want;
 }
 
-/* firmware_class.path (the loader's custom first search directory, empty when unset) into buf; false when unset or
- * unreadable */
-static bool nv_rs_fw_custom_path(char *buf, size_t len)
+/* Whether a firmware file (path below the firmware directory, NUL-terminated) is installed, for
+ * ga10x_gsp_rm=auto, without loading it. The directories are the ones request_firmware() reads directly, in its
+ * order (fw_path[] of drivers/base/firmware_loader/main.c): firmware_class.path when set, then
+ * /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware. Each is tried
+ * with the file itself and the compressed forms this kernel's loader decompresses (.zst with
+ * CONFIG_FW_LOADER_COMPRESS_ZSTD, .xz with CONFIG_FW_LOADER_COMPRESS_XZ, or with CONFIG_FW_LOADER_COMPRESS before
+ * 5.19, which meant XZ only). The paths are resolved as request_firmware() opens them
+ * (kernel_read_file_from_path_initns), not from the process whose open boots the GPU:
+ *  - 7.3 and later open the path with filp_open() under scoped_with_init_fs(), that is with userspace init's fs
+ *    (PID 1 after the initramfs switched to the real root; init_task.fs stays on the kernel's own rootfs, which has no
+ *    /lib/firmware): an absolute path from its root, a relative firmware_class.path from its working directory.
+ *  - Before, file_open_root() on init_task.fs's root, which PID 1 shares (CLONE_FS): every path from that root. */
+#if defined(NV_RS_HAVE_USERSPACE_INIT_FS) && defined(scoped_with_init_fs)
+#define NV_RS_FW_SCOPED_INIT_FS 1
+#endif
+
+/* Opens `full` read-only where the firmware loader opens a path: filp_open() under scoped_with_init_fs() from 7.3,
+ * else file_open_root() on `root` (the loader's own calls in kernel_read_file_from_path_initns). O_NONBLOCK: a
+ * presence check must not wait on a FIFO that happens to have a candidate's name (the loader would; the caller here
+ * only asks whether a regular file is there). */
+static struct file *nv_rs_fw_open(const struct path *root, const char *full)
 {
+#if defined(NV_RS_FW_SCOPED_INIT_FS)
+    struct file *f;
+
+    (void)root;
+    scoped_with_init_fs()
+        f = filp_open(full, O_RDONLY | O_NONBLOCK, 0);
+    return f;
+#else
+    return file_open_root(root, full, O_RDONLY | O_NONBLOCK, 0);
+#endif
+}
+
+static bool nv_rs_fw_file_exists(const struct path *root, const char *full)
+{
+    struct file *f = nv_rs_fw_open(root, full);
+    bool found;
+
+    if (IS_ERR(f))
+        return false;
+    found = S_ISREG(file_inode(f)->i_mode);
+    filp_close(f, NULL);
+    return found;
+}
+
+/* firmware_class.path (the loader's custom first search directory, empty when unset) into buf; false when unset or
+ * unreadable. The parameter is the kernel's own, whoever reads it, as long as the file is sysfs's: it is read in the
+ * loader's view (`root`), else, when init has no /sys there, through the caller's; either way only from a file on
+ * sysfs (SYSFS_MAGIC), never from a file a process put at that path in another root. */
+static bool nv_rs_fw_custom_path(const struct path *root, char *buf, size_t len)
+{
+    static const char param[] = "/sys/module/firmware_class/parameters/path";
     struct file *f;
     loff_t pos = 0;
     ssize_t n;
 
-    f = filp_open("/sys/module/firmware_class/parameters/path", O_RDONLY, 0);
+    f = nv_rs_fw_open(root, param);
+    if (IS_ERR(f))
+        f = filp_open(param, O_RDONLY | O_NONBLOCK, 0);
     if (IS_ERR(f))
         return false;
+    if (file_inode(f)->i_sb->s_magic != SYSFS_MAGIC) {
+        filp_close(f, NULL);
+        return false;
+    }
     n = kernel_read(f, buf, len - 1, &pos);
     filp_close(f, NULL);
     if (n <= 0)
@@ -89,13 +230,6 @@ static bool nv_rs_fw_custom_path(char *buf, size_t len)
     return n > 0;
 }
 
-/* Whether a firmware file (path below the firmware directory, NUL-terminated) is installed, for
- * ga10x_gsp_rm=auto, without loading it. The directories are the ones request_firmware() reads directly, in its
- * order (fw_path[] of drivers/base/firmware_loader/main.c): firmware_class.path when set, then
- * /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware. Each is tried
- * with the file itself and the compressed forms this kernel's loader decompresses (.zst with
- * CONFIG_FW_LOADER_COMPRESS_ZSTD, .xz with CONFIG_FW_LOADER_COMPRESS_XZ, or with CONFIG_FW_LOADER_COMPRESS before
- * 5.19, which meant XZ only). */
 bool nv_rs_firmware_installed(const u8 *name);
 bool nv_rs_firmware_installed(const u8 *name)
 {
@@ -111,7 +245,7 @@ bool nv_rs_firmware_installed(const u8 *name)
     };
     const char *release = init_utsname()->release;
     char *full, *custom;
-    struct path path;
+    struct path root = {};
     bool found = false;
     size_t i, j;
 
@@ -124,7 +258,16 @@ bool nv_rs_firmware_installed(const u8 *name)
         kfree(custom);
         return false;
     }
-    if (!nv_rs_fw_custom_path(custom, PATH_MAX))
+#if defined(NV_RS_FW_SCOPED_INIT_FS)
+    /* nv_rs_fw_open() resolves under scoped_with_init_fs() */
+#elif defined(NV_RS_HAVE_USERSPACE_INIT_FS)
+    get_fs_root(userspace_init_fs, &root);
+#else
+    task_lock(&init_task);
+    get_fs_root(init_task.fs, &root);
+    task_unlock(&init_task);
+#endif
+    if (!nv_rs_fw_custom_path(&root, custom, PATH_MAX))
         custom[0] = '\0';
     for (i = 0; i < 5 && !found; i++) {
         for (j = 0; j < ARRAY_SIZE(suffixes) && !found; j++) {
@@ -152,12 +295,12 @@ bool nv_rs_firmware_installed(const u8 *name)
             }
             if (n >= PATH_MAX)
                 continue;
-            if (kern_path(full, LOOKUP_FOLLOW, &path) == 0) {
-                found = d_is_reg(path.dentry);
-                path_put(&path);
-            }
+            found = nv_rs_fw_file_exists(&root, full);
         }
     }
+#if !defined(NV_RS_FW_SCOPED_INIT_FS)
+    path_put(&root);
+#endif
     kfree(custom);
     kfree(full);
     return found;
@@ -217,6 +360,23 @@ void nv_rs_ga10x_xid(const u8 *line, u32 len)
 {
     if (line && len)
         pr_err("%.*s\n", (int)min_t(u32, len, 512), (const char *)line);
+}
+
+/*
+ * GSP-RM's TRIGGER_BUGCHECK (615.71.09 and later): osBugCheck -> os_bug_check (os-interface.c) panics the kernel with
+ * the bug code's text (OS_BUG_CHECK_BUGCODE_STR of the release, passed by the caller, at most 64 bytes).
+ */
+void nv_rs_ga10x_bug_check(struct nv_rs_pci *pci, u32 code, const u8 *text, u32 len);
+void nv_rs_ga10x_bug_check(struct nv_rs_pci *pci, u32 code, const u8 *text, u32 len)
+{
+    char why[65];
+    u32 n = text ? min_t(u32, len, sizeof(why) - 1) : 0;
+
+    if (n)
+        memcpy(why, text, n);
+    why[n] = '\0';
+    nv_rs_ga10x_error(pci, "GSP-RM: bugcheck requested (bug code)", code, 0, 0, 0);
+    panic("%s", why);
 }
 
 /* process context only */
@@ -313,7 +473,9 @@ struct nv_rs_ga10x_pci_info {
     u16 fhb_subdevice_id;
     u16 fhb_subvendor_id;
     u8 primary_vga;
-    u8 pad2[5];
+    u8 upstream_l1_supported;
+    u8 upstream_ltr_supported;
+    u8 pad2[3];
     u64 console_fb_size;
     u32 pf0_device_control2;
     u32 chipset_l1ss_enable;
@@ -355,6 +517,72 @@ static u32 nv_rs_ga10x_detect_hypervisor(void)
 #endif
 }
 
+/* Linux PCI identities in the GPU's domain. pci_get_device() consumes the
+ * previous reference. Keep the lowest BDF as clStoreBusTopologyCache does. */
+bool nv_rs_ga10x_bridge_subsystem(u32 domain, u16 vendor, u16 device,
+                                  u16 *subvendor, u16 *subdevice);
+bool nv_rs_ga10x_bridge_subsystem(u32 domain, u16 vendor, u16 device,
+                                  u16 *subvendor, u16 *subdevice)
+{
+    struct pci_dev *bridge = NULL;
+    u32 first = ~0U;
+
+    while ((bridge = pci_get_device(vendor, device, bridge))) {
+        if (pci_domain_nr(bridge->bus) != domain ||
+            (bridge->class >> 16) != PCI_BASE_CLASS_BRIDGE ||
+            pci_dev_id(bridge) >= first)
+            continue;
+        first = pci_dev_id(bridge);
+        *subvendor = bridge->subsystem_vendor;
+        *subdevice = bridge->subsystem_device;
+    }
+    return first != ~0U;
+}
+
+/* 580.178.04 chipset_pcie.c:1313-1356 and clCheckUpstreamLtrSupport.
+ * ASPM uses the immediate link. LTR must work on every hop to the root. */
+static void nv_rs_ga10x_upstream_ports(struct pci_dev *pdev, struct pci_dev *rp,
+                                       struct nv_rs_ga10x_pci_info *out)
+{
+    struct pci_dev *port = pci_upstream_bridge(pdev);
+    u32 link;
+
+    if (!port)
+        return;
+
+    out->upstream_address_valid = 1;
+    if (pcie_capability_read_dword(port, PCI_EXP_LNKCAP, &link) || link == ~0U)
+        link = 0;
+    out->upstream_l1_supported = !!(link & PCI_EXP_LNKCAP_ASPM_L1);
+
+    /* A PCIe-to-PCI bridge can leave the root unknown. R580 _nv049075rm
+     * +0x380 needs two valid, distinct port addresses before setting the
+     * GPU bridge and ASPM disable flags. The link's own L1 bit above is
+     * independent (_nv019462rm). See chipset_pcie.c:1218-1236,1312-1356. */
+    if (!rp)
+        return;
+    out->behind_bridge = port != rp;
+    if (out->behind_bridge) {
+        out->upstream_l0s_unsupported = !(link & PCI_EXP_LNKCAP_ASPM_L0S);
+        out->upstream_l1_unsupported = !out->upstream_l1_supported;
+    }
+
+    for (; port; port = pci_upstream_bridge(port)) {
+        u32 caps;
+        u16 control;
+
+        if (pcie_capability_read_dword(port, PCI_EXP_DEVCAP2, &caps) ||
+            caps == ~0U || !(caps & PCI_EXP_DEVCAP2_LTR) ||
+            pcie_capability_read_word(port, PCI_EXP_DEVCTL2, &control) ||
+            control == 0xffff || !(control & PCI_EXP_DEVCTL2_LTR_EN))
+            return;
+        if (port == rp) {
+            out->upstream_ltr_supported = 1;
+            return;
+        }
+    }
+}
+
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out);
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out)
 {
@@ -387,25 +615,6 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     if (pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP, &devcap) == 0)
         out->flr_supported = (devcap & PCI_EXP_DEVCAP_FLR) ? 1u : 0u;
     out->bar0_64b = (pci_resource_flags(pdev, 0) & IORESOURCE_MEM_64) ? 1u : 0u;
-    if (pdev->bus && pdev->bus->self) {
-        struct pci_dev *bridge = pdev->bus->self;
-        bool intervening_bridge =
-            !pci_is_pcie(bridge) || (pci_pcie_type(bridge) != PCI_EXP_TYPE_ROOT_PORT);
-        out->behind_bridge = 1u;
-        out->upstream_address_valid = 1u;
-        /* Match chipset_pcie.c:1313-1356: only derive upstream ASPM disable flags
-         * when an intervening bridge/switch separates the root port from the GPU. */
-        if (intervening_bridge) {
-            u32 up_lnkcap = 0;
-            if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &up_lnkcap) == 0) {
-                out->upstream_l0s_unsupported = (up_lnkcap & 0x400u) ? 0u : 1u;
-                out->upstream_l1_unsupported = (up_lnkcap & 0x800u) ? 0u : 1u;
-            } else {
-                out->upstream_l0s_unsupported = 1u;
-                out->upstream_l1_unsupported = 1u;
-            }
-        }
-    }
     fhb = pci_get_domain_bus_and_slot(pci_domain_nr(pdev->bus), 0, PCI_DEVFN(0, 0));
     if (fhb) {
         out->fhb_device_id = fhb->device;
@@ -444,6 +653,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
             out->pcie_atomics_cpl_dev_cap_mask = cpl;
         }
         rp = pcie_find_root_port(pdev);
+        nv_rs_ga10x_upstream_ports(pdev, rp, out);
         if (rp) {
 #ifdef PCI_EXT_CAP_ID_L1SS
             int l1ss = pci_find_ext_capability(rp, PCI_EXT_CAP_ID_L1SS);
@@ -674,11 +884,12 @@ static u32 nv_rs_read_pcie_link_ctrl_status(struct pci_dev *dev)
  * `kernel_bif.c:1256-1312, 1583-1675`): the GPU's own and, for ROOT/DOWNSTREAM indices
  * without a BR03/BR04, the root port's: `objClFindRootPort` walks the upstream bridges,
  * skipping those without a PCIe capability, until a root port. 0 for a register that
- * cannot be read. Read-only config cycles. */
+ * cannot be read. Read-only config cycles. `irq` is the device's Linux interrupt number
+ * (`NV2080_CTRL_BUS_INFO_INDEX_INTLINE`). */
 void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
-                           u32 *gpu_ctrl_status, u32 *root_ctrl_status);
+                           u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq);
 void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
-                           u32 *gpu_ctrl_status, u32 *root_ctrl_status)
+                           u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
     struct pci_dev *up;
@@ -691,8 +902,12 @@ void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
         *gpu_ctrl_status = 0;
     if (root_ctrl_status)
         *root_ctrl_status = 0;
+    if (irq)
+        *irq = 0;
     if (!pdev || nv_rs_pci_is_removed(pci))
         return;
+    if (irq)
+        *irq = pdev->irq;
     if (gpu && pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, gpu) != 0)
         *gpu = 0;
     if (gpu_ctrl_status)

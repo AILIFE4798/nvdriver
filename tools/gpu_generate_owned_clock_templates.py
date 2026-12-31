@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Immutable original clock templates and exact native constructor identities."""
 from pathlib import Path
-import argparse, hashlib, json, os, re, shutil, subprocess
+import argparse, hashlib, json, os, re, runpy, shutil, subprocess
 
 
 def find_rm_object():
@@ -27,22 +27,29 @@ def find_rustfmt(repo_root):
     rustup = shutil.which('rustup')
     if rustup:
         rustup = os.path.abspath(rustup)
-        res = subprocess.run([rustup, 'which', 'rustfmt'], cwd=str(repo_root), capture_output=True, text=True)
+        res = subprocess.run(
+            [rustup, 'which', 'rustfmt'],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
         if res.returncode == 0 and res.stdout.strip():
             return Path(res.stdout.strip())
     which = shutil.which('rustfmt')
     if which:
         return Path(which)
     channel = re.search(r'channel\s*=\s*"([^"]+)"', (repo_root / 'rust-toolchain.toml').read_text())[1]
-    rustup_home = Path(os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
-    return rustup_home / 'toolchains' / f'{channel}-x86_64-unknown-linux-gnu/bin/rustfmt'
+    paths = runpy.run_path(str(Path(__file__).resolve().with_name('_clock_rustfmt.py')))
+    return paths['pinned_rustfmt'](channel)
 
 
 def main(argv=None):
     try:
         from elftools.elf.elffile import ELFFile
     except ImportError as error:
-        raise SystemExit(f'pyelftools is required: {error}')
+        raise SystemExit(f'pyelftools is required: {error}') from error
     r = Path(__file__).resolve().parent.parent
     p = argparse.ArgumentParser()
     p.add_argument('--check', action='store_true')
@@ -115,7 +122,14 @@ def main(argv=None):
             'limits': 'Original immutable headers only. Constructed object/owner state and all missing services remain required.',
         }
     rustfmt = find_rustfmt(r)
-    code = subprocess.run([str(rustfmt), '--edition', '2024'], input=code, text=True, capture_output=True, check=True).stdout
+    code = subprocess.run(
+        [str(rustfmt), '--edition', '2024'],
+        input=code,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=60,
+    ).stdout
     for out, text in [
         (r / 'src/nvidia/src/gpu/clock_owned_templates.rs', code),
         (r / 'reports/gpu-clock-owned-templates.json', json.dumps(report, indent=2) + '\n'),

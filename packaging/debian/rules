@@ -1,0 +1,35 @@
+#!/usr/bin/make -f
+include /usr/share/dpkg/pkg-info.mk
+
+PKG := nvdriver-dkms
+SRC_DEST := debian/$(PKG)/usr/src/nvdriver-$(DEB_VERSION_UPSTREAM)
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+	# DKMS manages per-kernel builds and cleaning; avoid invoking upstream
+	# make clean, which requires host kernel headers.
+	rm -f debian/nvdriver-dkms.dkms debian/nvdriver-dkms.dkms.tmp debian/70-nvdriver.rules debian/70-nvdriver.rules.tmp
+
+override_dh_auto_build:
+	# DKMS compiles modules against each target kernel at install time.
+
+override_dh_auto_test:
+	# Kernel module compilation and checks run per target kernel via DKMS.
+
+override_dh_auto_install:
+	install -d -m 0755 $(SRC_DEST) $(SRC_DEST)/tools $(SRC_DEST)/reports
+	install -m 0644 Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml $(SRC_DEST)/
+	cp -a src kernel-open $(SRC_DEST)/
+	find $(SRC_DEST) \( -name target -o -name .git \) -prune -exec rm -rf {} +
+	find $(SRC_DEST) -type f \( -name '*.o' -o -name '*.ko' -o -name '*.a' -o -name '*.rlib' -o -name '*.mod' -o -name '*.mod.c' -o -name '*.cmd' -o -name '*.o.d' -o -name '*.o_binary' -o -name 'Module.symvers' -o -name 'modules.order' \) -delete
+	install -m 0755 tools/check_kernel_module.py tools/check_uvm_symbol_conformance.py tools/check_modeset_symbol_conformance.py tools/timer-timeout-build-product.py tools/prepare_kernel_archive.py $(SRC_DEST)/tools/
+	install -m 0644 tools/bridge_modversions.py tools/stock_abi.py $(SRC_DEST)/tools/
+	bash tools/generate_package_udev_rules.sh > debian/70-nvdriver.rules.tmp && mv debian/70-nvdriver.rules.tmp debian/70-nvdriver.rules
+	install -D -m 0644 debian/70-nvdriver.rules debian/$(PKG)/usr/lib/udev/rules.d/70-nvdriver.rules
+	install -D -m 0644 debian/nvdriver.conf debian/$(PKG)/etc/modprobe.d/nvdriver.conf
+
+override_dh_dkms:
+	awk 'BEGIN { replaced = 0 } /^PACKAGE_VERSION=/ { print "PACKAGE_VERSION=\"#MODULE_VERSION#\""; replaced++; next } { print } END { if (replaced != 1) exit 1 }' dkms.conf > debian/nvdriver-dkms.dkms.tmp && mv debian/nvdriver-dkms.dkms.tmp debian/nvdriver-dkms.dkms
+	dh_dkms -V $(DEB_VERSION_UPSTREAM)

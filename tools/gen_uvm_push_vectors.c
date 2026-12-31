@@ -1,12 +1,14 @@
 /*
  * C oracle for src/nvidia/src/gpu/uvm_push.rs: the methods stock nvidia-uvm 620.73.04 pushes on an Ada (AD10x)
- * copy-engine channel (CE class AMPERE_DMA_COPY_B 0xC7B5, host class AMPERE_CHANNEL_GPFIFO_A 0xC56F), its GPFIFO
+ * copy-engine channel (CE class AMPERE_DMA_COPY_B 0xC7B5, host class AMPERE_CHANNEL_GPFIFO_A 0xC56F), the copies,
+ * memsets and CE semaphore releases it pushes on a Turing one (TURING_DMA_COPY_A 0xC5B5), its GPFIFO
  * entries, its tracking-semaphore extension and its free-GPFIFO-entry count, computed by the stock functions
  * themselves.
  *
  * Run it through tools/gen_uvm_push_vectors.py, never by hand. That driver
  * - resolves the Ada HAL from uvm_hal.c's ce_table / host_table (AMPERE_DMA_COPY_B and AMPERE_CHANNEL_GPFIFO_A with
- *   their parents, as ops_init_from_parent fills them) into uvm_ada_hal.h (one ADA_CE_* / ADA_HOST_* macro per op);
+ *   their parents, as ops_init_from_parent fills them) into uvm_oracle_hal.h (one ORACLE_CE_* / ADA_HOST_* macro per
+ *   op), and for a second oracle (UVM_ORACLE_TURING_CE) the Turing CE HAL (TURING_DMA_COPY_A);
  * - extracts, verbatim, every function those ops name and the static helpers they call from uvm_turing_ce.c,
  *   uvm_ampere_ce.c, uvm_turing_host.c, uvm_ampere_host.c and uvm_hal.c, one translation unit per stock file (so
  *   uvm_turing_ce.c's and uvm_ampere_ce.c's static ce_aperture stay apart), plus update_completed_value_locked
@@ -316,26 +318,32 @@ static NvU32 uvm_gpu_semaphore_get_payload(uvm_gpu_semaphore_t *semaphore)
 
 /* ---- the oracle ---- */
 
-/* The Ada HAL ops, resolved from uvm_hal.c by the driver: ADA_CE_<op> and ADA_HOST_<op>. */
-#include "uvm_ada_hal.h"
+/* The HAL ops, resolved from uvm_hal.c by the driver: ORACLE_CE_<op> and ADA_HOST_<op>. */
+#include "uvm_oracle_hal.h"
 
 /* uvm_gpu_semaphore.c's update_completed_value_locked and uvm_channel.c's channel_get_available_gpfifo_entries
  * (both static there, so compiled into this translation unit): written by the driver */
 #include "uvm_stock_main.h"
 
-/* AMPERE_DMA_COPY_B: the CE class RM reports for AD10x (rm_info.ceClass) */
-#define ADA_CE_CLASS 0xC7B5
+/* The CE class RM reports (rm_info.ceClass) is ORACLE_CE_CLASS, also written by the driver: AMPERE_DMA_COPY_B for
+ * AD10x or, with UVM_ORACLE_TURING_CE, TURING_DMA_COPY_A for TU10x. That second build prints only the CE ops whose
+ * LAUNCH_DMA has the HAL's plc_mode, as TURING_*. */
+#ifdef UVM_ORACLE_TURING_CE
+#define PREFIX "TURING_"
+#else
+#define PREFIX ""
+#endif
 
-static uvm_ce_hal_t ada_ce_hal = {
-    .semaphore_target_is_valid = ADA_CE_semaphore_target_is_valid,
-    .plc_mode = ADA_CE_plc_mode,
-    .memcopy_copy_type = ADA_CE_memcopy_copy_type,
-    .memcopy_is_valid = ADA_CE_memcopy_is_valid,
-    .memcopy_patch_src = ADA_CE_memcopy_patch_src,
-    .phys_mode = ADA_CE_phys_mode,
-    .offset_out = ADA_CE_offset_out,
-    .offset_in_out = ADA_CE_offset_in_out,
-    .memset_is_valid = ADA_CE_memset_is_valid,
+static uvm_ce_hal_t ce_hal = {
+    .semaphore_target_is_valid = ORACLE_CE_semaphore_target_is_valid,
+    .plc_mode = ORACLE_CE_plc_mode,
+    .memcopy_copy_type = ORACLE_CE_memcopy_copy_type,
+    .memcopy_is_valid = ORACLE_CE_memcopy_is_valid,
+    .memcopy_patch_src = ORACLE_CE_memcopy_patch_src,
+    .phys_mode = ORACLE_CE_phys_mode,
+    .offset_out = ORACLE_CE_offset_out,
+    .offset_in_out = ORACLE_CE_offset_in_out,
+    .memset_is_valid = ORACLE_CE_memset_is_valid,
 };
 
 static uvm_host_hal_t ada_host_hal = {
@@ -347,9 +355,9 @@ static uvm_host_hal_t ada_host_hal = {
 };
 
 static uvm_parent_gpu_t parent = {
-    .ce_hal = &ada_ce_hal,
+    .ce_hal = &ce_hal,
     .host_hal = &ada_host_hal,
-    .rm_info = { .ceClass = ADA_CE_CLASS },
+    .rm_info = { .ceClass = ORACLE_CE_CLASS },
     .smc = { .enabled = false },
 };
 
@@ -415,6 +423,7 @@ int main(void)
 {
     size_t i, j, k, l, m;
 
+#ifndef UVM_ORACLE_TURING_CE
     printf("// Flags: bit %d CE_NEXT_PIPELINED, bit %d NEXT_MEMBAR_NONE, bit %d NEXT_MEMBAR_GPU (uvm_push_flag_t).\n",
            UVM_PUSH_FLAG_CE_NEXT_PIPELINED, UVM_PUSH_FLAG_NEXT_MEMBAR_NONE, UVM_PUSH_FLAG_NEXT_MEMBAR_GPU);
     printf("// Address kinds: 0 virtual, 1 VID, 2 SYS. Membar: %d NONE, %d GPU, %d SYS (uvm_membar_t).\n",
@@ -422,32 +431,35 @@ int main(void)
     printf("// Words a push skips (NOP data) hold the fill word.\n\n");
     printf("pub(super) const FILL: u32 = 0x%08x;\n", FILL);
     printf("pub(super) const MAX_PUSH_DWORDS: usize = %d;\n", UVM_MAX_PUSH_SIZE / 4);
-    printf("pub(super) const CE_CLASS: u32 = 0x%x;\n\n", ADA_CE_CLASS);
+#endif
+    printf("pub(super) const " PREFIX "CE_CLASS: u32 = 0x%x;\n\n", ORACLE_CE_CLASS);
 
     /* ce_hal->init: SET_OBJECT of the CE class */
     begin(0);
-    ADA_CE_init(&push);
-    printf("pub(super) const CE_INIT: &[u32] = ");
+    ORACLE_CE_init(&push);
+    printf("pub(super) const " PREFIX "CE_INIT: &[u32] = ");
     words();
     printf(";\n\n");
 
+#ifndef UVM_ORACLE_TURING_CE
     /* host_hal->init: SET_OBJECT GP100_UVM_SW on a CE channel */
     begin(0);
     ADA_HOST_init(&push);
     printf("pub(super) const HOST_INIT: &[u32] = ");
     words();
     printf(";\n\n");
+#endif
 
     /* ce_hal->semaphore_release: (va, payload, flags, flags after, words) */
     {
         static const NvU64 vas[] = { 0x0, 0x1234, 0x1200000010ull, 0xfffffffff0ull, 0x1ffff12345670ull };
         static const NvU32 payloads[] = { 0, 1, 0xdeadbeef };
-        printf("pub(super) const CE_SEMAPHORE_RELEASE: &[(u64, u32, u8, u8, &[u32])] = &[\n");
+        printf("pub(super) const " PREFIX "CE_SEMAPHORE_RELEASE: &[(u64, u32, u8, u8, &[u32])] = &[\n");
         for (i = 0; i < N(vas); i++)
             for (j = 0; j < N(payloads); j++)
                 for (k = 0; k < N(flag_sets); k++) {
                     begin(flag_sets[k]);
-                    ADA_CE_semaphore_release(&push, vas[i], payloads[j]);
+                    ORACLE_CE_semaphore_release(&push, vas[i], payloads[j]);
                     printf("    (0x%llx, 0x%x, 0x%x, 0x%lx, ", (unsigned long long)vas[i], payloads[j], flag_sets[k],
                            push.flags[0]);
                     words();
@@ -456,13 +468,14 @@ int main(void)
         printf("];\n\n");
     }
 
+#ifndef UVM_ORACLE_TURING_CE
     /* ce_hal->offset_out, offset_in_out */
     {
         static const NvU64 offs[] = { 0x0, 0xfedcba98ull, 0x123456789abcull, 0x1ffffffffffffull };
         printf("pub(super) const OFFSET_OUT: &[(u64, &[u32])] = &[\n");
         for (i = 0; i < N(offs); i++) {
             begin(0);
-            ADA_CE_offset_out(&push, offs[i]);
+            ORACLE_CE_offset_out(&push, offs[i]);
             printf("    (0x%llx, ", (unsigned long long)offs[i]);
             words();
             printf("),\n");
@@ -472,20 +485,21 @@ int main(void)
         for (i = 0; i < N(offs); i++)
             for (j = 0; j < N(offs); j++) {
                 begin(0);
-                ADA_CE_offset_in_out(&push, offs[i], offs[j]);
+                ORACLE_CE_offset_in_out(&push, offs[i], offs[j]);
                 printf("    (0x%llx, 0x%llx, ", (unsigned long long)offs[i], (unsigned long long)offs[j]);
                 words();
                 printf("),\n");
             }
         printf("];\n\n");
     }
+#endif
 
     /* ce_hal->memcopy: ((dst kind, dst), (src kind, src), size, flags, flags after, words) */
     {
         static const NvU64 dsts[] = { 0x5ff200000ull, 0x1234567000ull };
         static const NvU64 srcs[] = { 0x7f0012345000ull, 0x2000 };
         static const NvU64 sizes[] = { 0, 4, 0x1000, 0x200000, 0xffffffffull, 0x100000000ull, 0x200000005ull };
-        printf("pub(super) const MEMCOPY: &[((u8, u64), (u8, u64), u64, u8, u8, &[u32])] = &[\n");
+        printf("pub(super) const " PREFIX "MEMCOPY: &[((u8, u64), (u8, u64), u64, u8, u8, &[u32])] = &[\n");
         for (i = 0; i < 3; i++)
             for (j = 0; j < 3; j++)
                 for (k = 0; k < N(sizes); k++)
@@ -494,7 +508,7 @@ int main(void)
                             m = (i + j + k + l) % 2;
                             NvU64 d = dsts[m], s = srcs[m];
                             begin(flag_sets[l]);
-                            ADA_CE_memcopy(&push, address(i, d), address(j, s), sizes[k]);
+                            ORACLE_CE_memcopy(&push, address(i, d), address(j, s), sizes[k]);
                             printf("    ((%zu, 0x%llx), (%zu, 0x%llx), 0x%llx, 0x%x, 0x%lx, ", i,
                                    (unsigned long long)d, j, (unsigned long long)s, (unsigned long long)sizes[k],
                                    flag_sets[l], push.flags[0]);
@@ -513,14 +527,14 @@ int main(void)
         static const NvU64 sizes1[] = { 1, 0x1000, 0xffffffffull, 0x100000003ull };
         static const NvU64 sizes4[] = { 4, 0x1000, 0x3fffffffcull, 0x400000000ull, 0x40000000cull };
         static const NvU64 sizes8[] = { 8, 0x1000, 0x200000, 0x7fffffff8ull, 0x800000000ull, 0x800000018ull };
-        printf("pub(super) const MEMSET: &[(u8, (u8, u64), u64, u64, u8, u8, &[u32])] = &[\n");
+        printf("pub(super) const " PREFIX "MEMSET: &[(u8, (u8, u64), u64, u64, u8, u8, &[u32])] = &[\n");
         for (i = 0; i < 3; i++)
             for (j = 0; j < N(dsts); j++)
                 for (k = 0; k < N(values); k++)
                     for (l = (i + j + k) % 2; l < N(flag_sets); l += 2) {
                         for (m = 0; m < N(sizes1); m++) {
                             begin(flag_sets[l]);
-                            ADA_CE_memset_1(&push, address(i, dsts[j]), (NvU8)values[k], sizes1[m]);
+                            ORACLE_CE_memset_1(&push, address(i, dsts[j]), (NvU8)values[k], sizes1[m]);
                             printf("    (1, (%zu, 0x%llx), 0x%llx, 0x%llx, 0x%x, 0x%lx, ", i,
                                    (unsigned long long)dsts[j], (unsigned long long)(NvU8)values[k],
                                    (unsigned long long)sizes1[m], flag_sets[l], push.flags[0]);
@@ -529,7 +543,7 @@ int main(void)
                         }
                         for (m = 0; m < N(sizes4); m++) {
                             begin(flag_sets[l]);
-                            ADA_CE_memset_4(&push, address(i, dsts[j]), (NvU32)values[k], sizes4[m]);
+                            ORACLE_CE_memset_4(&push, address(i, dsts[j]), (NvU32)values[k], sizes4[m]);
                             printf("    (4, (%zu, 0x%llx), 0x%llx, 0x%llx, 0x%x, 0x%lx, ", i,
                                    (unsigned long long)dsts[j], (unsigned long long)(NvU32)values[k],
                                    (unsigned long long)sizes4[m], flag_sets[l], push.flags[0]);
@@ -538,7 +552,7 @@ int main(void)
                         }
                         for (m = 0; m < N(sizes8); m++) {
                             begin(flag_sets[l]);
-                            ADA_CE_memset_8(&push, address(i, dsts[j]), values[k], sizes8[m]);
+                            ORACLE_CE_memset_8(&push, address(i, dsts[j]), values[k], sizes8[m]);
                             printf("    (8, (%zu, 0x%llx), 0x%llx, 0x%llx, 0x%x, 0x%lx, ", i,
                                    (unsigned long long)dsts[j], (unsigned long long)values[k],
                                    (unsigned long long)sizes8[m], flag_sets[l], push.flags[0]);
@@ -549,6 +563,7 @@ int main(void)
         printf("];\n\n");
     }
 
+#ifndef UVM_ORACLE_TURING_CE
     /* host_hal->wait_for_idle, membar_sys, membar_gpu */
     begin(0);
     ADA_HOST_wait_for_idle(&push);
@@ -774,6 +789,7 @@ int main(void)
         }
         printf("];\n");
     }
+#endif
     return 0;
 }
 

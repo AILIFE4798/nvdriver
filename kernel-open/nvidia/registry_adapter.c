@@ -31,7 +31,7 @@ MODULE_PARM_DESC(registry_dwords,"Global registry DWORD configuration key=value;
 module_param_named(NVreg_RegistryDwords,registry_dwords,charp,0400);
 module_param_named(NVreg_RegistryDwordsPerDevice,registry_dwords_per_device,charp,0400);
 MODULE_PARM_DESC(NVreg_RegistryDwordsPerDevice,
-                 "Per-PCI-function EnableMSI override for cold interrupt selection");
+                 "Per-PCI-function registry DWORD configuration (pci=DDDD:BB:DD.F;key=value;...) for cold interrupt selection and GSP-RM");
 module_param_named(NVreg_EnableMSI,enable_msi,uint,0400);
 MODULE_PARM_DESC(NVreg_EnableMSI,"Default cold interrupt policy (1 enables MSI/MSI-X selection)");
 

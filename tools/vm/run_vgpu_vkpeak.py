@@ -274,21 +274,18 @@ def collect_9p_kmods(kver: str, kmods_dir: Path) -> list[str]:
         if not src.is_file():
             raise FileNotFoundError(f"Missing kernel module: {src}")
         name = src.name
-        if name.endswith(".ko.zst"):
-            out_name = name[:-4]
+        decompressors = (
+            (".ko.zst", 4, ["zstd", "-d", "-c"]),
+            (".ko.xz", 3, ["xz", "-d", "-c"]),
+            (".ko.gz", 3, ["gzip", "-d", "-c"]),
+        )
+        matched = next(((trim, cmd) for suffix, trim, cmd in decompressors if name.endswith(suffix)), None)
+        if matched is not None:
+            trim, cmd = matched
+            out_name = name[:-trim]
             out_path = kmods_dir / out_name
             with out_path.open("wb") as out_f:
-                subprocess.run(["zstd", "-d", "-c", str(src)], stdout=out_f, check=True)
-        elif name.endswith(".ko.xz"):
-            out_name = name[:-3]
-            out_path = kmods_dir / out_name
-            with out_path.open("wb") as out_f:
-                subprocess.run(["xz", "-d", "-c", str(src)], stdout=out_f, check=True)
-        elif name.endswith(".ko.gz"):
-            out_name = name[:-3]
-            out_path = kmods_dir / out_name
-            with out_path.open("wb") as out_f:
-                subprocess.run(["gzip", "-d", "-c", str(src)], stdout=out_f, check=True)
+                subprocess.run([*cmd, str(src)], stdout=out_f, check=True, timeout=60)
         else:
             out_name = name
             shutil.copy2(src, kmods_dir / out_name)
@@ -1330,7 +1327,13 @@ else
             break
         fi
         if grep -qiE "Failed to find specified window system|Failed to find window system|Failed to find usable window system|No such window system|ExtensionNotPresent|VK_EXT_headless_surface|IncompatibleDisplay|no display|0 display|not supported|not present" /tmp/vkmark_out.txt; then
-            VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
+            # Match a measured scene as in parse_vkmark. Still try the next
+            # backend, but a later extension failure cannot justify a skip.
+            if grep -qE '^[[:space:]]*\\[[^]]+\\].*:[[:space:]]*FPS:[[:space:]]*[0-9]+([.][0-9]+)?[[:space:]]*FrameTime:[[:space:]]*[0-9]+([.][0-9]+)?[[:space:]]*ms' /tmp/vkmark_out.txt; then
+                VKMARK_HAD_EXEC_ERROR=1
+            else
+                VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
+            fi
             continue
         fi
         VKMARK_HAD_EXEC_ERROR=1
@@ -1795,7 +1798,7 @@ def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
             listed_device = m_dev.group(1).strip()
             continue
         m = re.match(
-            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GIOPS|GB/s|GBPS)\b",
+            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GIOPS|GB/s|GBPS)$",
             s,
             flags=re.IGNORECASE,
         )

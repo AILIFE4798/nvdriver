@@ -54,6 +54,20 @@ pub enum Eng {
     Reported(ReportedEngine),
 }
 
+impl Eng {
+    /// Indexed engines with a live topology check for R580 GET_ENGINE_CLASSLIST.
+    /// GR0 and SW have unconditional rows. Other engine queries keep their fallback.
+    pub fn r580_class_query_instance(self) -> Option<u32> {
+        match self {
+            Self::Ce(t) | Self::Nvdec(t) | Self::Nvenc(t) | Self::Nvjpeg(t) | Self::Ofa(t) => {
+                Some(t)
+            }
+            Self::Sec2 => Some(SEC2),
+            _ => None,
+        }
+    }
+}
+
 /// Known GSP report sources for class-list filtering, not activation evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportedEngine {
@@ -109,10 +123,7 @@ pub fn boot_class_list_probe(
     let Some(b) = reply.filter(|_| status == 0) else {
         return Ok(None);
     };
-    let word = |i: usize| {
-        b.get(4 * i..4 * i + 4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-    };
+    let word = |i: usize| crate::le::get::u32(b, 4 * i);
     let n = (word(0).unwrap_or(0) as usize).min(CLASSLIST_MAX);
     Ok(Some((1..=n).any(|i| word(i) == Some(PMU_CLASS))))
 }
@@ -149,6 +160,22 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         }
         Eng::Reported(report) => report.present(engines),
     }
+}
+
+/// The R580 firmware list can include classes owned solely by GSP or OBJVMMU.
+/// Use the CPU database's unconditional removals only for those engines. Keep
+/// unknown classes and classes shared with any other engine in firmware order.
+pub fn retain_580_firmware_class(db: &[(u32, Eng)], engines: &impl Engines, class: u32) -> bool {
+    let mut found = false;
+    for &(id, eng) in db {
+        if id == class {
+            if !matches!(eng, Eng::Gsp | Eng::Vmmu) || kept(eng, engines) {
+                return true;
+            }
+            found = true;
+        }
+    }
+    !found
 }
 
 /// `gpuGetClassList(.., ENG_INVALID)` over `db` with the removals above, into `out`. Returns the number of
@@ -249,7 +276,11 @@ pub fn chip_db(
 /// Exact chips whose existing local class-list route is retained. This
 /// records dispatch policy, not a physical qualification certificate. New
 /// entries require review of class/report semantics and normal validation.
-pub const LOCAL_CLASS_CHIPS: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+/// - `0x192..=0x197`: Ada Lovelace (`AD102`, `AD103`, `AD104`, `AD106`, `AD107`)
+/// - `0x1b2..=0x1b7`: Blackwell GeForce/RTX PRO (`GB202`, `GB203`, `GB205`, `GB206`, `GB207`)
+pub const LOCAL_CLASS_CHIPS: &[u32] = &[
+    0x192, 0x193, 0x194, 0x196, 0x197, 0x1b2, 0x1b3, 0x1b5, 0x1b6, 0x1b7,
+];
 
 /// Metadata and dispatch permission are intentionally separate. The caller
 /// supplies the reviewed allowlist; no chip is admitted by metadata alone.

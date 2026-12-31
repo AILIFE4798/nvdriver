@@ -3,9 +3,14 @@
 //!
 //! Only strictly GPU-lifetime-immutable controls (or immutable `GET_INFO` indices) with
 //! `accessRight == 0` are cached, after all host-side patches (`kernel_view`,
-//! `patch_fb_caps_gsp`, `answer_cpu_rm_entries`) have been applied. Valid all-zero.
+//! `patch_device_caps_gsp`, `answer_cpu_rm_entries`) have been applied. Valid all-zero.
 
 use crate::le::idx;
+use crate::rmapi::r620_translate::{
+    CMD_GPU_QUERY_ECC_STATUS, ECC_TAIL_BYTES, SIZE_580_GPU_ECC_STATUS, SIZE_595_GPU_ECC_STATUS,
+    SIZE_620_GPU_ECC_STATUS,
+};
+use crate::rmapi::status::NOT_SUPPORTED;
 
 const WHOLE_SLOTS: usize = 48;
 const WHOLE_MAX_BYTES: usize = 512;
@@ -16,7 +21,7 @@ const LARGE_MAX_BYTES: usize = 2048;
 const INFO_SLOTS: usize = 320;
 const MAX_INFO_STAGED: usize = 128;
 const NVLINK_HDR_BYTES: usize = 40;
-/// Sentinel `pre_key` value indicating a conditional whole-reply control satisfied its input
+/// Sentinel `pre_key` value indicating a conditional whole-reply control ([`whole_has_input`]) satisfied its input
 /// pre-condition before the RPC (e.g. `0x0080_1109` / `0x2080_1227` with `bCapsPopulated == 0`).
 const WHOLE_PRE_OK: u64 = 0x5748_4f4c_455f_4f4b;
 
@@ -137,12 +142,40 @@ enum MigState {
     /// MIG/SMC mode has not yet been confirmed on this GPU (valid all-zero default).
     /// MIG-sensitive shared cache entries stay ineligible until MIG is confirmed disabled.
     Unknown = 0,
-    /// Confirmed MIG unsupported (`0x2a == 0`) or disabled (`0x2a == 2`) with no MIG
-    /// activation seen since load.
+    /// Confirmed MIG unsupported ([`RmCtrlCache::note_mig_disabled`] at boot, `0x2a == 0`) or
+    /// disabled (`0x2a == 2`) with no MIG activation seen since load.
     Disabled = 1,
     /// Latched when MIG is observed active/pending (`0x2a` not in `{0, 2}`) or a MIG
     /// partition/mode control is executed; never returns to `Disabled`.
     Active = 2,
+}
+
+/// What [`RmCtrlCache::lookup`] knows about a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// Answered without an RPC: the status to return. With status 0 the reply is in `params`.
+    Answer(u32),
+    /// GSP-RM has to be asked. Holds the request key for [`RmCtrlCache::note_answer`], taken
+    /// before the reply overwrites `params`.
+    Miss(Option<u64>),
+}
+
+/// `NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS` on a subdevice: the control the ECC rules (stock divergences SD-59 and SD-60)
+/// are about.
+const fn is_ecc_query(class: u32, cmd: u32) -> bool {
+    class == 0x2080 && cmd == CMD_GPU_QUERY_ECC_STATUS
+}
+
+/// What GSP-RM said to an ECC query ([`is_ecc_query`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EccAnswer {
+    /// `NV_ERR_NOT_SUPPORTED`.
+    Refused,
+    /// Every unit has ECC disabled and zero counts ([`ecc_status_all_disabled`]).
+    Disabled,
+    /// ECC is enabled somewhere, a count is not zero, the reply is unknown, or it names another key than its request
+    /// ([`ecc_block_key`]; not checked for a request without a key): valid for this one request.
+    Live,
 }
 
 /// Fixed-capacity per-GPU RM control cache (valid all-zero, zero heap allocation).
@@ -161,9 +194,13 @@ pub struct RmCtrlCache {
     nvlink_nolink_hdr: [u8; NVLINK_HDR_BYTES],
     nvlink_nolink_len: u16,
     nvlink_nolink_valid: bool,
-    /// Tri-state MIG/SMC observation gate (0 = `Unknown` so all-zero initialization is safe
-    /// and never assumes MIG is disabled before `0x2080_0102` index `0x2a` confirms it).
+    /// Tri-state MIG/SMC gate (0 = `Unknown`, so all-zero initialization is safe): MIG is never taken to be off
+    /// before boot ([`RmCtrlCache::note_mig_disabled`]) or an answer to `0x2080_0102` index `0x2a` confirms it.
     mig_state: MigState,
+    /// Bit per `flags` (< 8) for which GSP-RM refused `0x2080_012f` (`QUERY_ECC_STATUS`, default
+    /// `grRouteInfo == 0`) with `NV_ERR_NOT_SUPPORTED` (`0x56`). Kept until a later answer
+    /// contradicts it ([`RmCtrlCache::note_answer`]): enabling ECC requires a GPU reset.
+    ecc_status_unsupported_mask: u8,
 }
 
 impl Default for RmCtrlCache {
@@ -193,6 +230,7 @@ impl RmCtrlCache {
             nvlink_nolink_len: 0,
             nvlink_nolink_valid: false,
             mig_state: MigState::Unknown,
+            ecc_status_unsupported_mask: 0,
         }
     }
 
@@ -201,8 +239,9 @@ impl RmCtrlCache {
         self.mig_state == MigState::Disabled
     }
 
+    /// MIG is off or does not exist on this GPU. Does not undo [`Self::note_mig_active`].
     #[inline]
-    fn note_mig_disabled(&mut self) {
+    pub fn note_mig_disabled(&mut self) {
         if self.mig_state == MigState::Unknown {
             self.mig_state = MigState::Disabled;
         }
@@ -258,16 +297,68 @@ impl RmCtrlCache {
         false
     }
 
-    /// Stores a successful (`status == 0`, full `copied_back`) whole-reply or keyed-reply result.
+    /// The one place where the cache learns GSP-RM's answer to a forwarded control. Every route calls it with the RM
+    /// status and, when the whole parameter block came back, the reply (`None`: missing, short or unreadable). It
+    /// applies every rule on what may be kept and what a new answer drops. A transport failure is no answer. Only an
+    /// ECC query has a rule for a failure, so a route that cannot carry one may leave failures out.
+    ///
+    /// `key_before` is the key of [`Lookup::Miss`]. A reply that names another key answers no later request. For
+    /// `0x0080_0292` (`GET_CLASSLIST_V2`) the unused trailing `classList[numClasses..]` slots of the live `reply` are
+    /// zeroed as well, so that a miss answers like a later hit; the live bytes of every other reply stay as they are.
     #[inline(never)]
-    pub fn store(&mut self, class: u32, cmd: u32, key_before: Option<u64>, params: &[u8]) {
+    pub fn note_answer(
+        &mut self,
+        class: u32,
+        cmd: u32,
+        key_before: Option<u64>,
+        status: u32,
+        reply: Option<&mut [u8]>,
+    ) {
+        if is_ecc_query(class, cmd) {
+            let answer = match (status, reply.as_deref()) {
+                (0, Some(params))
+                    if ecc_status_all_disabled(params)
+                        && (key_before.is_none() || ecc_block_key(params) == key_before) =>
+                {
+                    EccAnswer::Disabled
+                }
+                (0, _) => EccAnswer::Live,
+                (st, _) if st == NOT_SUPPORTED.0 => EccAnswer::Refused,
+                _ => return,
+            };
+            self.note_ecc_answer(answer, key_before);
+            if answer != EccAnswer::Disabled {
+                return;
+            }
+        }
+        if status != 0 {
+            return;
+        }
+        let Some(params) = reply else {
+            return;
+        };
+        // GR info of another route than the default one is not the entry every client asks for (SD-60). The request and
+        // the reply both have to name the default route: `grRouteInfo` is an input that stock's handler only reads
+        // (`_kgraphicsCtrlCmdGrGetInfoV2`, `kgrmgrCtrlRouteKGRWithDevice`).
+        if cmd != 0x2080_1228
+            || (key_before.is_some() && self.pre_key(class, cmd, params) == key_before)
+        {
+            self.store_info(class, cmd, params);
+        }
+        if self.store(class, cmd, key_before, params) && cmd == 0x0080_0292 {
+            scrub_large_slot_padding(cmd, params);
+        }
+    }
+
+    /// Keeps a complete successful whole, keyed or large reply. `true`: it was kept as a large one.
+    fn store(&mut self, class: u32, cmd: u32, key_before: Option<u64>, params: &[u8]) -> bool {
         if class == 0x2080 && cmd == 0x2080_3002 {
             if key_before == Some(0) && nvlink_status_has_no_links(params) {
                 idx::copy(&mut self.nvlink_nolink_hdr, &params[..NVLINK_HDR_BYTES]);
                 self.nvlink_nolink_len = params.len() as u16;
                 self.nvlink_nolink_valid = true;
             }
-            return;
+            return false;
         }
         if whole_cacheable_store(class, cmd, key_before, params) && params.len() <= WHOLE_MAX_BYTES
         {
@@ -276,7 +367,7 @@ impl RmCtrlCache {
             for (i, slot) in self.whole.iter_mut().enumerate() {
                 if slot.valid && slot.cmd == cmd && slot.len == len {
                     idx::copy(&mut slot.data[..params.len()], params);
-                    return;
+                    return false;
                 }
                 if !slot.valid && free_idx.is_none() {
                     free_idx = Some(i);
@@ -288,16 +379,18 @@ impl RmCtrlCache {
             slot.len = len;
             slot.valid = true;
             idx::copy(&mut slot.data[..params.len()], params);
-            return;
+            return false;
         }
-        if let Some(key) = key_before.or_else(|| keyed_cache_key(class, cmd, params)) {
-            if params.len() <= KEYED_MAX_BYTES && keyed_cache_key(class, cmd, params).is_some() {
+        // The key fields are inputs, and stock files a reply under those it carries (`_gpuNameStringSet`). A reply that
+        // names another key than its request is not the answer to either.
+        if let Some(key) = keyed_cache_key(class, cmd, params) {
+            if params.len() <= KEYED_MAX_BYTES && key_before == Some(key) {
                 let len = params.len() as u16;
                 let mut free_idx = None;
                 for (i, slot) in self.keyed.iter_mut().enumerate() {
                     if slot.valid && slot.cmd == cmd && slot.key == key && slot.len == len {
                         idx::copy(&mut slot.data[..params.len()], params);
-                        return;
+                        return false;
                     }
                     if !slot.valid && free_idx.is_none() {
                         free_idx = Some(i);
@@ -310,7 +403,7 @@ impl RmCtrlCache {
                 slot.key = key;
                 slot.valid = true;
                 idx::copy(&mut slot.data[..params.len()], params);
-                return;
+                return false;
             }
         }
         if is_large_cacheable(class, cmd)
@@ -318,10 +411,7 @@ impl RmCtrlCache {
             && let Some(key) = key_before
         {
             if cmd == 0x2080_3801 && !self.mig_known_disabled() {
-                return;
-            }
-            if cmd == 0x2080_012f && !ecc_status_all_disabled(params) {
-                return;
+                return false;
             }
             let len = params.len() as u16;
             let mut free_idx = None;
@@ -329,7 +419,7 @@ impl RmCtrlCache {
                 if large_slot_matches(cmd, key, len, params, slot) {
                     idx::copy(&mut slot.data[..params.len()], params);
                     scrub_large_slot_padding(cmd, &mut slot.data[..params.len()]);
-                    return;
+                    return true;
                 }
                 if !slot.valid && free_idx.is_none() {
                     free_idx = Some(i);
@@ -343,15 +433,20 @@ impl RmCtrlCache {
             slot.valid = true;
             idx::copy(&mut slot.data[..params.len()], params);
             scrub_large_slot_padding(cmd, &mut slot.data[..params.len()]);
+            return true;
         }
+        false
     }
 
     /// Returns the input cache key before executing a control (so in/out fields mutated by
     /// the handler still validate pre-conditions and store under the request key).
     #[inline]
     pub fn pre_key(&self, class: u32, cmd: u32, params: &[u8]) -> Option<u64> {
-        if matches!((class, cmd), (0x0080, 0x0080_1109) | (0x2080, 0x2080_1227)) {
+        if whole_has_input(class, cmd) {
             return whole_cacheable_req(class, cmd, params).then_some(WHOLE_PRE_OK);
+        }
+        if class == 0x2080 && cmd == 0x2080_1228 {
+            return tail_route_is_default(params, 20).then_some(0);
         }
         if class == 0x2080 && cmd == 0x2080_3002 {
             return (params.len() >= 48
@@ -361,6 +456,34 @@ impl RmCtrlCache {
         }
         keyed_cache_key(class, cmd, params)
             .or_else(|| large_cache_key(class, cmd, params, self.mig_known_disabled()))
+    }
+
+    /// Answers a request from cache, or returns its key for storing GSP-RM's answer.
+    #[inline]
+    pub fn lookup(&self, class: u32, cmd: u32, params: &mut [u8]) -> Lookup {
+        let key = self.pre_key(class, cmd, params);
+        if is_ecc_query(class, cmd) && self.ecc_status_unsupported_mask & ecc_flags_bit(key) != 0 {
+            return Lookup::Answer(NOT_SUPPORTED.0);
+        }
+        if self.try_get(class, cmd, params) {
+            return Lookup::Answer(0);
+        }
+        Lookup::Miss(key)
+    }
+
+    /// Every GSP-RM answer to an ECC query comes through here before it is stored, also one for a request without a key.
+    /// The ECC state belongs to the GPU, not to a buffer size or `flags`, so the cache holds answers of one kind only:
+    /// refusals or all-disabled replies. An answer of another kind drops them, and a live one leaves nothing. A refusal
+    /// holds until the GPU is reset and is remembered per `flags` (stock divergence SD-59).
+    fn note_ecc_answer(&mut self, answer: EccAnswer, key_before: Option<u64>) {
+        if answer == EccAnswer::Refused {
+            self.ecc_status_unsupported_mask |= ecc_flags_bit(key_before);
+        } else {
+            self.ecc_status_unsupported_mask = 0;
+        }
+        if answer != EccAnswer::Disabled {
+            self.invalidate_large(CMD_GPU_QUERY_ECC_STATUS);
+        }
     }
 
     /// Invalidates all keyed cache entries for `cmd` (e.g. `0x9096_0107` after a ZBC table write).
@@ -399,7 +522,7 @@ impl RmCtrlCache {
         self.mig_state = MigState::Active;
         self.invalidate_large(0x2080_3801);
         for slot in &mut self.info {
-            if slot.valid && is_mig_sensitive_info_index(slot.cmd, slot.index) {
+            if slot.valid && !mig_allows_info(MigState::Active, slot.cmd, slot.index) {
                 slot.valid = false;
             }
         }
@@ -409,7 +532,7 @@ impl RmCtrlCache {
     /// `0x2080_1109`, `0x2080_1823`, `0x2080_0810`, `0x2080_1303`, `0x2080_1228`, `0x2080_8159`)
     /// from cached entries plus an optional host-side resolver (`host_value`). Resolves each entry
     /// once into the heap-backed staging buffer and leaves `params` untouched on any miss or
-    /// out-of-bounds count.
+    /// out-of-bounds count. A GR request (`0x2080_1228`) for another route than the default one misses.
     #[inline(never)]
     pub fn try_get_info(
         &mut self,
@@ -421,7 +544,8 @@ impl RmCtrlCache {
         let Some(max_n) = info_list_max(class, cmd) else {
             return false;
         };
-        if params.len() < 4 {
+        // `pre_key` holds the rule on the GR route
+        if params.len() < 4 || (cmd == 0x2080_1228 && self.pre_key(class, cmd, params).is_none()) {
             return false;
         }
         let n = rd32(params, 0) as usize;
@@ -430,11 +554,10 @@ impl RmCtrlCache {
             return false;
         }
         let info = &self.info;
-        let mig_known_disabled = self.mig_known_disabled();
+        let mig_state = self.mig_state;
         for (i, slot) in self.info_stage.iter_mut().take(n).enumerate() {
             let idx = rd32(params, 4 + i * 8);
-            let Some(val) =
-                host_value(idx).or_else(|| lookup_info_in(info, mig_known_disabled, cmd, idx))
+            let Some(val) = host_value(idx).or_else(|| lookup_info_in(info, mig_state, cmd, idx))
             else {
                 return false;
             };
@@ -448,7 +571,7 @@ impl RmCtrlCache {
 
     /// Stores all cacheable `{ index, data }` entries from a successful `GET_INFO` reply.
     #[inline(never)]
-    pub fn store_info(&mut self, class: u32, cmd: u32, params: &[u8]) {
+    fn store_info(&mut self, class: u32, cmd: u32, params: &[u8]) {
         let Some(max_n) = info_list_max(class, cmd) else {
             return;
         };
@@ -462,8 +585,8 @@ impl RmCtrlCache {
             let val = rd32(params, 4 + i * 8 + 4);
             // NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE (0x2a): static ONLY when MIG is unsupported
             // (0 = UNSUPPORTED). Confirm `Disabled` on `0` (UNSUPPORTED) or `2` (DISABLED) so
-            // MIG-sensitive caches (`0x2080_3801` and FB `0x0a/0x11/0x15/0x1e`) become eligible
-            // only once MIG is known off; latch `Active` on enabled/pending (`1`/`3`/other).
+            // MIG-sensitive caches (`0x2080_3801`, GR info and FB `0x0a/0x11/0x15/0x1e`) become
+            // eligible only once MIG is known off; latch `Active` on enabled/pending (`1`/`3`/other).
             if cmd == 0x2080_0102 && idx == 0x2a {
                 match val {
                     0 => {
@@ -479,9 +602,7 @@ impl RmCtrlCache {
                 }
                 continue;
             }
-            if !is_cacheable_info_index(cmd, idx)
-                || (!self.mig_known_disabled() && is_mig_sensitive_info_index(cmd, idx))
-            {
+            if !is_cacheable_info_index(cmd, idx) || !mig_allows_info(self.mig_state, cmd, idx) {
                 continue;
             }
             self.insert_info(cmd, idx, val);
@@ -513,18 +634,69 @@ impl RmCtrlCache {
     }
 }
 
+/// The `flags` values of an ECC query that the cache knows, `0..ECC_FLAGS`: a bit each in
+/// `ecc_status_unsupported_mask`. The SDK defines bit 0 only (`NV2080_CTRL_GPU_QUERY_ECC_STATUS_FLAGS_TYPE`).
+const ECC_FLAGS: u32 = u8::BITS;
+
+/// The bit of `ecc_status_unsupported_mask` for an ECC query with key `key` (its `flags`); 0 when it has none.
+#[inline]
+fn ecc_flags_bit(key: Option<u64>) -> u8 {
+    key.and_then(|flags| 1u8.checked_shl(flags as u32))
+        .unwrap_or(0)
+}
+
+/// Whether the 16-byte `grRouteInfo` at the end of a parameter block of at least `min_len` bytes names the default
+/// route. A block too short for a `grRouteInfo` names none.
+#[inline]
+pub fn tail_route_is_default(params: &[u8], min_len: usize) -> bool {
+    params.len() >= min_len
+        && params
+            .last_chunk::<16>()
+            .is_some_and(|route| route.iter().all(|&b| b == 0))
+}
+
 fn lookup_info_in(
     info: &[InfoSlot; INFO_SLOTS],
-    mig_known_disabled: bool,
+    mig_state: MigState,
     cmd: u32,
     idx: u32,
 ) -> Option<u32> {
-    if !mig_known_disabled && is_mig_sensitive_info_index(cmd, idx) {
+    if !mig_allows_info(mig_state, cmd, idx) {
         return None;
     }
     info.iter()
         .find(|s| s.valid && s.cmd == cmd && s.index == idx)
         .map(|s| s.data)
+}
+
+/// Bytes of the unit array (40 each) in an ECC block of `len` bytes: `None` unless a release sends that size. No other
+/// length is cached or remembered, since a refusal could then be about the length.
+fn ecc_units_len(len: usize) -> Option<usize> {
+    matches!(
+        len,
+        SIZE_580_GPU_ECC_STATUS | SIZE_595_GPU_ECC_STATUS | SIZE_620_GPU_ECC_STATUS
+    )
+    .then(|| len - ECC_TAIL_BYTES)
+}
+
+/// The key (`flags`) that the parameter block of an ECC query names, a reply as well as a request: `None` unless its
+/// `grRouteInfo` is the default one and `flags` is below [`ECC_FLAGS`]. Both fields are inputs, and stock's handler
+/// (580.178.04 `_nv057872rm` / `_nv031075rm`) reads them at +0x5a4 and +0x5a8 but writes neither, so a reply names the
+/// key of its request.
+fn ecc_block_key(params: &[u8]) -> Option<u64> {
+    tail_route_is_default(params, 20)
+        .then(|| rd32(params, params.len() - 20))
+        .filter(|&flags| flags < ECC_FLAGS)
+        .map(u64::from)
+}
+
+/// Whole-reply controls with input fields (`capsTblSize`, `grRouteInfo`, `bCapsPopulated`): [`whole_cacheable_req`] has
+/// to hold for the request, not only for the reply.
+const fn whole_has_input(class: u32, cmd: u32) -> bool {
+    matches!(
+        (class, cmd),
+        (0x0080, 0x0080_1109 | 0x0080_180d) | (0x2080, 0x2080_1227 | 0x2080_122a)
+    )
 }
 
 /// Whole-reply GPU-scoped controls marked `RMCTRL_FLAGS_CACHEABLE` or static CPU-RM capabilities
@@ -557,15 +729,15 @@ fn whole_cacheable_req(class: u32, cmd: u32, params: &[u8]) -> bool {
     }
 }
 
-/// Reply-side store eligibility for whole-reply controls: allows GSP-RM's populated reply
-/// (`bCapsPopulated == 1`) on `0x0080_1109` / `0x2080_1227` only when the input request passed
-/// `pre_key` (`bCapsPopulated == 0`, default `grRouteInfo == 0`).
+/// Reply-side store eligibility for whole-reply controls. A control with input ([`whole_has_input`]) is kept only when
+/// the request passed `pre_key`. On `0x0080_1109` / `0x2080_1227` GSP-RM's populated reply (`bCapsPopulated == 1`) is
+/// allowed.
 fn whole_cacheable_store(class: u32, cmd: u32, key_before: Option<u64>, params: &[u8]) -> bool {
+    if whole_has_input(class, cmd) && key_before != Some(WHOLE_PRE_OK) {
+        return false;
+    }
     if matches!((class, cmd), (0x0080, 0x0080_1109) | (0x2080, 0x2080_1227)) {
-        return key_before == Some(WHOLE_PRE_OK)
-            && params.len() >= 41
-            && params[24..40].iter().all(|&b| b == 0)
-            && params[40] <= 1;
+        return params.len() >= 41 && params[24..40].iter().all(|&b| b == 0) && params[40] <= 1;
     }
     whole_cacheable_req(class, cmd, params)
 }
@@ -590,20 +762,14 @@ fn nvlink_status_has_no_links(params: &[u8]) -> bool {
 /// disabled across every unit (`enabled == 0`, all error counters == 0) with no poison or
 /// uncorrectable errors. Enabling ECC requires a GPU reset, so this reply is GPU-session-static.
 fn ecc_status_all_disabled(params: &[u8]) -> bool {
-    if params.len() < 64
-        || params.len() > LARGE_MAX_BYTES
-        || !(params.len() - 24).is_multiple_of(40)
-    {
+    let Some(tail) = ecc_units_len(params.len()) else {
         return false;
-    }
-    let unit_count = (params.len() - 24) / 40;
-    for i in 0..unit_count {
-        let base = i * 40;
+    };
+    for base in (0..tail).step_by(40) {
         if params[base] != 0 || !all_zero(&params[base + 8..base + 40]) {
             return false;
         }
     }
-    let tail = params.len() - 24;
     params[tail] == 0 && params[tail + 1] == 0
 }
 
@@ -646,10 +812,12 @@ fn keyed_cache_key(class: u32, cmd: u32, params: &[u8]) -> Option<u64> {
 const fn is_large_cacheable(class: u32, cmd: u32) -> bool {
     matches!(
         (class, cmd),
-        (
-            0x2080,
-            0x2080_012f | 0x2080_3801 | 0x2080_9064 | 0x2080_a026
-        ) | (0x2081, 0x2081_0108)
+        (0x0080, 0x0080_0292)
+            | (
+                0x2080,
+                0x2080_012f | 0x2080_3801 | 0x2080_9064 | 0x2080_a026
+            )
+            | (0x2081, 0x2081_0108)
     )
 }
 
@@ -668,16 +836,15 @@ fn large_cache_key(class: u32, cmd: u32, params: &[u8], mig_known_disabled: bool
         return None;
     }
     match (class, cmd) {
+        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 (804 B): strictly __OUT__ GPU-lifetime class list.
+        (0x0080, 0x0080_0292) if params.len() == 804 => Some(0),
         // NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS (1464/1664/1824 B): keyed by `flags` (+len-20)
         // for default `grRouteInfo == 0` with zeroed input/padding bytes; stored ONLY when all
         // units report `enabled == 0`.
         (0x2080, 0x2080_012f)
-            if params.len() >= 64
-                && (params.len() - 24).is_multiple_of(40)
-                && all_zero(&params[..params.len() - 20])
-                && all_zero(&params[params.len() - 16..]) =>
+            if ecc_units_len(params.len()).is_some() && all_zero(&params[..params.len() - 20]) =>
         {
-            Some(u64::from(rd32(params, params.len() - 20)))
+            ecc_block_key(params)
         }
         // NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO (1928 B): non-SMC floorsweeping topology queries
         // when MIG is inactive (`numQueries` @ +0, 96 x 20-byte `queries[]` @ +8).
@@ -768,14 +935,19 @@ fn large_cache_key(class: u32, cmd: u32, params: &[u8], mig_known_disabled: bool
 /// payload so uninitialized caller bytes can never leak across clients.
 fn scrub_large_slot_padding(cmd: u32, data: &mut [u8]) {
     match cmd {
-        0x2080_012f if data.len() >= 64 && (data.len() - 24).is_multiple_of(40) => {
-            let unit_count = (data.len() - 24) / 40;
-            for i in 0..unit_count {
-                let base = i * 40;
-                idx::zero(&mut data[base + 3..base + 8]);
+        0x0080_0292 if data.len() == 804 => {
+            let count = (rd32(data, 0) as usize).min(200);
+            if count < 200 {
+                idx::zero(&mut data[4 + count * 4..]);
             }
-            let tail = data.len() - 24;
-            idx::zero(&mut data[tail + 2..tail + 4]);
+        }
+        0x2080_012f => {
+            if let Some(tail) = ecc_units_len(data.len()) {
+                for base in (0..tail).step_by(40) {
+                    idx::zero(&mut data[base + 3..base + 8]);
+                }
+                idx::zero(&mut data[tail + 2..tail + 4]);
+            }
         }
         0x2080_3801 if data.len() == 1928 => {
             let count = (rd16(data, 0) as usize).min(96);
@@ -798,15 +970,24 @@ fn scrub_large_slot_padding(cmd: u32, data: &mut [u8]) {
     }
 }
 
-/// FB_GET_INFO_V2 indices that reflect per-partition `pMemoryPartitionHeap` / SMC state when MIG
-/// is active (`PARTITION_COUNT` `0x04`, `kern_mem_sys_ctrl.c:450,541` `0x0a`/`0x11`/`0x1e`, and
-/// `VISTA_RESERVED_HEAP_SIZE` `0x15`): cached only once MIG is confirmed disabled/unsupported and
-/// evicted on `note_mig_active()`.
-#[inline]
-const fn is_mig_sensitive_info_index(cmd: u32, index: u32) -> bool {
-    cmd == 0x2080_1303 && matches!(index, 0x04 | 0x0a | 0x11 | 0x15 | 0x1e)
+/// Whether an info entry may be kept and reused in this MIG state; [`RmCtrlCache::note_mig_active`] evicts the rest.
+/// Two kinds are kept only once MIG is confirmed disabled or unsupported, not while the state is unknown:
+/// - FB_GET_INFO_V2 indices that reflect per-partition `pMemoryPartitionHeap` / SMC state when MIG is active
+///   (`PARTITION_COUNT` `0x04`, `kern_mem_sys_ctrl.c:450,541` `0x0a`/`0x11`/`0x1e`, and `VISTA_RESERVED_HEAP_SIZE`
+///   `0x15`).
+/// - GR_GET_INFO_V2 (stock divergence SD-60): with MIG the default route no longer names one GR engine for every client.
+const fn mig_allows_info(mig_state: MigState, cmd: u32, index: u32) -> bool {
+    match (cmd, index) {
+        (0x2080_1303, 0x04 | 0x0a | 0x11 | 0x15 | 0x1e) | (0x2080_1228, _) => {
+            matches!(mig_state, MigState::Disabled)
+        }
+        _ => true,
+    }
 }
 
+/// Whether a kept large reply answers the request `params`. The key is a hash for the controls with a list, so the input
+/// fields are compared with those the reply carries: one that names another request answers none. The ECC reply was
+/// checked before it was kept ([`ecc_block_key`]); the other controls have no input, or are kept for one input only.
 fn large_slot_matches(cmd: u32, key: u64, want_len: u16, params: &[u8], slot: &LargeSlot) -> bool {
     if !slot.valid || slot.cmd != cmd || slot.len != want_len || slot.key != key {
         return false;
@@ -1028,7 +1209,25 @@ mod tests {
     extern crate alloc;
 
     use super::*;
-    use alloc::{boxed::Box, vec};
+    use alloc::{boxed::Box, vec, vec::Vec};
+
+    #[test]
+    fn no_answer_to_a_parked_control_is_kept() {
+        let mut cache = RmCtrlCache::new();
+        cache.note_mig_disabled();
+        for cmd in crate::rmapi::server::PARKED_CONTROLS {
+            let mut block = vec![0; 2024];
+            assert!(matches!(
+                cache.lookup(0x2080, cmd, &mut block),
+                Lookup::Miss(None)
+            ));
+            cache.note_answer(0x2080, cmd, None, 0, Some(&mut block));
+            assert!(matches!(
+                cache.lookup(0x2080, cmd, &mut block),
+                Lookup::Miss(None)
+            ));
+        }
+    }
 
     #[test]
     fn whole_and_keyed_cache_roundtrip_and_class_isolation() {
@@ -1113,7 +1312,8 @@ mod tests {
         assert!(cache.try_get(0x0080, 0x0080_180d, &mut p180d_req));
         assert_eq!(rd32(&p180d_req, 4), 0x55aa);
 
-        // 0x2080_1228 (GR_GET_INFO_V2, max 63 entries in 524-byte struct).
+        // 0x2080_1228 (GR_GET_INFO_V2, max 63 entries in 524-byte struct), on a GPU without MIG.
+        cache.note_mig_disabled();
         let mut gr_reply = [0u8; 524];
         wr32(&mut gr_reply, 0, 2);
         wr32(&mut gr_reply, 4, 0x01);
@@ -1249,6 +1449,7 @@ mod tests {
         assert!(!is_cacheable_info_index(0x2080_1303, 0x09));
         assert!(!is_cacheable_info_index(0x2080_1303, 0x16));
         assert!(!is_cacheable_info_index(0x2080_1303, 0x1d));
+        assert!(!is_cacheable_info_index(0x2080_1303, 0x44));
 
         // 320 INFO_SLOTS holds >256 unique GET_INFO indices without eviction thrashing.
         // 0x2080_1228 carries a trailing 16-byte `grRouteInfo`, so a 1-entry buffer is >= 28 B.
@@ -1355,8 +1556,8 @@ mod tests {
         assert!(cache.try_get(0x2080, 0x2080_8162, &mut pred_out));
         assert_eq!(pred_out[0], 1);
 
-        // GR_GET_INFO_V2 (0x2080_1228) on 488-byte R580 layout: 58 entries hit, 59 entries must
-        // not overwrite trailing 16-byte grRouteInfo (+472..+488) on lookup or insertion.
+        // GR_GET_INFO_V2 (0x2080_1228) on 488-byte R580 layout: 58 entries hit. 59 would reach into the trailing
+        // 16-byte grRouteInfo (+472..+488): such a request is not answered, and nothing of it is written.
         let mut gr_580 = [0u8; 488];
         wr32(&mut gr_580, 0, 58);
         for i in 0..58u32 {
@@ -1372,14 +1573,24 @@ mod tests {
         assert!(cache.try_get_info(0x2080, 0x2080_1228, &mut gr_580_hit, |_| None));
         assert_eq!(rd32(&gr_580_hit, 8 + 57 * 8), 0x5039);
 
+        // Every index is cached and the route is the default one (all zero), so only the count is wrong. The other
+        // data words are sentinels.
         let mut gr_580_overflow = [0u8; 488];
         wr32(&mut gr_580_overflow, 0, 59);
         for i in 0..59u32 {
             wr32(&mut gr_580_overflow, 4 + (i as usize) * 8, i % 58);
+            if i < 58 {
+                wr32(&mut gr_580_overflow, 8 + (i as usize) * 8, 0xa5a5_0000 + i);
+            }
         }
-        wr32(&mut gr_580_overflow, 472, 0x1234_5678);
+        assert!(tail_route_is_default(&gr_580_overflow, 20));
+        let before = gr_580_overflow;
         assert!(!cache.try_get_info(0x2080, 0x2080_1228, &mut gr_580_overflow, |_| None));
-        assert_eq!(rd32(&gr_580_overflow, 472), 0x1234_5678);
+        assert_eq!(gr_580_overflow, before);
+        // the same request with 58 entries is a hit
+        wr32(&mut gr_580_overflow, 0, 58);
+        assert!(cache.try_get_info(0x2080, 0x2080_1228, &mut gr_580_overflow, |_| None));
+        assert_eq!(rd32(&gr_580_overflow, 8), 0x5000);
 
         // try_get_info calls host_value once per entry and preserves valid 0 results.
         let mut calls = 0u32;
@@ -1410,6 +1621,24 @@ mod tests {
         assert_eq!(rd32(&dev_info, 8), 0);
         assert!(cache.try_get_info(0x2080, 0x2080_0102, &mut dev_info, |_| Some(1)));
         assert_eq!(rd32(&dev_info, 8), 1);
+    }
+
+    #[test]
+    fn a_block_too_short_for_a_route_names_no_default_route() {
+        let block = [0u8; 24];
+        for len in 0..16 {
+            assert!(!tail_route_is_default(&block[..len], 0), "{len}");
+            assert!(!tail_route_is_default(&block[..len], len), "{len}");
+        }
+        assert!(tail_route_is_default(&block[..16], 0));
+        assert!(!tail_route_is_default(&block[..19], 20));
+        assert!(tail_route_is_default(&block[..20], 20));
+        // only the last 16 bytes are the route
+        let mut block = [0u8; 24];
+        block[7] = 1;
+        assert!(tail_route_is_default(&block, 20));
+        block[8] = 1;
+        assert!(!tail_route_is_default(&block, 20));
     }
 
     #[test]
@@ -1547,7 +1776,7 @@ mod tests {
         let k_ecc = cache.pre_key(0x2080, 0x2080_012f, &ecc_on);
         assert!(k_ecc.is_some());
         ecc_on[0] = 1; // units[0].enabled = 1
-        cache.store(0x2080, 0x2080_012f, k_ecc, &ecc_on);
+        cache.note_answer(0x2080, 0x2080_012f, k_ecc, 0, Some(&mut ecc_on));
         let mut ecc_probe = vec![0u8; 1824];
         assert!(!cache.try_get(0x2080, 0x2080_012f, &mut ecc_probe));
 
@@ -1556,7 +1785,7 @@ mod tests {
         ecc_off[2] = 1; // units[0].supported = 1, enabled = 0
         ecc_off[3] = 0x5a; // unit padding byte must be scrubbed on store
         ecc_off[1824 - 22] = 0xa5; // tail padding byte must be scrubbed on store
-        cache.store(0x2080, 0x2080_012f, k_ecc2, &ecc_off);
+        cache.note_answer(0x2080, 0x2080_012f, k_ecc2, 0, Some(&mut ecc_off));
         let mut ecc_hit = vec![0u8; 1824];
         assert!(cache.try_get(0x2080, 0x2080_012f, &mut ecc_hit));
         assert_eq!(ecc_hit[2], 1);
@@ -1700,6 +1929,484 @@ mod tests {
                 !cache.try_get_info(0x2080, 0x2080_1303, &mut req, |_| None),
                 "FB index {idx:#x} must stay evicted after MIG activation"
             );
+        }
+    }
+
+    /// GR info (`0x2080_1228`) of the default route is shared between clients only where no client can have a GR
+    /// instance of its own.
+    #[test]
+    fn gr_info_is_shared_only_on_a_gpu_with_confirmed_mig_off() {
+        const GR_INFO: u32 = 0x2080_1228;
+        // one entry, index 1, and `grRouteInfo.flags`
+        let list = |cmd: u32, index: u32, value: u32, route: u32| {
+            let mut p = vec![0u8; if cmd == GR_INFO { 28 } else { 12 }];
+            wr32(&mut p, 0, 1);
+            wr32(&mut p, 4, index);
+            wr32(&mut p, 8, value);
+            if cmd == GR_INFO {
+                wr32(&mut p, 12, route);
+            }
+            p
+        };
+        // One client's query as the routes run it: the value it gets, and whether GSP-RM was asked for it.
+        let query = |cache: &mut RmCtrlCache, gsp_value: u32, route: u32| {
+            let mut p = list(GR_INFO, 1, 0, route);
+            if cache.try_get_info(0x2080, GR_INFO, &mut p, |_| None) {
+                return (rd32(&p, 8), false);
+            }
+            let key = cache.pre_key(0x2080, GR_INFO, &p);
+            // GSP-RM does not have to echo the route
+            let mut reply = list(GR_INFO, 1, gsp_value, 0);
+            cache.note_answer(0x2080, GR_INFO, key, 0, Some(&mut reply));
+            (gsp_value, true)
+        };
+        let kept = |cache: &RmCtrlCache| cache.info.iter().any(|s| s.valid && s.cmd == GR_INFO);
+        let smc_mode = |cache: &mut RmCtrlCache, mode: u32| {
+            let mut p = list(0x2080_0102, 0x2a, mode, 0);
+            cache.note_answer(0x2080, 0x2080_0102, None, 0, Some(&mut p));
+        };
+
+        // MIG was active before anybody asked for its mode: two clients on different GR instances get their own values.
+        let mut cache = Box::new(RmCtrlCache::default());
+        assert_eq!(query(&mut cache, 0x1111, 0), (0x1111, true));
+        assert_eq!(query(&mut cache, 0x2222, 0), (0x2222, true));
+        assert!(!kept(&cache));
+        for mode in [1, 3, 4] {
+            let mut cache = Box::new(RmCtrlCache::default());
+            smc_mode(&mut cache, mode);
+            assert_eq!(query(&mut cache, 0x1111, 0), (0x1111, true));
+            assert_eq!(query(&mut cache, 0x2222, 0), (0x2222, true));
+            // the state is latched
+            smc_mode(&mut cache, 2);
+            cache.note_mig_disabled();
+            assert_eq!(query(&mut cache, 0x3333, 0), (0x3333, true));
+            assert!(!kept(&cache));
+        }
+
+        // Each confirmation that MIG is off makes the second client share the first one's answer, until MIG is enabled.
+        let boot_fact: fn(&mut RmCtrlCache) = RmCtrlCache::note_mig_disabled;
+        for confirm in [
+            &boot_fact as &dyn Fn(&mut RmCtrlCache),
+            &|c: &mut RmCtrlCache| smc_mode(c, 0),
+            &|c: &mut RmCtrlCache| smc_mode(c, 2),
+        ] {
+            let mut cache = Box::new(RmCtrlCache::default());
+            confirm(&mut cache);
+            // another route is neither kept as the default one nor answered from it
+            assert_eq!(query(&mut cache, 0x9999, 1), (0x9999, true));
+            assert_eq!(query(&mut cache, 0x1111, 0), (0x1111, true));
+            assert_eq!(query(&mut cache, 0x2222, 0), (0x1111, false));
+            assert_eq!(query(&mut cache, 0x9999, 1), (0x9999, true));
+            assert_eq!(query(&mut cache, 0x2222, 0), (0x1111, false));
+
+            // An FB index that does not depend on MIG stays.
+            let bus_width = |value| list(0x2080_1303, 0x06, value, 0);
+            cache.note_answer(0x2080, 0x2080_1303, None, 0, Some(&mut bus_width(384)));
+            cache.note_mig_active();
+            assert!(!kept(&cache));
+            assert_eq!(query(&mut cache, 0x1111, 0), (0x1111, true));
+            assert_eq!(query(&mut cache, 0x2222, 0), (0x2222, true));
+            assert!(!kept(&cache));
+            let mut fb = bus_width(0);
+            assert!(cache.try_get_info(0x2080, 0x2080_1303, &mut fb, |_| None));
+            assert_eq!(rd32(&fb, 8), 384);
+        }
+    }
+
+    #[test]
+    fn classlist_v2_large_cache_scrubs_tail_and_unsupported_cache_is_exact() {
+        let mut cache = Box::new(RmCtrlCache::default());
+
+        // 1. (0x0080, 0x0080_0292) GET_CLASSLIST_V2 (804 B): caches class list and scrubs
+        // unused trailing classList[numClasses..200] bytes so caller garbage never leaks.
+        let mut cl = vec![0xaa_u8; 804];
+        let k = cache.pre_key(0x0080, 0x0080_0292, &cl);
+        assert_eq!(k, Some(0));
+        wr32(&mut cl, 0, 2);
+        wr32(&mut cl, 4, 0xc597);
+        wr32(&mut cl, 8, 0xc5c0);
+        cache.note_answer(0x0080, 0x0080_0292, k, 0, Some(&mut cl));
+        assert!(cl[12..].iter().all(|&b| b == 0));
+
+        let mut hit = vec![0x55_u8; 804];
+        assert!(cache.try_get(0x0080, 0x0080_0292, &mut hit));
+        assert_eq!(rd32(&hit, 0), 2);
+        assert_eq!(rd32(&hit, 4), 0xc597);
+        assert_eq!(rd32(&hit, 8), 0xc5c0);
+        assert_eq!(hit, cl);
+        // Wrong length or wrong class must miss.
+        let mut wrong_len = vec![0u8; 800];
+        assert!(cache.pre_key(0x0080, 0x0080_0292, &wrong_len).is_none());
+        assert!(!cache.try_get(0x0080, 0x0080_0292, &mut wrong_len));
+        assert!(!cache.try_get(0x2080, 0x0080_0292, &mut hit));
+
+        // 1b. Existing large controls (e.g. 0x2080_012f) must NOT have their live reply padding
+        // modified by `note_answer` on cache miss, while the stored cache copy still scrubs padding.
+        let mut ecc_live = vec![0u8; 1464];
+        let ek = cache.pre_key(0x2080, 0x2080_012f, &ecc_live);
+        assert_eq!(ek, Some(0));
+        ecc_live[2] = 1; // unit 0 supported=1, enabled=0 (cacheable)
+        ecc_live[3] = 0xde; // struct padding byte in unit 0
+        ecc_live[1440 + 2] = 0xad; // struct padding byte in tail
+        cache.note_answer(0x2080, 0x2080_012f, ek, 0, Some(&mut ecc_live));
+        assert_eq!(
+            ecc_live[3], 0xde,
+            "note_answer must preserve live reply padding on existing large controls"
+        );
+        assert_eq!(ecc_live[1440 + 2], 0xad);
+        let mut ecc_hit = vec![0u8; 1464];
+        assert!(cache.try_get(0x2080, 0x2080_012f, &mut ecc_hit));
+        assert_eq!(ecc_hit[2], 1);
+        assert_eq!(ecc_hit[3], 0, "cached copy still scrubs struct padding");
+        assert_eq!(ecc_hit[1440 + 2], 0);
+
+        // 1c. Live telemetry/hwmon controls that carry hwmon side effects are never cached on
+        // success (so `forward_r620_resized_gsp` always mirrors fresh telemetry).
+        for &(cmd, len) in &[
+            (0x2080_a612u32, 54_352usize),
+            (0x2080_a613, 16_916),
+            (0x2080_0513, 24),
+            (0x2080_8546, 24),
+            (0x2080_9004, 1024),
+            (0x2080_a097, 256),
+            (0x2080_a61f, 1024),
+        ] {
+            let mut reply = vec![0u8; len];
+            let key = cache.pre_key(0x2080, cmd, &reply);
+            assert!(
+                key.is_none(),
+                "hwmon telemetry cmd {cmd:#x} must not be positively cached"
+            );
+            // Neither for a reply that equals its request nor for one with data.
+            for value in [0u8, 1] {
+                idx::put_u32(&mut reply, 4, u32::from(value));
+                cache.note_answer(0x2080, cmd, key, 0, Some(&mut reply));
+                assert_eq!(
+                    cache.lookup(0x2080, cmd, &mut vec![0u8; len]),
+                    Lookup::Miss(None),
+                    "hwmon telemetry cmd {cmd:#x} was answered from cache"
+                );
+            }
+        }
+
+        // 2. 0x56 for 0x2080_012f is remembered per flags < 8, across 1464/1664/1824 B.
+        let mut cache = Box::new(RmCtrlCache::default());
+        let not_supported = Lookup::Answer(NOT_SUPPORTED.0);
+        let ecc = |len: usize, flags: u32| {
+            let mut p = vec![0u8; len];
+            wr32(&mut p, len - 20, flags);
+            p
+        };
+        assert_eq!(
+            cache.lookup(0x2080, 0x2080_012f, &mut ecc(1464, 0)),
+            Lookup::Miss(Some(0))
+        );
+        cache.note_answer(0x2080, 0x2080_012f, Some(0), NOT_SUPPORTED.0, None);
+        for len in [1464, 1664, 1824] {
+            assert_eq!(
+                cache.lookup(0x2080, 0x2080_012f, &mut ecc(len, 0)),
+                not_supported
+            );
+        }
+        assert_eq!(
+            cache.lookup(0x2080, 0x2080_012f, &mut ecc(1464, 1)),
+            Lookup::Miss(Some(1))
+        );
+        let mut dirty = ecc(1464, 0);
+        dirty[3] = 1;
+        assert_eq!(
+            cache.lookup(0x2080, 0x2080_012f, &mut dirty),
+            Lookup::Miss(None)
+        );
+        // The refusal of a request without a key, as one with flags past the mask, is not remembered.
+        cache.note_answer(0x2080, 0x2080_012f, None, NOT_SUPPORTED.0, None);
+        assert_eq!(
+            cache.lookup(0x2080, 0x2080_012f, &mut ecc(1464, 8)),
+            Lookup::Miss(None)
+        );
+
+        // A length no release sends has no key, also one of whole units (24 + 40 * n): neither its refusal nor its
+        // reply answers a later request.
+        for len in [64, 1424, 1504, 1864] {
+            for flags in [0, 1] {
+                let mut cache = Box::new(RmCtrlCache::default());
+                let mut odd = ecc(len, flags);
+                let Lookup::Miss(key) = cache.lookup(0x2080, 0x2080_012f, &mut odd) else {
+                    panic!("{len}");
+                };
+                assert_eq!(key, None, "{len}");
+                cache.note_answer(0x2080, 0x2080_012f, key, NOT_SUPPORTED.0, None);
+                for len in [1464, 1664, 1824] {
+                    assert_eq!(
+                        cache.lookup(0x2080, 0x2080_012f, &mut ecc(len, flags)),
+                        Lookup::Miss(Some(u64::from(flags)))
+                    );
+                }
+                assert!(!ecc_status_all_disabled(&odd), "{len}");
+            }
+        }
+
+        // 3. A thermal event's 0x56 is not remembered: nothing shows that it holds for the session.
+        let mut event = [0u8; 24];
+        event[0] = 0x0d;
+        for _ in 0..2 {
+            assert_eq!(
+                cache.lookup(0x2080, 0x2080_8546, &mut event),
+                Lookup::Miss(None)
+            );
+            cache.note_answer(0x2080, 0x2080_8546, None, NOT_SUPPORTED.0, None);
+        }
+    }
+
+    /// GSP-RM's reply carries the input fields of its request. One that names another request is kept for neither.
+    #[test]
+    fn a_reply_that_names_another_request_is_not_kept() {
+        // (class, command, size, input fields as (offset, bytes))
+        type Input = (usize, usize);
+        const KEYED: [(u32, u32, usize, &[Input]); 19] = [
+            (0x0080, 0x0080_1707, 12, &[(0, 4)]),
+            (0x0080, 0x0080_1c02, 12, &[(8, 4)]),
+            (0x2080, 0x2080_0110, 132, &[(0, 4)]),
+            (0x2080, 0x2080_0147, 144, &[(0, 4), (4, 4)]),
+            (0x2080, 0x2080_2a02, 8, &[(0, 4)]),
+            (0x2080, 0x2080_2a0c, 8, &[(0, 4)]),
+            (0x2080, 0x2080_9001, 8, &[(4, 4)]),
+            (0x2080, 0x2080_9009, 8, &[(0, 4)]),
+            (0x2080, 0x2080_014a, 268, &[(0, 4), (4, 4)]),
+            (0x2080, 0x2080_014b, 5, &[(0, 1), (1, 1), (2, 1)]),
+            (0x2080, 0x2080_122b, 24, &[(0, 4), (8, 8), (16, 4)]),
+            (0x0073, 0x0073_0107, 12, &[(0, 4)]),
+            (0x0073, 0x0073_0116, 12, &[(0, 4)]),
+            (0x0073, 0x0073_0240, 12, &[(0, 4), (4, 4)]),
+            (0x9096, 0x9096_0106, 12, &[(8, 4)]),
+            (0x9096, 0x9096_0107, 56, &[(44, 4), (52, 4)]),
+            // whole replies with input
+            (0x0080, 0x0080_1109, 48, &[(24, 4), (32, 8)]),
+            (0x2080, 0x2080_1227, 48, &[(24, 4), (32, 8)]),
+            (0x2080, 0x2080_122a, 24, &[(0, 4), (8, 8)]),
+        ];
+        let check = |class, cmd, asked: &[u8], named: &[u8]| {
+            // a request with one input, a reply with the other
+            for (request, reply) in [(asked, named), (named, asked)] {
+                let mut cache = Box::new(RmCtrlCache::default());
+                let key = cache.pre_key(class, cmd, request);
+                cache.note_answer(class, cmd, key, 0, Some(&mut reply.to_vec()));
+                for again in [asked, named] {
+                    assert_eq!(
+                        cache.lookup(class, cmd, &mut again.to_vec()),
+                        Lookup::Miss(cache.pre_key(class, cmd, again)),
+                        "{cmd:#x}"
+                    );
+                }
+            }
+            // the reply to the request itself is kept
+            let mut cache = Box::new(RmCtrlCache::default());
+            let key = cache.pre_key(class, cmd, asked);
+            assert!(key.is_some(), "{cmd:#x}");
+            cache.note_answer(class, cmd, key, 0, Some(&mut asked.to_vec()));
+            assert_eq!(
+                cache.lookup(class, cmd, &mut asked.to_vec()),
+                Lookup::Answer(0),
+                "{cmd:#x}"
+            );
+        };
+        for (class, cmd, len, inputs) in KEYED {
+            let asked = vec![0u8; len];
+            for &(off, bytes) in inputs {
+                for byte in off..off + bytes {
+                    let mut named = asked.clone();
+                    named[byte] = 1;
+                    check(class, cmd, &asked, &named);
+                }
+            }
+        }
+        // `capsTblSize` has one valid value
+        let mut caps = [0u8; 12];
+        wr32(&mut caps, 0, 8);
+        check(0x0080, 0x0080_180d, &caps, &[0u8; 12]);
+
+        // GR info, on a GPU without MIG: `grRouteInfo`, the last 16 bytes, is the input.
+        const GR_INFO: u32 = 0x2080_1228;
+        for len in [488, 524] {
+            let list = |value: u32, route_byte: Option<usize>| {
+                let mut p = vec![0u8; len];
+                wr32(&mut p, 0, 1);
+                wr32(&mut p, 4, 1);
+                wr32(&mut p, 8, value);
+                if let Some(byte) = route_byte {
+                    p[len - 16 + byte] = 1;
+                }
+                p
+            };
+            let mut cache = Box::new(RmCtrlCache::default());
+            cache.note_mig_disabled();
+            let answer = |cache: &mut RmCtrlCache, asked, named| {
+                let key = cache.pre_key(0x2080, GR_INFO, &list(0, asked));
+                cache.note_answer(0x2080, GR_INFO, key, 0, Some(&mut list(0x9999, named)));
+                let mut again = list(0, None);
+                let hit = cache.try_get_info(0x2080, GR_INFO, &mut again, |_| None);
+                (hit, rd32(&again, 8))
+            };
+            for byte in (0..16).map(Some) {
+                for (asked, named) in [(None, byte), (byte, None), (byte, byte)] {
+                    assert_eq!(
+                        answer(&mut cache, asked, named),
+                        (false, 0),
+                        "{asked:?} {named:?}"
+                    );
+                }
+            }
+            assert_eq!(answer(&mut cache, None, None), (true, 0x9999));
+        }
+
+        // An ECC reply for other flags or another route drops the older answers as well, of either kind.
+        let ecc = |len: usize, flags: u32, route: u32| {
+            let mut p = vec![0u8; len];
+            wr32(&mut p, len - 20, flags);
+            wr32(&mut p, len - 16, route);
+            p
+        };
+        for len in [1464, 1664, 1824] {
+            check(0x2080, 0x2080_012f, &ecc(len, 4, 0), &ecc(len, 1, 0));
+            check(0x2080, 0x2080_012f, &ecc(len, 4, 0), &ecc(len, 4, 1));
+            for (status, kept) in [
+                (0, Lookup::Answer(0)),
+                (NOT_SUPPORTED.0, Lookup::Answer(NOT_SUPPORTED.0)),
+            ] {
+                for mut other in [ecc(len, 1, 0), ecc(len, 4, 1)] {
+                    let mut cache = Box::new(RmCtrlCache::default());
+                    let mut older = ecc(len, 2, 0);
+                    cache.note_answer(0x2080, 0x2080_012f, Some(2), status, Some(&mut older));
+                    let mut ask =
+                        |cache: &RmCtrlCache| cache.lookup(0x2080, 0x2080_012f, &mut older);
+                    assert_eq!(ask(&cache), kept);
+                    cache.note_answer(0x2080, 0x2080_012f, Some(4), 0, Some(&mut other));
+                    assert_eq!(ask(&cache), Lookup::Miss(Some(2)));
+                }
+            }
+        }
+    }
+
+    /// All sequences of three GSP-RM answers to `0x2080_012f`: afterwards the cache answers exactly the requests that
+    /// the answers since the last one of another kind cover, and nothing after a live answer.
+    #[test]
+    fn ecc_cache_never_outlives_a_contradicting_answer() {
+        #[derive(Clone, Copy)]
+        struct Seen {
+            answer: EccAnswer,
+            len: usize,
+            flags: u32,
+            keyed: bool,
+        }
+        let request = |len: usize, flags: u32| {
+            let mut p = vec![0u8; len];
+            wr32(&mut p, len - 20, flags);
+            p
+        };
+        let mut all = Vec::new();
+        for answer in [EccAnswer::Refused, EccAnswer::Disabled, EccAnswer::Live] {
+            for (len, flags) in [(1464, 0), (1464, 1), (1824, 0), (1824, 1)] {
+                for keyed in [true, false] {
+                    all.push(Seen {
+                        answer,
+                        len,
+                        flags,
+                        keyed,
+                    });
+                }
+            }
+        }
+        for n in 0..all.len().pow(3) {
+            let sequence = [n, n / all.len(), n / all.len().pow(2)].map(|i| all[i % all.len()]);
+            let mut cache = Box::new(RmCtrlCache::default());
+            for (i, seen) in sequence.iter().enumerate() {
+                let key = seen.keyed.then_some(u64::from(seen.flags));
+                let mut reply = request(seen.len, seen.flags);
+                reply[2] = 1; // unit 0: ECC supported
+                match seen.answer {
+                    EccAnswer::Refused => {
+                        cache.note_answer(0x2080, 0x2080_012f, key, NOT_SUPPORTED.0, None)
+                    }
+                    EccAnswer::Disabled => {
+                        cache.note_answer(0x2080, 0x2080_012f, key, 0, Some(&mut reply))
+                    }
+                    EccAnswer::Live => {
+                        // enabled, a count, or a success whose reply is missing
+                        let reply = match (i + n) % 3 {
+                            2 => None,
+                            unit_field => {
+                                reply[unit_field * 8] = 1;
+                                Some(&mut reply[..])
+                            }
+                        };
+                        cache.note_answer(0x2080, 0x2080_012f, key, 0, reply);
+                    }
+                }
+            }
+            let last = sequence[2].answer;
+            let run = sequence.iter().rev().take_while(|seen| seen.answer == last);
+            let run: Vec<&Seen> = run.filter(|seen| seen.keyed).collect();
+            for (len, flags) in [(1464, 0), (1464, 1), (1824, 0), (1824, 1)] {
+                let want = match last {
+                    EccAnswer::Refused if run.iter().any(|seen| seen.flags == flags) => {
+                        Lookup::Answer(NOT_SUPPORTED.0)
+                    }
+                    EccAnswer::Disabled
+                        if run
+                            .iter()
+                            .any(|seen| seen.flags == flags && seen.len == len) =>
+                    {
+                        Lookup::Answer(0)
+                    }
+                    _ => Lookup::Miss(Some(u64::from(flags))),
+                };
+                assert_eq!(
+                    cache.lookup(0x2080, 0x2080_012f, &mut request(len, flags)),
+                    want,
+                    "sequence {n}, query {len} B flags {flags}"
+                );
+            }
+        }
+
+        // A request with `flags` past the known ones has no key: its answers are never kept, but still drop what they
+        // contradict.
+        for len in [1464, 1664, 1824] {
+            for (flags, key) in [(7, Some(7)), (8, None), (u32::MAX, None)] {
+                let mut cache = Box::new(RmCtrlCache::default());
+                let ask = |cache: &RmCtrlCache, flags| {
+                    cache.lookup(0x2080, 0x2080_012f, &mut request(len, flags))
+                };
+                assert_eq!(ask(&cache, flags), Lookup::Miss(key));
+                cache.note_answer(0x2080, 0x2080_012f, Some(0), NOT_SUPPORTED.0, None);
+                cache.note_answer(0x2080, 0x2080_012f, key, 0, Some(&mut request(len, flags)));
+                assert_eq!(ask(&cache, 0), Lookup::Miss(Some(0)));
+                let kept = key.map_or(Lookup::Miss(None), |_| Lookup::Answer(0));
+                assert_eq!(ask(&cache, flags), kept, "{len} B flags {flags:#x}");
+                cache.note_answer(0x2080, 0x2080_012f, Some(0), 0, Some(&mut request(len, 0)));
+                assert_eq!(ask(&cache, 0), Lookup::Answer(0));
+                cache.note_answer(0x2080, 0x2080_012f, key, NOT_SUPPORTED.0, None);
+                assert_eq!(ask(&cache, 0), Lookup::Miss(Some(0)));
+                let kept = key.map_or(Lookup::Miss(None), |_| Lookup::Answer(NOT_SUPPORTED.0));
+                assert_eq!(ask(&cache, flags), kept, "{len} B flags {flags:#x}");
+            }
+        }
+
+        // A status that says nothing about ECC (INVALID_ARGUMENT, TIMEOUT) changes nothing, and the rules are for the
+        // subdevice control only.
+        let mut cache = Box::new(RmCtrlCache::default());
+        for (status, reply, want) in [
+            (0, Some(request(1464, 0)), Lookup::Answer(0)),
+            (NOT_SUPPORTED.0, None, Lookup::Answer(NOT_SUPPORTED.0)),
+        ] {
+            let mut reply = reply;
+            cache.note_answer(0x2080, 0x2080_012f, Some(0), status, reply.as_deref_mut());
+            for other in [0x1f, 0x65] {
+                cache.note_answer(0x2080, 0x2080_012f, Some(0), other, None);
+            }
+            cache.note_answer(0x0080, 0x2080_012f, Some(0), 0, None);
+            cache.note_answer(0x0080, 0x2080_012f, Some(0), NOT_SUPPORTED.0, None);
+            let mut again = request(1464, 0);
+            assert_eq!(cache.lookup(0x2080, 0x2080_012f, &mut again), want);
         }
     }
 }

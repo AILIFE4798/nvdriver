@@ -11,6 +11,46 @@ unsafe extern "C" {
         status: *mut u32,
     ) -> i32;
 }
+
+/// Outcome of a single ACPI `_ROM` chunk read via [`read_acpi_rom_chunk`].
+#[allow(dead_code)] // unused in `tests/rom-fw-mock` which includes `rom_acquire.rs` directly
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcpiRomReadError {
+    /// Transport or PCI device error (`rc != 0`, e.g. `-ENODEV` on removal).
+    Transport(i32),
+    /// ACPI `_ROM` returned a non-zero `NvStatus` (`0xffff` `NV_ERR_GENERIC` for
+    /// short reads / `_ROM` evaluation failures / malformed output per stock
+    /// `_nv049576rm`, `0x1f` missing handle / invalid argument, `0x3d` invalid
+    /// pointer, `0x56` unsupported or atomic context).
+    Status(u32),
+}
+
+/// Shared wrapper over `nv_rs_rom_acpi_read` (single `extern "C"` declaration).
+///
+/// # Safety
+/// `pci` must be a valid `nv_rs_pci` token owned by the caller (or null, which
+/// `nv_rs_rom_acpi_read` rejects with `-ENODEV`).
+#[allow(dead_code)] // unused in `tests/rom-fw-mock` which includes `rom_acquire.rs` directly
+pub(crate) unsafe fn read_acpi_rom_chunk(
+    pci: *mut c_void,
+    offset: u32,
+    dst: &mut [u8],
+) -> Result<(), AcpiRomReadError> {
+    let len = u32::try_from(dst.len()).map_err(|_| AcpiRomReadError::Transport(-22))?;
+    if len > 4096 {
+        return Err(AcpiRomReadError::Status(0x1f));
+    }
+    let mut status = 0xffffu32;
+    // SAFETY: caller upholds `pci` ownership and `dst` is writable for `len` bytes.
+    let rc = unsafe { nv_rs_rom_acpi_read(pci, offset, len, dst.as_mut_ptr().cast(), &mut status) };
+    if rc != 0 {
+        return Err(AcpiRomReadError::Transport(rc));
+    }
+    if status != 0 {
+        return Err(AcpiRomReadError::Status(status));
+    }
+    Ok(())
+}
 struct Acpi<'a> {
     gpu: &'a GpuLease,
     pci: *mut c_void,
@@ -19,6 +59,9 @@ impl nv_rs_core::gpu::rom_acpi::Read for Acpi<'_> {
     fn read(&mut self, offset: u32, destination: &mut [u8]) -> Result<NvStatus, NvStatus> {
         self.gpu.identity().map_err(|_| NvStatus(0xffff))?;
         let mut status = 0xffff;
+        // SAFETY: `self.pci` was verified via `self.gpu.matches_pci(pci)` under `resume_acpi`'s
+        // operation lock, `destination` is writable for `destination.len()` bytes (checked to fit
+        // in `u32`), and `&mut status` is a valid aligned stack pointer.
         let error = unsafe {
             nv_rs_rom_acpi_read(
                 self.pci,
@@ -79,6 +122,9 @@ impl Attempt {
         provided: Option<&[u8]>,
         display: Option<rom_source::Display<'_, D>>,
     ) -> Result<Self, Failure> {
+        // SAFETY: `gpu.lock_register_io()` serializes this GPU's operation mutex in sleepable
+        // non-recursive context and drops `boot` before returning; caller upholds `supplied`'s
+        // safety contract for the source factory, runtime, policy, state, and display inputs.
         unsafe {
             let gpu = owner.try_clone().map_err(|error| Failure {
                 error: Error::Unavailable(error),
@@ -145,6 +191,9 @@ impl Attempt {
         cache: &nv_rs_core::gpu::rom_cache::Cache<LinuxRomStorage>,
         owner_key: u64,
     ) -> Result<rom_acquire::Decision, Error> {
+        // SAFETY: `self.gpu.lock_register_io()` acquires this GPU's sleepable operation mutex
+        // non-recursively and drops `_operation` on return; caller upholds `resume_cache`'s
+        // safety contract for `state`, `cache`, and `owner_key`.
         unsafe {
             let _operation = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
             let result = self
@@ -166,6 +215,9 @@ impl Attempt {
         state: &mut rom_acquire::State<N>,
         gpu921: bool,
     ) -> Result<rom_acquire::Decision, Error> {
+        // SAFETY: `self.gpu.lock_register_io()` acquires this GPU's sleepable operation mutex
+        // non-recursively and drops `io` on return; caller upholds `resume_prom`'s safety
+        // contract for `state`, `gpu921`, and same-GPU source factory prerequisites.
         unsafe {
             // Reject wrong source priority before taking an operation or reading.
             if self.core.decision() != rom_acquire::Decision::Need(rom_acquire::Next::Prom) {
@@ -199,6 +251,10 @@ impl Attempt {
         session: &mut nv_rs_core::gpu::timeout::Session,
         time: &mut T,
     ) -> Result<rom_acquire::Decision, Error> {
+        // SAFETY: `self.gpu.matches_pci(pci)` checks that `pci` matches this GPU lease,
+        // `self.gpu.lock_register_io()` serializes this GPU's sleepable operation mutex
+        // non-recursively and drops `_operation` on return, and caller upholds `resume_acpi`'s
+        // safety contract for `pci`, `state`, `session`, and `time`.
         unsafe {
             if !matches!(
                 self.core.decision(),
@@ -264,3 +320,152 @@ unsafe impl OwnedCandidate for Candidate {
 
 // Retained source storage/GPU ownership must not be discarded to shrink errors.
 const _: () = assert!(core::mem::size_of::<Failure>() <= 256);
+
+#[cfg(all(test, feature = "host"))]
+pub(crate) mod acpi_chunk_tests {
+    use super::{read_acpi_rom_chunk, AcpiRomReadError};
+    use core::ffi::c_void;
+    use core::marker::PhantomData;
+
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_set(rc: i32, status: u32, fill: u8);
+        fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
+        fn nv_rs_test_rom_acpi_reset();
+        fn nv_rs_test_rom_acpi_stats(
+            calls: *mut u32,
+            last_offset: *mut u32,
+            last_bytes: *mut u32,
+            last_pci: *mut *mut c_void,
+        );
+    }
+
+    pub(crate) struct ResetGuard {
+        // `!Send` + `!Sync`: must be dropped on the originating thread whose
+        // `_Thread_local` fixture state in `tests/kernel-unit/ffi.c` it resets.
+        _not_send_sync: PhantomData<*const ()>,
+    }
+
+    impl ResetGuard {
+        pub(crate) fn new() -> Self {
+            Self {
+                _not_send_sync: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            // SAFETY: `!Send + !Sync` ensures drop executes on the originating thread,
+            // resetting that thread's `_Thread_local` mock state in `tests/kernel-unit/ffi.c`.
+            unsafe { nv_rs_test_rom_acpi_reset() };
+        }
+    }
+
+    pub(crate) struct AcpiImageGuard {
+        // Owns the heap-allocated image buffer at a stable address; explicit `Drop`
+        // clears the originating thread's `_Thread_local` pointer BEFORE `_owned` drops.
+        _owned: std::boxed::Box<[u8]>,
+        _not_send_sync: PhantomData<*const ()>,
+    }
+
+    impl AcpiImageGuard {
+        pub(crate) fn install(image: &[u8]) -> Self {
+            let owned: std::boxed::Box<[u8]> = image.into();
+            // SAFETY: `owned` has a stable heap address for the lifetime of `Self`;
+            // `!Send + !Sync` guarantees `Drop` runs on this same thread and clears
+            // `_Thread_local` state in `tests/kernel-unit/ffi.c` before `_owned` frees.
+            unsafe { nv_rs_test_rom_acpi_set_image(owned.as_ptr(), owned.len()) };
+            Self {
+                _owned: owned,
+                _not_send_sync: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for AcpiImageGuard {
+        fn drop(&mut self) {
+            // SAFETY: runs before `_owned` is dropped on the originating thread (`!Send + !Sync`),
+            // clearing the `_Thread_local` pointer in `tests/kernel-unit/ffi.c`.
+            unsafe { nv_rs_test_rom_acpi_reset() };
+        }
+    }
+
+    fn stats() -> (u32, u32, u32, *mut c_void) {
+        let mut calls = 0u32;
+        let mut last_offset = 0u32;
+        let mut last_bytes = 0u32;
+        let mut last_pci = core::ptr::null_mut();
+        // SAFETY: all four out-pointers are valid stack locals for the duration of the call.
+        unsafe {
+            nv_rs_test_rom_acpi_stats(&mut calls, &mut last_offset, &mut last_bytes, &mut last_pci);
+        }
+        (calls, last_offset, last_bytes, last_pci)
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_succeeds_and_forwards_parameters() {
+        let _guard = ResetGuard::new();
+        let fake_pci = 0x1234usize as *mut c_void;
+        // SAFETY: configures this thread's `_Thread_local` host C fixture before calling wrapper.
+        unsafe { nv_rs_test_rom_acpi_set(0, 0, 0x40) };
+
+        let mut small = [0u8; 16];
+        // SAFETY: host test fixture treats `fake_pci` as an opaque token; `small` is writable.
+        let res = unsafe { read_acpi_rom_chunk(fake_pci, 0x1000, &mut small) };
+        assert_eq!(res, Ok(()));
+        assert_eq!(stats(), (1, 0x1000, 16, fake_pci));
+        for (i, b) in small.iter().enumerate() {
+            assert_eq!(*b, 0x40u8.wrapping_add(i as u8));
+        }
+
+        // Exact 4096-byte boundary must be admitted and copied cleanly.
+        // SAFETY: reconfigures host C fixture for the 4 KiB boundary case.
+        unsafe { nv_rs_test_rom_acpi_set(0, 0, 0xa5) };
+        let mut full = [0u8; 4096];
+        // SAFETY: `full` is a writable 4096-byte buffer; host fixture never dereferences `fake_pci`.
+        let res_full = unsafe { read_acpi_rom_chunk(fake_pci, 0x2000, &mut full) };
+        assert_eq!(res_full, Ok(()));
+        assert_eq!(stats(), (1, 0x2000, 4096, fake_pci));
+        assert_eq!(full[0], 0xa5);
+        assert_eq!(full[4095], 0xa5u8.wrapping_add(255));
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_classifies_transport_failures_and_firmware_statuses() {
+        let _guard = ResetGuard::new();
+        let mut buf = [0u8; 64];
+
+        // Transport errors (`rc != 0`) take precedence even when firmware status is 0 or nonzero.
+        for (rc, status) in [(-19i32, 0u32), (-5, 0xffff), (-22, 0x56)] {
+            // SAFETY: configures host C fixture return code and status.
+            unsafe { nv_rs_test_rom_acpi_set(rc, status, 0) };
+            // SAFETY: `buf` is writable; host fixture returns `rc` without dereferencing null.
+            let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0, &mut buf) };
+            assert_eq!(err, Err(AcpiRomReadError::Transport(rc)));
+            assert_eq!(stats().0, 1);
+        }
+
+        // Zero transport return with nonzero `NvStatus` maps to `AcpiRomReadError::Status`.
+        for status in [0xffffu32, 0x1f, 0x3d, 0x56] {
+            // SAFETY: configures host C fixture return code 0 and firmware status `status`.
+            unsafe { nv_rs_test_rom_acpi_set(0, status, 0) };
+            // SAFETY: `buf` is writable; host fixture writes `status` and returns 0.
+            let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0x200, &mut buf) };
+            assert_eq!(err, Err(AcpiRomReadError::Status(status)));
+            assert_eq!(stats().0, 1);
+        }
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_rejects_oversized_requests_before_ffi() {
+        let _guard = ResetGuard::new();
+        // SAFETY: configures host C fixture so any unexpected FFI call would increment `calls`.
+        unsafe { nv_rs_test_rom_acpi_set(0, 0, 0x11) };
+
+        let mut oversized = [0u8; 4097];
+        // SAFETY: `oversized` is writable; wrapper rejects `> 4096` before invoking C FFI.
+        let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0, &mut oversized) };
+        assert_eq!(err, Err(AcpiRomReadError::Status(0x1f)));
+        assert_eq!(stats().0, 0, "oversized request must not invoke C FFI");
+    }
+}

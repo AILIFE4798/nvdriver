@@ -1,20 +1,71 @@
-"""Check the standalone modeset's delayed-work period with public DRM timings."""
+"""Check the virtual display clock and the hardware watchdog with public DRM timings."""
 
-import ctypes
 from fractions import Fraction
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stddef.h>
+#include <assert.h>
+#include <stdbool.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
-struct nv_rs_kms_head_state { struct { u32 htotal, vtotal, pixel_clock_khz, flags; } mode; };
+enum hrtimer_restart { HRTIMER_NORESTART };
+struct hrtimer {
+    u64 expires;
+    enum hrtimer_restart (*function)(struct hrtimer *);
+};
+struct nv_rs_kms_head_state {
+    struct { u32 htotal, vtotal, pixel_clock_khz, flags; } mode;
+    struct nv_rs_kms_device *dev;
+    struct hrtimer virtual_timer;
+    u64 virtual_deadline_ns, virtual_period_ns, virtual_next_frame_ns;
+    bool active;
+    int vblank_enabled, vblank_waiters_count, hw_vblank_seen;
+    int vblank_work, vblank_work_lock;
+};
+struct nv_rs_kms_device {
+    u32 gpu_id, num_heads;
+    int vblank_sem_count;
+    struct nv_rs_kms_head_state heads[1];
+};
+static u64 mock_now;
+static bool running;
+#define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+#define EINVAL 22
+#define nv_rs_kms_wq 1
+#define hrtimer_init(t, clock, mode) ((void)0)
+#define hrtimer_setup(t, fn, clock, mode) ((t)->function = (fn))
+#define hrtimer_cancel(t) ((t)->expires = 0)
+#define hrtimer_try_to_cancel(t) do { if (!running) hrtimer_cancel(t); } while (0)
+#define cancel_delayed_work(w) (work = -1)
+#define atomic_set(p, n) (*(p) = (n))
+static int atomic_xchg(int *p, int v) { int old = *p; *p = v; return old; }
+static int work;
+#define U16_MAX UINT16_MAX
+#define NSEC_PER_SEC 1000000000U
+#define NSEC_PER_MSEC 1000000U
+#define ns_to_ktime(v) (v)
+#define ktime_get_ns() mock_now
+#define hrtimer_start(t, at, mode) ((t)->expires = (at))
+#define atomic_read(v) (*(v))
+#define queue_delayed_work(wq, w, delay) ((void)(w), work = (delay))
+#define spin_lock_irqsave(l, f) do { (f) = 0; assert(!*(l)); *(l) = 1; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(f); assert(*(l)); *(l) = 0; } while (0)
+#define div64_u64_rem(n, d, r) do { *(r) = (n) % (d); } while (0)
+static bool kms_rearm_head_vblank_irq(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; return false; }
 static unsigned int test_hz;
 #define HZ test_hz
 #define READ_ONCE(v) (v)
@@ -31,22 +82,256 @@ unsigned long run(u32 hz, u32 htotal, u32 vtotal, u32 clock, u32 flags) {
     test_hz = hz;
     return kms_vblank_delay_jiffies(&hs);
 }
+static void virtual_clock(void) {
+    struct nv_rs_kms_device dev = {0};
+    struct nv_rs_kms_head_state hs = { .dev = &dev, .vblank_enabled = 1 };
+    unsigned long flags;
+    const u64 period = 4165221;
+    test_hz = 250;
+    mock_now = 1000000000;
+    kms_virtual_timer_init(&hs);
+    kms_start_vblank_locked(&hs);
+    assert(hs.virtual_timer.expires == mock_now + 16 * NSEC_PER_MSEC);
+    hs.mode.htotal = 2720;
+    hs.mode.vtotal = 1619;
+    hs.mode.pixel_clock_khz = 1057250;
+    kms_virtual_set_period(&hs);
+    u64 first = mock_now + period;
+    assert(hs.virtual_timer.expires == first);
+    for (unsigned i = 0; i < 1000; i++) {
+        mock_now = first + i * period + 750000;
+        assert(kms_virtual_tick(&hs));
+        assert(hs.virtual_timer.expires == first + (i + 1) * period);
+        /* A page flip or an extra waiter cannot push the next deadline out. */
+        mock_now += 500000;
+        kms_virtual_set_period(&hs);
+        spin_lock_irqsave(&hs.vblank_work_lock, flags);
+        kms_start_vblank_locked(&hs);
+        spin_unlock_irqrestore(&hs.vblank_work_lock, flags);
+        assert(!kms_virtual_tick(&hs));
+    }
+    mock_now = first + 1007 * period + 25;
+    assert(kms_virtual_tick(&hs));
+    assert(hs.virtual_timer.expires == first + 1008 * period);
+    hs.vblank_enabled = 0;
+    mock_now = hs.virtual_timer.expires;
+    assert(kms_virtual_tick(&hs));
+    assert(hs.virtual_deadline_ns == 0);
+    assert(!kms_virtual_tick(&hs));
+    kms_start_vblank_locked(&hs);
+    mock_now += period;
+    assert(kms_virtual_tick(&hs));
+    assert(hs.virtual_deadline_ns == 0);
+    /* Physical heads keep using the existing delayed work clock. */
+    dev.gpu_id = 1;
+    kms_start_vblank_locked(&hs);
+    assert(work == 1 && !hs.virtual_deadline_ns);
+    assert(kms_virtual_tick(&hs));
+}
+
+static void cancel_and_reenable(void) {
+    struct nv_rs_kms_device dev = { .num_heads = 1 };
+    struct nv_rs_kms_head_state *hs = &dev.heads[0];
+    struct hrtimer *timer = &hs->virtual_timer;
+    hs->dev = &dev;
+    kms_virtual_timer_init(hs);
+    assert(!kms_enable_vblank(&dev, 0));
+    mock_now = timer->expires;
+    /* A callback that was already running can queue work after the
+     * non-synchronous cancellation. It must not signal the new mode. */
+    running = true;
+    kms_disable_vblank(&dev, 0);
+    assert(!hs->virtual_deadline_ns && work == -1);
+    assert(timer->function(timer) == HRTIMER_NORESTART && work == 0);
+    running = false;
+    assert(!kms_virtual_tick(hs));
+    hs->mode.htotal = 2080;
+    hs->mode.vtotal = 1235;
+    hs->mode.pixel_clock_khz = 154000;
+    kms_virtual_set_period(hs);
+    assert(!hs->virtual_deadline_ns);
+    assert(!kms_enable_vblank(&dev, 0));
+    assert(timer->expires == mock_now + hs->virtual_period_ns);
+    assert(!kms_virtual_tick(hs));
+
+    /* Disabling DRM must leave an outstanding NVKMS one-shot intact. */
+    hs->vblank_waiters_count = 1;
+    kms_disable_vblank(&dev, 0);
+    assert(timer->expires && timer->expires == hs->virtual_deadline_ns);
+    mock_now = timer->expires;
+    assert(kms_virtual_tick(hs) && !hs->virtual_deadline_ns);
+    hs->vblank_waiters_count = 0;
+    assert(!kms_enable_vblank(&dev, 0));
+    mock_now = timer->expires;
+    assert(timer->function(timer) == HRTIMER_NORESTART);
+    kms_virtual_timer_fini(hs);
+    assert(!timer->expires && !kms_virtual_tick(hs));
+}
+
+static void period_bound(void) {
+    struct nv_rs_kms_device dev = { .num_heads = 1 };
+    struct nv_rs_kms_head_state *hs = &dev.heads[0];
+    hs->dev = &dev;
+    kms_virtual_timer_init(hs);
+    hs->mode.htotal = 800;
+    hs->mode.vtotal = 525;
+    hs->mode.pixel_clock_khz = 594000;
+    kms_virtual_set_period(hs);
+    assert(!kms_enable_vblank(&dev, 0));
+    assert(hs->virtual_timer.expires == mock_now + NSEC_PER_MSEC);
+    for (unsigned i = 0; i < 10; ++i) {
+        mock_now = hs->virtual_timer.expires;
+        assert(kms_virtual_tick(hs));
+        assert(hs->virtual_timer.expires == mock_now + NSEC_PER_MSEC);
+    }
+    hs->mode.pixel_clock_khz = 210000; /* 500 Hz remains 500 Hz on HZ=250. */
+    kms_virtual_set_period(hs);
+    assert(hs->virtual_timer.expires == mock_now + 2 * NSEC_PER_MSEC);
+    kms_virtual_timer_fini(hs);
+}
+static void modeset_with_waiters(void) {
+    struct nv_rs_kms_device dev = { .num_heads = 1 };
+    struct nv_rs_kms_head_state *hs = &dev.heads[0];
+    struct hrtimer *timer = &hs->virtual_timer;
+    hs->dev = &dev;
+    kms_virtual_timer_init(hs);
+    assert(!kms_enable_vblank(&dev, 0));
+    hs->vblank_waiters_count = 1;
+    mock_now = timer->expires;
+    assert(timer->function(timer) == HRTIMER_NORESTART);
+    /* A modeset wins the KMS mutex after the timer queued work. */
+    hs->mode.htotal = 2000;
+    hs->mode.vtotal = 1000;
+    hs->mode.pixel_clock_khz = 100000;
+    kms_virtual_set_period(hs);
+    assert(kms_virtual_tick(hs) == KMS_VBLANK_WAITERS);
+    hs->vblank_waiters_count = 0;
+    assert(!kms_virtual_tick(hs));
+    assert(timer->expires == mock_now + 20 * NSEC_PER_MSEC);
+    mock_now = timer->expires;
+    assert(kms_virtual_tick(hs) == KMS_VBLANK_FRAME);
+
+    /* Repeated modesets retain the earliest waiter deadline. If the
+     * worker slips past the new DRM deadline, coalesce both deliveries. */
+    u64 old = timer->expires;
+    hs->vblank_waiters_count = 1;
+    hs->mode.pixel_clock_khz = 50000;
+    kms_virtual_set_period(hs);
+    hs->mode.pixel_clock_khz = 80000;
+    kms_virtual_set_period(hs);
+    assert(timer->expires == old);
+    mock_now += 27 * NSEC_PER_MSEC;
+    assert(kms_virtual_tick(hs) == KMS_VBLANK_FRAME);
+    assert(timer->expires == mock_now + 23 * NSEC_PER_MSEC);
+    assert(!kms_virtual_tick(hs));
+    hs->vblank_waiters_count = 0;
+
+    /* Faster modes may advance the waiter. Dropping it during a slower
+     * modeset should restore the correct DRM phase or disarm entirely. */
+    hs->vblank_waiters_count = 1;
+    hs->mode.pixel_clock_khz = 200000;
+    kms_virtual_set_period(hs);
+    assert(timer->expires == mock_now + 10 * NSEC_PER_MSEC);
+    hs->mode.pixel_clock_khz = 100000;
+    kms_virtual_set_period(hs);
+    assert(timer->expires == mock_now + 10 * NSEC_PER_MSEC);
+    hs->vblank_waiters_count = 0;
+    kms_virtual_last_waiter_cancelled(hs);
+    mock_now += 10 * NSEC_PER_MSEC;
+    assert(!kms_virtual_tick(hs));
+    assert(timer->expires == mock_now + 10 * NSEC_PER_MSEC);
+    hs->vblank_waiters_count = 1;
+    hs->mode.pixel_clock_khz = 50000;
+    kms_virtual_set_period(hs);
+    kms_disable_vblank(&dev, 0);
+    hs->vblank_waiters_count = 0;
+    kms_virtual_last_waiter_cancelled(hs);
+    mock_now += 40 * NSEC_PER_MSEC;
+    assert(!timer->expires && !kms_virtual_tick(hs));
+    assert(!hs->virtual_next_frame_ns);
+    kms_virtual_timer_fini(hs);
+}
+
+static void semaphore_clock(void) {
+    struct nv_rs_kms_device dev = { .num_heads = 1 };
+    struct nv_rs_kms_head_state *hs = &dev.heads[0];
+    hs->dev = &dev;
+    kms_virtual_timer_init(hs);
+    assert(!kms_enable_vblank(&dev, 0));
+    hs->active = true;
+    dev.vblank_sem_count = 1;
+    kms_disable_vblank(&dev, 0);
+    for (unsigned int i = 0; i < 4; ++i) {
+        mock_now = hs->virtual_timer.expires;
+        assert(kms_virtual_tick(hs));
+        assert(hs->virtual_deadline_ns == mock_now + hs->virtual_period_ns);
+    }
+    /* A pending unicast notification cannot advance the semaphore
+     * count early, nor stop this clock if it is cancelled. */
+    hs->vblank_waiters_count = 1;
+    hs->mode.htotal = 2000;
+    hs->mode.vtotal = 1000;
+    hs->mode.pixel_clock_khz = 50000;
+    kms_virtual_set_period(hs);
+    u64 frame = mock_now + 40 * NSEC_PER_MSEC;
+    mock_now = hs->virtual_timer.expires;
+    assert(kms_virtual_tick(hs) == KMS_VBLANK_WAITERS);
+    assert(hs->virtual_timer.expires == frame);
+    hs->mode.pixel_clock_khz = 40000;
+    kms_virtual_set_period(hs);
+    hs->vblank_waiters_count = 0;
+    kms_virtual_last_waiter_cancelled(hs);
+    assert(hs->virtual_timer.expires == mock_now + 50 * NSEC_PER_MSEC);
+    assert(!hs->virtual_next_frame_ns);
+    dev.vblank_sem_count = 0;
+    mock_now = hs->virtual_timer.expires;
+    assert(kms_virtual_tick(hs) && !hs->virtual_deadline_ns);
+    kms_virtual_timer_fini(hs);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 1) {
+        virtual_clock();
+        cancel_and_reenable();
+        semaphore_clock();
+        period_bound();
+        modeset_with_waiters();
+        return 0;
+    }
+    assert(argc == 6);
+    printf("%lu", run(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5])));
+    return 0;
+}
 """
 
 
 class VblankPeriodTests(unittest.TestCase):
     def test_cta_fields_and_kernel_timer_resolution(self):
         source = SOURCE.read_text()
-        start = source.index("static unsigned long kms_vblank_delay_jiffies(")
-        end = source.index("\n}", start) + 2
+        start = source.index("static u64 kms_vblank_ticks(")
+        # vblank-sem helpers sit between the virtual clock and the unicast signal
+        end = source.index("struct nv_rs_kms_vblank_sem_data_one_head {", start)
+        enable = source.index("static int kms_enable_vblank(", end)
+        # up to the closing brace of kms_disable_vblank, whatever follows it
+        disable = source.index("\n}\n", source.index("static void kms_disable_vblank(", enable)) + 3
+        program = MOCK + source[start:end] + source[enable:disable] + WRAPPER
         with tempfile.TemporaryDirectory() as tmp:
-            lib = Path(tmp) / "period.so"
-            subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Werror", "-x", "c",
-                            "-", "-o", lib], input=MOCK + source[start:end] + WRAPPER,
-                           text=True, check=True)
-            run = ctypes.CDLL(str(lib)).run
-            run.argtypes = [ctypes.c_uint32] * 5
-            run.restype = ctypes.c_ulong
+            probe = Path(tmp) / "period"
+            for flags in ([], ["-DNV_RS_HAVE_HRTIMER_SETUP"]):
+                subprocess.run([*cc_cmd(), "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", str(probe)],
+                               input=program, text=True, check=True)
+                case = f"modeset_vblank_period{''.join(flags)}"
+                run_probe(probe, case, cwd=tmp)
+
+            def run(*args):
+                try:
+                    out = subprocess.check_output([str(probe), *map(str, args)], cwd=tmp, timeout=15)
+                except subprocess.TimeoutExpired as exc:
+                    raise AssertionError(
+                        f"modeset_vblank_period({', '.join(map(str, args))}) probe timed out after 15s"
+                    ) from exc
+                return int(out)
+
             # CTA VIC 32, 33, 16, 5, 63, 1, plus double-scan and sub-tick periods.
             modes = [(2750, 1125, 74250, 0, 24), (2640, 1125, 74250, 0, 25),
                      (2200, 1125, 148500, 0, 60), (2200, 1125, 74250, 16, 60),
@@ -59,3 +344,7 @@ class VblankPeriodTests(unittest.TestCase):
                         self.assertEqual(run(hz, h, v, clock, flags), max(1, expected))
                 for missing in [(0, 1125, 148500), (2200, 0, 148500), (2200, 1125, 0)]:
                     self.assertEqual(run(hz, *missing, 0), (16 * hz + 999) // 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

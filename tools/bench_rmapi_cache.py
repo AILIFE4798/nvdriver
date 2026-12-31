@@ -12,6 +12,7 @@ import csv
 import io
 import hashlib
 import json
+import math
 import os
 import platform
 from pathlib import Path
@@ -19,6 +20,17 @@ import statistics
 import subprocess
 import sys
 import tempfile
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from _bench_subprocess import (  # noqa: E402
+    BENCH_TIMEOUT,
+    COMPILE_TIMEOUT,
+    GIT_TIMEOUT,
+    TOOL_TIMEOUT,
+    run_in_process_group,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = "src/nvidia/src/rmapi/cache.rs"
@@ -85,6 +97,26 @@ def cpu_model():
     return platform.processor() or "unavailable"
 
 
+def parse_samples(raw):
+    seen = {name: set() for name in ("first", "middle", "last", "miss", "mixed")}
+    groups = {}
+    for name, rep, old, new, checksum in csv.reader(io.StringIO(raw)):
+        pair, baseline, candidate, checksum = int(rep), float(old), float(new), int(checksum)
+        if name not in seen or pair not in range(9) or pair in seen[name]:
+            raise ValueError(f"unexpected or duplicate sample: {name} pair {pair}")
+        if not all(math.isfinite(value) and value > 0 for value in (baseline, candidate)):
+            raise ValueError(f"invalid timing: {name} pair {pair}")
+        pairs = groups.setdefault(name, [])
+        if pairs and pairs[0]["checksum"] != checksum:
+            raise ValueError(f"inconsistent checksum: {name} pair {pair}")
+        pairs.append({"pair": pair, "baseline_ns": baseline,
+                      "candidate_ns": candidate, "checksum": checksum})
+        seen[name].add(pair)
+    if any(len(indices) != 9 for indices in seen.values()):
+        raise ValueError("expected nine pairs for each RMAPI cache case")
+    return groups
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base_ref", help="Commit containing the baseline cache implementation")
@@ -97,40 +129,41 @@ def main():
     if args.cpu is not None and (allowed is None or args.cpu not in allowed):
         parser.error("--cpu must be in the current process affinity mask")
     base = subprocess.check_output(
-        ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True
+        ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True, timeout=GIT_TIMEOUT
     ).strip()
     with tempfile.TemporaryDirectory(prefix="nvdriver-cache-bench-") as tmp:
         work = Path(tmp)
         (work / "baseline.rs").write_bytes(subprocess.check_output(
-            ["git", "show", f"{base}:{CACHE}"], cwd=ROOT
+            ["git", "show", f"{base}:{CACHE}"], cwd=ROOT, timeout=GIT_TIMEOUT
         ))
         candidate = (ROOT / CACHE).read_bytes()
         (work / "candidate.rs").write_bytes(candidate)
         table = "src/nvidia/src/rmapi/control_table.rs"
         candidate_table = (ROOT / table).read_bytes()
-        baseline_table = subprocess.check_output(["git", "show", f"{base}:{table}"], cwd=ROOT)
+        baseline_table = subprocess.check_output(
+            ["git", "show", f"{base}:{table}"], cwd=ROOT, timeout=GIT_TIMEOUT
+        )
         if baseline_table != candidate_table:
             parser.error("control table changed; choose a baseline with the same table")
         (work / "control_table.rs").write_bytes(candidate_table)
         (work / "rmapi").mkdir()
         (work / "bench.rs").write_text(HARNESS)
         # Invoke rustc from the repository so rustup uses its pinned toolchain.
-        subprocess.run([
+        run_in_process_group([
             "rustc", *RUSTC_FLAGS,
             str(work / "bench.rs"), "-o", str(work / "bench")
-        ], cwd=ROOT, check=True)
+        ], cwd=ROOT, timeout=COMPILE_TIMEOUT)
         def pin():
             os.sched_setaffinity(0, {args.cpu})
         raw = subprocess.check_output(
             [str(work / "bench")], text=True,
             preexec_fn=pin if args.cpu is not None else None,
+            timeout=BENCH_TIMEOUT,
         )
-    groups = {}
-    for name, rep, old, new, checksum in csv.reader(io.StringIO(raw)):
-        groups.setdefault(name, []).append({
-            "pair": int(rep), "baseline_ns": float(old),
-            "candidate_ns": float(new), "checksum": int(checksum)
-        })
+    try:
+        groups = parse_samples(raw)
+    except ValueError as error:
+        parser.error(str(error))
     results = {}
     for name, pairs in groups.items():
         old = statistics.median(p["baseline_ns"] for p in pairs)
@@ -152,7 +185,9 @@ def main():
         "cpu_model": cpu_model(),
         "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),
-        "rustc": subprocess.check_output(["rustc", "--version"], cwd=ROOT, text=True).strip(),
+        "rustc": subprocess.check_output(
+            ["rustc", "--version"], cwd=ROOT, text=True, timeout=TOOL_TIMEOUT
+        ).strip(),
         "operations_per_sample": 2000000, "results": results
     }, indent=2))
 

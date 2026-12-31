@@ -1,5 +1,8 @@
 #ifndef NV_RS_ROM_ACPI_MOCK_H
 #define NV_RS_ROM_ACPI_MOCK_H
+#ifndef NV_RS_PCI_HOST_FIXTURE
+#define NV_RS_PCI_HOST_FIXTURE
+#endif
 #include "../dma-mock/dma_mock.h"
 #undef kfree
 typedef void *acpi_handle;

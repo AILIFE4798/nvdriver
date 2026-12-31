@@ -88,6 +88,8 @@ NAMES = [
     "_nv031092rm",
     "_nv031264rm",
     "_nv005978rm",
+    "_nv028346rm",
+    "_nv027909rm",
 ]
 
 STATIC_FIFO = {
@@ -302,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     def call(name: str, args: list[int]) -> int:
         for reg in zero_regs:
             u.reg_write(reg, 0)
-        for reg, v in zip(arg_regs, args):
+        for reg, v in zip(arg_regs, args, strict=False):
             u.reg_write(reg, v)
         u.mem_write(STACK + 0xFF00, bytes(128))
         w64(STACK + 0xFF00, STOP)
@@ -471,6 +473,31 @@ def main(argv: list[str] | None = None) -> int:
                 f"capacity mismatch reported={reported} override={override} count={count}",
             )
 
+    # The PBDMA interrupt accessors compare the index with KernelFifo+288 (the PBDMA count) and
+    # touch no register at or above it: write 028346(gpu, _, index, value) -> 0x40108,
+    # read 027909(gpu, _, index, &intr_en_0, &intr_0) -> 0x4010c, 0x40108.
+    pbdma_access = []
+    out_en, out_intr = DATA + 0x2C000, DATA + 0x2C004
+    for pbdmas in (0, 1, 2, 3, 14):
+        st["pbdmas"] = pbdmas
+        for index in (0, 1, 2, 3, 13, 14, 15):
+            reset()
+            call("_nv028346rm", [gpu, fifo, index, 0x01000000 | index])
+            pbdma_access.append([0, pbdmas, index, st["events"].copy()])
+            reset()
+            st["reads"] = {
+                0x4010C + index * 0x2000: 0x1000 | index,
+                0x40108 + index * 0x2000: 0x2000 | index,
+            }
+            w32(out_en, 0xA5A5A5A5)
+            w32(out_intr, 0xA5A5A5A5)
+            call("_nv027909rm", [gpu, fifo, index, out_en, out_intr])
+            outputs = [
+                int.from_bytes(u.mem_read(out_en, 4), "little"),
+                int.from_bytes(u.mem_read(out_intr, 4), "little"),
+            ]
+            pbdma_access.append([1, pbdmas, index, st["events"].copy() + [[5, *outputs]]])
+
     lines = [
         "// Original580 FIFO MMIO bodies with intercepted MMIO, scheduling leaves and OS allocation.",
         "const INIT_CASES: &[InitCase] = &[",
@@ -504,6 +531,18 @@ def main(argv: list[str] | None = None) -> int:
             + "),"
         )
     lines.append("];")
+    lines += [
+        "// 028346 (op 0: write 0x40108) and 027909 (op 1: read 0x4010c/0x40108, then the two",
+        "// outputs as event 5) for (KernelFifo+288 PBDMA count, PBDMA index).",
+        "const PBDMA_ACCESS_CASES: &[(u32, u32, u32, &[(u32, u32, u32)])] = &[",
+    ]
+    for op, pbdmas, index, ops in pbdma_access:
+        lines.append(
+            f"({op},{pbdmas},{index},&["
+            + ",".join("(" + ",".join(map(str, e)) + ")" for e in ops)
+            + "]),"
+        )
+    lines.append("];")
     generated = "\n".join(lines) + "\n"
 
     write_or_check_text(
@@ -519,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
         "selected_bif_318": "_nv017752rm",
         "cases": cases,
         "capacities": capacities,
+        "pbdma_access": pbdma_access,
         "scope": (
             "Actual selected MMIO bodies and whole ordinary040227 CHID/TSG manager control flow; "
             "MMIO/allocator/list/heap and engine scheduling leaf results are modeled, no hardware execution"
@@ -534,7 +574,9 @@ def main(argv: list[str] | None = None) -> int:
         len(cases),
         "original MMIO/ordering cases;",
         len(capacities),
-        "whole original CHID/TSG constructor cases",
+        "whole original CHID/TSG constructor cases;",
+        len(pbdma_access),
+        "PBDMA interrupt accessor cases",
     )
     return 0
 

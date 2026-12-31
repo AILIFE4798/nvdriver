@@ -1,0 +1,48 @@
+name: PR labels
+
+# Sets one size/* label and the area/* labels on every pull request.
+#
+# Runs after the Build gate (workflow_run), from the default branch, which gives
+# the job a write token even for fork PRs. It never checks out or runs PR code:
+# the checkout has no `ref:`, so it fetches the default branch (one file), and
+# tools/pr_labels.py reads only file names and line counts from the API. The
+# head SHA comes from the event, the PR number is looked up through the API.
+# Consequence: a first-time fork PR is labeled only after a maintainer approved
+# its workflow run. pull_request_target is not used: GitHub blocks it by default
+# in public repositories since 2026-12-02 (changelog 2026-11-02), which is why
+# the first version of this workflow ended as startup_failure.
+on:
+  workflow_run:
+    workflows: ["Build gate"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  # One group per PR (fork PRs have no pull_requests entry: fork repo and branch name),
+  # so an older label job never runs next to a newer one. Not cancelled: the
+  # running job finishes, the newest waiting run replaces older waiting ones.
+  group: pr-labels-${{ github.event.workflow_run.pull_requests[0].number || format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    name: size and area labels
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/pr_labels.py
+          sparse-checkout-cone-mode: false
+      - name: Set labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: python3 tools/pr_labels.py --repo "$REPO" --head-sha "$HEAD_SHA" --apply

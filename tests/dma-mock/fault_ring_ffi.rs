@@ -67,7 +67,7 @@ fn actual_coherent_ring_transfer_wrap_clear_and_explicit_teardown() {
     produce(0, 0x44);
     activate(&mut owner, calls.clone());
     assert!(owner.packet(3).is_err());
-    assert!(owner.acquire_payload().is_err());
+    assert!(owner.acquire_payload(3).is_err());
     let acquire = unsafe { fixture_dma_acquires() };
     let release = unsafe { fixture_dma_releases() };
     let mut ring = match Ring::<_, 4>::new(owner, RuntimeVariant::PfMonolithic, false, 3, 9) {

@@ -1,0 +1,51 @@
+name: Build failure issue
+
+# When the Build gate fails on a push to master, open one issue per failure
+# fingerprint (tools/fingerprint.py), or comment on the existing one. At most 5
+# new issues per 24 hours.
+#
+# workflow_run runs the copy of this file and of tools/fingerprint.py from the
+# default branch. Only master pushes are handled, so no pull request code is
+# involved. The failed log is untrusted data: the script cuts it to 50 lines
+# and neutralizes secret-like strings and @-mentions before it reaches an issue.
+# Only the job's own GITHUB_TOKEN is used, no secret is needed.
+on:
+  workflow_run:
+    workflows: ["Build gate"]
+    types: [completed]
+    branches: [master]
+
+permissions: {}
+
+concurrency:
+  # One shared group, never cancelled: reports run one at a time, so the dedup
+  # lookup, the daily limit and the issue creation cannot interleave. The
+  # default queue keeps one pending run; a third failure completing while one
+  # report runs (about half a minute) replaces the pending one. That needs three
+  # failed master runs within seconds. `queue: max` would remove the gap but the
+  # actionlint pinned in CI rejects the key.
+  group: build-failure-issue
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: issue per failure fingerprint
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/fingerprint.py
+          sparse-checkout-cone-mode: false
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 tools/fingerprint.py --repo "$REPO" --run "$RUN_ID"

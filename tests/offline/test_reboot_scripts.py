@@ -7,6 +7,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -15,12 +16,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 POST_REBOOT = ROOT / "tools" / "post_reboot.sh"
 EMERGENCY_REBOOT = ROOT / "tools" / "emergency_reboot.sh"
+SUBPROCESS_TIMEOUT = 30
 
 
 class RebootScriptOfflineTests(unittest.TestCase):
     def test_posix_shell_syntax(self) -> None:
-        subprocess.run(["sh", "-n", str(POST_REBOOT)], check=True)
-        subprocess.run(["sh", "-n", str(EMERGENCY_REBOOT)], check=True)
+        subprocess.run(["sh", "-n", str(POST_REBOOT)], check=True, timeout=SUBPROCESS_TIMEOUT)
+        subprocess.run(["sh", "-n", str(EMERGENCY_REBOOT)], check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def test_post_reboot_rejects_unknown_or_extra_arguments(self) -> None:
         for argv in ([""], ["--first_open"], ["--first-open", "extra"], ["--bogus"]):
@@ -28,9 +30,68 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 ["sh", str(POST_REBOOT), *argv],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
             self.assertIn("usage:", proc.stderr)
+
+    def run_post_reboot(self, *arguments: str, unhealthy: tuple[int, ...] = ()) -> tuple[subprocess.CompletedProcess, list[str]]:
+        """Run a copy of the script on a false /sys and /proc. The health checks with the numbers in `unhealthy` fail."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("bin", "proc/sys/kernel", "proc/driver/nvidia", "sys/devices/system/cpu", "drivers/nvidia",
+                              "target/hardware-hello", "kernel-open"):
+                (root / directory).mkdir(parents=True)
+            for gpu in ("1a", "1b", "3d", "3e", "88", "89", "b2", "b3"):
+                device = root / f"sys/bus/pci/devices/0000:{gpu}:00.0"
+                device.mkdir(parents=True)
+                (device / "driver").symlink_to(root / "drivers/nvidia")
+            for name, text in (("proc/uptime", "12.34 56.78"), ("proc/sys/kernel/tainted", "0"), ("kernel-open/nvidia_rs.ko", ""),
+                               ("proc/driver/nvidia/version", "580.178.04"), ("sys/devices/system/cpu/online", "0-63")):
+                (root / name).write_text(text + "\n")
+            looks = "|".join(str(look) for look in unhealthy) or "none"
+            stubs = {
+                "bin/sudo": f"""[ "$1" != -n ] || shift
+case "$1 $2 $3" in
+cat*) echo nop ;;
+*"/tools/gpu_binding.py health")
+    echo health >> '{root}/calls'
+    case $(grep -c health '{root}/calls') in {looks}) echo reason >&2; exit 1 ;; esac ;;
+*/tools/run_hardware_first_open.py*) echo first-open >> '{root}/calls' ;;
+*) exit 97 ;;
+esac""",
+                "bin/nvidia-smi": f"case \"$1\" in *compute*) echo apps >> '{root}/calls' ;; *) echo smi >> '{root}/calls'; seq 8 ;; esac",
+                "bin/pgrep": "exit 1",
+                "target/hardware-hello/native-hello": f"echo baseline >> '{root}/calls'; echo '\"verified_words\": 64'",
+            }
+            for name, text in stubs.items():
+                (root / name).write_text(f"#!/bin/sh\n{text}\n")
+                (root / name).chmod(0o755)
+            script = POST_REBOOT.read_text().replace('ROOT=$(cd "$(dirname "$0")/.." && pwd)', f"ROOT={shlex.quote(str(root))}")
+            script = script.replace("/proc/", f"{root}/proc/").replace("/sys/bus/", f"{root}/sys/bus/")
+            script = script.replace("/sys/module/", f"{root}/sys/module/").replace("/sys/devices/", f"{root}/sys/devices/")
+            (root / "post_reboot.sh").write_text(script)
+            proc = subprocess.run(["sh", str(root / "post_reboot.sh"), *arguments], env={"PATH": f"{root}/bin:{os.environ['PATH']}"},
+                                  capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT)
+            calls = root / "calls"
+            return proc, calls.read_text().split() if calls.exists() else []
+
+    def test_post_reboot_looks_at_the_health_before_each_baseline_and_at_the_end(self) -> None:
+        whole = ["health", "smi", "health", "apps", "health", "baseline", "health", "first-open", "health", "baseline", "health"]
+        for unhealthy, calls_want, said in (((), whole, ""), ((1,), whole[:1], "at the start"), ((2,), whole[:3], "after nvidia-smi"),
+                                            ((3,), whole[:5], "after the look at the compute processes"), ((4,), whole[:7], "after the baseline"),
+                                            ((5,), whole[:9], "after the restore"), ((6,), whole, "after the second baseline")):
+            with self.subTest(unhealthy=unhealthy):
+                proc, calls = self.run_post_reboot("--first-open", unhealthy=unhealthy)
+                self.assertEqual((proc.returncode, calls), (int(bool(unhealthy)), calls_want), proc.stdout + proc.stderr)
+                if unhealthy:
+                    self.assertIn(f"FAIL: this machine is not healthy {said}: reason", proc.stdout)
+        proc, calls = self.run_post_reboot()
+        self.assertEqual((proc.returncode, calls), (0, whole[:7]), proc.stdout + proc.stderr)
+        proc, calls = self.run_post_reboot(unhealthy=(4,))
+        self.assertEqual((proc.returncode, calls), (1, whole[:7]), proc.stdout + proc.stderr)
+        self.assertNotIn("PASS", proc.stdout)
 
     def test_emergency_reboot_rejects_missing_or_unknown_mode(self) -> None:
         for argv in ([], ["--bogus"]):
@@ -38,6 +99,8 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 ["sh", str(EMERGENCY_REBOOT), *argv],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
 
@@ -91,10 +154,18 @@ class RebootScriptOfflineTests(unittest.TestCase):
             copy = td / "emergency_reboot_copy.sh"
             copy.write_text(script)
             env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            # A background runner can pass SIG_IGN through exec. Restore
+            # terminal interrupt handling in the child before sh starts.
+            run_copy = [
+                sys.executable, "-c",
+                "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+                "os.execlp('sh', 'sh', *sys.argv[1:])",
+                str(copy), "--confirm",
+            ]
             for send_signal in (os.kill, os.killpg):
                 sleep_started.unlink(missing_ok=True)
                 with subprocess.Popen(
-                    ["sh", str(copy), "--confirm"],
+                    run_copy,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -151,7 +222,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 f"#!/bin/sh\n: > {shlex.quote(str(marker))}\nexec /bin/sleep 15\n"
             )
             with subprocess.Popen(
-                ["sh", str(copy), "--confirm"],
+                run_copy,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

@@ -129,8 +129,9 @@ class TestSummarizeNativeHello(unittest.TestCase):
                 "cuMemcpyDtoH_v2", "cuMemFree_v2", "cuModuleUnload", "cuCtxDestroy_v2",
             ]
             base_leaves = [
-                {"type": "send", "payload": {"kind": "cuda_leave", "name": name, "result": 0}}
+                {"type": "send", "payload": {"kind": kind, "name": name, "tid": 42, "result": 0}}
                 for name in expected
+                for kind in ("cuda_enter", "cuda_leave")
             ]
 
             null_stdout = td_path / "null_stdout.json"
@@ -202,6 +203,7 @@ class TestVmTools(unittest.TestCase):
         self.assertFalse(mod.has_defined_symbol("0000000000000000 T my_vm_rust_backing_helper\n", "vm_rust_backing"))
 
     def test_guest_report_records_build_flags_only_when_supplied(self) -> None:
+        from subprocess import CalledProcessError
         from unittest.mock import patch
 
         mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
@@ -214,17 +216,103 @@ class TestVmTools(unittest.TestCase):
             build_script = root / "tools/vm/build_guest_test.sh"
             build_script.parent.mkdir(parents=True)
             build_script.write_text('RUSTFLAGS="base flags"\n')
+            kernel = root / "kernel"
+            kernel.mkdir()
+            config = kernel / ".config"
+            config.write_text("CONFIG_64BIT=y\n")
             actual = "-C opt-level=2 -Z cf-protection=branch"
             with (
                 patch.object(mod, "R", root),
                 patch.object(mod, "run", return_value="0 T vm_rust_backing"),
                 patch.object(mod, "resolve_rustc", return_value=build_script),
+                patch.dict(os.environ, {"KERNEL_OUTPUT": str(kernel)}),
             ):
                 for args, expected in (([f"--build-flags={actual}"], actual), ([], None)):
                     with self.subTest(args=args), patch.object(sys, "argv", ["verify_rust_guest.py", *args]):
                         self.assertEqual(mod.main(), 0)
                         report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
                         self.assertEqual(report["flags"], expected)
+
+                probe = mod.run
+
+                def fail_version(*args):
+                    if args == (str(build_script), "-vV"):
+                        raise CalledProcessError(1, args)
+                    return probe(*args)
+
+                with self.subTest(stage="compiler probe after successful verification"):
+                    path = root / "reports/vm-rust-object-validation.json"
+                    self.assertTrue(json.loads(path.read_text())["passed"])
+                    with patch.object(mod, "run", fail_version), self.assertRaises(CalledProcessError):
+                        mod.main([])
+                    self.assertFalse(path.exists())
+                    self.assertEqual(mod.main([]), 0)
+                    self.assertTrue(json.loads(path.read_text())["passed"])
+
+                for option in ("CONFIG_SLS", "CONFIG_MITIGATION_SLS"):
+                    config.write_text(f"{option}=y\n")
+                    both = "-C target-feature=+harden-sls-ret,+harden-sls-ijmp"
+                    for flags, rc in (("", 1), ("-Ctarget-feature=+harden-sls-ret", 1),
+                                      (both, 0), (both + " -Ctarget-feature=-harden-sls-ijmp", 1)):
+                        with self.subTest(option=option, flags=flags):
+                            self.assertEqual(mod.main([f"--build-flags={flags}"]), rc)
+                config.write_text("CONFIG_X86_KERNEL_IBT=y\n")
+                self.assertEqual(mod.main([f"--build-flags={actual}"]), 1)
+                self.assertEqual(mod.main([f"--build-flags={actual} -C jump-tables=no"]), 0)
+                with patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(mod.main([]), 1)
+                    report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                    self.assertFalse(report["checks"]["target_kernel_config"])
+                    self.assertFalse(report["passed"])
+                with patch.dict(os.environ, {"KERNEL_OUTPUT": ""}):
+                    self.assertEqual(mod.main([]), 1)
+                    report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                    self.assertFalse(report["checks"]["target_kernel_config"])
+                for invalid in (
+                    "", "\n \t\n", "# Linux kernel configuration\n",
+                    "# CONFIG_X86_KERNEL_IBT is not set\n",
+                    "not a kconfig file\n",
+                    "CONFIG_64BIT=y\nCONFIG_X86_KERNEL_IBT=garbage\n",
+                    "CONFIG_64BIT=y\nCONFIG_X86_KERNEL_IBT=y\n# CONFIG_X86_KERNEL_IBT is not set\n",
+                ):
+                    with self.subTest(invalid=invalid):
+                        config.write_text(invalid)
+                        self.assertEqual(mod.main([]), 1)
+                        report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                        self.assertFalse(report["checks"]["target_kernel_config"])
+                        self.assertFalse(report["passed"])
+                config.write_bytes(b"CONFIG_64BIT=y\n\xff")
+                self.assertEqual(mod.main([]), 1)
+                report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                self.assertFalse(report["checks"]["target_kernel_config"])
+                config.write_text(
+                    '# Automatically generated file; DO NOT EDIT.\n'
+                    'CONFIG_64BIT=y\nCONFIG_MODULES=y\nCONFIG_LOCALVERSION=""\n'
+                    'CONFIG_LOG_BUF_SHIFT=15\nCONFIG_PHYSICAL_START=0x1000000\n'
+                    '# CONFIG_X86_KERNEL_IBT is not set\n'
+                )
+                self.assertEqual(mod.main([]), 0)
+                config.unlink()
+                self.assertEqual(mod.main([]), 1)
+                for option, instruction, check in (
+                    ("CONFIG_MITIGATION_RETHUNK", "retq", "no_naked_ret_under_rethunk"),
+                    ("CONFIG_RETHUNK", "repz ret", "no_naked_ret_under_rethunk"),
+                    ("CONFIG_RETPOLINE", "call *%rax", "no_bare_indirect_branch_under_retpoline"),
+                    ("CONFIG_MITIGATION_RETPOLINE", "notrack jmp *%rax", "no_bare_indirect_branch_under_retpoline"),
+                ):
+                    with self.subTest(option=option), patch.object(
+                        mod, "run", return_value=f"0 T vm_rust_backing\n\t{instruction}"
+                    ):
+                        config.write_text(f"{option}=y\n")
+                        self.assertEqual(mod.main([]), 1)
+                        report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                        self.assertFalse(report["checks"][check])
+                        config.write_text(f"CONFIG_64BIT=y\n# {option} is not set\n")
+                        self.assertEqual(mod.main([]), 0)
+                config.write_text("CONFIG_RETHUNK=y\nCONFIG_RETPOLINE=y\n")
+                direct = "0 T vm_rust_backing\n\tjmp __x86_return_thunk\n\tcall __x86_indirect_thunk_rax"
+                with patch.object(mod, "run", return_value=direct):
+                    self.assertEqual(mod.main([]), 0)
 
 
 class TestCaptureOriginalInitKernel(unittest.TestCase):

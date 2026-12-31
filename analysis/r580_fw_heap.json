@@ -1,0 +1,18 @@
+{
+ "fw_heap": {
+  "base_rm_size_gh100": 14680064,
+  "base_rm_size_tu10x": 8388608,
+  "client_alloc_size": 100663296,
+  "libos2_max_mb": 256,
+  "libos2_min_mb": 64,
+  "libos3_baremetal_max_mb": 280,
+  "libos3_baremetal_min_mb": 88,
+  "os_size_libos2": 0,
+  "os_size_libos3_baremetal": 23068672,
+  "size_per_gb": 98304,
+  "ucode_reclaim_ga10x": 0,
+  "ucode_reclaim_tu10x": 0
+ },
+ "source": "ogkm-580.178.04/src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
+ "version": "580.178.04"
+}

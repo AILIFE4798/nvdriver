@@ -1,4 +1,19 @@
 {
+ "_gpushareddataGetPollDataUnion": {
+  "file": "src/nvidia/src/kernel/gpu/gpu_user_shared_data.c",
+  "sha256": "4c8e979ce65e6d8cc2fab447de3bdee387e8461316ed9d7cb1d5a33aa762038a",
+  "body_sha256": "4c8e979ce65e6d8cc2fab447de3bdee387e8461316ed9d7cb1d5a33aa762038a"
+ },
+ "_issuePteDescRpc": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "d66dedcefa65b88e01a6b009018f0fc258eb1cb49e4ea56b704807f30d00c43b",
+  "body_sha256": "d66dedcefa65b88e01a6b009018f0fc258eb1cb49e4ea56b704807f30d00c43b"
+ },
+ "_issueRpcLarge": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "e24338112dbaaa4286457e99e5735b5baea85242b7884ea32e571963d8e069de",
+  "body_sha256": "e24338112dbaaa4286457e99e5735b5baea85242b7884ea32e571963d8e069de"
+ },
  "_kgspDecodeGspStaticInfo": {
   "file": "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
   "sha256": "8d1cabdae9792a85b61dd49d77ea159922220b50c2e060a36b8f7516a615a2c4",
@@ -23,6 +38,16 @@
   "file": "src/nvidia/interface/deprecated/rmapi_deprecated_allocmemory.c",
   "sha256": "0fff1a5f8e38b7bfb01f74252921248cb3829fcea90ceb286dbf9a799f3b866f",
   "body_sha256": "0fff1a5f8e38b7bfb01f74252921248cb3829fcea90ceb286dbf9a799f3b866f"
+ },
+ "_vgpuGspSendRequest": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "1092e223a39c9ca578bed1d3ba9e519f8aac4e111286b29486ff0150d32e8079",
+  "body_sha256": "1092e223a39c9ca578bed1d3ba9e519f8aac4e111286b29486ff0150d32e8079"
+ },
+ "_vgpuGspTeardownCommunicationWithPlugin": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "f4ad0b245b3a988beef4f932ce026d4961085a3b968cec49753ca51153eea889",
+  "body_sha256": "f4ad0b245b3a988beef4f932ce026d4961085a3b968cec49753ca51153eea889"
  },
  "embeddedParamCopyIn": {
   "file": "src/nvidia/src/kernel/rmapi/embedded_param_copy.c",
@@ -94,6 +119,11 @@
   "sha256": "92abb5a265195621efc1fe3a052d9e2953f2d460fa6224cd5fff59ac456311c3",
   "body_sha256": "92abb5a265195621efc1fe3a052d9e2953f2d460fa6224cd5fff59ac456311c3"
  },
+ "kcrashcatEngineGetScratchOffsets_TU102": {
+  "file": "src/nvidia/src/kernel/gpu/falcon/arch/turing/kernel_crashcat_engine_tu102.c",
+  "sha256": "93b54b5faebbd52f1dabc8f2ce4bafcd2593bf9623a4fe5bbee2d1ae35c45854",
+  "body_sha256": "93b54b5faebbd52f1dabc8f2ce4bafcd2593bf9623a4fe5bbee2d1ae35c45854"
+ },
  "kflcnAllocContext_IMPL": {
   "file": "src/nvidia/src/kernel/gpu/falcon/kernel_falcon.c",
   "sha256": "115c98b33848a7d119fafd7c983bf0a5b9883f27debe74fb987f24fada3c05a4",
@@ -103,6 +133,11 @@
   "file": "src/nvidia/src/kernel/gpu/mmu/arch/hopper/kern_gmmu_fmt_gh10x.c",
   "sha256": "ab7a328416397feb44e66332dbbc41ae4da9d98464db96b64708649b889a823b",
   "body_sha256": "ab7a328416397feb44e66332dbbc41ae4da9d98464db96b64708649b889a823b"
+ },
+ "kgspGetBinArchiveGspRmBoot_GA100": {
+  "file": "src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c",
+  "sha256": "cde215a52c8e4bf38effc381dc406ca23d31c221da059ff795fad9eb535f9e2d",
+  "body_sha256": "cde215a52c8e4bf38effc381dc406ca23d31c221da059ff795fad9eb535f9e2d"
  },
  "kheadResetPendingLastData_v03_00": {
   "file": "src/nvidia/src/kernel/gpu/disp/arch/v03/kern_disp_0300.c",
@@ -554,6 +589,11 @@
   "sha256": "e5c21332af92b8877b9be20fc97e5d828ea21db29cd5cd7092dca975ec7ea75d",
   "body_sha256": "e5c21332af92b8877b9be20fc97e5d828ea21db29cd5cd7092dca975ec7ea75d"
  },
+ "osBugCheck": {
+  "file": "src/nvidia/arch/nvalloc/unix/src/os.c",
+  "sha256": "62fec55123e79db6022f78a1a0ab189f24d2a9465a99a02c4f154475cd41152d",
+  "body_sha256": "62fec55123e79db6022f78a1a0ab189f24d2a9465a99a02c4f154475cd41152d"
+ },
  "osEventNotificationWithInfo": {
   "file": "src/nvidia/arch/nvalloc/unix/src/os.c",
   "sha256": "83255166c1680ede18866dde37ef265d48f951abcda60eee0d2c49a007264892",
@@ -594,15 +634,35 @@
   "sha256": "28e428cfdcd7bd3881d8c99cb1eb6089eae1071b130762abc83b31f7bf8823d4",
   "body_sha256": "28e428cfdcd7bd3881d8c99cb1eb6089eae1071b130762abc83b31f7bf8823d4"
  },
+ "rpcRmApiAlloc_GSP": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "c82e9d058a23503fb4f5bbbdb7a400ef5b4fbd9abbfcfdcbc132ccc942e55eab",
+  "body_sha256": "c82e9d058a23503fb4f5bbbdb7a400ef5b4fbd9abbfcfdcbc132ccc942e55eab"
+ },
  "rpcRmApiControl_GSP": {
   "file": "src/nvidia/src/kernel/vgpu/rpc.c",
   "sha256": "c518d684b9379cbfea40b0873c22ee5c03a2be22682463d5ba5a99990bd6cb93",
   "body_sha256": "c518d684b9379cbfea40b0873c22ee5c03a2be22682463d5ba5a99990bd6cb93"
  },
+ "rpcRmApiDupObject_GSP": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "1bf83ff64e89ea968f3adb6c61980757f9ba24c6402ef83100123ee6384584ed",
+  "body_sha256": "1bf83ff64e89ea968f3adb6c61980757f9ba24c6402ef83100123ee6384584ed"
+ },
+ "rpcRmApiFree_GSP": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "433ab9134d880dc63b12573bafdeecdc173bcd4d376f4ea3209b288288ad4fd8",
+  "body_sha256": "433ab9134d880dc63b12573bafdeecdc173bcd4d376f4ea3209b288288ad4fd8"
+ },
  "rpcSetIpVersion": {
   "file": "src/nvidia/src/kernel/vgpu/rpc.c",
   "sha256": "77ada1a2f924b50fb92eab37cc1c0ba9fc45082c1e6ab00a068a3ff4fe6a7aa8",
   "body_sha256": "77ada1a2f924b50fb92eab37cc1c0ba9fc45082c1e6ab00a068a3ff4fe6a7aa8"
+ },
+ "rpcWriteCommonHeader": {
+  "file": "src/nvidia/src/kernel/rmapi/rpc_common.c",
+  "sha256": "5c0b15ee3aeb13d5c1e9506618d4703a07c1585b1bf5c2c6967a4eac1be1d863",
+  "body_sha256": "edb78a4f925d9b575e6d8903b9f131fbe01051eb33745bcabc3b2671cbe9f6f5"
  },
  "serverControl_ValidateCookie": {
   "file": "src/nvidia/src/kernel/rmapi/control.c",
@@ -623,5 +683,15 @@
   "file": "src/nvidia/src/kernel/gpu/mem_mgr/vaspace_api.c",
   "sha256": "35e14846ad5950a7588b9553a4d160bf12f991f79dca2b06b647f075754b8fb4",
   "body_sha256": "35e14846ad5950a7588b9553a4d160bf12f991f79dca2b06b647f075754b8fb4"
+ },
+ "vgpuGspMakeBufferAddress": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "776a746ab4b3b11d1433995634237bc41357ec358cf3b4d861eaca9b8f9efa30",
+  "body_sha256": "776a746ab4b3b11d1433995634237bc41357ec358cf3b4d861eaca9b8f9efa30"
+ },
+ "vgpuGspSetupBuffers": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "c51c3148252be8f1675153bd8d06d5659ed5c5963d73f3c6cec38e0da51b9ba3",
+  "body_sha256": "c51c3148252be8f1675153bd8d06d5659ed5c5963d73f3c6cec38e0da51b9ba3"
  }
 }

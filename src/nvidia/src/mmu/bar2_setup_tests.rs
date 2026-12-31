@@ -322,6 +322,7 @@ fn failed_comparison_removes_the_test_mapping_and_reports_the_stage() {
         assert_eq!(model.trace.last().unwrap(), "r:100c80:208001");
     }
     let mut model = Model::new(0x7fff0);
+    model.fb.insert(plan.inputs.verify_page, 0x1122_3344);
     model.cache_status = Some(NvStatus(0x55));
     let mut window = primed(0x7fff0);
     assert_eq!(
@@ -329,6 +330,24 @@ fn failed_comparison_removes_the_test_mapping_and_reports_the_stage() {
         Err(Error::Cache(NvStatus(0x55)))
     );
     assert_eq!(model.translate(0), None);
+    // From saving the test word, a failed first eviction goes straight to
+    // unmapping and invalidation. No further PRAMIN or BAR2 pattern access.
+    assert_eq!(model.word(plan.inputs.verify_page), PATTERN);
+    assert_eq!(model.entry(plan.entry(0).unwrap()), SPARSE_PTE);
+    let saved = model
+        .trace
+        .iter()
+        .position(|t| t == "r:70e000:11223344")
+        .expect("saved PRAMIN word");
+    assert!(!model.trace[..saved].iter().any(|t| t.starts_with("L:")));
+    assert_eq!(
+        model.trace[saved..].join(" "),
+        concat!(
+            "r:70e000:11223344 w:70e000:abcdabcd r:70e000:abcdabcd L:31 ",
+            "f R:3f7000:0 W:3fc000:8 W:3fc004:0 f R:3f7000:0 ",
+            "ts:105 r:100c80:208001 w:100cb8:7fffa20 w:100cec:0 w:100cbc:80000005 r:100c80:208001"
+        )
+    );
     // The original leaves the window at the test page on this path, with its
     // cached base still naming the default, so selecting the default is a no-op.
     assert_eq!(model.window, 0x7fdf7);

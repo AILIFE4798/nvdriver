@@ -14,8 +14,7 @@ use crate::gpu::gsp_boot::{
     LibosMemoryRegionLoc,
 };
 use crate::gpu::gsp_hs_falcon::{
-    flcn_off, reset_falcon_ga102, start_falcon_cpu_tu102, wait_falcon_halt, FalconRegs,
-    HsFalconExecError,
+    flcn_off, reset_falcon_ga102, wait_falcon_halt, FalconRegs, HsFalconExecError,
 };
 use crate::gpu::gsp_rpc::{
     func, mctp_create_nvdm_header, mctp_create_transport_header, mctp_header_version,
@@ -230,9 +229,7 @@ pub fn gsp_prepare_params_range(
     }
     match escape {
         0x2a if top.len() >= 0x20 => {
-            let addr = u64::from_le_bytes([
-                top[16], top[17], top[18], top[19], top[20], top[21], top[22], top[23],
-            ]);
+            let addr = idx::u64(top, 16);
             let len = idx::u32(top, 24) as usize;
             if (len != 0) != (addr != 0) || len > max_params {
                 return Err(NvStatus::INVALID_ARGUMENT);
@@ -240,9 +237,7 @@ pub fn gsp_prepare_params_range(
             Ok(Some((addr, len)))
         }
         0x2b if top.len() >= 0x30 => {
-            let addr = u64::from_le_bytes([
-                top[16], top[17], top[18], top[19], top[20], top[21], top[22], top[23],
-            ]);
+            let addr = idx::u64(top, 16);
             let len = idx::u32(top, 32) as usize;
             if addr == 0 {
                 if len != 0 {
@@ -2065,14 +2060,14 @@ pub fn execute_gsp_sequencer_core_op(
             }
             Ok(())
         }
-        opcode::CORE_START => {
-            start_falcon_cpu_tu102(io, gsp).map_err(|err| HsFalconExecError::Unquiesced {
+        opcode::CORE_START => crate::gpu::falcon_cpu::start(io, gsp.reg_base).map_err(|err| {
+            HsFalconExecError::Unquiesced {
                 exec_err: err,
                 cleanup_err: err,
                 engine_quiesced: false,
                 transcfg_restored: true,
-            })
-        }
+            }
+        }),
         opcode::CORE_WAIT_FOR_HALT => {
             wait_falcon_halt(io, gsp, 200_000, &mut delay_us).map_err(|err| {
                 HsFalconExecError::Unquiesced {

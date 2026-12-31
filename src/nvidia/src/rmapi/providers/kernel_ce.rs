@@ -40,6 +40,9 @@ use nv_rs_abi::NvStatus;
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
 pub const PCE_COUNT: usize = 9;
 const GP100_PCE_COUNT: usize = 6;
+/// The logical copy engines that stock 580.178.04 reports on a PCIe Tesla P100 (`10de:15f8`). PTOP
+/// lists LCE 3 to 5 too, but no PCE serves them.
+pub const GP100_PCIE_PRESENT: u32 = 0x07;
 /// Graphics copy engines (OBJCE HAL +0x330).
 pub const GRCE_COUNT: usize = 2;
 /// Logical copy engines the GPU object constructs (GPU+0xdf4).
@@ -53,7 +56,7 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
 pub(crate) fn register_unreadable(word: u32) -> bool {
-    word == u32::MAX || word >> 20 == 0xbad
+    crate::gpu::bar0_poll::is_pri_fault_word(word)
 }
 
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
@@ -133,18 +136,24 @@ pub struct CeMapping {
 }
 
 impl CeMapping {
-    /// From the values of [`REGISTERS`]. A word with the pattern the bus returns for a
-    /// register that did not answer (0xbadxxxxx) makes the mapping unknown.
+    /// From the values of [`REGISTERS`]. A word with a pattern the bus returns for a
+    /// register that did not answer (0xbadxxxxx or all ones) makes the mapping unknown.
     pub fn from_registers(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> Option<Self> {
-        if values.iter().any(|value| value >> 20 == 0xbad) {
+        if values.iter().copied().any(register_unreadable) {
             return None;
         }
         let mut mapping = Self {
             pce2lce: [0; PCE_COUNT],
             grce: [0; GRCE_COUNT],
         };
-        mapping.pce2lce.copy_from_slice(&values[..PCE_COUNT]);
-        mapping.grce.copy_from_slice(&values[PCE_COUNT..]);
+        for (dst, &src) in mapping
+            .pce2lce
+            .iter_mut()
+            .chain(&mut mapping.grce)
+            .zip(values)
+        {
+            *dst = src;
+        }
         Some(mapping)
     }
 
@@ -199,17 +208,29 @@ impl CeMapping {
                 let mask = if arch[1] == 6 { 0x05 } else { 0x07 };
                 Some(Self::from_present_mask(mask, 0))
             }
-            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs + 2 async CEs (0x0f);
-            // GP107/GP108 expose GRCE0 + async CE2 (0x05).
+            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs (sharing async
+            // LCE2/LCE3) + 2 async CEs (0x0f); GP107/GP108 expose GRCE0 (sharing LCE2) +
+            // async CE2 (0x05).
             0x130 => {
                 if arch[1] >= 7 {
-                    Some(Self::from_present_mask(0x05, 0x01))
+                    let mut m = Self::from_present_mask(0x05, 0x01);
+                    m.grce[0] = GRCE_SHARED | 2;
+                    Some(m)
                 } else {
-                    Some(Self::from_present_mask(0x0f, 0x03))
+                    let mut m = Self::from_present_mask(0x0f, 0x03);
+                    m.grce[0] = GRCE_SHARED | 2;
+                    m.grce[1] = GRCE_SHARED | 3;
+                    Some(m)
                 }
             }
-            // Tegra194 Xavier (GV11B, no NVLink): 2 shared GRCEs + 2 async CEs (0x0f).
-            0x150 => Some(Self::from_present_mask(0x0f, 0x03)),
+            // Tegra194 Xavier (GV11B, no NVLink): 2 shared GRCEs (sharing LCE2/LCE3) +
+            // 2 async CEs (0x0f).
+            0x150 => {
+                let mut m = Self::from_present_mask(0x0f, 0x03);
+                m.grce[0] = GRCE_SHARED | 2;
+                m.grce[1] = GRCE_SHARED | 3;
+                Some(m)
+            }
             _ => None,
         }
     }
@@ -253,6 +274,37 @@ impl CeMapping {
         }
     }
 
+    /// The words of [`REGISTERS`] (bit i for word i) that [`Self::from_registers_for_arch`] takes the map of
+    /// this chip from: none on Maxwell, and the physical PCE window and `GRCE_CONFIG` on Pascal and GV11B.
+    pub(crate) fn words_used(arch: [u32; 3]) -> u32 {
+        let all = (1u32 << REGISTERS.len()) - 1;
+        let grce = all & !((1u32 << PCE_COUNT) - 1);
+        match arch[0] {
+            0x110 | 0x120 => 0,
+            0x130 | 0x150 => ((1u32 << Self::pce_window(arch).0) - 1) | grce,
+            _ => all,
+        }
+    }
+
+    /// The words that the map of this chip is made from and that `values` holds.
+    pub(crate) fn words_read(arch: [u32; 3], values: &[u32; REGISTERS.len()]) -> u32 {
+        (0..REGISTERS.len())
+            .filter(|&i| !register_unreadable(values[i]))
+            .fold(0, |read, i| read | 1 << i)
+            & Self::words_used(arch)
+    }
+
+    /// The PCE words and the copy engines that a Pascal or GV11B chip has.
+    fn pce_window(arch: [u32; 3]) -> (usize, u32) {
+        if arch[0] == 0x130 && arch[1] == 0 {
+            (GP100_PCE_COUNT, GP100_PCE_COUNT as u32)
+        } else if arch[0] == 0x150 || arch[1] <= 6 {
+            (4, 4)
+        } else {
+            (3, 3)
+        }
+    }
+
     /// Architecture-aware CE topology decoder for [`REGISTERS`].
     ///
     /// - Volta (`0x140`, GV100): requires all 9 `PCE2LCE_CONFIG` + 2 `GRCE_CONFIG` words non-`0xbad`.
@@ -268,17 +320,10 @@ impl CeMapping {
     ) -> Option<Self> {
         match arch[0] {
             0x110 | 0x120 => Self::default_for_arch(arch),
-            0x130 => {
-                let (pce_count, max_lce) = if arch[1] == 0 {
-                    (GP100_PCE_COUNT, GP100_PCE_COUNT as u32)
-                } else if arch[1] <= 6 {
-                    (4usize, 4u32)
-                } else {
-                    (3usize, 3u32)
-                };
+            0x130 | 0x150 => {
+                let (pce_count, max_lce) = Self::pce_window(arch);
                 Self::decode_partial_pce(arch, values, pce_count, max_lce)
             }
-            0x150 => Self::decode_partial_pce(arch, values, 4, 4),
             _ => Self::from_registers(values),
         }
     }
@@ -344,6 +389,52 @@ impl CeMapping {
             g += 1;
         }
         false
+    }
+
+    /// Packs the 9 4-bit `pce2lce` targets and 2 5-bit `(GRCE_SHARED | target)` entries
+    /// into a single `u64` (with bit 63 set as presence tag) so descriptors such as
+    /// `UvmGpuDescriptor` carry the exact hardware PCE-to-LCE map without enlarging
+    /// stack frames or triggering LLVM `memcpy` libcalls.
+    pub const fn to_packed(&self) -> u64 {
+        let mut bits = 1u64 << 63;
+        let mut i = 0usize;
+        while i < PCE_COUNT {
+            bits |= ((self.pce2lce[i] & 0xf) as u64) << (i * 4);
+            i += 1;
+        }
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            let val = ((self.grce[g] & 0xf) as u64)
+                | if (self.grce[g] & GRCE_SHARED) != 0 {
+                    0x10
+                } else {
+                    0
+                };
+            bits |= val << (36 + g * 5);
+            g += 1;
+        }
+        bits
+    }
+
+    /// Inverse of [`Self::to_packed`]; returns `None` when bit 63 is clear.
+    pub const fn from_packed(bits: u64) -> Option<Self> {
+        if (bits & (1u64 << 63)) == 0 {
+            return None;
+        }
+        let mut pce2lce = [0u32; PCE_COUNT];
+        let mut i = 0usize;
+        while i < PCE_COUNT {
+            pce2lce[i] = ((bits >> (i * 4)) & 0xf) as u32;
+            i += 1;
+        }
+        let mut grce = [0u32; GRCE_COUNT];
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            let val = ((bits >> (36 + g * 5)) & 0x1f) as u32;
+            grce[g] = (val & 0xf) | if (val & 0x10) != 0 { GRCE_SHARED } else { 0 };
+            g += 1;
+        }
+        Some(Self { pce2lce, grce })
     }
 }
 
@@ -416,6 +507,19 @@ pub static ENGINE_TABLE: [(u32, u32, bool, u32); 57] = [
     (0x32, 0xf3e15500, false, 0x27),
 ];
 
+/// Engine descriptor of an NV2080 engine type: `_nv030692rm` (NV2080 to RM type), then
+/// `_nv031277rm` (search of the table above, whatever the valid byte says). Types 0x40 to
+/// 0x53 name the copy engines 0 to 19 a second time.
+pub fn engine_descriptor(engine_type: u32) -> Option<u32> {
+    if let 0x40..=0x53 = engine_type {
+        return Some(class_db::ENGINE_COPY + (engine_type - 0x40));
+    }
+    ENGINE_TABLE
+        .iter()
+        .find(|(_, _, _, reported)| *reported == engine_type)
+        .map(|(_, descriptor, _, _)| *descriptor)
+}
+
 /// 0x20800170 `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`: the count, then one NV2080 engine type
 /// for each valid table entry whose engine descriptor still owns a class record. Words
 /// after the list are not written.
@@ -425,21 +529,65 @@ pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
 
 pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
-    // By reference: iterating the table by value copies it with a memcpy call, which the
-    // kernel build of this crate does not link.
-    for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
-        {
-            continue;
-        }
+    for reported in engine_types(arch, stage) {
         let offset = 4 + 4 * count;
         if offset + 4 > params.len() {
             return status::INVALID_STATE;
         }
-        params[offset..offset + 4].copy_from_slice(&reported.to_le_bytes());
+        crate::le::idx::put_u32(params, offset, reported);
         count += 1;
     }
-    params[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    crate::le::idx::put_u32(params, 0, count as u32);
+    status::OK
+}
+
+/// The engine types that 0x20800170 answers, in its order.
+pub fn engine_types(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = u32> + Clone {
+    // By reference: iterating the table by value copies it with a memcpy call, which the
+    // kernel build of this crate does not link.
+    ENGINE_TABLE
+        .iter()
+        .filter(move |(_, descriptor, valid, _)| {
+            *valid && class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
+        })
+        .map(|(_, _, _, reported)| *reported)
+}
+
+/// The answer to 0x20800123 before its handler: stock refuses some lists in the parameter copy
+/// ([`crate::rmapi::abi::embedded_words_refused`]).
+pub fn engines_v1_request(params: &[u8]) -> NvStatus {
+    use crate::le::idx::{u32 as get_u32, u64 as get_u64};
+
+    if crate::rmapi::abi::embedded_words_refused(get_u32(params, 0), get_u64(params, 8)) {
+        return status::INVALID_ARGUMENT;
+    }
+    status::OK
+}
+
+/// 0x20800123 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`_nv057801rm`): a count and a pointer to a list.
+/// `types` are the engines of 0x20800170 and `nested` is the list. Without a list it answers the
+/// count. With one it needs room for every engine, and writes no more than those. A refusal changes
+/// nothing. The caller has made the check of [`engines_v1_request`], which stock skips for the kernel.
+pub fn engines_v1(
+    types: impl Iterator<Item = u32> + Clone,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    use crate::le::idx::{put_u32, u32 as get_u32, u64 as get_u64};
+
+    let total = types.clone().count();
+    if get_u64(params, 8) != 0 {
+        if (get_u32(params, 0) as usize) < total {
+            return status::BUFFER_TOO_SMALL;
+        }
+        if nested.len() < 4 * total {
+            return status::INVALID_POINTER;
+        }
+        for (index, engine) in types.enumerate() {
+            put_u32(nested, 4 * index, engine);
+        }
+    }
+    put_u32(params, 0, total as u32);
     status::OK
 }
 

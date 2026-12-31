@@ -8,18 +8,29 @@ Verifies:
 2. nv_rs_drm_cb_gpu_remove() clears the DRM master record before unplugging.
 3. nv_rs_drm_atomic_commit() refuses to record a DRM master while removing == true.
 4. nv_rs_drm_master_drop() clears the DRM master record and is wired on nv_rs_drm_driver.
+5. nv_rs_drm_master_drop() then turns the outputs off, unless there is a console framebuffer or the device is gone.
+6. nv_rs_drm_atomic_commit() makes later commits wait for the flip of a legacy cursor update that takes a full commit.
+7. With modeset=0, a GPU that is present gets its DRM device although its KMS open fails, with any error; a GPU that is
+   gone or being removed gets none, and neither does any GPU with modeset=1 (#1744).
+8. kms_query_bound_gpu() refuses a GPU whose removal has begun although the core still lists it, including when the
+   core removal flag is set but no modeset removal callback has arrived.
 """
 
 from pathlib import Path
-import os
 import re
-import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+MODESET_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
 def extract_function(source: str, signature_prefix: str) -> str:
@@ -48,10 +59,6 @@ def extract_function(source: str, signature_prefix: str) -> str:
         pos = close_paren + 1
 
 
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
-
-
 HARNESS_PREFIX = r"""
 #include <assert.h>
 #include <errno.h>
@@ -78,8 +85,8 @@ struct mutex { int dummy; };
 #define pr_warn(...) do { if (0) printf(__VA_ARGS__); } while (0)
 
 static inline void mutex_init(struct mutex *m) { m->dummy = 0; }
-static inline void mutex_lock(struct mutex *m) { (void)m; }
-static inline void mutex_unlock(struct mutex *m) { (void)m; }
+static inline void mutex_lock(struct mutex *m) { assert(!m->dummy); m->dummy = 1; }
+static inline void mutex_unlock(struct mutex *m) { m->dummy = 0; }
 static inline int atomic_read(const atomic_t *a) { return a->v; }
 static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 static inline int atomic_xchg(atomic_t *a, int v) { int old = a->v; a->v = v; return old; }
@@ -93,6 +100,11 @@ struct list_head {
     struct list_head *next, *prev;
 };
 static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
+struct completion { bool done; };
+static inline void init_completion(struct completion *c) { c->done = false; }
+static inline void complete_all(struct completion *c) { c->done = true; }
+typedef struct { bool inited; } wait_queue_head_t;
+static inline void init_waitqueue_head(wait_queue_head_t *wq) { wq->inited = true; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     struct list_head *p = h->prev;
     n->next = h;
@@ -171,7 +183,7 @@ struct drm_device {
     int refcount;
     bool unplugged;
 };
-typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
+typedef struct drm_atomic_state { bool async_update, legacy_cursor_update; } nv_rs_drm_atomic_state_t;
 
 struct nv_rs_kms_gpu_caps {
     u64 os_device_ptr;
@@ -196,6 +208,11 @@ struct nv_rs_drm_device {
     bool is_placeholder;
     bool removing;
     bool mode_config_inited;
+    struct mutex gem_lock;
+    struct list_head gem_list;
+    struct completion kms_detached;
+    unsigned int semsurf_cancels;
+    wait_queue_head_t semsurf_cancels_wq;
     struct mutex master_lock;
     struct drm_file *active_master_file;
     struct file *active_master_filp;
@@ -230,12 +247,38 @@ static void record_set_master(u32 gpu_id, u32 pid, u64 start_time) {
 static struct pci_dev g_live_pdev = { .dev = { .bus = &pci_bus_type }, .refs = 1 };
 static bool g_next_open_is_live = false;
 
+static int g_open_error; /* of every KMS open while set */
+static bool g_core_lists_gpu, g_core_removing, g_gpu_removing;
+static u32 g_kms_closes;
+
+static struct mutex nv_rs_kms_lock;
+static bool kms_gpu_removing_locked(u32 gpu_id) {
+    (void)gpu_id;
+    assert(nv_rs_kms_lock.dummy);
+    return g_gpu_removing;
+}
+static int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out) {
+    struct nv_rs_kms_gpu_caps *caps = out;
+
+    (void)gpu_id;
+    assert(!nv_rs_kms_lock.dummy);
+    /* the core still has the caps of a listed GPU while its removal has begun, but does not answer them as bound */
+    if (!g_core_lists_gpu || g_core_removing)
+        return -ENODEV;
+    caps->os_device_ptr = (u64)(uintptr_t)&g_live_pdev.dev;
+    caps->display_present = true;
+    return 0;
+}
+/* kms_query_bound_gpu() */
+
 static int stub_open_device(u32 gpu_id, void **out_kms) {
     (void)gpu_id;
+    if (g_open_error)
+        return g_open_error;
     *out_kms = malloc(8);
     return *out_kms ? 0 : -ENOMEM;
 }
-static void stub_close_device(void *kms) { free(kms); }
+static void stub_close_device(void *kms) { assert(kms); g_kms_closes++; free(kms); }
 static int stub_get_gpu_caps(void *kms, struct nv_rs_kms_gpu_caps *caps) {
     (void)kms;
     memset(caps, 0, sizeof(*caps));
@@ -252,6 +295,7 @@ struct nv_kms_ops {
     int (*get_gpu_caps)(void *kms, struct nv_rs_kms_gpu_caps *caps);
     void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
     void (*release_issuer_permissions)(u64 issuer_id);
+    int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *caps);
 };
 static struct nv_kms_ops nv_kms = {
     .open_device = stub_open_device,
@@ -259,7 +303,19 @@ static struct nv_kms_ops nv_kms = {
     .get_gpu_caps = stub_get_gpu_caps,
     .set_drm_master = record_set_master,
     .release_issuer_permissions = NULL,
+    .query_bound_gpu = kms_query_bound_gpu,
 };
+
+/* The removal's KMS detach (nv_rs_drm_detach_kms) without GEM objects: the device goes at the unplug. */
+static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev) {
+    void *kms = nv_dev->kms_dev;
+
+    if (!kms)
+        return;
+    nv_dev->kms_dev = NULL;
+    nv_dev->kms_detached.done = true;
+    nv_kms.close_device(kms);
+}
 
 static bool modeset = false;
 static bool fbdev = false;
@@ -298,15 +354,27 @@ static void drm_dev_unplug(struct drm_device *d) {
     assert(g_event_count < 64);
     g_events[g_event_count++] = (struct ev){ .kind = EV_UNPLUG, .dev = d };
 }
-static void drm_atomic_helper_shutdown(struct drm_device *d) { (void)d; }
-static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
+static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; return !d->unplugged; }
+static void drm_dev_exit(int idx) { (void)idx; }
+static u32 g_shutdowns;
+static void drm_atomic_helper_shutdown(struct drm_device *d) {
+    assert(!to_nv_drm_dev(d)->master_lock.dummy); /* its commit takes the lock */
+    g_shutdowns++;
+}
+static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
+}
+static struct drm_atomic_state commit_state;
+static bool unsynced; /* DRM would count the last commit's flip as done at once */
+static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
+    (void)d; (void)nb; unsynced = s->legacy_cursor_update; return 0;
 }
 static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }
 static void nv_rs_drm_stop_polling(struct drm_device *d) { (void)d; }
 static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
-static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; return 0; }
-static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }
+static u32 g_connectors = 1, g_firmware_fb_removed;
+static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { nv_dev->num_connectors = g_connectors; return 0; }
+static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; g_firmware_fb_removed++; }
 static void nv_rs_drm_setup_fbdev(struct drm_device *dev) { (void)dev; }
 """
 
@@ -346,7 +414,13 @@ static void test_placeholder_replacement_clears_master(void) {
     /* Simulate an open compositor fd holding a ref to the placeholder drm_device. */
     drm_dev_get(ph_dev);
     nv_rs_drm_master_set(ph_dev, &old_fp, false);
-    assert(nv_rs_drm_atomic_commit(ph_dev, NULL, false) == 0);
+    /* Later commits wait for the flip of a legacy cursor update, unless it only moves the cursor. */
+    commit_state = (struct drm_atomic_state){ .legacy_cursor_update = true };
+    assert(nv_rs_drm_atomic_commit(ph_dev, &commit_state, false) == 0 && !unsynced);
+    commit_state = (struct drm_atomic_state){ .legacy_cursor_update = true, .async_update = true };
+    assert(nv_rs_drm_atomic_commit(ph_dev, &commit_state, false) == 0 && unsynced);
+    commit_state = (struct drm_atomic_state){ 0 };
+    assert(nv_rs_drm_atomic_commit(ph_dev, &commit_state, false) == 0);
     assert(g_event_count == 1);
     assert(g_events[0].kind == EV_SET_MASTER && g_events[0].pid == 4242);
 
@@ -365,7 +439,7 @@ static void test_placeholder_replacement_clears_master(void) {
     assert(live != NULL && !live->is_placeholder && live != ph);
     reset_events();
     nv_rs_drm_master_set(live->dev, &new_fp, false);
-    assert(nv_rs_drm_atomic_commit(live->dev, NULL, false) == 0);
+    assert(nv_rs_drm_atomic_commit(live->dev, &commit_state, false) == 0);
     assert(g_event_count == 1);
     assert(g_events[0].kind == EV_SET_MASTER && g_events[0].pid == 4242);
 
@@ -381,6 +455,44 @@ static void test_placeholder_replacement_clears_master(void) {
     assert(g_event_count == 2);
     assert(g_events[0].kind == EV_SET_MASTER && g_events[0].pid == 0);
     assert(g_events[1].kind == EV_UNPLUG);
+}
+
+/* A GPU that offers no connector (#2301) must not take the console away from the firmware framebuffer. */
+static void test_firmware_framebuffer_stays_without_connectors(void) {
+    const u32 GPU_ID = 0x10de0003;
+
+    g_next_open_is_live = true;
+    modeset = true;
+    for (g_connectors = 0; g_connectors < 2; g_connectors++) {
+        g_firmware_fb_removed = 0;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+        assert(g_firmware_fb_removed == g_connectors);
+        nv_rs_drm_cb_gpu_remove(GPU_ID);
+    }
+    g_connectors = 1;
+    modeset = false;
+}
+
+/* The outputs of a dropped master go off, after its record was cleared. */
+static void test_master_drop_turns_outputs_off(void) {
+    const u32 GPU_ID = 0x10de0004;
+    struct drm_file fp = { 0 };
+    struct nv_rs_drm_device *live;
+
+    g_next_open_is_live = true;
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+    live = find_device(GPU_ID);
+    for (int i = 0; i < 4; i++) {
+        modeset = i != 1;
+        fbdev = i == 2;
+        live->dev->unplugged = i == 3;
+        nv_rs_drm_master_set(live->dev, &fp, false);
+        g_shutdowns = 0;
+        nv_rs_drm_master_drop(live->dev, &fp);
+        assert(live->active_master_file == NULL && g_shutdowns == (i == 0));
+    }
+    live->dev->unplugged = modeset = fbdev = false;
+    nv_rs_drm_cb_gpu_remove(GPU_ID);
 }
 
 static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
@@ -403,7 +515,7 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
 
     /* Set master, commit -> records master; master_drop -> clears master. */
     nv_rs_drm_master_set(live->dev, &fp, false);
-    assert(nv_rs_drm_atomic_commit(live->dev, NULL, false) == 0);
+    assert(nv_rs_drm_atomic_commit(live->dev, &commit_state, false) == 0);
     assert(g_event_count == 1 && g_events[0].pid == 5150);
 
     reset_events();
@@ -414,7 +526,7 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
     reset_events();
     nv_rs_drm_master_set(live->dev, &fp, false);
     live->removing = true;
-    assert(nv_rs_drm_atomic_commit(live->dev, NULL, false) == 0);
+    assert(nv_rs_drm_atomic_commit(live->dev, &commit_state, false) == 0);
     assert(g_event_count == 0);
 
     /* Restore removing=false so cb_gpu_remove can clean up cleanly. */
@@ -422,9 +534,63 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
     nv_rs_drm_cb_gpu_remove(GPU_ID);
 }
 
+/* Whether a GPU gets a render node follows from the GPU being there, not from the error of its KMS open (#1744). */
+static void test_render_node_without_kms_device(void) {
+    static const int errors[] = { -ENODEV, -EIO, -EBUSY, -ENOMEM };
+    const u32 GPU_ID = 0x10de0005;
+    const int pdev_refs = g_live_pdev.refs;
+    struct nv_rs_drm_device *nv_dev;
+
+    g_kms_closes = 0;
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        g_open_error = errors[i];
+
+        /* present and bound */
+        g_core_lists_gpu = true;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+        nv_dev = find_device(GPU_ID);
+        assert(nv_dev && nv_dev->dev && !nv_dev->kms_dev && !nv_dev->is_placeholder);
+        assert(nv_dev->pdev == &g_live_pdev && g_live_pdev.refs == pdev_refs + 1);
+        /* a GEM object freed before the removal must not wait for a KMS detach */
+        assert(nv_dev->kms_detached.done);
+        /* its removal takes the device off, without a KMS device to close */
+        reset_events();
+        nv_rs_drm_cb_gpu_remove(GPU_ID);
+        assert(g_events[g_event_count - 1].kind == EV_UNPLUG);
+        assert(!find_device(GPU_ID) && g_live_pdev.refs == pdev_refs);
+
+        /* being removed, and still listed by the core */
+        g_gpu_removing = true;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+        g_gpu_removing = false;
+
+        /* core removal has begun and the core still lists the GPU, so caps remain, but no modeset removal callback
+         * has arrived */
+        g_core_removing = true;
+        assert(g_core_lists_gpu && !g_gpu_removing);
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+        g_core_removing = false;
+
+        /* gone */
+        g_core_lists_gpu = false;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+
+        /* modeset=1 needs the KMS device, as in stock */
+        g_core_lists_gpu = modeset = true;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+        g_core_lists_gpu = modeset = false;
+        assert(g_live_pdev.refs == pdev_refs);
+    }
+    assert(g_kms_closes == 0);
+    g_open_error = 0;
+}
+
 int main(void) {
+    test_render_node_without_kms_device();
     test_placeholder_replacement_clears_master();
     test_removing_blocks_commit_master_and_master_drop_clears();
+    test_master_drop_turns_outputs_off();
+    test_firmware_framebuffer_stays_without_connectors();
     return 0;
 }
 """
@@ -433,6 +599,9 @@ int main(void) {
 class TestDrmMasterLifecycle(unittest.TestCase):
     def test_compiled_drm_master_lifecycle(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
+        query = extract_function(
+            MODESET_SOURCE.read_text(encoding="utf-8"), "static int kms_query_bound_gpu("
+        )
         funcs = "\n".join(
             [
                 extract_function(source, "static u64 nv_rs_drm_current_start_time("),
@@ -455,12 +624,12 @@ class TestDrmMasterLifecycle(unittest.TestCase):
             src_path = Path(tmpdir) / "test_drm_master.c"
             bin_path = Path(tmpdir) / "test_drm_master"
             src_path.write_text(
-                HARNESS_PREFIX + "\n" + funcs + "\n" + HARNESS_MAIN,
+                HARNESS_PREFIX.replace("/* kms_query_bound_gpu() */", query) + "\n" + funcs + "\n" + HARNESS_MAIN,
                 encoding="utf-8",
             )
             compile_res = subprocess.run(
                 [*cc_cmd(), "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(bin_path)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(
@@ -468,12 +637,12 @@ class TestDrmMasterLifecycle(unittest.TestCase):
                 0,
                 f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
             )
-            run_res = subprocess.run([str(bin_path)], capture_output=True, text=True)
-            self.assertEqual(
-                run_res.returncode,
-                0,
-                f"test binary failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}",
-            )
+            try:
+                run_probe(bin_path, "drm_master_lifecycle", capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                self.fail(
+                    f"test binary failed (rc={exc.returncode}):\nSTDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
+                )
 
     def test_master_drop_hook_wired_on_drm_driver(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")

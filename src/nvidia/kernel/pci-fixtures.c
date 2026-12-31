@@ -7,6 +7,7 @@ static unsigned int checks;
 static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
 static void record_call_unless_revoked(void *ctx){(*(unsigned int*)ctx)++;}
+static void record_before_mmio_write(void *ctx){u32 *s=(u32*)ctx;CHECK(mmio[1]==s[1]);s[0]++;}
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
  p.driver=&other;CHECK(nv_rs_pci_open(&p,&lease)==-EPERM&&lease==NULL);clean(&p);
@@ -29,7 +30,7 @@ int main(void){
  nv_rs_pci_timer_irq_unlock(second_lease,second_flags);
  CHECK(!second_lease->timer_irq.held);
  nv_rs_pci_put(second_lease);
- CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==1);
+ CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==2);
  u64 mapped=1,physical=2,extent=3;
  CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
  CHECK(mapped==(u64)(unsigned long)mmio&&physical==p.start&&extent==p.length);
@@ -118,6 +119,8 @@ int main(void){
  u32 shared_wptr = 0x11223344u;
  CHECK(nv_rs_pci_call_unless_suspend_revoked(NULL, record_call_unless_revoked, &ready_calls) == -EINVAL && ready_calls == 0);
  CHECK(nv_rs_pci_call_unless_suspend_revoked(lease, record_call_unless_revoked, &ready_calls) == -EIO && ready_calls == 0);
+ u32 before_write_state[2] = {0, 0x12345678u};
+ CHECK(nv_rs_pci_write32_after_unless_suspend_revoked(lease, 4, 0xdeadbeef, record_before_mmio_write, before_write_state) == -EIO && before_write_state[0] == 0);
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(NULL, &shared_wptr, 7) == -EINVAL && shared_wptr == 0x11223344u);
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, NULL, 7) == -EINVAL);
  CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, &shared_wptr, 7) == -EIO && shared_wptr == 0x11223344u);
@@ -146,7 +149,17 @@ int main(void){
  CHECK(nv_rs_pci_pm_runtime_disabled_action(true, true, false) == NV_RS_PM_DISABLED_EAGAIN);
  CHECK(nv_rs_pci_pm_runtime_disabled_action(false, false, true) == NV_RS_PM_DISABLED_ENODEV);
  CHECK(nv_rs_pci_pm_runtime_disabled_action(true, true, true) == NV_RS_PM_DISABLED_EAGAIN);
+ CHECK(nv_rs_pci_check_bar0_write32(NULL, 4) == -EINVAL);
+ CHECK(nv_rs_pci_check_bar0_write32(lease, 1) == -EINVAL);
+ CHECK(nv_rs_pci_check_bar0_write32(lease, sizeof mmio) == -ERANGE);
+ CHECK(!nv_rs_pci_check_bar0_write32(lease, 4));
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef) == -ERANGE);
+ CHECK(nv_rs_pci_write32_after_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef, record_before_mmio_write, before_write_state) == -ERANGE && before_write_state[0] == 0);
+ CHECK(!nv_rs_pci_write32_after_unless_suspend_revoked(lease, 4, 0x55aa1234, record_before_mmio_write, before_write_state) && before_write_state[0] == 1);
+ CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x55aa1234);
+ before_write_state[1] = 0x55aa1234u;
+ CHECK(!nv_rs_pci_write32_irq_after(lease, 4, 0x55aa5678, record_before_mmio_write, before_write_state) && before_write_state[0] == 2);
+ CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x55aa5678);
  CHECK(!nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0x55aa1234));
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x55aa1234);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
@@ -184,7 +197,7 @@ int main(void){
  p.disconnected = true;
  CHECK(nv_rs_pci_quiesce_dma(lease) == 0);
  p.disconnected = false;
- CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_call_unless_suspend_revoked(lease,record_call_unless_revoked,&ready_calls)==-ENODEV&&ready_calls==1);CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease,&shared_wptr,13)==-ENODEV&&shared_wptr==9u);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
+ CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_after_unless_suspend_revoked(lease,4,0,record_before_mmio_write,before_write_state)==-ENODEV&&before_write_state[0]==2);CHECK(nv_rs_pci_write32_irq_after(lease,4,0,record_before_mmio_write,before_write_state)==-ENODEV&&before_write_state[0]==2);CHECK(nv_rs_pci_call_unless_suspend_revoked(lease,record_call_unless_revoked,&ready_calls)==-ENODEV&&ready_calls==1);CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease,&shared_wptr,13)==-ENODEV&&shared_wptr==9u);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
  queries=lookup_calls;present=true;CHECK(nv_rs_pci_function_present(lease,0,0,0,0,&present)==-ENODEV&&!present&&lookup_calls==queries);
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);
@@ -291,5 +304,96 @@ int main(void){
  p.disconnected=true;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ /* The FLR of an unbound GPU: each refusal comes before the reset, and success needs a function that answers after it
+  * without a sign of GSP-RM. The GPU starts as the failed teardown left it: WPR2 set, the core active. */
+ p=initial();p.pcie=true;p.master=true;p.d3=true;p.length=SZ_2M;p.pm_cap=0x60;p.pmcsr=3|PCI_PM_CTRL_NO_SOFT_RESET;
+ u32 *gsp=&mmio[NV_RS_MOCK_GSP_REG/4];
+ const u32 gone[5]={1,1,0x3ff,0,0};
+#define KEPT_GSP() (mmio[0]=0x164000a1,gsp[0]=0,gsp[1]=1,gsp[2]=0x3ff,gsp[3]=0x1ffee00,gsp[4]=1)
+#define AFTER(boot0,halted,a,b,c,d) (p.boot0_after_reset=(boot0),p.gsp_after_reset[0]=(halted),p.gsp_after_reset[1]=(a),p.gsp_after_reset[2]=(b),p.gsp_after_reset[3]=(c),p.gsp_after_reset[4]=(d))
+ KEPT_GSP();AFTER(0x164000a1,1,1,0x3ff,0,0);
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EBUSY&&p.master);
+ p.driver=NULL;p.no_flr=true;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EOPNOTSUPP&&p.master);
+ p.no_flr=false;p.pmcsr=3;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EOPNOTSUPP&&p.d3);
+ p.pmcsr=0xffff;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&p.d3);
+ p.pmcsr=3|PCI_PM_CTRL_NO_SOFT_RESET;p.power_error=-EIO;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&p.d3);
+ p.power_error=0;fail_at=4;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ENOMEM);clean(&p);
+ fail_at=0;mmio[0]=0x140000a1;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EOPNOTSUPP);clean(&p);
+ KEPT_GSP();mmio[0]=UINT32_MAX;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ENODEV);clean(&p);
+ KEPT_GSP();p.command_read_error=-EIO;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&!p.master);clean(&p);
+ CHECK(p.resets==0);
+ p.command_read_error=0;p.reset_error=-ENOTTY;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ENOTTY&&p.resets==1&&!p.state_saved);
+ KEPT_GSP();p.reset_error=0;p.dead_after_reset=true;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&p.resets==2);
+ KEPT_GSP();p.dead_after_reset=false;p.command_read_error=0;p.pending_timeout=true;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ETIMEDOUT&&p.resets==3);
+ p.pending_timeout=false;
+ /* The FLR "succeeds", but WPR2 stays set, the core stays active, or BAR0 is gone. */
+ KEPT_GSP();AFTER(0x164000a1,1,1,0x3ff,0x1ffee00,0);
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&p.resets==4);
+ KEPT_GSP();AFTER(0x164000a1,1,1,0x3ff,0,1);
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&p.resets==5);
+ KEPT_GSP();AFTER(UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX);
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ENODEV&&p.resets==6);
+ /* The GPU never finishes its own boot: bounded wait, not a pass. */
+ KEPT_GSP();AFTER(0x164000a1,1,0,0,0,0);slept_ms=0;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ETIMEDOUT&&p.resets==7&&slept_ms==4000);
+ /* The boot progress still reads complete, but the GSP falcon never halts. The state before the reset, where it runs
+  * too, is only logged: no wait there. */
+ KEPT_GSP();AFTER(0x164000a1,1,1,0x3ff,0,0);p.gsp_after_reset[0]=0;slept_ms=0;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ETIMEDOUT&&p.resets==8&&slept_ms==4000);
+ clean(&p);
+ KEPT_GSP();AFTER(0x164000a1,1,1,0x3ff,0,0);p.master=true;p.d3=true;
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&p.resets==9&&!p.master&&!p.d3&&!memcmp(gsp,gone,sizeof gone));
+ clean(&p);
+ /* The witness: bit 0 of scratch 30 is set before the reset and read after it. It never decides the result. */
+ u32 *scratch=&mmio[0x1478/4];
+#define WITNESS(before,survives,after) (KEPT_GSP(),*scratch=(before),p.scratch30_survives=(survives),p.scratch30_after_reset=(after),mmio_writes=0,dev_warns=0)
+ WITNESS(2,false,0);
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&p.scratch30_at_reset==3&&*scratch==0&&mmio_writes==1&&!dev_warns);
+ /* It survives: still released, and the old value is back. */
+ WITNESS(2,true,0);
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&p.scratch30_at_reset==3&&*scratch==2&&mmio_writes==2&&!dev_warns);
+ /* Set before us: not written, and kept if it survives. */
+ WITNESS(3,true,0);
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&*scratch==3&&!mmio_writes&&!dev_warns);
+ WITNESS(3,false,0);
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&*scratch==0&&!mmio_writes);
+ /* An unreadable register is never written, before or after the reset. */
+ WITNESS(UINT32_MAX,true,0);
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&*scratch==UINT32_MAX&&!mmio_writes);
+ WITNESS(0xbadf1100,true,0);
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&*scratch==0xbadf1100&&!mmio_writes);
+ /* Unreadable before, set after: not our mark. */
+ WITNESS(0xbadf1100,false,1);
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&*scratch==1&&!mmio_writes);
+ WITNESS(0,false,0xbadf1101);
+ CHECK(!nv_rs_pci_flr_unbound(&p)&&*scratch==0xbadf1101&&mmio_writes==1&&dev_warns==1);
+ /* Taken back after a failed reset and after failed checks, but not through a function that does not answer. */
+ WITNESS(0,true,0);p.reset_error=-ENOTTY;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ENOTTY&&p.scratch30_at_reset==1&&*scratch==0&&mmio_writes==2);
+ WITNESS(0,true,0);p.reset_error=0;p.pending_timeout=true;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-ETIMEDOUT&&*scratch==0&&mmio_writes==2);
+ WITNESS(0,true,0);p.pending_timeout=false;p.gsp_after_reset[4]=1;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&*scratch==0&&mmio_writes==2);
+ WITNESS(0,true,0);p.gsp_after_reset[4]=0;p.dead_after_reset=true;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&mmio_writes==1&&dev_warns==1);
+ /* A state that cannot be saved: no reset, so no mark either. */
+ WITNESS(0,true,0);p.dead_after_reset=false;
+ CHECK(nv_rs_pci_flr_unbound(&p)==-EIO&&!mmio_writes&&*scratch==0);
+ p.command_read_error=0;
+ CHECK(!strcmp(nv_rs_pci_witness_result(1,0),"cleared")&&!strcmp(nv_rs_pci_witness_result(1,1),"survived"));
+ CHECK(!strcmp(nv_rs_pci_witness_result(0,0),"could not be set")&&!strcmp(nv_rs_pci_witness_result(0xbadf1101,0),"could not be set"));
+ CHECK(!strcmp(nv_rs_pci_witness_result(1,0xbadf1100),"unreadable after the reset"));
+ clean(&p);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

@@ -241,7 +241,7 @@ def audit_escapes() -> list[dict]:
                     "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects {hx} with UNKNOWN_ESCAPE)",
                     "rust_location": "src/nvidia/src/rmapi/escape.rs::route",
                     "verification": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm",
-                    "note": f"Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
+                    "note": "Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
                 }
             )
             continue
@@ -381,7 +381,7 @@ def audit_rm_controls_userspace(
                     "id": f"0x{val:08x}:{name}",
                     "domain": "rm_controls_userspace",
                     "status": "PORTED" if has_non_kernel_test else "MISSING",
-                    "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+                    "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
                     "rust_location": "src/nvidia/src/rmapi/server.rs::control" if has_non_kernel_test else None,
                     "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported" if has_non_kernel_test else None,
                     "callers": callers,
@@ -629,15 +629,15 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         53: "NVKMS_IOCTL_RELEASE_SWAP_GROUP",
         54: "NVKMS_IOCTL_SWITCH_MUX",
         55: "NVKMS_IOCTL_GET_MUX_STATE",
-        56: "NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT",
-        57: "NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT",
-        58: "NVKMS_IOCTL_NOTIFY_VBLANK",
-        59: "NVKMS_IOCTL_SET_FLIPLOCK_GROUP",
-        60: "NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL",
-        61: "NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL",
-        62: "NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS",
-        63: "NVKMS_IOCTL_580_CMD_63",
-        64: "NVKMS_IOCTL_580_CMD_64",
+        56: "NVKMS_IOCTL_EXPORT_VRR_SEMAPHORE_SURFACE",
+        57: "NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT",
+        58: "NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT",
+        59: "NVKMS_IOCTL_NOTIFY_VBLANK",
+        60: "NVKMS_IOCTL_SET_FLIPLOCK_GROUP",
+        61: "NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL",
+        62: "NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL",
+        63: "NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS",
+        64: "NVKMS_IOCTL_VRR_SIGNAL_SEMAPHORE",
         65: "NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED",
     }
 
@@ -672,7 +672,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     # Handlers that have legitimate runtime hardware-absence -EOPNOTSUPP guards
     # (e.g. headless GPU without CursorImm MMIO or unregistered physical vblank IRQ)
     # while executing the full live path when hardware is present.
-    conditional_hw_guard_cmds = {11, 58}
+    conditional_hw_guard_cmds = {11, 59}
     ported_bodies: dict[int, str] = {}
     for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
         macro, fn_name = m_case.group(1), m_case.group(2)
@@ -700,7 +700,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         12: ("nv_rs_nvkms_validate_set_lut(", "test_set_lut"),
         13: ("nv_rs_nvkms_validate_check_lut_notifier(", "test_check_lut_notifier"),
         14: ("nv_rs_nvkms_validate_idle_base_channel(", "test_idle_base_channel"),
-        15: ("nv_rs_nvkms_validate_flip_580(", "test_flip"),
+        15: ("nv_rs_nvkms_validate_flip(", "test_flip"),
         16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
@@ -741,15 +741,14 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
         54: ("nv_rs_nvkms_validate_switch_mux(", "test_switch_mux"),
         55: ("nv_rs_nvkms_validate_get_mux_state(", "test_get_mux_state"),
-        56: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
-        57: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
-        58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
-        59: ("nv_rs_nvkms_fliplock_set(", "test_set_fliplock_group"),
-        60: ("nv_rs_nvkms_validate_enable_vblank_sem_control(", "test_enable_vblank_sem_control"),
-        61: ("nv_rs_nvkms_validate_disable_vblank_sem_control(", "test_disable_vblank_sem_control"),
-        62: ("nv_rs_nvkms_validate_accel_vblank_sem_controls(", "test_accel_vblank_sem_controls"),
-        63: ("nv_rs_nvkms_validate_580_cmd_63(", "test_580_cmd_63"),
-        64: ("nv_rs_nvkms_cmd64_mark(", "test_580_cmd_64"),
+        56: ("kms_vrr_semaphore_request(", "test_vrr_semaphore_request"),
+        57: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
+        58: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
+        59: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
+        61: ("nv_rs_nvkms_vblank_sem_offset_ok(", "vblank_sem_offset_matches_stock_validate"),
+        62: ("kms_vblank_sem_request(", "vblank_sem_control_validation_uses_stock_sizes"),
+        63: ("kms_vblank_sem_request(", "vblank_sem_control_validation_uses_stock_sizes"),
+        64: ("kms_vrr_semaphore_request(", "test_vrr_semaphore_request"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
 
@@ -893,6 +892,9 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 # N is one Rust integer literal: decimal, 0x, 0o or 0b digits with `_`, and optionally an
 # integer type suffix (`10_000`, `10_000u32`, `0x2710`). A name or an expression is not.
 # A is a path or integer, or one call of a path on a path or integer (`u64::from(REG)`).
+# The let form also accepts the free call `pci_read32_checked(pci, A)` when A is a
+# path or integer, as used by the GV100 BAR1 helpers. The same first-statement,
+# bound and sentinel-exit constraints apply; other free-call forms remain MISSING.
 # EXIT is `break`, `return`, or `return` with a path or one call of a path on a path. No
 # `break`, `continue` or `return` may appear inside A or the return operand.
 #
@@ -919,10 +921,11 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 _MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
 _NAME = r"(?!(?:break|continue|return)\b)[\w:]+"
 _CHECKED_READ = rf"self\s*\.\s*pci_read32_checked\s*\(\s*{_NAME}(?:\s*\(\s*{_NAME}\s*\))?\s*\)"
+_CHECKED_FREE_READ = rf"pci_read32_checked\s*\(\s*pci\s*,\s*{_NAME}\s*\)"
 _PLAIN_EXIT = rf"(?:break|return(?:\s+{_NAME}(?:\s*\(\s*{_NAME}\s*\))?)?)"
 _PRI_ERROR = r"(?:\(\s*(?P=v)\s*>>\s*20\s*\)|(?P=v)\s*>>\s*20)\s*{op}\s*0xbad"
 _CANONICAL_LET = re.compile(
-    rf"\s*let\s+(?P<v>\w+)\s*=\s*{_CHECKED_READ}\s*\?\s*;"
+    rf"\s*let\s+(?P<v>\w+)\s*=\s*(?:{_CHECKED_READ}|{_CHECKED_FREE_READ})\s*\?\s*;"
     rf"\s*if\s+(?P=v)\s*==\s*{_MAX_LITERAL}(?:\s*\|\|\s*{_PRI_ERROR.format(op='==')})?"
     rf"\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}"
 )
@@ -958,6 +961,42 @@ def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
     )
 
 
+# One certified form: a plain read bound to a name, optionally copied to a status variable, then an
+# `if` whose whole condition is the shared helper on that name and whose body ends in a direct exit.
+_PRI_FAULT_EXIT = re.compile(
+    r"\blet\s+(?:Ok\(\s*(?P<ok>\w+)\s*\)|(?P<raw>\w+))\s*=\s*"
+    r"(?:\w+(?:\.|::))*(?:read32|rd32|bar0_read)\(\s*[\w:]+\s*,?\s*\)\s*"
+    r"(?(ok)else\s*\{[^{}]*\b(?:break|return\b[^;{}]*);\s*\}\s*);\s*"
+    r"(?:\w+\s*=\s*(?:(?P=ok)|(?P=raw));\s*)?"
+    r"if\s+(?:(?:nv_rs_core|crate)::)?gpu::bar0_poll::is_pri_fault_word\(\s*(?:(?P=ok)|(?P=raw))\s*,?\s*\)\s*"
+    r"\{\s*(?:\w+\s*=\s*\w+;\s*)?(?:break|return\b(?![^;{}]*\b(?:continue|break)\b)[^;{}]*);\s*\}"
+)
+_PRI_FAULT_HELPER = re.compile(
+    r"\bfn\s+is_pri_fault_word\(v: u32\)\s*->\s*bool\s*\{\s*v == u32::MAX"
+    r"(?:\s*\|\|\s*\(v & 0x[0-9a-f_]+\) == 0x[0-9a-f_]+)?\s*\}"
+)
+
+
+def _shared_pri_fault_helper_ok() -> bool:
+    """`gpu::bar0_poll::is_pri_fault_word` still returns true for u32::MAX on its own."""
+    path = ROOT / "src" / "nvidia" / "src" / "gpu" / "bar0_poll.rs"
+    if not path.is_file():
+        return False
+    clean = strip_rust_comments(path.read_text(), mask_literals=True)
+    return len(re.findall(r"\bfn\s+is_pri_fault_word\b", clean)) == 1 and bool(
+        _PRI_FAULT_HELPER.search(clean)
+    )
+
+
+def _has_pri_fault_word_exit(loop_body: str) -> bool:
+    """The certified form above, directly in this loop's body and not in a block or a literal."""
+    code = strip_rust_comments(loop_body, mask_literals=True)
+    return any(
+        code.count("{", 0, m.start()) == code.count("}", 0, m.start())
+        for m in _PRI_FAULT_EXIT.finditer(code)
+    ) and _shared_pri_fault_helper_ok()
+
+
 def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
     # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
@@ -982,7 +1021,8 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
             loop_body,
         ):
             return True
-    return False
+    # 3. The shared helper gpu::bar0_poll::is_pri_fault_word().
+    return _has_pri_fault_word_exit(loop_body)
 
 
 MMIO_POLL_HINTS = (
@@ -1691,6 +1731,8 @@ def render_markdown(report: dict) -> str:
         "# Stock 580.178.04 Closed-World Parity Ledger & Operation Inventory (#381)",
         "",
         "Generated by `python3 tools/build_parity_ledger.py` against stock 580.178.04 kernel modules, OpenRM headers, and the SHA-256-pinned CUDA and NVML libraries from NVIDIA's Linux x86-64 580.178.04 installer.",
+        "",
+        "Scope note: this ledger audits 580.178.04 operation-surface and offline oracle coverage; deliberate behavioral differences (`SD-*`) and active per-GPU silicon caveats are tracked in [docs/STOCK_DIVERGENCES.md](STOCK_DIVERGENCES.md), [docs/KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md), and [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).",
         "",
         "| Domain | PORTED | PARTIAL | MISSING | INTENTIONALLY_EXCLUDED |",
         "|---|---:|---:|---:|---:|",

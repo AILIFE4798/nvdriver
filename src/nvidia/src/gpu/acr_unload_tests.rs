@@ -1,9 +1,11 @@
 extern crate std;
 use super::*;
 use crate::gpu::{
-    acr_load::tests::{firmware, model, numbers, status_of, Model},
+    acr_load::tests::{firmware, model, numbers, status_of, Model, CUT},
+    vbios_devinit,
     wpr_blob::tests::sha256,
 };
+use std::cell::Cell;
 use std::{boxed::Box, format, string::String, string::ToString, vec, vec::Vec};
 
 impl Services for Model {
@@ -210,6 +212,316 @@ fn gp104_cold_pmu() -> Model {
     )
 }
 
+fn firmware_pack(records: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut firmware = vec![0; 48 + 64 * records.len()];
+    firmware[..8].copy_from_slice(&crate::gpu::firmware_pack::MAGIC);
+    firmware[8..12].copy_from_slice(&1u32.to_le_bytes());
+    firmware[12..16].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (index, (descriptor, payload)) in records.iter().enumerate() {
+        let (bytes, offset) = (payload.len() as u32, firmware.len() as u32);
+        for (at, word) in [(0, *descriptor), (12, bytes), (16, bytes), (24, offset)] {
+            let at = 48 + 64 * index + at;
+            firmware[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        firmware.extend_from_slice(payload);
+    }
+    firmware
+}
+
+fn empty_firmware_pack() -> Vec<u8> {
+    firmware_pack(&[(1, &[])])
+}
+
+fn gv100_preos_model() -> Model {
+    let mut io = gp104_cold_pmu();
+    io.inputs.insert("vreal".into(), "1".into());
+    io.reads.insert(0x1728, vec![0]);
+    io.reads.insert(0x1724, vec![1 << 30]);
+    io
+}
+
+#[test]
+fn gv100_devinit_launch_status_uses_post_and_keeps_timeout() {
+    let firmware = empty_firmware_pack();
+    let pack = Pack::parse(&firmware).unwrap();
+
+    for (launch_status, posted, expected) in [
+        (NvStatus::OK, 0, acr_load::GENERIC),
+        (flcn::TIMEOUT, 2, flcn::TIMEOUT),
+    ] {
+        let mut io = gv100_preos_model();
+        io.reads.insert(0x1728, vec![1]);
+        io.reads.insert(0x2240c, vec![posted]);
+        let inputs = inputs_of(&io);
+        let mut workspace = Box::new(Workspace::new());
+        let mut scratch = [];
+        let mut state = PmuFalcon::default();
+        let mut pmu = PmuState::default();
+        let image_type = Cell::new(0);
+        let status = devinit_on_pmu(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut scratch,
+            &mut state,
+            &mut pmu,
+            &inputs,
+            &[0; 0x54],
+            vbios_devinit::gv100_preos,
+            |_, _, _, _, _, pmu, _, _, image, wait_for_halt| {
+                assert!(wait_for_halt);
+                image_type.set(image);
+                pmu.word_f60 = image;
+                Ok(launch_status)
+            },
+        );
+
+        assert_eq!(status, Ok(expected));
+        assert_eq!(image_type.get(), vbios_devinit::PMU_IMAGE_TYPE_DEVINIT);
+        assert_eq!(image_type.get(), 0xb);
+        assert_eq!(pmu.word_f60, NO_IMAGE);
+        assert_eq!(io.trace.last(), Some(&format!("r:2240c:{posted:x}")));
+    }
+}
+
+#[test]
+fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
+    // The loader's header record: entry, two unused words, 0x100 bytes of code.
+    let header = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    let firmware = firmware_pack(&[(LOADER_HEADER, &header), (LOADER_CODE, &[0x5a; 0x100])]);
+    let pack = Pack::parse(&firmware).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0; loader_scratch_bytes(&pack).unwrap()];
+    let mut run = |io: &mut Model, pmu: &mut PmuState, preos: bool| {
+        let (w, s, inputs, desc) = (&mut workspace, &mut scratch, inputs_of(io), [0x11; 0x54]);
+        let mut falcon = PmuFalcon {
+            byte_3a7: true,
+            byte_3aa: !preos,
+            byte_3b6: true,
+            ..PmuFalcon::default()
+        };
+        let before = falcon;
+        let status = if preos {
+            gv100_start_preos(io, &pack, w, s, &mut falcon, pmu, &inputs, &desc)
+        } else {
+            launch(io, &pack, w, s, &mut falcon, pmu, &inputs, &desc, 0xb, true).map(Some)
+        };
+        assert_eq!(falcon, before);
+        status
+    };
+    let mut io = gp104_cold_pmu();
+    io.reads.insert(0x13_7650, vec![0x8000_0001]);
+    let mut pmu = PmuState {
+        saved_mailbox: Some(0x55),
+        stop_confirmed: true,
+        ..PmuState::default()
+    };
+    assert_eq!(run(&mut io, &mut pmu, true), Ok(Some(NvStatus::OK)));
+    assert_eq!(
+        io.trace[..5].join(" "),
+        "r:10a040:300 w:10a040:0 r:137650:80000001 w:137650:81000001 t:a"
+    );
+    // The CPU start is the last access: no halt wait and no IRQSCLR write.
+    assert_eq!(io.trace.last().unwrap(), "w:10a100:22");
+    assert_eq!((pmu.saved_mailbox, pmu.word_f60), (Some(0x300), 0xc));
+    assert!(pmu.byte_42f && pmu.dma_addresses_published && !pmu.stop_confirmed);
+    // A waiting launch does the same up to the start, then waits and clears.
+    let mut waiting = gp104_cold_pmu();
+    run(&mut waiting, &mut PmuState::default(), false).unwrap();
+    let (start, end) = waiting.trace.split_at(io.trace.len() - 5);
+    assert_eq!(start, &io.trace[5..]);
+    assert_eq!(end.join(" "), "ts:0:0 r:10a100:32 w:10a004:10");
+    for (key, value) in [("g69e4", "1"), ("g4de4", "1"), ("g915", "0"), ("g918", "1")] {
+        let mut io = gp104_cold_pmu();
+        io.inputs.insert(key.into(), value.into());
+        assert_eq!(run(&mut io, &mut PmuState::default(), true), Ok(None));
+        assert!(io.trace.is_empty(), "{key}: {:?}", io.trace);
+    }
+    // Whatever call fails, `run` finds the caller's flags unchanged and the launch ends there. Only the
+    // section of the halt request is still closed; the one of the scrub wait (it reads 0x10a040 first) is not.
+    let slow = |cut_at| {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x80, vec![0x70]);
+        io.reads.insert(0x10a100, vec![0x20, 0, 0x32]);
+        io.cut_at = cut_at;
+        io
+    };
+    let mut whole = slow(None);
+    run(&mut whole, &mut PmuState::default(), false).unwrap();
+    // The reset is asserted although the caller's flag says light-secure.
+    assert!(whole.trace.contains(&"w:10a3c0:1".to_string()));
+    let (mut kinds, mut closed) = (std::collections::BTreeSet::new(), 0);
+    for (at, entry) in whole.trace.iter().enumerate() {
+        kinds.insert(entry.split(':').next().unwrap());
+        let mut io = slow(Some(at));
+        let failed = run(&mut io, &mut PmuState::default(), false);
+        assert_eq!(failed, Err(Error::Provider(CUT)), "{at} {entry}");
+        let mut want = whole.trace[..at].to_vec();
+        let section = want.iter().rposition(|done| done.starts_with("gs:"));
+        let halt = |begin: usize| {
+            want[begin] == "gs:1" && !whole.trace[begin + 1].starts_with("r:10a040:")
+        };
+        if section.is_some_and(halt) && entry != "gs:0" {
+            closed += 1;
+            want.push("gs:0".to_string());
+        }
+        assert_eq!(io.trace, want, "{at} {entry}");
+    }
+    assert_ne!(closed, 0);
+    assert_eq!(
+        Vec::from_iter(kinds),
+        ["fs", "gs", "r", "rf", "t", "tc", "ts", "w"]
+    );
+}
+
+#[test]
+fn gv100_preos_timeout_and_state_branches_match_the_callback() {
+    let mut s5_timeout = gv100_preos_model();
+    s5_timeout.reads.insert(0x1594, vec![0]);
+    s5_timeout.checks.push(0x65);
+    assert_eq!(
+        vbios_devinit::gv100_preos(&mut s5_timeout),
+        Ok(NvStatus(0x65))
+    );
+
+    let mut s6_zero = gv100_preos_model();
+    s6_zero.reads.insert(0x1594, vec![5 << 12]);
+    s6_zero.reads.insert(0x1598, vec![0]);
+    s6_zero.checks.push(0x65);
+    assert_eq!(vbios_devinit::gv100_preos(&mut s6_zero), Ok(NvStatus(0x65)));
+
+    let mut s6_two = gv100_preos_model();
+    s6_two.reads.insert(0x1594, vec![5 << 12]);
+    s6_two.reads.insert(0x1598, vec![2 << 12]);
+    assert_eq!(vbios_devinit::gv100_preos(&mut s6_two), Ok(NvStatus::OK));
+
+    let mut halted = gv100_preos_model();
+    halted.reads.insert(0x1594, vec![5 << 12]);
+    halted.reads.insert(0x1598, vec![1 << 12]);
+    halted.reads.insert(0x1584, vec![0x123]);
+    halted.reads.insert(0x10_a100, vec![0x10]);
+    assert_eq!(vbios_devinit::gv100_preos(&mut halted), Ok(NvStatus::OK));
+    assert!(halted.trace.contains(&"w:1584:323".to_string()));
+    assert!(!halted.trace.iter().any(|entry| entry.starts_with("tc:")));
+}
+
+#[test]
+fn gv100_devinit_discards_preos_provider_errors_before_launch() {
+    let firmware = empty_firmware_pack();
+    let pack = Pack::parse(&firmware).unwrap();
+    for (failed, reads) in [
+        (0x1594, vec![]),
+        (0x1598, vec![(0x1594, vec![5 << 12])]),
+        (
+            0x1584,
+            vec![(0x1594, vec![5 << 12]), (0x1598, vec![1 << 12])],
+        ),
+        (
+            0x10_a100,
+            vec![
+                (0x1594, vec![5 << 12]),
+                (0x1598, vec![1 << 12]),
+                (0x1584, vec![0x123]),
+            ],
+        ),
+    ] {
+        let mut io = gv100_preos_model();
+        for (offset, words) in reads {
+            io.reads.insert(offset, words);
+        }
+        io.read_errors.insert(failed, NvStatus(0xffff));
+        let inputs = inputs_of(&io);
+        let mut workspace = Box::new(Workspace::new());
+        let mut state = PmuFalcon::default();
+        let mut pmu = PmuState::default();
+        assert_eq!(
+            gv100_devinit_on_pmu(
+                &mut io,
+                &pack,
+                &mut workspace,
+                &mut [],
+                &mut state,
+                &mut pmu,
+                &inputs,
+                &[0; 0x54],
+            ),
+            Err(Error::Layout),
+            "failed read at {failed:x}"
+        );
+        assert!(
+            io.trace.contains(&"r:10a040:300".to_string()),
+            "failed read at {failed:x}"
+        );
+    }
+}
+
+#[test]
+fn gv100_devinit_preos_timeout_sets_request_then_attempts_launch() {
+    let firmware = empty_firmware_pack();
+    let pack = Pack::parse(&firmware).unwrap();
+
+    let mut io = gp104_cold_pmu();
+    io.inputs.insert("vreal".into(), "1".into());
+    io.reads.insert(0x1728, vec![0]);
+    io.reads.insert(0x1724, vec![1 << 30]);
+    io.reads.insert(0x1594, vec![5 << 12]);
+    io.reads.insert(0x1598, vec![1 << 12]);
+    io.reads.insert(0x1584, vec![0x123]);
+    io.reads.insert(0x10_a100, vec![0]);
+    io.checks.extend([0x65, 0x65]);
+    let inputs = inputs_of(&io);
+    let mut workspace = Box::new(Workspace::new());
+    let mut state = PmuFalcon::default();
+    let mut pmu = PmuState::default();
+    assert_eq!(
+        gv100_devinit_on_pmu(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut [],
+            &mut state,
+            &mut pmu,
+            &inputs,
+            &[0; 0x54],
+        ),
+        Err(Error::Layout)
+    );
+    assert_eq!(pmu.word_f60, 0);
+    assert!(!pmu.dma_addresses_published);
+    assert!(io.trace.contains(&"w:1584:323".to_string()));
+    assert!(io.trace.contains(&"r:10a040:300".to_string()));
+}
+
+#[test]
+fn gp104_devinit_preos_timeout_still_enters_the_launcher() {
+    let firmware = empty_firmware_pack();
+    let pack = Pack::parse(&firmware).unwrap();
+
+    let mut io = gp104_cold_pmu();
+    io.reads.insert(0x1728, vec![0]);
+    io.reads.insert(0x1724, vec![1 << 30]);
+    io.reads.insert(0x1594, vec![0]);
+    io.checks.push(0x65);
+    let inputs = inputs_of(&io);
+    let mut workspace = Box::new(Workspace::new());
+    let mut state = PmuFalcon::default();
+    let mut pmu = PmuState::default();
+    assert_eq!(
+        gp104_devinit_on_pmu(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut [],
+            &mut state,
+            &mut pmu,
+            &inputs,
+            &[0; 0x54],
+        ),
+        Err(Error::Layout)
+    );
+    assert!(io.trace.contains(&"r:10a040:300".to_string()));
+}
+
 #[test]
 fn gp104_halt_checks_post_before_requesting_a_stop() {
     let mut io = gp104_cold_pmu();
@@ -219,14 +531,20 @@ fn gp104_halt_checks_post_before_requesting_a_stop() {
         byte_3bb: true,
         ..PmuFalcon::default()
     };
-    assert_eq!(halt(&mut io, &pmu(), &state, &inputs), Ok(NvStatus::OK));
+    assert_eq!(
+        halt(&mut io, &pmu(), &state, &inputs),
+        Ok(ResetStep::Unconfirmed)
+    );
     assert_eq!(io.trace, ["gs:1", "r:2240c:0", "gs:0"]);
 
     io.trace.clear();
     io.reads.insert(0x2240c, vec![2]);
     io.reads.insert(0x10a048, vec![0]);
     io.reads.insert(0x10a0a4, vec![0x200]);
-    assert_eq!(halt(&mut io, &pmu(), &state, &inputs), Ok(NvStatus::OK));
+    assert_eq!(
+        halt(&mut io, &pmu(), &state, &inputs),
+        Ok(ResetStep::Confirmed)
+    );
     assert_eq!(
         io.trace,
         [
@@ -241,6 +559,153 @@ fn gp104_halt_checks_post_before_requesting_a_stop() {
             "gs:0"
         ]
     );
+}
+
+#[test]
+fn acr_stop_requires_usable_halt_after_confirmed_reset() {
+    use ResetStep::{Confirmed, Unconfirmed};
+    for (hold, release, word, expected) in [
+        (Confirmed, Confirmed, 0x10, true),
+        (Unconfirmed, Confirmed, 0x10, false),
+        (Confirmed, Unconfirmed, 0x10, false),
+        (Confirmed, Confirmed, 0xbad0_0010, false),
+        (Confirmed, Confirmed, u32::MAX, false),
+    ] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x10a100, vec![word]);
+        assert_eq!(
+            wait_acr_stop(&mut io, &pmu(), hold, release),
+            Ok((NvStatus::OK, expected))
+        );
+    }
+    let mut io = gp104_cold_pmu();
+    io.reads.insert(0x10a100, vec![0]);
+    io.checks.push(flcn::TIMEOUT.0);
+    assert_eq!(
+        wait_acr_stop(&mut io, &pmu(), Confirmed, Confirmed),
+        Ok((flcn::TIMEOUT, false))
+    );
+}
+
+#[test]
+fn gp104_scrub_rechecks_only_timeout_after_an_all_ones_read() {
+    // Words returned by the MMIO layer, after _nv031155rm. _nv059506rm
+    // calls _nv055400rm once more on 0x65, never on another error.
+    for (check, last, expected, polls) in [
+        (0, 0, ResetStep::Confirmed, "tc:56:0 r:10a10c:0"),
+        (0x65, 0, ResetStep::Confirmed, "tc:56:65 r:10a10c:0"),
+        (
+            0x65,
+            u32::MAX,
+            ResetStep::Failed(flcn::TIMEOUT),
+            "tc:56:65 r:10a10c:ffffffff",
+        ),
+        (0x40, 0, ResetStep::Failed(NvStatus(0x40)), "tc:56:40"),
+    ] {
+        let mut io = gp104_cold_pmu();
+        let gpu = inputs_of(&io).gpu;
+        io.reads.insert(0x10a10c, vec![u32::MAX, last]);
+        io.checks.push(check);
+        assert_eq!(scrub_wait(&mut io, &pmu(), gpu), Ok(expected));
+        assert_eq!(
+            io.trace.join(" "),
+            format!("gs:1 r:10a040:300 w:10a040:300 ts:0:0 r:10a10c:ffffffff {polls} gs:0")
+        );
+    }
+}
+
+#[test]
+fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
+    use crate::gpu::level_guard::{dma_release, Reach, Release};
+
+    for (case, status, confirmed) in [
+        ("complete", NvStatus::OK, true),
+        ("already held", NvStatus::OK, true),
+        ("gpu reset skipped", NvStatus::OK, false),
+        ("light secure", NvStatus::OK, false),
+        ("stall skipped", NvStatus::OK, false),
+        ("hold poll skipped", SCRUB_SKIPPED, false),
+        ("idle skipped", NvStatus::OK, false),
+        ("false stall ack", NvStatus::OK, false),
+        ("false already held", NvStatus::OK, false),
+        ("false scrub done", NvStatus::OK, false),
+        ("invalid final scrub read", NvStatus::OK, false),
+        ("scrub done at timeout", NvStatus::OK, true),
+        ("scrub timeout", flcn::TIMEOUT, false),
+        ("false idle", NvStatus::OK, false),
+        ("reset locked", RESET_NOT_ALLOWED, false),
+        ("stall timeout", flcn::TIMEOUT, false),
+    ] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x10a0a4, vec![0x200]);
+        let mut inputs = inputs_of(&io);
+        let mut state = PmuFalcon::default();
+        match case {
+            "already held" => {
+                io.reads.insert(0x10a3c0, vec![1, 0]);
+                io.reads.remove(&0x10a0a4);
+            }
+            "gpu reset skipped" => inputs.gpu.byte_915 = false,
+            "light secure" => state.byte_3a7 = true,
+            "stall skipped" => inputs.gpu_97c = true,
+            "hold poll skipped" => {
+                inputs.gpu.byte_917 = true;
+                io.reads.insert(0x10a3c0, vec![0]);
+            }
+            "idle skipped" => state.byte_3af = true,
+            "false stall ack" => {
+                io.reads.insert(0x10a0a4, vec![u32::MAX]);
+            }
+            "false already held" => {
+                io.reads.insert(0x10a3c0, vec![0xbad0_0001, 0]);
+            }
+            "false scrub done" => {
+                io.reads.insert(0x10a10c, vec![0xbad0_0000]);
+            }
+            "invalid final scrub read" => {
+                // The mask passes, but a PRI fault cannot confirm DMA is safe.
+                io.reads.insert(0x10a10c, vec![u32::MAX, 0xbad0_0000]);
+                io.checks.push(flcn::TIMEOUT.0);
+            }
+            "scrub done at timeout" | "scrub timeout" => {
+                let final_word = if case == "scrub timeout" { 6 } else { 0 };
+                io.reads.insert(0x10a10c, vec![6, final_word]);
+                io.checks.push(flcn::TIMEOUT.0);
+            }
+            "false idle" => {
+                io.reads.insert(0x10a04c, vec![0xbad0_0000]);
+            }
+            "reset locked" => {
+                io.reads.insert(0x10a3c4, vec![0]);
+            }
+            "stall timeout" => {
+                io.reads.insert(0x10a0a4, vec![0]);
+                io.checks.push(flcn::TIMEOUT.0);
+            }
+            "complete" => {}
+            _ => unreachable!(),
+        }
+        let result = pmu_reset_sequence(&mut io, &state, &inputs);
+        assert_eq!(
+            result,
+            Ok(PmuResetOutcome {
+                status,
+                reset_confirmed: confirmed,
+            }),
+            "{case}"
+        );
+        let reach = Reach {
+            mastering_off: false,
+            falcons_stopped: result.is_ok_and(|reset| reset.reset_confirmed),
+            unmapped: true,
+        };
+        let expected = if confirmed {
+            Release::Free
+        } else {
+            Release::Leak
+        };
+        assert_eq!(dma_release(reach), expected, "{case}");
+    }
 }
 
 #[test]
@@ -276,6 +741,7 @@ fn gp104_devinit_launch_matches_original() {
         &inputs,
         &descriptor,
         vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+        true,
     );
     assert_eq!(status, Ok(NvStatus::OK));
     assert_eq!(pmu.word_f60, 0xb);

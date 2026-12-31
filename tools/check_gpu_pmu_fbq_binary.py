@@ -35,7 +35,6 @@ fixture: the message contents are what this harness writes, built to satisfy
 the checks the original applies.  No hardware.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 
@@ -51,6 +50,37 @@ require(_begin in _text and _end in _text)
 __file__ = str(START)
 exec(compile(_text[_text.index(_begin):_text.index(_end)], str(START), "exec"), globals())  # noqa: S102
 __file__ = str(HERE)
+
+# Bind the exports of the fixture executed in this module.
+ACR = globals()["ACR"]
+DIGEST = globals()["DIGEST"]
+F_PMU = globals()["F_PMU"]
+GPU = globals()["GPU"]
+LSFM = globals()["LSFM"]
+PMU = globals()["PMU"]
+READ_BACK = globals()["READ_BACK"]
+ROOT = globals()["ROOT"]
+SCRATCH = globals()["SCRATCH"]
+STACK = globals()["STACK"]
+TRANSPORT = globals()["TRANSPORT"]
+UC_X86_REG_RIP = globals()["UC_X86_REG_RIP"]
+V100_PMU = globals()["V100_PMU"]
+asserts = globals()["asserts"]
+byte = globals()["byte"]
+call = globals()["call"]
+calls = globals()["calls"]
+cpu = globals()["cpu"]
+diag = globals()["diag"]
+function_at = globals()["function_at"]
+half = globals()["half"]
+irq = globals()["irq"]
+pmu_restore = globals()["pmu_restore"]
+pmu_snapshot = globals()["pmu_snapshot"]
+pointer = globals()["pointer"]
+q = globals()["q"]
+state = globals()["state"]
+trace = globals()["trace"]
+word = globals()["word"]
 
 SURFACE = V100_PMU["surface"]
 SURF = next(backing for backing, size, base in state["ranges"] if base == SURFACE)

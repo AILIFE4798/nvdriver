@@ -3,6 +3,7 @@
 mod acr_bringup;
 mod adapter_start;
 mod bar1_bringup;
+mod bar1_dynamic_hw;
 mod bar2_io;
 #[allow(dead_code)]
 mod bar2_tables;
@@ -16,10 +17,18 @@ mod codegen_audit;
 mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp104_pmu_i2c;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
 mod evo_display;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_devinit;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_events;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_pmu_reset;
 #[allow(dead_code)]
 mod fault_bar2;
 #[allow(dead_code)]
@@ -61,12 +70,19 @@ mod ga10x_mem;
 mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_signed_gr;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp102_events;
 mod gr_bringup;
 mod gsp_bringup;
+mod gsp_quarantine;
+#[cfg(not(nv_rs_edu_guest))]
+mod gsp_retire;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
 #[allow(dead_code)]
@@ -146,6 +162,10 @@ mod timer;
 mod timer_event;
 #[allow(dead_code)]
 mod uvm_interface_ffi;
+#[cfg(not(nv_rs_edu_guest))]
+mod uvm_kchan;
+#[cfg(not(nv_rs_edu_guest))]
+mod uvm_r620;
 mod uvm_node;
 #[allow(dead_code)]
 mod vram;
@@ -157,10 +177,12 @@ use protocol::{Device, File};
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `ud2` is a defined trap instruction in kernel panic context and never returns.
     unsafe {
         core::arch::asm!("ud2", options(noreturn, nostack))
     }
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: `brk #0` is a defined trap instruction in kernel panic context and never returns.
     unsafe {
         core::arch::asm!("brk #0", options(noreturn, nostack))
     }
@@ -194,6 +216,8 @@ fn valid<T>(p: *mut T) -> bool {
 // user pointer is dereferenced in the Rust layer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_device_init(p: *mut Device) -> i32 {
+    // SAFETY: Caller supplies exclusively owned, `size_of::<Device>()`-byte storage; `valid(p)`
+    // checks non-null and alignment before writing zero bytes across `Device`.
     unsafe {
         if !valid(p) {
             return -22;
@@ -208,6 +232,9 @@ pub unsafe extern "C" fn nv_rs_device_init(p: *mut Device) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
+    // SAFETY: C (`nv_rs_open`) holds `nv_rs_device_lock` for initialized `d` and passes freshly
+    // allocated, not-yet-published `File` storage `f` (`context->state`), giving exclusive access
+    // to both; `valid(d)` and `valid(f)` check non-null and alignment.
     unsafe {
         if !valid(d) || !valid(f) {
             return -22;
@@ -230,6 +257,8 @@ pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_close(d: *mut Device, f: *mut File) -> i32 {
+    // SAFETY: C holds the device/file mutexes and provides initialized, exclusively owned `Device`
+    // and `File` pointers; `valid(d)` and `valid(f)` check non-null and alignment.
     unsafe {
         if !valid(d) || !valid(f) {
             return -22;
@@ -245,6 +274,8 @@ pub unsafe extern "C" fn nv_rs_ioctl(
     data: *mut u8,
     length: usize,
 ) -> i32 {
+    // SAFETY: C holds the device/file mutexes and provides initialized `d`/`f` plus a writable
+    // kernel buffer `data[..length]`; pointer null/alignment and `length <= OUTER_MAX` are checked.
     unsafe {
         if !valid(d) || !valid(f) || data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -283,6 +314,8 @@ pub unsafe extern "C" fn nv_rs_nested_plan(
     pointer: *mut u64,
     size: *mut usize,
 ) -> i32 {
+    // SAFETY: C provides readable `data[..length]` and writable out-pointers `pointer`/`size`;
+    // null/alignment and `length <= OUTER_MAX` are checked before access.
     unsafe {
         if data.is_null() || !valid(pointer) || !valid(size) || length > protocol::OUTER_MAX {
             return -22;
@@ -307,6 +340,9 @@ pub unsafe extern "C" fn nv_rs_rm_ioctl(
     nested: *mut u8,
     nested_length: usize,
 ) -> i32 {
+    // SAFETY: C holds device/file mutexes and provides initialized `d`/`f` plus disjoint writable
+    // kernel buffers `data[..length]` and (when `nested_length > 0`) `nested[..nested_length]`;
+    // null, alignment, and length bounds are checked before creating references.
     unsafe {
         if !valid(d)
             || !valid(f)
@@ -340,6 +376,8 @@ pub unsafe extern "C" fn nv_rs_rm_preflight(
     data: *mut u8,
     length: usize,
 ) -> i32 {
+    // SAFETY: C holds device/file mutexes and provides initialized `d`/`f` plus writable
+    // `data[..length]`; null, alignment, and `length <= OUTER_MAX` are checked before access.
     unsafe {
         if !valid(d) || !valid(f) || data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -354,6 +392,8 @@ pub unsafe extern "C" fn nv_rs_nested_copy_error(
     length: usize,
     output: bool,
 ) -> i32 {
+    // SAFETY: C provides a writable kernel buffer `data[..length]`; null and `length <= OUTER_MAX`
+    // are checked before constructing the mutable slice.
     unsafe {
         if data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -369,8 +409,18 @@ pub extern "C" fn nv_rs_pci_admitted(
     device: u16,
     subvendor: u16,
     subdevice: u16,
+    named: bool,
 ) -> bool {
-    nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice)
+    if !nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice) {
+        return false;
+    }
+    unsafe extern "C" {
+        fn nv_rs_hardware_inventory() -> bool;
+    }
+    // SAFETY: gpu_owner.c defines this with the same signature; it takes no arguments and
+    // only returns a module parameter that is fixed at load.
+    let inventory = unsafe { nv_rs_hardware_inventory() };
+    nv_rs_core::hardware::claim_allowed(device, inventory, named)
 }
 
 /// CPU manager startup precedes PCI registration; shutdown follows all owner
@@ -380,9 +430,9 @@ pub extern "C" fn nv_rs_software_manager_init() -> i32 {
     hypervisor::BuildProduct::current()
         .map_err(|_| -95)
         .and_then(|product| {
-            let hypervisor_type =
-                nv_rs_core::hypervisor::detect_current_x86(product.is_vgx_hyper());
-            software_manager::initialize(hypervisor_type)
+            let detection =
+                nv_rs_core::hypervisor::detect_current_with_passthru_x86(product.is_vgx_hyper());
+            software_manager::initialize_detected(detection)
         })
         .and_then(|()| runtime_threads::initialize())
         .map_or_else(|error| error, |()| 0)
@@ -399,6 +449,8 @@ pub extern "C" fn nv_rs_software_manager_shutdown() -> i32 {
 /// is held by the parent RM procedure. This constructs CPU state only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu) -> i32 {
+    // SAFETY: Caller owns a live managed `KernelGpu` storage slot; `acquire_pinned` validates
+    // and pins the storage before constructing CPU-only adapter state.
     unsafe {
         let lease = match gpu::GpuLease::acquire_pinned(storage) {
             Ok(lease) => lease,
@@ -422,21 +474,58 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
     }
 }
 
-/// Polls live GSP-RM telemetry for `/sys/class/hwmon` on an active GA10x+ GPU.
-/// Caller must hold `nv_rs_rmapi_node_lock`.
+/// Polls live telemetry for `/sys/class/hwmon` on an active GA10x+ (GSP-RM) or GP100/GP102 GPU.
+///
+/// # Safety
+/// - If `out` is non-null, it must be valid, properly aligned, initialized, and exclusively
+///   writable as `HwmonSample` for the duration of this call.
+/// - Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_hwmon_poll(
+pub unsafe extern "C" fn nv_rs_ga10x_hwmon_poll(
     gpu_id: u32,
     out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
 ) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
+        if !out.is_null() && !ga10x::is_ga10x(gpu_id) {
+            // SAFETY: Caller guarantees `out` is valid, aligned, initialized, and exclusively
+            // writable when non-null, and that `nv_rs_rmapi_node_lock` is held.
+            if let Some(rc) = unsafe { rmapi_node::poll_legacy_hwmon_locked(gpu_id, &mut *out) } {
+                return rc;
+            }
+        }
         ga10x::hwmon_poll(gpu_id, out)
     }
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = (gpu_id, out);
         -19
+    }
+}
+
+/// The RUSD session of `gpu_id` (0: none): the hwmon adapter serves a value it read from the buffer only while the
+/// session it was read in is the current one. Needs no lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_hwmon_session(gpu_id: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::rusd_session(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// ACPI NVPCF power-mode notify (`0xc0`): posts `NV2080_NOTIFIERS_NVPCF_EVENTS`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` per the C FFI contract above.
+    unsafe {
+        rmapi_node::ga10x_nvpcf_event();
     }
 }
 
@@ -477,5 +566,65 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     {
         let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
         -19
+    }
+}
+
+/// Synchronizes live sysfs GSP-RM clock offsets and GPC clock ceiling onto all active GA10x+ GPUs.
+/// Returns `true` when every active GPU settled cleanly, or `false` if a bounded retry is needed.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sync_clock_overrides() -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::sync_clock_overrides()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        true
+    }
+}
+
+/// Synchronizes live sysfs opt-in laptop TGP target onto all active mobile GA10x+ GPUs.
+/// Returns `0` when settled, `1` when bounded apply retries remain, `2` for a fresh apply retry
+/// that resets apply backoff after a clean restore, or `3` when an unconfirmed rollback/restore
+/// still requires retrying until confirmed.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sync_laptop_tgp_overrides() -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::sync_laptop_tgp_overrides()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        0
+    }
+}
+
+/// Returns `true` (and writes the recorded failure status to `last_status_out` when non-null) if
+/// a newly probed GPU with PCIe DSN `dsn` already has an unconfirmed teardown laptop TGP restore
+/// obligation surviving across unbind/rebind. Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_pending_tgp_restore_for_probe(
+    dsn: u64,
+    last_status_out: *mut u32,
+) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        match ga10x::pending_tgp_restore_for_probe(dsn) {
+            Some(st) => {
+                if !last_status_out.is_null() {
+                    // SAFETY: caller passes a valid writable `u32` pointer (or null).
+                    unsafe { *last_status_out = st };
+                }
+                true
+            }
+            None => false,
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (dsn, last_status_out);
+        false
     }
 }

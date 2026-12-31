@@ -18,10 +18,10 @@
 //! the original's handler records the root and touches no register: no instance block is
 //! written and no TLB invalidate is issued (see `analysis/closed-driver-580/uvm.md`).
 //!
-//! Refused here: a GPU with MIG in use, a VA space whose parent is not a device (the
-//! original dereferences a null `Device` there), and channels of the session's own client
-//! bound to the space (the disable/enable control around the commit; needs kernel
-//! channel objects, and never happens for a user's space).
+//! Refused here: a GPU with MIG in use, and channels of the session's own client bound to
+//! the space (the disable/enable control around the commit; needs kernel channel objects,
+//! and never happens for a user's space). A VA space whose parent is not a device gets
+//! `NV_ERR_INVALID_OBJECT`, as from 620.73.04 on (580 and 615 dereference a null `Device`).
 use super::device::{Device, Devices};
 use super::gpu_ops::{AllocParams, Interface, RmApi, Unavailable};
 use super::objects::{LockSet, Locks, Objects, ResourceKind};
@@ -73,16 +73,16 @@ impl AddressSpaceInfo {
         Self([0; ADDRESS_SPACE_INFO_SIZE])
     }
     fn put32(&mut self, offset: usize, value: u32) {
-        self.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u32(&mut self.0, offset, value);
     }
     fn put64(&mut self, offset: usize, value: u64) {
-        self.0[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u64(&mut self.0, offset, value);
     }
     pub fn big_page_size(&self) -> u64 {
-        u64::from_le_bytes(self.0[..8].try_into().unwrap())
+        crate::le::idx::u64(&self.0, 0)
     }
     pub fn max_subctx_count(&self) -> u32 {
-        u32::from_le_bytes(self.0[0x20..0x24].try_into().unwrap())
+        crate::le::idx::u32(&self.0, 0x20)
     }
 }
 
@@ -112,7 +112,7 @@ impl Default for Scratch {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 
 /// getAddressSpaceInfo (`_nv029315rm`).
@@ -130,7 +130,7 @@ fn address_space_info(
     let client = device.session.handle;
     // NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS: hVASpace at +0xa4, bigPageSize at +0xc.
     let mut caps = [0u8; 0xc0];
-    caps[0xa4..0xa8].copy_from_slice(&space.handle.to_le_bytes());
+    crate::le::idx::put_u32(&mut caps, 0xa4, space.handle);
     let result = api.control(client, device.handle, 0x80_1806, &mut caps)?;
     if result != status::OK {
         return Ok(result);
@@ -161,9 +161,9 @@ fn address_space_info(
     // original leaves the rest of its block uninitialized; the data word is stored
     // whatever the status.
     let block = &mut scratch.fifo_info;
-    block.fill(0);
-    block[..4].copy_from_slice(&1u32.to_le_bytes());
-    block[4..8].copy_from_slice(&3u32.to_le_bytes());
+    crate::le::idx::zero(block);
+    crate::le::idx::put_u32(block, 0, 1);
+    crate::le::idx::put_u32(block, 4, 3);
     let result = api.control(client, subdevice.handle, 0x2080_1109, block)?;
     out.put32(info::MAX_SUBCTX_COUNT, word(block, 8));
     Ok(result)
@@ -192,11 +192,9 @@ pub fn dup_address_space(
     if reference.kind != ResourceKind::VaSpace {
         return Ok(Err(status::INVALID_OBJECT));
     }
+    // 620.73.04 nvGpuOpsDupAddressSpace; 580 and 615 dereference a null Device here.
     let Some(instance) = reference.parent_device_instance else {
-        return Err(Unavailable(
-            "VA space whose parent is not a device: nvGpuOpsDupAddressSpace dereferences \
-             a null Device there",
-        ));
+        return Ok(Err(status::INVALID_OBJECT));
     };
     if instance != device.device_instance {
         return Ok(Err(status::OTHER_DEVICE_FOUND));
@@ -295,9 +293,9 @@ pub fn address_space_create(
     // NV_VASPACE_ALLOCATION_PARAMETERS: index 0 (GPU_NEW), flags, vaSize at +8, vaBase at
     // +0x28.
     let mut params = [0u8; 0x38];
-    params[4..8].copy_from_slice(&flags.to_le_bytes());
-    params[8..16].copy_from_slice(&va_size.to_le_bytes());
-    params[0x28..0x30].copy_from_slice(&va_base.to_le_bytes());
+    crate::le::idx::put_u32(&mut params, 4, flags);
+    crate::le::idx::put_u64(&mut params, 8, va_size);
+    crate::le::idx::put_u64(&mut params, 0x28, va_base);
     let result = api.alloc(
         client,
         device.handle,
@@ -308,8 +306,8 @@ pub fn address_space_create(
     if result != status::OK {
         return Ok(Err(result));
     }
-    space.va_base = u64::from_le_bytes(params[0x28..0x30].try_into().unwrap());
-    space.va_size = u64::from_le_bytes(params[8..16].try_into().unwrap());
+    space.va_base = crate::le::idx::u64(&params, 0x28);
+    space.va_size = crate::le::idx::u64(&params, 8);
     let result = match address_space_info(
         api,
         objects,
@@ -448,12 +446,12 @@ fn set_locked(
     // (aperture: 0 video memory, 1 coherent system memory; bit 3 all channels),
     // hVASpace, chId, subDeviceId (unicast: instance + 1), pasid.
     let mut params = [0u8; 0x20];
-    params[..8].copy_from_slice(&physical_address.to_le_bytes());
-    params[8..12].copy_from_slice(&entries.to_le_bytes());
-    params[12..16].copy_from_slice(&(u32::from(!video_memory) | 8).to_le_bytes());
-    params[16..20].copy_from_slice(&space.handle.to_le_bytes());
-    params[24..28].copy_from_slice(&device.subdevice_instance.wrapping_add(1).to_le_bytes());
-    params[28..32].copy_from_slice(&pasid.to_le_bytes());
+    crate::le::idx::put_u64(&mut params, 0, physical_address);
+    crate::le::idx::put_u32(&mut params, 8, entries);
+    crate::le::idx::put_u32(&mut params, 12, u32::from(!video_memory) | 8);
+    crate::le::idx::put_u32(&mut params, 16, space.handle);
+    crate::le::idx::put_u32(&mut params, 24, device.subdevice_instance.wrapping_add(1));
+    crate::le::idx::put_u32(&mut params, 28, pasid);
     let result = api.control(client, device.handle, 0x80_1813, &mut params)?;
     let mut address = 0;
     if result == status::OK {
@@ -523,11 +521,154 @@ fn unset_locked(
     }
     // NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS: hVASpace, subDeviceId.
     let mut params = [0u8; 8];
-    params[..4].copy_from_slice(&space.handle.to_le_bytes());
-    params[4..8].copy_from_slice(&device.subdevice_instance.wrapping_add(1).to_le_bytes());
+    crate::le::idx::put_u32(&mut params, 0, space.handle);
+    crate::le::idx::put_u32(&mut params, 4, device.subdevice_instance.wrapping_add(1));
     let result = api.control(client, device.handle, 0x80_1814, &mut params)?;
     if view.externally_owned {
         toggle_channels(objects, device, space)?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::device::{Device, Devices, FbInfo};
+    use super::super::gpu_ops::{
+        AllocParams, DeviceClasses, GpuInfo, RmApi, Session, Unavailable, GPU_INFO_SIZE,
+    };
+    use super::super::objects::{GpuProps, Objects, ResourceKind, ResourceRef, VaSpaceView};
+    use super::*;
+
+    struct NoApi;
+
+    impl RmApi for NoApi {
+        fn alloc(
+            &mut self,
+            _client: u32,
+            _parent: u32,
+            _object: &mut u32,
+            _class: u32,
+            _params: AllocParams<'_>,
+        ) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM allocation in this path")
+        }
+
+        fn control(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _command: u32,
+            _params: &mut [u8],
+        ) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM control in this path")
+        }
+
+        fn class_list(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _count: &mut u32,
+            _classes: Option<&mut [u32]>,
+        ) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM class list in this path")
+        }
+
+        fn free(&mut self, _client: u32, _object: u32) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM free in this path")
+        }
+
+        fn share(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _policy: &[u8; 12],
+        ) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM share in this path")
+        }
+    }
+
+    struct ParentIsClient;
+
+    impl Objects for ParentIsClient {
+        fn gpu_of_device(
+            &mut self,
+            _client: u32,
+            _device: u32,
+        ) -> Result<Result<GpuProps, NvStatus>, Unavailable> {
+            unreachable!("resource_ref alone is consulted")
+        }
+
+        fn resource_ref(
+            &mut self,
+            _client: u32,
+            _object: u32,
+        ) -> Result<Result<ResourceRef, NvStatus>, Unavailable> {
+            Ok(Ok(ResourceRef {
+                kind: ResourceKind::VaSpace,
+                parent: 0xc1d0_0001,
+                parent_kind: ResourceKind::Client,
+                parent_device_instance: None,
+            }))
+        }
+
+        fn va_space(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _va_space: u32,
+        ) -> Result<Result<VaSpaceView, NvStatus>, Unavailable> {
+            unreachable!("resource_ref alone is consulted")
+        }
+
+        fn channels_of_va_space(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _va_space: u32,
+            _out: &mut [(u32, u32)],
+        ) -> Result<Result<usize, NvStatus>, Unavailable> {
+            unreachable!("resource_ref alone is consulted")
+        }
+    }
+
+    #[test]
+    fn dup_address_space_refuses_a_parent_that_is_not_a_device() {
+        let device = Device {
+            at: (0, 0),
+            session: Session {
+                handle: 0xc1d0_0001,
+            },
+            handle: 0xde00_0001,
+            subhandle: 0xde00_0002,
+            device_instance: 0,
+            subdevice_instance: 0,
+            gpu_id: 0x0007_0001,
+            classes: DeviceClasses::default(),
+            is_tcc_mode: false,
+            is_wddm_mode: false,
+            is_mig_device: false,
+            fb: FbInfo::default(),
+            info: GpuInfo([0; GPU_INFO_SIZE]),
+            paging_channel_mutex: false,
+        };
+        let mut out = AddressSpaceInfo([0xa5; ADDRESS_SPACE_INFO_SIZE]);
+        let mut scratch = Scratch::new();
+        assert_eq!(
+            dup_address_space(
+                &mut NoApi,
+                &mut ParentIsClient,
+                &Devices::new(),
+                &device,
+                0xc1d0_0004,
+                0xbeef_0001,
+                &mut out,
+                &mut scratch,
+            ),
+            Ok(Err(status::INVALID_OBJECT))
+        );
+        assert_eq!(
+            out.0, [0; ADDRESS_SPACE_INFO_SIZE],
+            "output cleared on refusal"
+        );
+    }
 }

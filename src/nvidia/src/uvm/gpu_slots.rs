@@ -5,10 +5,25 @@ use crate::le;
 /// `UVM_PARENT_ID_MAX_GPUS` in the 580 driver.
 pub const PARENT_SLOTS: usize = 32;
 
+/// `published`: the GPU's `/proc/driver/nvidia-uvm` entries exist ([`crate::uvm::procfs`]).
+/// A retained GPU without them (a foreign tree owns the path, or creating them failed) is
+/// pending ([`GpuSlots::pending`]).
 #[derive(Clone, Copy)]
 struct ParentSlot {
     uuid: [u8; 16],
     retains: u64,
+    published: bool,
+}
+
+/// A retained GPU without procfs entries ([`GpuSlots::pending`]). The caller finds its device
+/// by `uuid` when it publishes it: the device found at registration may be gone, and another
+/// GPU may have its location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub slot: usize,
+    pub uuid: [u8; 16],
+    /// Its `retained_count`.
+    pub count: u64,
 }
 
 /// The parent indices assigned by `find_unused_gpu_id` (`uvm_gpu.c`). A slot belongs to the GPU
@@ -31,6 +46,7 @@ impl GpuSlots {
             slots: [ParentSlot {
                 uuid: [0; 16],
                 retains: 0,
+                published: false,
             }; PARENT_SLOTS],
         }
     }
@@ -54,6 +70,7 @@ impl GpuSlots {
         self.slots[index] = ParentSlot {
             uuid: *uuid,
             retains: 1,
+            published: false,
         };
         Some(index)
     }
@@ -61,8 +78,53 @@ impl GpuSlots {
     /// The last release makes the index available for another GPU.
     pub fn release(&mut self, uuid: &[u8; 16]) {
         if let Some(index) = self.slot(uuid) {
-            self.slots[index].retains -= 1;
+            let slot = &mut self.slots[index];
+            slot.retains -= 1;
+            if slot.retains == 0 {
+                slot.published = false;
+            }
         }
+    }
+
+    /// `retained_count` of the GPU at `index`; 0 for a free index.
+    pub fn retains(&self, index: usize) -> u64 {
+        self.slots.get(index).map_or(0, |slot| slot.retains)
+    }
+
+    /// The procfs entries of the retained GPU at `index` exist.
+    pub fn is_published(&self, index: usize) -> bool {
+        self.slots
+            .get(index)
+            .is_some_and(|slot| slot.retains != 0 && slot.published)
+    }
+
+    /// The procfs entries of the GPU at `index` exist now.
+    pub fn set_published(&mut self, index: usize) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            slot.published = slot.retains != 0;
+        }
+    }
+
+    /// The built-in procfs tree went away under the retained GPUs (a stock nvidia_uvm is
+    /// loading): every GPU is pending again and is published once the path is free.
+    pub fn unpublish_all(&mut self) {
+        for slot in &mut self.slots {
+            slot.published = false;
+        }
+    }
+
+    /// The first retained GPU at or after index `from` that has no procfs entries.
+    pub fn pending(&self, from: usize) -> Option<Pending> {
+        self.slots
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find(|(_, slot)| slot.retains != 0 && !slot.published)
+            .map(|(index, slot)| Pending {
+                slot: index,
+                uuid: slot.uuid,
+                count: slot.retains,
+            })
     }
 }
 

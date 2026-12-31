@@ -49,7 +49,6 @@ runs after the light-secure manager's Load, so the byte Falcon+3a4 that Load
 stores is restored after InitLocked.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 
@@ -60,6 +59,41 @@ from _gpu_pmu_oracle_check import require, write_or_check_json, write_or_check_t
 HERE = Path(__file__).resolve()
 exec(compile((HERE.with_name("pmu_original_environment.py")).read_text(),  # noqa: S102
              str(HERE.with_name("pmu_original_environment.py")), "exec"), globals())
+
+# Bind the exports of the fixture executed in this module.
+DIGEST = globals()["DIGEST"]
+F_PMU = globals()["F_PMU"]
+GPU = globals()["GPU"]
+LPWR = globals()["LPWR"]
+LPWR_GATING = globals()["LPWR_GATING"]
+PMU = globals()["PMU"]
+PMUX = globals()["PMUX"]
+ROOT = globals()["ROOT"]
+VBIOS = globals()["VBIOS"]
+asserts = globals()["asserts"]
+b = globals()["b"]
+byte = globals()["byte"]
+call = globals()["call"]
+calls = globals()["calls"]
+construct_engine = globals()["construct_engine"]
+construct_pmu = globals()["construct_pmu"]
+cpu = globals()["cpu"]
+d = globals()["d"]
+descriptors = globals()["descriptors"]
+diag = globals()["diag"]
+hooks = globals()["hooks"]
+knobs = globals()["knobs"]
+pmu_restore = globals()["pmu_restore"]
+pmu_snapshot = globals()["pmu_snapshot"]
+pmu_vm = globals()["pmu_vm"]
+pointer = globals()["pointer"]
+q = globals()["q"]
+state = globals()["state"]
+sym = globals()["sym"]
+trace = globals()["trace"]
+transcript_numbered = globals()["transcript_numbered"]
+transcript_reads = globals()["transcript_reads"]
+word = globals()["word"]
 
 V100_PMU = dict(instance=0x7fdf7e000, surface=0x7fdb98000, buffer=0x7fdf7d000,
                 surface_va=0x4000000, buffer_va=0x5000000)
@@ -151,7 +185,7 @@ expected = [token for line, token in transcript_numbered(FIRST, LAST)
 if registers != expected:
     mismatch = next(
         (index, a, e)
-        for index, (a, e) in enumerate(zip(registers + [None], expected + [None]))
+        for index, (a, e) in enumerate(zip(registers + [None], expected + [None], strict=False))
         if a != e
     )
     require(False, mismatch)

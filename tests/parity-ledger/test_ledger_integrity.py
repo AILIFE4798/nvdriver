@@ -63,6 +63,7 @@ class LedgerValidationOrderTest(unittest.TestCase):
             (stock / "nvidia" / "nv-kernel.o_binary").touch()
             result = subprocess.run(
                 ["bash", str(tools / "validate_all.sh"), "--offline"],
+                check=False,
                 env=dict(os.environ, NV_RS_STOCK_KMODS_DIR=str(stock)),
                 text=True, capture_output=True,
             )
@@ -260,7 +261,11 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
             "NVIDIA_GRANT_PERMISSIONS": "nv_drm_grant_permission_ioctl",
             "NVIDIA_REVOKE_PERMISSIONS": "nv_drm_revoke_permission_ioctl",
         }
+        # The ledger maps 580 handlers; these two ioctls exist only since 620.
+        only_620 = {"NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT", "NVIDIA_SYNCOBJ_GET_SYNCFD"}
         for macro in re.findall(r"DRM_IOCTL_DEF_DRV\((NVIDIA_[A-Z0-9_]+)\s*,", drm_c):
+            if macro in only_620:
+                continue
             sym = aliases.get(macro, f"nv_drm_{macro[len('NVIDIA_'):].lower()}_ioctl")
             self.assertIn(
                 sym,
@@ -607,10 +612,62 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
                 self.assertEqual(self.scan(_poll_fixture(source)), [guarded])
                 self.assertTrue(exits or not guarded, "a polling loop is certified")
 
+    def test_free_checked_read_polls_require_the_same_guard(self):
+        cases = (
+            ("let v = pci_read32_checked(pci, BUS_FLUSH_REG)?; "
+             "if v == u32::MAX || v >> 20 == 0xbad { return Err(status::INVALID_STATE); }", True),
+            ("let state = pci_read32_checked(pci, 0x10_0c80)?; "
+             "if state == u32::MAX || state >> 20 == 0xbad { return Err(status::INVALID_STATE); }", True),
+            ("let v = pci_read32_checked(pci, REG)?; if v & 1 == 0 { break; }", False),
+            ("let v = pci_read32_checked(pci, REG)?; if other == u32::MAX { break; }", False),
+            ("let v = pci_read32_checked(pci, REG)?; if v == u32::MAX && flag { break; }", False),
+            ("let v = pci_read32_checked(pci, REG)?; if flag { continue; } "
+             "if v == u32::MAX { break; }", False),
+            ("let v = pci_read32_checked(other_pci, REG)?; if v == u32::MAX { break; }", False),
+            ("let v = pci_read32_checked(pci, { REG })?; if v == u32::MAX { break; }", False),
+        )
+        for body, guarded in cases:
+            with self.subTest(body=body):
+                source = ("fn poll(pci: *mut c_void, other_pci: *mut c_void, "
+                          "other: u32, flag: bool) -> Result<(), NvStatus> {\n"
+                          "    for _ in 0..10_000 {\n" + body + "\n    }\n"
+                          "    Err(status::TIMEOUT)\n}\n")
+                self.assertEqual(self.scan(source), [guarded])
+
     def test_inherited_polls_keep_the_inherited_verdict(self):
         for name, guarded, _exits, source in self.INHERITED_POLLS:
             with self.subTest(name):
                 self.assertEqual(self.scan(_poll_fixture(source)), [guarded])
+
+    def test_shared_pri_fault_helper_is_a_guard_only_on_the_word_read_in_the_loop(self):
+        helper = "nv_rs_core::gpu::bar0_poll::is_pri_fault_word"
+        read = "let Ok(st) = regs.read32(REG) else { break; }; "
+        cases = (
+            (read + f"if {helper}(\n st,\n) {{ failed = true; break; }}", True),
+            (f"let st = rd32(REG); if {helper}(st) {{ return Err(EIO); }}", True),
+            (read + f"if {helper}(other) {{ break; }}", False),
+            (read + f"if {helper}(st) && flag {{ break; }}", False),
+            (read + f"if !{helper}(st) {{ break; }}", False),
+            (read + f"if {helper}(st) {{ failed = true; }}", False),
+            (read + "if is_pri_fault_word(st) { break; }", False),
+            (f"if {helper}(st) {{ break; }} " + read, False),
+            (read + f"last = st; if {helper}(st) {{ failed = true; break; }}", True),
+            (read + f"if {helper}(st) {{ return continue; }}", False),
+            (read + "if other::bar0_poll::is_pri_fault_word(st) { break; }", False),
+            (read + f"let st = st & 1; if {helper}(st) {{ break; }}", False),
+            (f"let st = rd32(REG) & 1; if {helper}(st) {{ break; }}", False),
+            (read + f"if {helper}(st) {{ loop {{ break; }} }}", False),
+            (read + f"if {helper}(st) {{ if flag {{ break; }} }}", False),
+            (f"if flag {{ let st = rd32(REG); if {helper}(st) {{ break; }} }}", False),
+            (f'let st = rd32(REG); let _m = "let st = rd32(REG); if {helper}(st) {{ break; }}";', False),
+        )
+        for body, guarded in cases:
+            with self.subTest(body=body):
+                source = "fn poll() {\n    for _ in 0..10_000 {\n" + body + "\n    }\n}\n"
+                self.assertEqual(self.scan(source), [guarded])
+        source = "fn poll() {\n    for _ in 0..10_000 {\n" + cases[0][0] + "\n    }\n}\n"
+        with mock.patch.object(self.module, "_shared_pri_fault_helper_ok", return_value=False):
+            self.assertEqual(self.scan(source), [False])
 
     def test_loops_outside_the_inventory_stay_outside(self):
         for name, source in self.NOT_INVENTORIED.items():
@@ -658,19 +715,20 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
         canonical = """
         let v = self.pci_read32_checked(REG)?;
         if v == u32::MAX { break; }"""
+        def fixture(body, bound):
+            return _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
+
         for bound in ("0..10_000", "0../*x*/10_000", "0.. 10_000", "0..  /* a */ /* b */ 10_000",
                       "0..10000", "0..10_000u32", "0..0x2710", "0..100000", "0..1_000_000usize"):
             with self.subTest(bound):
-                fixture = lambda body: _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
-                self.assertEqual(self.scan(fixture(polling)), [False])
-                self.assertEqual(self.scan(fixture(canonical)), [True])
+                self.assertEqual(self.scan(fixture(polling, bound)), [False])
+                self.assertEqual(self.scan(fixture(canonical, bound)), [True])
         # A gap before a textual hint in a bound that is not a plain literal: inventoried, and
         # never certified (the certified forms need a literal bound).
         for bound in ("0.. 10_000 + 1", "0../*x*/10_000 + 1"):
             with self.subTest(bound):
-                fixture = lambda body: _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
-                self.assertEqual(self.scan(fixture(polling)), [False])
-                self.assertEqual(self.scan(fixture(canonical)), [False])
+                self.assertEqual(self.scan(fixture(polling, bound)), [False])
+                self.assertEqual(self.scan(fixture(canonical, bound)), [False])
         # A bound that is not a poll hint is still outside the inventory, gap or not.
         self.assertEqual(self.scan(_poll_fixture(polling).replace("0..10_000 {", "0../*x*/64 {")), [])
         # The inherited view is not changed: it joins the tokens around a comment, and a
@@ -838,7 +896,7 @@ class SemanticDiffTest(unittest.TestCase):
                     run = subprocess.run(
                         [sys.executable, str(ROOT / "tools/build_parity_ledger.py"),
                          "--semantic-diff", str(path), str(path), flag],
-                        capture_output=True, text=True)
+                        check=False, capture_output=True, text=True)
                     self.assertEqual(run.returncode, 2)
                     self.assertIn("cannot be combined", run.stderr)
 
@@ -928,7 +986,7 @@ class SemanticDiffTest(unittest.TestCase):
                 result = subprocess.run(
                     ["python3", str(ROOT / "tools/build_parity_ledger.py"), "--semantic-diff",
                      str(paths[old]), str(paths[new])],
-                    env=env, text=True, capture_output=True,
+                    check=False, env=env, text=True, capture_output=True,
                 )
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["verdict"], verdict)

@@ -1,15 +1,34 @@
 /* SPDX-License-Identifier: MIT */
-/* Self-contained 580.178.04 RM<->Modeset C ABI declarations for nvidia_rs_modeset_bridge.ko.
+/* Self-contained RM<->Modeset C ABI declarations for nvidia_rs_modeset_bridge.ko.
  * Type names, struct tags, field types, and function prototypes match the Linux
- * kernel ABI expected by stock nvidia-modeset.ko (580.178.04), enabling exact
- * CONFIG_MODVERSIONS genksyms CRC conformance without requiring external headers. */
+ * kernel ABI expected by stock nvidia-modeset.ko of the release the bridge is
+ * built for, enabling exact CONFIG_MODVERSIONS genksyms CRC conformance without
+ * requiring external headers.
+ *
+ * NV_RS_MODESET_INTERFACE selects the form (kernel-open/modeset_bridge/Kbuild,
+ * from NV_RS_MODESET_RELEASE; Rust: nv_rs_core::gpu::display::ModesetInterface):
+ *   580  580.178.04 (and other 580.x releases);
+ *   615  the driver profiles (615.71.09 and later). Against 580 only
+ *        nv_gpu_info_t.is_soc_disp (open-gpu-kernel-modules 615
+ *        kernel-open/common/inc/nv-gpu-info.h:36) and the reset_aware argument
+ *        of open_gpu/close_gpu (nv-modeset-interface.h:117-118) are new; the
+ *        620 and 621 headers are identical to 615's. */
 #ifndef _NV_RS_MODESET_ABI_H_
 #define _NV_RS_MODESET_ABI_H_
+
+#ifndef NV_RS_MODESET_INTERFACE
+#define NV_RS_MODESET_INTERFACE 580
+#endif
+#if NV_RS_MODESET_INTERFACE != 580 && NV_RS_MODESET_INTERFACE != 615
+#error "NV_RS_MODESET_INTERFACE must be 580 or 615"
+#endif
 
 typedef unsigned char NvU8;
 typedef unsigned int  NvU32;
 typedef NvU8          NvBool;
 typedef NvU32         NV_STATUS;
+
+#define NV_FALSE ((NvBool)(0 != 0))
 
 #define NV_MAX_GPUS 32
 
@@ -22,6 +41,9 @@ typedef struct {
     } pci_info;
 
     NvBool needs_numa_setup;
+#if NV_RS_MODESET_INTERFACE == 615
+    NvBool is_soc_disp;
+#endif
     void *os_device_ptr;
 } nv_gpu_info_t;
 
@@ -54,15 +76,21 @@ typedef struct {
     int (*alloc_stack)(nvidia_modeset_stack_ptr *sp);
     void (*free_stack)(nvidia_modeset_stack_ptr sp);
     NvU32 (*enumerate_gpus)(nv_gpu_info_t *gpu_info);
+#if NV_RS_MODESET_INTERFACE == 615
+    int (*open_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp, NvBool reset_aware);
+    void (*close_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp, NvBool reset_aware);
+#else
     int (*open_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp);
     void (*close_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp);
+#endif
     void (*op)(nvidia_modeset_stack_ptr sp, void *ops_cmd);
     int (*set_callbacks)(const nvidia_modeset_callbacks_t *cb);
 } nvidia_modeset_rm_ops_t;
 
 NV_STATUS nvidia_get_rm_ops(nvidia_modeset_rm_ops_t *rm_ops);
 
-/* Exact rm_kernel_rmapi_op (nv-kernel.o_binary 0x6ed9510) opcodes in 580.178.04. */
+/* Exact rm_kernel_rmapi_op (nv-kernel.o_binary 0x6ed9510) opcodes in 580.178.04
+ * (used only for debug_trace output). */
 #define NV_RM_KERNEL_OP_FREE              0x00U
 #define NV_RM_KERNEL_OP_ALLOC_MEMORY      0x02U
 #define NV_RM_KERNEL_OP_ALLOC             0x15U

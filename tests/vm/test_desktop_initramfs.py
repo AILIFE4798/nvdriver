@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,12 +32,32 @@ class DesktopInitramfsTests(unittest.TestCase):
                     failure = commands / writer
                     failure.write_text("#!/bin/sh\nexit 17\n")
                     failure.chmod(0o755)
-                    env = dict(os.environ, PATH=f"{commands}:/usr/bin:/bin", PYTHONPATH=str(TOOLS))
-                    result = subprocess.run([sys.executable, "-O", "-c", invoke], cwd=root,
-                                            env=env, capture_output=True, text=True)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"'{writer}'", result.stderr)
-                    self.assertIn("exit status 17", result.stderr)
+                    host_path = os.environ.get("PATH") or os.defpath
+                    abs_entries = [os.path.abspath(p) if p else os.getcwd() for p in host_path.split(os.pathsep)]
+                    path = os.pathsep.join([str(commands), *abs_entries])
+                    env = dict(os.environ, PATH=path, PYTHONPATH=str(TOOLS))
+                    with subprocess.Popen(
+                        [sys.executable, "-O", "-c", invoke],
+                        cwd=root,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        start_new_session=True,
+                    ) as proc:
+                        try:
+                            _, stderr = proc.communicate(timeout=30)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                proc.kill()
+                            proc.communicate()
+                            raise
+                        returncode = proc.returncode
+                    self.assertNotEqual(returncode, 0)
+                    self.assertIn(f"'{writer}'", stderr)
+                    self.assertIn("exit status 17", stderr)
 
 
 if __name__ == "__main__":

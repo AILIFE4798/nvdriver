@@ -6,7 +6,7 @@ static unsigned assertions;
 static struct nv_rs_pci device;
 static struct nv_rs_dma_context *open_context(void){struct nv_rs_dma_context*c=NULL;CHECK(nv_rs_dma_context_create(&device,40,&c)==0);CHECK(c!=NULL);return c;}
 static void init(void){memset(&device,0,sizeof device);device.refs=1;device.mask=DMA_BIT_MASK(40);device.dev.dma_mask=&device.mask;device.dev.coherent_dma_mask=device.mask;mock_pci=&device;}
-static void lifecycle(void){struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing b,forged;struct nv_rs_dma_mapping m;CHECK(device.refs==2&&device.dma_users==1);CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);CHECK(b.coherent==1&&b.reserved==0&&b.cpu_token==b.token);for(size_t i=0;i<4096;i++)CHECK(((unsigned char*)c->slots[0].cpu)[i]==0);CHECK(nv_rs_dma_context_close(c)==-EBUSY);CHECK(nv_rs_dma_flush_sysmem(c,&b)==-EINVAL);CHECK(nv_rs_dma_map(c,&b,&m)==0);CHECK(nv_rs_dma_flush_sysmem(NULL,&b)==-EINVAL);CHECK(nv_rs_dma_flush_sysmem(c,&b)==0);CHECK(mock_full_barriers==1);CHECK(nv_rs_dma_map(c,&b,&m)==-EBUSY);CHECK(nv_rs_dma_release(c,&b)==-EBUSY);CHECK(nv_rs_dma_sync_device(c,&b,&m,0,4096)==0);CHECK(nv_rs_dma_sync_cpu(c,&b,&m,4095,1)==0);CHECK(mock_device_barriers==2&&mock_cpu_barriers==1);CHECK(nv_rs_dma_sync_cpu(c,&b,&m,4095,2)==-EINVAL);CHECK(nv_rs_dma_sync_device(c,&b,&m,U64_MAX,2)==-EINVAL);forged=b;forged.bytes++;CHECK(nv_rs_dma_flush_sysmem(c,&forged)==-EINVAL);CHECK(nv_rs_dma_release(c,&forged)==-EINVAL);CHECK(nv_rs_dma_unmap(c,&b,&m)==0);CHECK(nv_rs_dma_flush_sysmem(c,&b)==-EINVAL);CHECK(nv_rs_dma_unmap(c,&b,&m)==-EINVAL);CHECK(nv_rs_dma_release(c,&b)==0);CHECK(nv_rs_dma_release(c,&b)==-EINVAL);CHECK(nv_rs_dma_context_close(c)==0);CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);}
+static void lifecycle(void){struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing b,forged;struct nv_rs_dma_mapping m;CHECK(device.refs==2&&device.dma_users==1);CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);CHECK(b.coherent==1&&b.reserved==0&&b.cpu_token==b.token);for(size_t i=0;i<4096;i++)CHECK(((unsigned char*)c->slots[0].cpu)[i]==0);CHECK(nv_rs_dma_context_close(c)==-EBUSY);CHECK(nv_rs_dma_flush_sysmem(c,&b)==-EINVAL);CHECK(nv_rs_dma_map(c,&b,&m)==0);CHECK(nv_rs_dma_flush_sysmem(NULL,&b)==-EINVAL);CHECK(nv_rs_dma_flush_sysmem(c,&b)==0);CHECK(mock_full_barriers==1);CHECK(nv_rs_dma_map(c,&b,&m)==-EBUSY);CHECK(nv_rs_dma_release(c,&b)==-EBUSY);CHECK(nv_rs_dma_sync_device(c,&b,&m,0,4096)==0);CHECK(mock_cache_line_flushes>=64);{unsigned prev_flushes=mock_cache_line_flushes;unsigned long tail_addr=(unsigned long)c->slots[0].cpu+4095;CHECK(nv_rs_dma_sync_cpu(c,&b,&m,4095,1)==0);CHECK(mock_cache_line_flushes==prev_flushes+1&&(unsigned long)mock_last_flush_line==(tail_addr&~63UL));}CHECK(mock_device_barriers==2&&mock_cpu_barriers==1);CHECK(nv_rs_dma_sync_cpu(c,&b,&m,4095,2)==-EINVAL);CHECK(nv_rs_dma_sync_device(c,&b,&m,U64_MAX,2)==-EINVAL);forged=b;forged.bytes++;CHECK(nv_rs_dma_flush_sysmem(c,&forged)==-EINVAL);CHECK(nv_rs_dma_release(c,&forged)==-EINVAL);CHECK(nv_rs_dma_unmap(c,&b,&m)==0);CHECK(nv_rs_dma_flush_sysmem(c,&b)==-EINVAL);CHECK(nv_rs_dma_unmap(c,&b,&m)==-EINVAL);CHECK(nv_rs_dma_release(c,&b)==0);CHECK(nv_rs_dma_release(c,&b)==-EINVAL);CHECK(nv_rs_dma_context_close(c)==0);CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);}
 static void failures(void){struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;unsigned before=mock_live_allocations;CHECK(nv_rs_dma_allocate(c,0,4096,&b)==-EINVAL);CHECK(nv_rs_dma_allocate(c,4096,3,&b)==-EINVAL);mock_alloc_failure=true;CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ENOMEM);mock_alloc_failure=false;mock_address=1;CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ERANGE);mock_address=1ULL<<40;CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ERANGE);mock_address=0;CHECK(mock_live_allocations==before);mock_remove_during_allocate=true;CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ENODEV);CHECK(mock_live_allocations==before);mock_remove_during_allocate=false;device.removed=false;CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);device.removed=true;CHECK(nv_rs_dma_map(c,&b,&m)==-ENODEV);CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ENODEV);CHECK(nv_rs_dma_release(c,&b)==0);CHECK(nv_rs_dma_context_close(c)==0);device.removed=false;}
 static void cpu_copy(void){struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing b,bad;unsigned char input[4]={1,2,3,4},output[8];memset(output,0xff,sizeof output);CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);CHECK(nv_rs_dma_write(c,&b,4092,input,4)==0);CHECK(nv_rs_dma_read(c,&b,4092,output+2,4)==0);CHECK(output[0]==0xff&&output[1]==0xff&&output[6]==0xff&&output[7]==0xff);CHECK(!memcmp(output+2,input,4));CHECK(nv_rs_dma_write(c,&b,4093,input,4)==-EINVAL);CHECK(nv_rs_dma_read(c,&b,U64_MAX,output,2)==-EINVAL);CHECK(nv_rs_dma_read(c,&b,0,NULL,1)==-EINVAL);CHECK(nv_rs_dma_write(c,&b,4096,NULL,0)==0);CHECK(nv_rs_dma_read(c,&b,4097,NULL,0)==-EINVAL);bad=b;bad.token++;CHECK(nv_rs_dma_read(c,&bad,0,output,1)==-EINVAL);CHECK(nv_rs_dma_release(c,&b)==0);CHECK(nv_rs_dma_context_close(c)==0);}
 static void cross_context(void){struct nv_rs_dma_context*a=open_context(),*b=open_context();struct nv_rs_dma_backing x,y;struct nv_rs_dma_mapping map;CHECK(nv_rs_dma_allocate(a,4096,4096,&x)==0);CHECK(nv_rs_dma_allocate(b,4096,4096,&y)==0);CHECK(x.token!=y.token);CHECK(nv_rs_dma_map(b,&x,&map)==-EINVAL);CHECK(nv_rs_dma_release(a,&y)==-EINVAL);CHECK(nv_rs_dma_flush_sysmem(a,&y)==-EINVAL);CHECK(nv_rs_dma_release(a,&x)==0);CHECK(nv_rs_dma_release(b,&y)==0);CHECK(nv_rs_dma_context_close(a)==0);CHECK(nv_rs_dma_context_close(b)==0);}
@@ -74,6 +74,39 @@ static void platform_device(void)
  CHECK(nv_rs_dma_context_force_close(c,&freed)==0);CHECK(freed==1&&dev.refs==0&&mock_live_allocations==before);
  CHECK(device.refs==1&&device.dma_users==0);
 }
+/* The addresses of failed register reads, 0xbad00000 to 0xbadfffff, are never handed out. */
+static void pri_error_addresses(void)
+{
+ struct nv_rs_dma_context *c=open_context();
+ struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;
+ unsigned before=mock_live_allocations,calls=mock_alloc_calls,freed=mock_free_calls;
+ /* The mock steps by 64 KiB per call: the next address is 0xbac... + 64 KiB = 0xbad00000, 16 of them match. */
+ mock_alloc_calls=0xbabf;mock_reuse=true;mock_freed_address=0;
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);CHECK(nv_rs_dma_map(c,&b,&m)==0);
+ CHECK(m.address==0xbae00000);CHECK(mock_alloc_calls==0xbabf+17&&mock_free_calls==freed+16);
+ CHECK(mock_live_allocations==before+1&&nv_rs_dma_context_live(c)==1);CHECK(mock_infos==1&&mock_errors==0);
+ for(size_t i=0;i<4096;i++)CHECK(((unsigned char*)mock_last_cpu)[i]==0);
+ CHECK(nv_rs_dma_unmap(c,&b,&m)==0);CHECK(nv_rs_dma_release(c,&b)==0);CHECK(mock_live_allocations==before);mock_reuse=false;
+ /* The neighbours are fine; the first and the last page inside are not. */
+ static const struct{u64 address;int status;}edges[]={{0xbacff000,0},{0xbad00000,-ENOMEM},{0xbadfd000,-ENOMEM},
+  {0xbadff000,-ENOMEM},{0xbae00000,0},{0x1badfd000,-ENOMEM}};
+ for(size_t i=0;i<sizeof edges/sizeof*edges;i++){
+  mock_address=edges[i].address;mock_errors=0;mock_alloc_calls=0;
+  /* 64 KiB: 16 buffers fill the window, so the 17th match ends the search. */
+  CHECK(nv_rs_dma_allocate(c,65536,4096,&b)==edges[i].status);
+  CHECK(mock_errors==(edges[i].status?1:0)&&mock_alloc_calls==(edges[i].status?17:1));
+  if(!edges[i].status)CHECK(nv_rs_dma_release(c,&b)==0);
+  CHECK(mock_live_allocations==before&&nv_rs_dma_context_live(c)==0);
+ }
+ /* Memory runs out (not the window's fault, so no error line), or the GPU is removed, while buffers are held: they are freed. */
+ mock_address=0xbadfd000;mock_errors=0;mock_alloc_calls=0;mock_alloc_fail_at=3;
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ENOMEM);CHECK(mock_alloc_calls==3&&mock_errors==0);
+ CHECK(mock_live_allocations==before);mock_alloc_fail_at=0;mock_address=0;
+ mock_alloc_calls=0xbabf;mock_remove_during_allocate=true;
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ENODEV);CHECK(mock_live_allocations==before);
+ mock_remove_during_allocate=false;device.removed=false;mock_alloc_calls=calls;mock_free_calls=freed;
+ CHECK(nv_rs_dma_context_close(c)==0);
+}
 static void atomic_compare_exchange_contract(void)
 {
  atomic64_t value;
@@ -86,6 +119,7 @@ static void atomic_compare_exchange_contract(void)
  CHECK(atomic64_cmpxchg(&value, INT64_MIN, INT64_MAX)==INT64_MIN);
  CHECK(atomic64_read(&value)==INT64_MAX);
 }
+static void init_pci(struct nv_rs_pci *p){memset(p,0,sizeof *p);p->refs=1;p->mask=DMA_BIT_MASK(32);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;}
 static void abandon_pci_on_quarantine(void)
 {
  struct nv_rs_dma_context *c=NULL;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;
@@ -94,18 +128,18 @@ static void abandon_pci_on_quarantine(void)
  CHECK(device.refs==2&&device.dma_users==1);
  CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
  CHECK(nv_rs_dma_map(c,&b,&m)==0);
- /* If PCIe DMA quiescence fails, abandon_pci must fail closed and retain the PCI lease. */
+ /* If PCIe DMA quiescence fails while active, abandon_pci must fail closed and retain the PCI lease. */
  mock_quiesce_error=-ETIMEDOUT;
  CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
  CHECK(device.refs==2&&device.dma_users==1&&c->pci==&device&&!c->pci_abandoned);
  CHECK(mock_live_allocations==before+1);
+ /* A removed lease hands off the context even when quiesce reports an error. */
  device.removed=true;
- CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
- CHECK(device.refs==2&&device.dma_users==1&&mock_live_allocations==before+1);
- mock_quiesce_error=0;
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
  device.removed=false;
+ mock_quiesce_error=0;
  CHECK(device.refs==1&&device.dma_users==0&&c->pci==NULL&&c->pci_abandoned);
+ CHECK(device.abandoned_dma==c&&c->retention_slot&&nv_rs_dma_retained_count()==1);
  CHECK(mock_live_allocations==before+1);
  /* Idempotent second call must not underflow refs; abandonment is terminal for all DMA operations. */
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
@@ -115,11 +149,17 @@ static void abandon_pci_on_quarantine(void)
    CHECK(nv_rs_dma_unmap(c,&b,&m)==-ENODEV);
    CHECK(nv_rs_dma_release(c,&b)==-ENODEV);
    CHECK(nv_rs_dma_context_force_close(c,&freed)==-ENODEV);
-   CHECK(nv_rs_dma_context_close(c)==-EBUSY);
+   CHECK(nv_rs_dma_context_close(c)==-ENODEV);
  }
  CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==before+1);
+ { /* While the module unloads nothing can be freed later: no reference may stay behind. */
+  struct nv_rs_retained late={0};struct nv_rs_pci other;
+  init_pci(&other);mock_module_going=true;
+  nv_rs_retain(&late,&other.dev,NULL);
+  mock_module_going=false;
+  CHECK(!nv_rs_has_retained(&other.dev)&&other.dev.refs==0&&mock_module_refs==0);
+ }
 }
-static void init_pci(struct nv_rs_pci *p){memset(p,0,sizeof *p);p->refs=1;p->mask=DMA_BIT_MASK(32);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;}
 static void retention_limit(void)
 {
  int i;
@@ -137,7 +177,7 @@ static void retention_limit(void)
   CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
   CHECK(nv_rs_dma_context_abandon_pci(c)==0);
   /* The released lease puts its ref and DMA user back; the retained set keeps the token and the memory. */
-  CHECK(c->pci==NULL&&c->pci_abandoned&&!c->retention_slot&&p->refs==1&&p->dma_users==0);
+  CHECK(c->pci==NULL&&c->pci_abandoned&&c->retention_slot&&p->refs==1&&p->dma_users==0);
  }
  /* One earlier release plus these 159 exhausted the 160 tokens. */
  CHECK(!nv_rs_dma_retention_available());
@@ -153,6 +193,13 @@ static void retention_limit(void)
   fresh.removed=false;
   CHECK(nv_rs_dma_context_create(&fresh,32,&c)==-EBUSY);
   CHECK(c==NULL&&fresh.refs==1&&fresh.dma_users==0);
+  /* Reaping the abandoned contexts for one device frees its memory and returns its token. */
+  CHECK(mock_live_allocations==160&&nv_rs_dma_retained_count()==160);
+  CHECK(nv_rs_dma_context_reap_abandoned(device.abandoned_dma)==1);
+  device.abandoned_dma=NULL;
+  CHECK(mock_live_allocations==159&&nv_rs_dma_retained_count()==159);
+  CHECK(nv_rs_dma_retention_available());
+  CHECK(nv_rs_dma_context_create(&fresh,32,&c)==0&&nv_rs_dma_context_close(c)==0);
  }
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();retention_limit();/* 159 retention sets plus the earlier abandoned one stay allocated by design */CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==160);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();pri_error_addresses();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();retention_limit();/* the 159 retention sets stay allocated by design */CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==159);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

@@ -206,3 +206,88 @@ fn gm107_sets_started_only_after_both_writes_and_quarantines_failures() {
         }
     }
 }
+
+// GP107M (Pascal) golden contour: the stock 580.178.04 driver never reads
+// NV_PTIMER_TIME_CTRL (0x9430); it seeds TIME_HI then TIME_LO directly. On this
+// hardware the 0x9430 read returns the 0xbad00200 PRI decode fault, so routing
+// Pascal to the GM107 write_time path is what actually starts PTIMER.
+#[test]
+fn pascal_boot0_seeds_time_directly_and_never_reads_control() {
+    let mut backend = Backend {
+        time: SystemTime {
+            seconds: 5,
+            microseconds: 2,
+        },
+        control: 0xbad0_0200,
+        events: Vec::new(),
+        fail: None,
+    };
+    let mut state = InitState::from_owner(7);
+    // PMC_BOOT_0 architecture field (boot0 >> 20) & 0x1ff = 0x137 -> Pascal.
+    let result =
+        initialize_locked_for_chip(&mut backend, &mut state, &selection(1, 0), 0x1370_0000);
+    assert_eq!(result.map(|s| s.status()), Ok(NvStatus::OK));
+    assert_eq!(
+        backend.events,
+        [
+            (1, 5, 2),
+            (2, super::super::TIME_HI, 1),
+            (2, super::super::TIME_LO, 705_034_704),
+        ]
+    );
+    // No control read, even with the poison value in place.
+    assert!(!backend
+        .events
+        .iter()
+        .any(|(op, offset, _)| *op == 0 && *offset == CONTROL));
+    assert!(state.started_251c());
+    assert_eq!(state.busy(), 0);
+    assert_eq!(state.unavailable(), None);
+}
+
+// GV100 (Volta) keeps its HAL: _nv059661rm reads the control register first and
+// only then seeds, and the direct-path +251c byte stays clear.
+#[test]
+fn volta_boot0_still_reads_control_before_seeding() {
+    let mut backend = Backend {
+        time: SystemTime {
+            seconds: 5,
+            microseconds: 2,
+        },
+        control: 0x10,
+        events: Vec::new(),
+        fail: None,
+    };
+    let mut state = InitState::from_owner(7);
+    // (boot0 >> 20) & 0x1ff = 0x140 -> Volta (GV100).
+    let result =
+        initialize_locked_for_chip(&mut backend, &mut state, &selection(1, 0), 0x1400_0000);
+    assert_eq!(result.map(|s| s.status()), Ok(NvStatus::OK));
+    assert_eq!(
+        backend.events,
+        [
+            (0, CONTROL, 0x10),
+            (1, 5, 2),
+            (2, super::super::TIME_HI, 1),
+            (2, super::super::TIME_LO, 705_034_704),
+        ]
+    );
+    assert!(!state.started_251c());
+    assert_eq!(state.busy(), 0);
+}
+
+// The shared gate predicate is the single source of truth for both the legacy cold-post seed
+// (`run_gp104_devinit`) and the HAL dispatch above (`AGENTS.md` §4). Only Pascal seeds directly;
+// a non-Pascal or an undecodable / poison `PMC_BOOT_0` read must be rejected so the cold-post
+// path leaves the timer untouched (no seed, no `544d0001` note).
+#[test]
+fn uses_direct_time_seed_is_pascal_only_and_rejects_unknown_boot0() {
+    // Pascal range endpoints and the GP107M value (0x137) all seed directly.
+    assert!(uses_direct_time_seed(0x1300_0000));
+    assert!(uses_direct_time_seed(0x1370_0000));
+    assert!(uses_direct_time_seed(0x13f0_0000));
+    // Volta (0x140), an all-zero read, and the 0xbad00200 PRI fault are not Pascal.
+    assert!(!uses_direct_time_seed(0x1400_0000));
+    assert!(!uses_direct_time_seed(0x0000_0000));
+    assert!(!uses_direct_time_seed(0xbad0_0200));
+}

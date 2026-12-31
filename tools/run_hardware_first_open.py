@@ -1,28 +1,48 @@
 #!/usr/bin/env python3
 """Bind one idle GPU to nvidia_rs, run first open once, and restore the GPU.
 
-This is replacement-driver hardware execution. It releases the GPU from the
-original driver, loads nvidia_rs for that one function with the read-only
-register inventory enabled, opens its device node once, unloads the module and
-rebinds the GPU to the original driver. The restore step always runs.
+This is replacement-driver hardware execution. It releases the GPU from the original
+driver, loads nvidia_rs for that one function with the read-only register inventory
+enabled, opens its device node once, unloads the module and rebinds the GPU to the
+original driver. The restore step always runs, with these exceptions. If a step timed
+out after the release, or the first open itself did or gave no answer, the GPU stays
+without the original driver in this boot. The same holds if nvidia_rs could not be
+taken off the GPU and unloaded, or a PCI claim is retained: the GPU may still do DMA
+for it. It also holds if the host is not healthy at a look between the release and the
+teardown, and then nothing is torn down either. The restore itself can fail too: the
+tool then says which driver the GPU has and whether its dirty mark is still there. If
+the release was refused before it changed anything, or failed with the GPU still on
+the original driver, the GPU stays as it was, with its driver_override. If the release
+timed out or failed without a readable report, nobody knows whether it changed
+anything: the tool then leaves the GPU alone, and its dirty mark stays until a reboot.
+
+Settings made on that GPU with nvidia-smi under the original driver (persistence
+mode, compute mode, application clocks, power limit) are neither saved nor put back.
 
 Requires sudo and an explicit --confirm naming the same PCI function.
 """
 import argparse
+import contextlib
 import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 
 import arch_gate
+import dma_retention
+import gpu_binding
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "kernel-open/nvidia_rs.ko"
+HELPER = dma_retention.beside(MODULE)
 BINDING = ROOT / "tools/gpu_binding.py"
 
 
@@ -62,7 +82,8 @@ parser.add_argument("--bringup", type=int, default=0,
                          "start, INIT, the bootstrap of SEC2, FECS and GPCCS and their starts "
                          "to FECS ready and the size queries, then SEC2 unload, Graphics "
                          "unload, PMU unload and the ACR unload; it needs the user's explicit "
-                         "approval as well)")
+                         "approval as well). Maxwell and Pascal have only 0 and 1 (the pre-GSP "
+                         "start), and a higher level fails there")
 parser.add_argument("--module-param", action="append", default=[], metavar="KEY=VALUE",
                     help="extra module parameter passed to insmod, repeatable and validated "
                          "against `modinfo -p`; the four parameters this tool sets itself "
@@ -73,10 +94,28 @@ arguments = parser.parse_args()
 # Validate the extra parameters before the root check: a wrong key or a duplicate
 # must fail whether or not the caller can load a module.
 TOOL_PARAMETERS = {"pci_target", "hardware_inventory", "bringup", "bringup_bar1"}
+PROBE_TIMEOUT = 30
+OPEN_TIMEOUT = 60  # seconds for the first open, which brings the GPU up, and its close
+MAX_ERRNO = 4095  # of Linux, include/linux/err.h
+# Prints 0 or the errno.
+OPEN_ONCE = """import os, sys
+try:
+    os.close(os.open(sys.argv[1], os.O_RDWR))
+    print(0)
+except OSError as error:
+    print(error.errno)
+"""
+
 
 def module_parameters():
     """The parameter names this module image accepts."""
-    result = subprocess.run(["modinfo", "-p", str(MODULE)], capture_output=True, text=True)
+    result = subprocess.run(
+        ["modinfo", "-p", str(MODULE)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=PROBE_TIMEOUT,
+    )
     if result.returncode != 0:
         raise SystemExit(f"modinfo -p {MODULE} failed: {result.stderr.strip()}")
     return {line.split(":", 1)[0] for line in result.stdout.splitlines() if ":" in line}
@@ -111,29 +150,197 @@ device = Path("/sys/bus/pci/devices") / bdf
 node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
-def run(*command, timeout=300):
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    return {"command": list(command), "exit_code": result.returncode,
-            "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
-
-
-def binding(action):
-    step = run(sys.executable, str(BINDING), action, bdf)
+def bounded(command, timeout, **options):
+    """gpu_binding.run_bounded(), and a timeout is a reason to stop. Call it with the stop signals blocked, so that they do
+    not reach the child."""
+    global stopped, stuck
     try:
-        step["report"] = json.loads(step.pop("stdout"))
-    except ValueError:
-        pass
+        return gpu_binding.run_bounded(command, timeout, **options)
+    except subprocess.TimeoutExpired as error:
+        stopped, stuck = "a step timed out", error.process  # here, because a Ctrl-C that waited can replace this exception
+        raise
+
+
+def run(*command, json_report=False, timeout=300):
+    result = bounded(command, timeout, stderr=subprocess.PIPE, text=True)
+    step = {"command": list(command), "exit_code": result.returncode,
+            "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
+    if json_report:
+        try:
+            # All of it: the tail of a long report is not JSON any more.
+            step["report"] = json.loads(result.stdout)
+            del step["stdout"]
+        except ValueError:
+            pass
     return step
 
 
+def binding(action):
+    return run(sys.executable, str(BINDING), action, bdf, "--lock-held", lock_run,
+               *(["--after-teardown", token] if action == "restore" else []), json_report=True, timeout=900)
+
+
+def open_once():
+    """Open and close the device node in a process of its own, for at most OPEN_TIMEOUT. Returns 0 or the errno.
+
+    Only an answer of that process that is not ETIMEDOUT leaves `stopped` alone."""
+    global stopped
+    with gpu_binding.no_interrupt():  # else Ctrl-C starts the teardown while the open goes on
+        stopped = "it is not known how the first open ended"
+        result = bounded([sys.executable, "-c", OPEN_ONCE, str(node)], OPEN_TIMEOUT)
+        status, output = result.returncode, result.stdout
+        if status != 0 or not re.fullmatch(rb"(0|[1-9][0-9]*)\n", output) or int(output) > MAX_ERRNO:
+            raise RuntimeError(f"the first open ended with status {status} and said {output!r}")
+        stopped = "a step timed out" if int(output) == errno.ETIMEDOUT else None
+        return int(output)
+
+
 def driver():
-    link = device / "driver"
-    return link.resolve().name if link.exists() else None
+    """The driver of the GPU, None, or "unknown" with the error."""
+    try:
+        return Path(os.readlink(device / "driver")).name
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return f"unknown ({error})"
+
+
+def mark_state():
+    try:
+        return "still there" if gpu_binding.lexists(mark) else "gone"
+    except OSError as error:
+        return f"unknown ({error})"
 
 
 def kernel_log():
-    result = subprocess.run(["dmesg"], capture_output=True, text=True)
+    result = subprocess.run(
+        ["dmesg"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=PROBE_TIMEOUT,
+    )
     return result.returncode, result.stderr.strip(), result.stdout.splitlines()
+
+
+def teardown(owned):
+    """Take nvidia_rs off the GPU and unload the modules in `owned`.
+
+    An nvidia_rs that this run did not load belongs to somebody else: then nothing is changed.
+    Returns why the original driver must not get the GPU back, or None when nothing speaks against it.
+
+    Own copy of the order, on purpose: each step is recorded in this tool's report, and the unbind runs through run().
+    The shared rules stay in dma_retention.unload() and dma_retention.problem()."""
+    def rmmod(name):
+        step = run("rmmod", name)
+        report["steps"].append(step)
+        return step["exit_code"] == 0
+
+    try:
+        core_is_ours = MODULE.stem in owned
+        if not core_is_ours and (Path("/sys/module/nvidia_rs").exists() or driver() == "nvidia_rs"):
+            return "nvidia_rs is loaded, but not known to be from this run"
+        if core_is_ours and driver() == "nvidia_rs":
+            # Once nvidia_rs has enabled DMA it pins itself until the GPU is unbound.
+            step = run("sh", "-c", 'echo "$0" > /sys/bus/pci/drivers/nvidia_rs/unbind', bdf)
+            report["steps"].append(step)
+            if step["exit_code"] != 0 or driver() == "nvidia_rs":
+                return "the unbind from nvidia_rs failed"
+        if not dma_retention.unload(owned, rmmod):
+            return f"rmmod {owned[-1]} failed"
+        if problem := dma_retention.problem():
+            return problem
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"the teardown broke off ({error})"
+    return None
+
+
+def unhealthy(when):
+    """Look at the health, and never touch the GPU again when it is bad once (AGENTS.md). Returns the first reason or None."""
+    global hands_off
+    with gpu_binding.no_interrupt():  # else a stop signal can come between the bad look and hands_off
+        if hands_off is None and (problem := gpu_binding.kernel_health()[1]):
+            hands_off = f"{problem} {when}"
+    return hands_off
+
+
+def need_health(when):
+    if problem := unhealthy(when):
+        raise RuntimeError(f"{problem}. Stop all GPU work")
+
+
+def add_failure(text):
+    global failure
+    failure = f"{failure}; {text}" if failure else text
+
+
+def write_report(content):
+    """In one step, so that a write that fails or breaks off leaves the report from before. The new one belongs to the same
+    user as that one, who can have it from an earlier run, and is open to the same users."""
+    handle, new = tempfile.mkstemp(dir=out.parent, prefix=".first-open-")  # a new file, whatever is there; a label can be long
+    try:
+        with open(handle, "w") as file:
+            file.write(json.dumps(content, indent=2) + "\n")
+            umask = os.umask(0o077)
+            os.umask(umask)
+            mode = 0o666 & ~umask
+            with contextlib.suppress(FileNotFoundError):
+                old = os.lstat(out)
+                if stat.S_ISREG(old.st_mode):
+                    mode = old.st_mode & 0o777
+                    with contextlib.suppress(OSError):  # the report counts more than its owner
+                        os.fchown(handle, old.st_uid, old.st_gid)
+            os.fchmod(handle, mode)  # mkstemp() makes it only for root
+        os.replace(new, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(new)
+        raise
+
+
+def fail_report(text):
+    """What the evaluation found: the run failed, and `text` is one more reason."""
+    report["passed"] = False
+    report["error"] = f"{report['error']}; {text}" if report["error"] else text
+
+
+def clean_up():
+    """Give the GPU back after a clean teardown, or say why not."""
+    global failure
+    unresolved = None
+    if released:
+        if problem := unhealthy("before the teardown"):
+            unresolved = (f"{f'{stopped}; ' if stopped else ''}{problem}, so nothing was torn down "
+                          f"(loaded by this run: {', '.join(loaded) or 'nothing'})")
+        elif stuck is not None and stuck.poll() is None:  # no teardown while it uses the GPU or a module
+            unresolved = (f"process {stuck.pid} of a step that timed out is still there, so nothing was torn down "
+                          f"(loaded by this run: {', '.join(loaded) or 'nothing'})")
+        else:
+            unresolved = teardown(loaded) or stopped
+        if unresolved is None:
+            try:
+                step = binding("restore")
+            except (OSError, subprocess.TimeoutExpired) as error:  # the report and an earlier failure must not be lost
+                step = {"command": list(getattr(error, "cmd", (str(BINDING), "restore", bdf))), "exit_code": None, "error": str(error)}
+            report["steps"].append(step)
+            if step["exit_code"] != 0:
+                failure = failure or "restore failed"
+                # Here as well: a stop signal that waits ends this tool before it prints its result.
+                why = step.get("error") or step.get("report", {}).get("error") or step.get("stderr") or f"exit status {step['exit_code']}"
+                print(f"RESTORE FAILED: {why}\n{bdf} is bound to {driver()} now, and {mark} is {mark_state()}", file=sys.stderr)
+    elif released is False and not stopped:
+        try:
+            gpu_binding.take_mark(bdf, token)  # nvidia_rs was not loaded
+        except (OSError, SystemExit) as error:
+            add_failure(str(error))
+    else:  # the release timed out, was killed or crashed: it can be stuck in the original driver, so the mark stays
+        unresolved = f"{stopped or 'the release gave no answer'}, and it is not known whether the release changed anything"
+    if unresolved is None:
+        return
+    message = (f"NOT RESTORED: {unresolved}. {bdf} is bound to {driver()} now{' and may still do DMA for nvidia_rs' if released else ''}. "
+               f"Do not bind it to the original driver before a reboot; {mark} makes gpu_binding.py refuse that")
+    print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
+    add_failure(message)
 
 
 def proc_text(path):
@@ -155,10 +362,20 @@ report = {
     "scope": "First open of nvidia_rs on one physical GPU with the read-only inventory and "
              "the selected direct bring-up level. No CUDA work runs.",
     "module_sha256": hashlib.sha256(MODULE.read_bytes()).hexdigest(),
+    "helper_file_sha256": hashlib.sha256(HELPER.read_bytes()).hexdigest(),
+    "helper_already_loaded": dma_retention.loaded(),
     "original_version": proc_text("/proc/driver/nvidia/version"),
     "steps": [], "passed": False,
 }
 report["module_parameters"] = extra
+out = ROOT / "reports" / f"hardware-first-open-{arguments.label}.json"
+# Until this process is over, so that nobody loads a module or gives the GPU back between the release and the restore.
+lock_run = gpu_binding.lock_run(gpu_binding.lock_host())
+gpu_binding.refuse_dirty(bdf)
+gpu_binding.refuse_replacement()
+gpu_binding.refuse_claim()
+gpu_binding.refuse_override(bdf, fits=())  # insmod alone has to bind nvidia_rs, so "nvidia" is in the way as well
+mark, token = gpu_binding.dirty_sentinel(bdf), str(uuid.uuid4())
 # The firmware container is data copied from the user's own driver. Install it
 # where the kernel firmware loader looks so the inventory can report it.
 FIRMWARE = ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw"
@@ -181,21 +398,45 @@ except OSError as error:
     log_before = len(kernel_log()[2])
     report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
 failure = None
-loaded = False
+loaded = []
+released = None  # not known yet
+stopped = None  # why the original driver must not get the GPU back even after a clean teardown (stop signals of AGENTS.md)
+hands_off = None  # why nothing may touch the GPU any more, not even a teardown
+stuck = None  # the process of the step that timed out
+stops = contextlib.ExitStack()
+# The GPU counts as dirty from here until the restore after a clean teardown, so that a run which is killed leaves the mark.
+gpu_binding.set_mark(bdf, token)
+stops.enter_context(gpu_binding.stops_like_ctrl_c())  # SIGTERM and SIGHUP lead to the cleanup below too, like Ctrl-C
 try:
-    step = binding("release")
-    report["steps"].append(step)
-    if step["exit_code"] != 0:
-        raise RuntimeError("release failed")
-    step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
-               f"bringup={arguments.bringup}",
-               *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
-               *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
-               *[f"{key}={value}" for key, value in extra.items()])
-    report["steps"].append(step)
-    if step["exit_code"] != 0:
-        raise RuntimeError("insmod failed")
-    loaded = True
+    with gpu_binding.no_interrupt():  # Ctrl-C waits until `released` says what the release did, and does not kill it
+        step = binding("release")
+        report["steps"].append(step)
+        if step["exit_code"] == 0:
+            released = True
+        elif "report" not in step:
+            raise RuntimeError("release failed without a readable report")
+        else:
+            # gpu_binding.py puts `released` into its report right before its first write.
+            tried = "released" in step["report"]
+            released = tried and driver() != "nvidia"  # else the unbind failed, and there is nothing to restore
+            raise RuntimeError("release failed" if tried else
+                               f"release refused, nothing was changed: {step['report'].get('error')}")
+    need_health("after the release")
+    parameters = [f"pci_target={bdf}", "hardware_inventory=1",
+                  f"bringup={arguments.bringup}",
+                  *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
+                  *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
+                  *[f"{key}={value}" for key, value in extra.items()]]
+
+    def insmod(ko):
+        step = run("insmod", str(ko), *(parameters if ko == MODULE else []))
+        report["steps"].append(step)
+        if step["exit_code"] != 0:
+            raise RuntimeError(f"insmod {ko.name} failed")
+
+    with gpu_binding.no_interrupt():  # Ctrl-C waits until `loaded` says what is loaded
+        dma_retention.load(MODULE, insmod, loaded)
+        need_health("after the load")  # before anything that can fail and lead to the teardown
     report["driver_after_load"] = driver()
     if report["driver_after_load"] != "nvidia_rs":
         raise RuntimeError(f"GPU is bound to {report['driver_after_load']}")
@@ -219,12 +460,16 @@ try:
         if node.exists():
             break
         time.sleep(0.1)
-    try:
-        os.close(os.open(node, os.O_RDWR))
+    else:
+        stopped = "a step timed out"
+        raise RuntimeError(f"{node} did not appear")
+    need_health("before the first open")
+    open_errno = open_once()
+    if open_errno == 0:
         report["first_open"] = "succeeded"
-    except OSError as error:
-        report["first_open"] = errno.errorcode.get(error.errno, str(error.errno))
-        report["first_open_errno"] = error.errno
+    else:
+        report["first_open"] = errno.errorcode.get(open_errno, str(open_errno))
+        report["first_open_errno"] = open_errno
     # Linux gives EOPNOTSUPP and ENOTSUP the same number; errorcode names it ENOTSUP.
     expected_open = (report.get("first_open") == "succeeded"
                      if report["effective_runtime_engines"]
@@ -234,17 +479,24 @@ try:
 except Exception as error:  # the restore below must still run
     failure = str(error)
 finally:
-    if loaded:
-        report["steps"].append(run("rmmod", "nvidia_rs"))
-    step = binding("restore")
-    report["steps"].append(step)
-    if step["exit_code"] != 0 and failure is None:
-        failure = "restore failed"
-dmesg_status, dmesg_error, lines = kernel_log()
+    with stops, gpu_binding.no_interrupt():  # a stop signal waits until the GPU is back or the operator knows why it is not
+        clean_up()
+        # Before a stop signal that waits, or an error in the evaluation, can end this tool. The evaluation writes it again.
+        try:
+            write_report({**report, "driver_final": driver(), "error": failure or "the run ended before its evaluation"})
+        except OSError as error:
+            add_failure(f"cannot write {out}: {error}")
+            print(failure, file=sys.stderr)
+try:
+    dmesg_status, dmesg_error, lines = kernel_log()
+except subprocess.TimeoutExpired as error:
+    dmesg_status, dmesg_error, lines = None, str(error), []
+    report["kernel_log_error"] = dmesg_error
 if dmesg_status != 0:
     lines = []
     if failure is None:
-        failure = f"dmesg failed (exit {dmesg_status}): {dmesg_error}"
+        failure = (f"dmesg timed out: {dmesg_error}" if dmesg_status is None
+                   else f"dmesg failed (exit {dmesg_status}): {dmesg_error}")
 elif log_marker is None:
     lines = lines[log_before:]
 else:
@@ -258,9 +510,13 @@ else:
 report["kernel_log"] = [line for line in lines if "nvidia_rs" in line or bdf in line
                         or "inventory" in line]
 # One pass is logged at entry; a second follows when a bring-up level ran.
+# dev_info includes the PCI function. Interleaved opens on a different card
+# must not supply this card's identity or look like its second register pass.
+target_prefix = f" {bdf}: "
+target_lines = [line.partition(target_prefix)[2] for line in lines if target_prefix in line]
 passes = []
-for line in lines:
-    match = re.search(r"inventory ([0-9a-f]{6}) ([0-9a-f]{8})", line)
+for line in target_lines:
+    match = re.match(r"inventory ([0-9a-f]{6}) ([0-9a-f]{8})", line)
     if match:
         if not passes or match[1] in passes[-1]:
             passes.append({})
@@ -303,8 +559,45 @@ if report["inventory_after_bringup"]:
     report["bus_interrupt_mask_after"] = report["inventory_after_bringup"].get("001140")
     report["ptimer_after"] = {key: report["inventory_after_bringup"].get(key)
                               for key in ("009400", "009410")}
-report["bringup_notes"] = [line.split("bringup note", 1)[1].strip() for line in lines
-                           if "bringup note" in line]
+report["bringup_notes"] = [line.removeprefix("bringup note ").strip() for line in target_lines
+                           if line.startswith("bringup note ")]
+# Maxwell and Pascal do not run the levels below. Their first open is boot_maxwell_pascal_pre_gsp
+# (src/nvidia/kernel/adapter_start.rs): level 0 ends at stage 1, level 1 at stage 2, and 2 to 9
+# only repeat level 1. The table gives the HAL index that the driver notes for each chip
+# (MAXWELL_PASCAL_PROFILES in src/nvidia/src/gpu/legacy_hal_data.rs), by the architecture and
+# implementation of 000a00.
+PRE_GSP_HAL = {
+    (0x11, 0x7): 0x18, (0x11, 0x8): 0x19,                                        # GM107, GM108
+    (0x12, 0x0): 0x1a, (0x12, 0x4): 0x1b, (0x12, 0x6): 0x1c,                     # GM200, GM204, GM206
+    (0x13, 0x0): 0x1d, (0x13, 0x2): 0x1e, (0x13, 0x4): 0x1f, (0x13, 0x6): 0x20,  # GP100, GP102, GP104, GP106
+    (0x13, 0x7): 0x21, (0x13, 0x8): 0x22}                                        # GP107, GP108
+PRE_GSP_NOTES = {
+    0x4c470001: "hal_index", 0x4c470002: "stage", 0x4c470003: "acr_falcon",
+    0x4c470004: "fecs_context_size", 0x4c470005: "firmware_records", 0x4c470006: "acr_mailbox0"}
+pre_gsp_failures = []
+architecture = report.get("architecture", {})
+# boot_gsp_rm logs the firmware family and stage 1 before its level-zero
+# EOPNOTSUPP. An earlier refusal can return the same errno without reaching it.
+gsp_family = arch_gate.gsp_firmware_family(architecture) if architecture.get("passed") else None
+if gsp_family is not None and arguments.bringup == 0 and not report.get("effective_runtime_engines"):
+    expected = [f"47530002 {gsp_family:08x}", "47530001 00000001"]
+    observed = [note for note in report["bringup_notes"] if note.startswith(("47530002", "47530001"))]
+    if observed != expected:
+        arch_failure = f"GSP level 0: expected family and stage notes {expected}, got {observed}"
+hal_index = PRE_GSP_HAL.get((architecture.get("arch"), architecture.get("implementation")))
+if hal_index is not None:
+    pre_gsp = report["pre_gsp_start"] = {}
+    for note in report["bringup_notes"]:
+        code, value = note.split()
+        if int(code, 16) in PRE_GSP_NOTES:
+            pre_gsp[PRE_GSP_NOTES[int(code, 16)]] = value
+    if pre_gsp.get("hal_index") != f"{hal_index:08x}":
+        pre_gsp_failures.append(f"HAL index {pre_gsp.get('hal_index')} is not this chip's {hal_index:08x}")
+    stage = 2 if arguments.bringup else 1
+    if not report.get("effective_runtime_engines") and pre_gsp.get("stage") != f"{stage:08x}":
+        pre_gsp_failures.append(f"the last stage is {pre_gsp.get('stage')}, not {stage:08x}")
+    if arguments.bringup > 1:
+        pre_gsp_failures.append(f"level {arguments.bringup} does not exist on this chip, level 1 ran")
 # Level 5 (src/nvidia/kernel/nvdec_bringup.rs): its notes by name. Expected
 # values are those of reports/gpu-nvdec-hs-run-validation.json for this board
 # and are predictions, not pass criteria.
@@ -760,6 +1053,8 @@ ACR_NOTES = {
     0x41430076: "region_set_after_restore",
     0x41430040: "unload_status", 0x41430041: "pmu_mailbox0_after_unload",
     0x41430042: "pmu_cpuctl_after_unload", 0x41430043: "pmu_wait_timed_out_cpuctl",
+    0x41430060: "preos_image_start_status", 0x41430061: "preos_image_pmu_mailbox0",
+    0x41430062: "preos_image_scratch6_001598",
     0x41430070: "flush_register_100c10_as_found", 0x41430071: "flush_page_address_256",
     0x41430072: "cleanup_bits", 0x41430080: "service_not_provided",
     0x414300ff: "unload_failed_or_regions_still_set"}
@@ -919,7 +1214,8 @@ PMU_NOTES.update({0x504d0200 + index: f"after_start_{name}"
 PMU_NOTES.update({0x504d0300 + index: f"after_pmu_unload_{name}"
                   for index, name in enumerate(PMU_AFTER_UNLOAD)})
 PMU_LISTS = {0x504d0060: "events", 0x504d0061: "event_lengths_and_numbers",
-             0x504d0063: "dumps_asked_for", 0x504d00d0: "diagnostics"}
+             0x504d0063: "dumps_asked_for", 0x504d0068: "event_counts",
+             0x504d00d0: "diagnostics"}
 PMU_STAGES = {0x00090000: "completed", 0xffff0002: "refused before the ACR load",
               0xffff0003: "not run: a lower level did not complete or the ACR load failed",
               0xffff0004: "failed after the ACR load; the teardown and the ACR unload ran"}
@@ -1025,7 +1321,10 @@ report["passed"] = (failure is None and report["driver_final"] == "nvidia"
                     and not report["module_loaded_final"] and len(inventory) > 0
                     and arch_failure is None)
 if arch_failure:
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + arch_failure
+    fail_report(arch_failure)
+if pre_gsp_failures:
+    fail_report(
+        "MAXWELL/PASCAL START: " + "; ".join(pre_gsp_failures))
 # Level 8 must never end with a protected region left set, or with a load that was not
 # followed by a decodable unload result: either one fails the run whatever else passed.
 loaded = bool(acr) and ("load_status" in acr or any(
@@ -1033,15 +1332,13 @@ loaded = bool(acr) and ("load_status" in acr or any(
 if (report["regions_cleared_after_unload"] is False
         or "unload_failed_or_regions_still_set" in acr
         or (loaded and report["regions_cleared_after_unload"] is not True)):
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         "LEVEL 8: PROTECTED REGIONS NOT CONFIRMED CLEARED AFTER THE UNLOAD "
         "(regions_cleared_after_unload is not true). Do not start another level; see "
         "acr-load-implementation-notes.md sections 8.2 and 8.6.")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
 if pmu_failure:
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         pmu_failure + ". The ACR unload followed; regions_cleared_after_unload says whether "
         "the protected regions read as cleared. Run the baseline before anything else.")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
@@ -1064,8 +1361,7 @@ if arguments.bringup >= 8:
             pmu, bringup_verdict.PMU_COMPLETED)
     for message in bringup_verdict.failures(
             arguments.bringup, acr, pmu, report["regions_cleared_after_unload"]):
-        report["passed"] = False
-        report["error"] = (f"{report['error']}; " if report["error"] else "") + message
+        fail_report(message)
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
 # The BAR1 option (src/nvidia/kernel/bar1_bringup.rs, notes 4231xxxx).
 BAR1_NOTES = {
@@ -1113,23 +1409,22 @@ if bar1 or arguments.bringup_bar1:
         for name, expected in BAR1_EXPECTED.items() if bar1.get(name) != expected}
     report["bar1_option"] = bar1
     for message in bringup_verdict.bar1_failures(arguments.bringup_bar1, bar1):
-        report["passed"] = False
-        report["error"] = (f"{report['error']}; " if report["error"] else "") + message
+        fail_report(message)
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
 # The PMC enable word or the bus interrupt mask was not written back (note 4d4300fe).
 if any(note.split()[0] == "4d4300fe" for note in report["bringup_notes"]):
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         "PMC ENABLE OR THE BUS INTERRUPT MASK WAS NOT RESTORED (note 4d4300fe)")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
 if graphics_failure:
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         graphics_failure + ". Interrupt and exception enables of PGRAPH may still be set; "
         "the caller restored PMC enable. Run the baseline before anything else.")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
-out = ROOT / "reports" / f"hardware-first-open-{arguments.label}.json"
-out.write_text(json.dumps(report, indent=2) + "\n")
+try:
+    write_report(report)
+except OSError as error:  # an earlier report stays
+    fail_report(f"cannot write {out}: {error}")
 print(json.dumps({key: report[key] for key in (
     "passed", "error", "first_open", "driver_after_load", "driver_final",
     "module_loaded_final") if key in report}, indent=2))

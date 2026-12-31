@@ -3,12 +3,14 @@
 extern crate std;
 use std::vec::Vec;
 
+use super::backing_set::{self, BackingSet};
 use super::channel::{
     self, ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, RamfcPolicy,
     CONTEXT_BUFFERS, RUNQUEUES,
 };
 use super::gpu;
 use super::memory::{self, VideoRegion, PAGE_64K, PARAMS};
+use super::page_set;
 use super::status;
 use nv_rs_abi::NvStatus;
 
@@ -20,6 +22,7 @@ struct Scripted {
     chunks: Vec<(u64, u64, u32)>,
     fault: Option<bool>,
     rearm_ok: bool,
+    rearm_pending: bool,
     waits: Vec<u32>,
     zeros: Vec<(u64, u64)>,
     rearms: u32,
@@ -47,6 +50,7 @@ impl Scripted {
             chunks: Vec::new(),
             fault: None,
             rearm_ok: true,
+            rearm_pending: false,
             waits: Vec::new(),
             zeros: Vec::new(),
             rearms: 0,
@@ -124,7 +128,7 @@ impl Engine for Scripted {
     fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, _: u32, _: Instance) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn disable(&mut self, _: u32, _: u32) -> NvStatus {
@@ -239,13 +243,16 @@ impl Engine for Scripted {
     }
     fn video_scrub_rearm(&mut self, _: u32) -> bool {
         self.rearms += 1;
-        if !self.rearm_ok || self.unclean {
+        if !self.rearm_ok || self.unclean || self.rearm_pending {
             return false;
         }
         self.active = true;
         self.sem = 0;
         self.chunks.clear();
         true
+    }
+    fn video_scrub_rearm_pending(&mut self, _: u32) -> bool {
+        self.rearm_pending
     }
     fn video_scrub_sync_zero(&mut self, _: u32, offset: u64, bytes: u64) -> NvStatus {
         if self.fail_zeros > 0 {
@@ -354,6 +361,39 @@ fn timeout_leaves_the_span_to_the_running_ce() {
     assert_clean_at(grant, 0);
     assert!(engine.zeros.is_empty());
     assert_eq!(engine.rearms, 0);
+}
+
+/// A request that may not wait names the scrub it needs and changes nothing. Sent again, it gets the frame that it
+/// would have waited for.
+#[test]
+fn a_request_that_may_not_wait_leaves_everything_as_it_was() {
+    let waited = {
+        let (mut table, mut engine) = armed();
+        free_frame(&mut table, &mut engine);
+        grant(&mut table, &mut engine).unwrap()
+    };
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    let mut block = video_block();
+    let mut ask = |table: &mut memory::Table, engine: &mut Scripted, wait: &mut gpu::ScrubWait| {
+        let geom = memory::PageGeometry::V2_DEFAULT;
+        gpu::grant_video(table, engine, 7, &mut block, &region(), false, geom, wait)
+            .map_err(|st| (st, block == video_block()))
+    };
+    let mut wait = gpu::ScrubWait::Outside;
+    assert_eq!(
+        ask(&mut table, &mut engine, &mut wait),
+        Err((status::INSUFFICIENT_RESOURCES, true))
+    );
+    assert_eq!(wait, gpu::ScrubWait::Owed { gpu: 7, seq: 1 });
+    assert_eq!((table.scrub_pending(7), engine.rearms), (1, 0));
+    assert!(engine.waits.is_empty() && engine.zeros.is_empty());
+    assert!(engine.active && !table.video_held(7));
+
+    engine.sem = 1;
+    wait = gpu::ScrubWait::Outside;
+    assert_eq!(ask(&mut table, &mut engine, &mut wait), Ok(waited));
+    assert_eq!(wait, gpu::ScrubWait::Outside, "it found the frame clean");
 }
 
 /// After a real fault, recovery CPU-zeros at most `RECOVERY_ZERO_BYTES` per call
@@ -551,6 +591,111 @@ fn export_pin_defers_the_scrub_until_unpin() {
     ));
     assert!(engine.submitted.is_empty());
     table.unpin_export(7, frame_backing());
+    assert!(channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+}
+
+/// A UVM pin (`Table::pin_object`) keeps the frames after the user handle is freed.
+/// The unpin that drops the last reference scrubs them, as the free would have: the
+/// next grant waits for that seq and is Clean only then.
+#[test]
+fn uvm_pin_scrubs_the_frames_at_unpin() {
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    let pin = table.pin_object(1, 1).unwrap();
+    assert!(table.remove(1, 1).is_some());
+    assert!(!channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    assert!(engine.submitted.is_empty());
+    table.unpin_object(pin, &mut memory::NoOs, &mut engine);
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+    assert_clean_at(grant(&mut table, &mut engine).unwrap(), 0);
+    assert_eq!(engine.waits, [1]);
+}
+
+/// A user BAR1 map pins the whole backing of its object (`commit_cpu_map_pin`), however
+/// little of it is mapped. With a UVM pin as well, neither the free of the user handle
+/// nor the unpin scrubs under that map. The release of the file that holds the map
+/// drops the last reference: it scrubs the whole backing, and the next grant waits for
+/// that seq and is Clean only then.
+#[test]
+fn cpu_map_pin_defers_the_uvm_unpin_scrub_to_the_file_release() {
+    const FILE: u64 = 0xf11e;
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    let slot = table.reserve_cpu_map_pin().unwrap();
+    table.commit_cpu_map_pin(slot, FILE, 7, frame_backing());
+    let pin = table.pin_object(1, 1).unwrap();
+    assert!(table.remove(1, 1).is_some());
+    assert!(!channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    table.unpin_object(pin, &mut memory::NoOs, &mut engine);
+    assert!(engine.submitted.is_empty());
+    assert_eq!(table.scrub_pending(7), 0);
+    table.release_cpu_map_pins(FILE, &mut engine);
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+    assert_clean_at(grant(&mut table, &mut engine).unwrap(), 0);
+    assert_eq!(engine.waits, [1]);
+}
+
+/// The free of a handle whose frames user BAR1 maps still pin stages no scrub. The
+/// release of another file changes nothing; the release of the last file that maps the
+/// frames scrubs them, and the next grant waits for that seq and is Clean only then.
+#[test]
+fn cpu_map_pin_scrubs_the_frames_at_file_release() {
+    const FILE: u64 = 0xf11e;
+    const OTHER: u64 = 0x7777;
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    for owner in [FILE, OTHER] {
+        let slot = table.reserve_cpu_map_pin().unwrap();
+        table.commit_cpu_map_pin(slot, owner, 7, frame_backing());
+    }
+    assert!(table.remove(1, 1).is_some());
+    assert!(!channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    table.release_cpu_map_pins(0x5555, &mut engine);
+    table.release_cpu_map_pins(OTHER, &mut engine);
+    assert!(engine.submitted.is_empty());
+    assert!(table.has_backing_ref(7, frame_backing()));
+    table.release_cpu_map_pins(FILE, &mut engine);
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+    assert_clean_at(grant(&mut table, &mut engine).unwrap(), 0);
+    assert_eq!(engine.waits, [1]);
+}
+
+/// A file released while the object it maps is still live leaves the frames to the
+/// free of that object, which scrubs them.
+#[test]
+fn cpu_map_pin_of_a_live_object_leaves_the_scrub_to_its_free() {
+    const FILE: u64 = 0xf11e;
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    let slot = table.reserve_cpu_map_pin().unwrap();
+    table.commit_cpu_map_pin(slot, FILE, 7, frame_backing());
+    table.release_cpu_map_pins(FILE, &mut engine);
+    assert!(engine.submitted.is_empty());
+    assert!(table.remove(1, 1).is_some());
     assert!(channel::release_video_if_unreferenced(
         &mut table,
         &mut engine,
@@ -1693,12 +1838,29 @@ fn failed_zero_of_a_scattered_free_keeps_the_pinned_piece_pinned() {
 fn heap_stats_count_a_pinned_span_after_the_pin_retires() {
     let (mut table, mut engine) = armed();
     engine.pins.push((0, PAGE_64K));
-    free_frame(&mut table, &mut engine);
-    engine.pins.clear();
     let heap = memory::Extent {
         base: 0,
         last: 4 * PAGE_64K - 1,
     };
+    let expected = memory::ClientVramBytes {
+        effective_total: 4 * PAGE_64K,
+        heap_total: 4 * PAGE_64K,
+        heap_free: 3 * PAGE_64K,
+        largest_free: 3 * PAGE_64K,
+    };
+    engine.unpin_on_retry = true;
+    assert_eq!(
+        table.client_vram_bytes(&engine, 7, 4 * PAGE_64K, heap),
+        Some(expected)
+    );
+    assert_eq!(engine.pins.len(), 1);
+    engine.unpin_on_retry = false;
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    assert_eq!(
+        table.client_vram_bytes(&engine, 7, 4 * PAGE_64K, heap),
+        Some(expected)
+    );
     assert_eq!(
         table.video_heap_stats_with_base_and_engine(&mut engine, 7, heap),
         Ok((PAGE_64K, 3 * PAGE_64K, PAGE_64K))
@@ -1707,4 +1869,385 @@ fn heap_stats_count_a_pinned_span_after_the_pin_retires() {
         table.video_allocated_bytes_with_engine(&mut engine, 7),
         Ok(PAGE_64K)
     );
+}
+
+#[test]
+fn vas_retire_pending_keeps_scrub_unclosed_until_rearm_succeeds() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    engine.active = false;
+    engine.fault = Some(true);
+    engine.rearm_pending = true;
+
+    // While VAS retirement is pending, video grants use checked CPU zeroing without
+    // permanently closing CE scrubbing.
+    let g1 = grant(&mut table, &mut engine).unwrap();
+    match g1 {
+        memory::ScrubGrant::Fallback(v) => assert_eq!(v.offset, 0),
+        other => panic!("expected Fallback while VAS retire pending, got {other:?}"),
+    }
+    assert!(!table.scrub_closed(7));
+    assert!(!table.scrub_armed(7));
+
+    // Once VAS retirement finishes, a later fault settlement re-arms CE scrubbing.
+    engine.rearm_pending = false;
+    engine.fault = Some(true);
+    let g2 = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g2, 0);
+    assert!(!table.scrub_closed(7));
+    assert!(table.scrub_armed(7));
+}
+
+/// 8 MiB of client heap.
+const SLEEP_HEAP: VideoRegion = VideoRegion {
+    base: 0x10_0000,
+    last: 0x8f_ffff,
+};
+
+/// `Table::visit_used_video` with room for every backing.
+fn visit_used(
+    table: &memory::Table,
+    gpu: u32,
+    visit: &mut dyn FnMut(memory::Extent) -> bool,
+) -> bool {
+    let entries = backing_set::entries(table.used_video_backings()).unwrap();
+    let mut seen = std::vec![[0; 3]; entries];
+    table.visit_used_video(gpu, &mut BackingSet::new(&mut seen), visit)
+}
+
+/// Its used runs, as a system sleep saves them.
+fn used_runs(table: &memory::Table) -> Vec<(u64, u64)> {
+    let VideoRegion { base, last } = SLEEP_HEAP;
+    let mut set = std::vec![0u64; page_set::words(last - base + 1) as usize];
+    let page = |at: u64| (at - base) / page_set::PAGE;
+    assert!(visit_used(table, 7, &mut |used| page_set::insert(
+        &mut set,
+        page(used.base),
+        page(used.last)
+    )));
+    let mut from = 0;
+    core::iter::from_fn(|| {
+        let (first, end) = page_set::next_run(&set, from)?;
+        from = end + 1;
+        Some((
+            base + first * page_set::PAGE,
+            base + from * page_set::PAGE - 1,
+        ))
+    })
+    .collect()
+}
+
+/// `bytes` of `gpu`'s video memory at `offset` are in use.
+fn use_video(table: &mut memory::Table, handle: u32, gpu: u32, offset: u64, bytes: u64) {
+    let backing = memory::Backing::Video {
+        offset,
+        bytes,
+        page: PAGE_64K,
+        pte_kind: 0,
+        scatter_id: 0,
+    };
+    table
+        .insert(memory::Object {
+            client: handle,
+            handle,
+            gpu,
+            size: bytes,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .unwrap();
+}
+
+/// A sleep saves what is in use: allocated memory, also of another process, and freed frames that a BAR1 translation
+/// still reaches. Memory that is being scrubbed is free.
+#[test]
+fn a_sleep_saves_the_used_runs_only() {
+    let mut table = memory::Table::new();
+    assert!(table.arm_scrub(7));
+    assert!(used_runs(&table).is_empty());
+    let used = use_video;
+    // 3 MiB free, two frames 1 MiB apart, 3.75 MiB free
+    used(&mut table, 1, 7, 0x40_0000, PAGE_64K);
+    used(&mut table, 2, 7, 0x51_0000, PAGE_64K);
+    // another GPU's
+    used(&mut table, 3, 8, 0x20_0000, PAGE_64K);
+    let two = [(0x40_0000, 0x40_ffff), (0x51_0000, 0x51_ffff)];
+    assert_eq!(used_runs(&table), two);
+    // a pinned frame is saved, a frame that is being zeroed is not
+    assert!(table.mark_pinned(7, 0x80_0000, PAGE_64K));
+    assert!(table.mark_scrubbing(7, 0x10_0000, PAGE_64K, 1));
+    assert_eq!(used_runs(&table), [two[0], two[1], (0x80_0000, 0x80_ffff)]);
+    // at the start of the heap
+    used(&mut table, 4, 7, 0x10_0000, PAGE_64K);
+    assert_eq!(used_runs(&table)[0], (0x10_0000, 0x10_ffff));
+    // all of it
+    let mut full = memory::Table::new();
+    used(&mut full, 1, 7, 0x10_0000, 0x80_0000);
+    assert_eq!(used_runs(&full), [(0x10_0000, 0x8f_ffff)]);
+    let mut calls = 0;
+    assert!(!visit_used(&table, 7, &mut |_| {
+        calls += 1;
+        false
+    }));
+    assert_eq!(calls, 1, "memory that is not taken ends the walk");
+}
+
+/// A sleep does not touch the retired pages, which no program gets: reading a bad page can fault the whole copy.
+#[test]
+fn a_sleep_leaves_out_the_retired_pages() {
+    let mut table = memory::Table::new();
+    // in free memory, before and behind a used frame, and one of another GPU
+    table.set_retired_pfns(7, &[0x200, 0x3ff, 0x410]).unwrap();
+    table.set_retired_pfns(8, &[0x500]).unwrap();
+    assert!(used_runs(&table).is_empty());
+    use_video(&mut table, 1, 7, 0x40_0000, PAGE_64K);
+    assert_eq!(used_runs(&table), [(0x40_0000, 0x40_ffff)]);
+    // the allocator still goes around them
+    for page in [0x20_0000, 0x3f_f000, 0x41_0000] {
+        let gap = table.free_video_gap(7, SLEEP_HEAP, page).unwrap().unwrap();
+        assert!(gap.base > page, "{page:#x}");
+    }
+}
+
+/// Memory that many objects, exports and CPU maps share is visited once: a sleep does not take longer for each of them.
+#[test]
+fn a_sleep_visits_shared_memory_once() {
+    let mut table = memory::Table::new();
+    let visits = |table: &memory::Table| {
+        let mut found = Vec::new();
+        assert!(visit_used(table, 7, &mut |used| {
+            found.push(used.base);
+            true
+        }));
+        found.sort_unstable();
+        found
+    };
+    let backing = |offset| memory::Backing::Video {
+        offset,
+        bytes: PAGE_64K,
+        page: PAGE_64K,
+        pte_kind: 0,
+        scatter_id: 0,
+    };
+    for handle in 1..=100 {
+        use_video(&mut table, handle, 7, 0x40_0000, PAGE_64K);
+        use_video(&mut table, 100 + handle, 7, 0x51_0000, PAGE_64K);
+        // the same place on another GPU
+        use_video(&mut table, 200 + handle, 8, 0x40_0000, PAGE_64K);
+    }
+    assert_eq!(visits(&table), [0x40_0000, 0x51_0000]);
+    // exports of memory that objects hold, and of memory whose objects are gone
+    for _ in 0..10 {
+        assert!(table.pin_export(7, backing(0x40_0000)));
+        assert!(table.pin_export(7, backing(0x60_0000)));
+    }
+    assert_eq!(visits(&table), [0x40_0000, 0x51_0000, 0x60_0000]);
+    // CPU maps of both, and of memory that only they hold
+    for owner in 1..=10 {
+        for (gpu, offset) in [
+            (8, 0x20_0000),
+            (7, 0x40_0000),
+            (7, 0x60_0000),
+            (7, 0x70_0000),
+            (7, 0x80_0000),
+        ] {
+            let slot = table.reserve_cpu_map_pin().unwrap();
+            table.commit_cpu_map_pin(slot, owner, gpu, backing(offset));
+        }
+    }
+    let all = [0x40_0000, 0x51_0000, 0x60_0000, 0x70_0000, 0x80_0000];
+    assert_eq!(visits(&table), all);
+    // room for one backing less than there are ends the walk
+    for (room, done) in [(all.len(), true), (all.len() - 1, false)] {
+        let mut seen = std::vec![[0; 3]; backing_set::entries(room).unwrap()];
+        let mut seen = BackingSet::new(&mut seen);
+        assert_eq!(table.visit_used_video(7, &mut seen, &mut |_| true), done);
+    }
+}
+
+/// From each place the next free gap is the one that a look at every frame finds.
+#[test]
+fn the_next_free_gap_is_found_from_any_place() {
+    let mut table = memory::Table::new();
+    // every third and every tenth frame of 64 KiB, so that some lie side by side
+    let frames = SLEEP_HEAP.base / PAGE_64K..(SLEEP_HEAP.last + 1) / PAGE_64K;
+    let in_use = |frame: u64| frame.is_multiple_of(3) || frame.is_multiple_of(10);
+    for frame in frames.clone().filter(|&f| in_use(f)) {
+        use_video(&mut table, frame as u32, 7, frame * PAGE_64K, PAGE_64K);
+    }
+    for from in frames.clone() {
+        let gap = table
+            .free_video_gap(7, SLEEP_HEAP, from * PAGE_64K)
+            .unwrap();
+        let first = (from..frames.end).find(|&f| !in_use(f));
+        let want = first.map(|first| {
+            let end = (first..frames.end)
+                .find(|&f| in_use(f))
+                .unwrap_or(frames.end);
+            (first * PAGE_64K, end * PAGE_64K - 1)
+        });
+        assert_eq!(gap.map(|g| (g.base, g.last)), want, "from frame {from:#x}");
+    }
+    // between the gaps lies what a sleep saves
+    let mut from = SLEEP_HEAP.base;
+    for (base, last) in used_runs(&table) {
+        let gap = table.free_video_gap(7, SLEEP_HEAP, from).unwrap();
+        if base > from {
+            assert_eq!(
+                gap.map(|g| (g.base, g.last)),
+                Some((from, base - 1)),
+                "{base:#x}"
+            );
+        }
+        from = last + 1;
+    }
+}
+
+/// After a sleep that restored only the used memory the free frames are zeroed again: none is granted Clean before the
+/// scrub that a sleep queues has reached it.
+#[test]
+fn a_sleep_zeroes_the_free_heap_again() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    assert!(rev10_boot(&mut table, &mut engine));
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g, 0);
+    let before = engine.submitted.len();
+    table.forget_heap_zeroed(7);
+    assert!(heap_zero(&mut table, &mut engine));
+    assert_eq!(engine.submitted.len(), before + 1);
+    let last = engine.submitted[before].2;
+    let waits = engine.waits.len();
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g, 0);
+    assert_eq!(engine.waits[waits..], [last]);
+}
+
+#[test]
+fn vf_video_region_free_rejects_pending_bar1_unmap_and_scrub_spans() {
+    let (mut table, mut engine) = armed();
+    let full = memory::Extent {
+        base: 0,
+        last: 4 * PAGE_64K - 1,
+    };
+    let upper = memory::Extent {
+        base: 2 * PAGE_64K,
+        last: 4 * PAGE_64K - 1,
+    };
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Quarantined/pending BAR1 unmap overlapping [PAGE_64K, 2 * PAGE_64K - 1] blocks VF admission.
+    engine.pins.push((PAGE_64K, PAGE_64K));
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+    engine.pins.clear();
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Queued (unpinned) CE scrub span at [0, PAGE_64K - 1] blocks VF admission until retired.
+    free_frame(&mut table, &mut engine);
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+    table.collect_scrubbed(7, 1);
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Pinned scrub span stays occupied even after the BAR1 pin itself retires.
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+
+    // Unsettled active video hold fails closed for any region on that GPU.
+    engine.unclean = true;
+    assert!(table.hold_video(7));
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, upper));
+}
+
+#[test]
+fn vf_video_region_free_collects_completed_scrub_without_manual_collect() {
+    let (mut table, mut engine) = armed();
+    let full = memory::Extent {
+        base: 0,
+        last: 4 * PAGE_64K - 1,
+    };
+
+    // Queued CE scrub span at [0, PAGE_64K - 1] with seq 1 blocks while fence is unreached.
+    free_frame(&mut table, &mut engine);
+    assert_eq!(engine.sem, 0);
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // Completing the scrub fence alone (without manually calling `collect_scrubbed`)
+    // lets VF admission collect the reached span and succeed.
+    engine.sem = 1;
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+    assert_eq!(table.scrub_pending(7), 0);
+
+    // Unclean scrub fault settles before sampling, holds the GPU, and does not drop
+    // the pending span even if the semaphore appears advanced.
+    free_frame(&mut table, &mut engine);
+    engine.fault = Some(false);
+    engine.sem = 2;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_held(7));
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // Parked span that cannot be sync-zeroed keeps blocking even with an advanced fence.
+    let (mut table, mut engine) = armed();
+    assert!(table.mark_parked(7, 0, PAGE_64K));
+    engine.fail_zeros = 1;
+    engine.sem = 10;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.has_parked(7));
+
+    // Pinned span keeps blocking even after the BAR1 pin clears and the fence advances.
+    let (mut table, mut engine) = armed();
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    engine.sem = 10;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.has_pinned(7));
+}
+
+#[test]
+fn vf_video_region_free_completes_partial_scrub_recovery() {
+    let (mut table, mut engine) = armed();
+    let total = 2 * channel::RECOVERY_ZERO_BYTES + PAGE_64K;
+    assert!(table.mark_scrubbing(7, 0, total, 1));
+    engine.active = false;
+    engine.fault = Some(true);
+
+    let full = memory::Extent {
+        base: 0,
+        last: total - 1,
+    };
+    let mut calls = 0;
+    loop {
+        let before = engine.zeros.len();
+        let free = table.video_region_free_for_vf(&mut engine, 7, full);
+        let bytes: u64 = engine.zeros[before..].iter().map(|&(_, l)| l).sum();
+        assert!(
+            bytes <= channel::RECOVERY_ZERO_BYTES,
+            "call {calls} zeroed {bytes:#x} bytes"
+        );
+        calls += 1;
+        if free {
+            break;
+        }
+        assert!(table.video_held(7));
+        assert!(calls < 8, "partial scrub recovery did not finish");
+    }
+    assert_eq!(calls, 3);
+    assert!(!table.video_held(7));
+    assert_eq!(table.scrub_pending(7), 0);
+    let mut next = 0;
+    for &(base, len) in &engine.zeros {
+        assert_eq!(base, next, "zeros={:?}", engine.zeros);
+        next = base + len;
+    }
+    assert_eq!(next, total);
+    assert_eq!(engine.rearms, 1);
 }

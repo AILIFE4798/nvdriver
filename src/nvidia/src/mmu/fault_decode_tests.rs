@@ -140,7 +140,7 @@ fn ring_retains_failed_selected_handler_and_blocks_duplicate_recovery() {
         fn header(&mut self, _: u32) -> Result<u32, NvStatus> {
             Ok(self.packet.0[7])
         }
-        fn acquire_payload(&mut self) -> Result<(), NvStatus> {
+        fn acquire_payload(&mut self, _: u32) -> Result<(), NvStatus> {
             Ok(())
         }
         fn packet(&mut self, _: u32) -> Result<Packet, NvStatus> {

@@ -138,7 +138,7 @@ def disassemble_binary(obj_path: Path, symbols: list[str] | None = None) -> dict
     """Disassemble `.text` of `obj_path` with `objdump -d` relocated by `BASES['.text']`."""
     from rmapi_binary_emulator import BASES  # noqa: E402
 
-    out = subprocess.check_output(["objdump", "-dw", str(obj_path)], text=True)
+    out = subprocess.check_output(["objdump", "-dw", str(obj_path)], text=True, timeout=120)
     all_fns = parse_objdump_functions(out, base_addr=BASES[".text"])
     if symbols:
         wanted = set(symbols)
@@ -156,37 +156,42 @@ def executed_functions(functions, executed_addrs):
     return sorted(touched)
 
 
+# The run was good but its coverage could not be computed: `main` keeps an earlier `-o` report.
+STAGING_ERROR = "objdump input unavailable"
+
+
 def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None) -> dict[str, Any]:
     """Run an oracle script in-process with `Emulator.enable_coverage()` patched on."""
     import rmapi_binary_emulator as rbe  # noqa: E402
 
     all_executed: set[int] = set()
-    orig_init = rbe.Emulator.__init__
+    emulator = rbe.Emulator
+    orig_init = emulator.__init__
 
     def tracked_init(self):
         orig_init(self)
         self.enable_coverage()
 
-    orig_reset = rbe.Emulator.reset
+    orig_reset = emulator.reset
 
     def tracked_reset(self):
         all_executed.update(self.executed_addresses())
         orig_reset(self)
 
-    rbe.Emulator.__init__ = tracked_init  # type: ignore[method-assign]
-    rbe.Emulator.reset = tracked_reset  # type: ignore[method-assign]
     instances: list[Any] = []
-    orig_call = rbe.Emulator.call
+    orig_call = emulator.call
 
     def tracked_call(self, *a, **kw):
         if self not in instances:
             instances.append(self)
         return orig_call(self, *a, **kw)
 
-    rbe.Emulator.call = tracked_call  # type: ignore[method-assign]
     exit_code: int | str = 0
+    saved_argv = sys.argv
     try:
-        saved_argv = sys.argv[:]
+        emulator.__init__ = tracked_init  # type: ignore[method-assign]
+        emulator.reset = tracked_reset  # type: ignore[method-assign]
+        emulator.call = tracked_call  # type: ignore[method-assign]
         sys.argv = [str(script_path)]
         try:
             runpy.run_path(str(script_path), run_name="__main__")
@@ -197,14 +202,16 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
                 exit_code = exc.code
             else:
                 exit_code = str(exc.code)
-        finally:
-            sys.argv = saved_argv
     finally:
-        for inst in instances:
-            all_executed.update(inst.executed_addresses())
-        rbe.Emulator.__init__ = orig_init  # type: ignore[method-assign]
-        rbe.Emulator.reset = orig_reset  # type: ignore[method-assign]
-        rbe.Emulator.call = orig_call  # type: ignore[method-assign]
+        sys.argv = saved_argv
+        emulator.__init__ = orig_init  # type: ignore[method-assign]
+        emulator.reset = orig_reset  # type: ignore[method-assign]
+        emulator.call = orig_call  # type: ignore[method-assign]
+
+    # Collection can fail too. Only try it after restoring the hooks and
+    # only if the script completed or provided a SystemExit status.
+    for inst in instances:
+        all_executed.update(inst.executed_addresses())
 
     if not instances:
         report: dict[str, Any] = {"script": str(script_path), "functions": [], "error": "no Emulator calls observed"}
@@ -214,7 +221,19 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
 
     emu = instances[0]
     target_syms = symbols or executed_functions(emu.functions, all_executed)
-    disasm = disassemble_binary(rbe.ORIGINAL, target_syms)
+    from _file_digest import private_object_copy
+    try:
+        object_copy = private_object_copy(rbe.ORIGINAL_BYTES)
+    except OSError as error:
+        # Temporary storage is full or not writable: a named result, as for a run without calls.
+        report = {"script": str(script_path), "functions": [], "error": f"{STAGING_ERROR}: {error}"}
+        if exit_code != 0:
+            report["exit_code"] = exit_code
+        return report
+    try:
+        disasm = disassemble_binary(object_copy, target_syms)
+    finally:
+        object_copy.unlink(missing_ok=True)
     reports = [
         compute_function_coverage(sym, disasm[sym], all_executed)
         for sym in target_syms
@@ -236,11 +255,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Profile Unicorn basic-block/instruction coverage of binary oracles")
     ap.add_argument("script", help="Path to oracle Python script (e.g. tools/check_rmapi_binary.py)")
     ap.add_argument("--symbol", action="append", default=None, help="Restrict coverage report to specific symbol(s)")
-    ap.add_argument("-o", "--output", default=None, help="Write JSON coverage report to file")
+    ap.add_argument("-o", "--output", default=None,
+                    help="Write JSON coverage report to file (not written if the objdump input cannot be staged)")
     args = ap.parse_args(argv)
 
     report = profile_oracle_script(Path(args.script), symbols=args.symbol)
-    if args.output:
+    if args.output and not report.get("error", "").startswith(STAGING_ERROR):
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n")

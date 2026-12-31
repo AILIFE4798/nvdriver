@@ -11,11 +11,11 @@ use core::{
     mem::{self, MaybeUninit},
     num::NonZeroU64,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use nv_rs_core::{
     gpu::{instances::Instances, timeout::GpuId},
-    hypervisor::HypervisorType,
+    hypervisor::{HypervisorDetection, HypervisorType},
 };
 const SYS_OS: u64 = 0x1_0000_0000;
 const PLATFORM: u64 = 0x1_0010_0000;
@@ -72,6 +72,13 @@ impl Counters {
     }
 }
 static COUNTERS: Counters = Counters::new();
+static PASSTHRU_CAPABLE: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether the initialized software manager detected an HVM host with
+/// passthrough capability (`false` before `initialize_detected` or after `shutdown`).
+pub(crate) fn passthru_capable() -> bool {
+    PASSTHRU_CAPABLE.load(Ordering::Acquire)
+}
 /// Fully initialized only inside with(). No GpuLease is stored here, avoiding
 /// a driver/module ownership cycle. Children own immutable reference tokens.
 pub struct Manager {
@@ -80,6 +87,7 @@ pub struct Manager {
     pub(crate) system_os: SystemOs,
     pub(crate) platform: SystemPlatform,
     pub(crate) hypervisor_type: HypervisorType,
+    pub(crate) passthru_capable: bool,
 }
 impl Manager {
     /// Private logical identity block, not a CPU pointer, DMA or GPU VA. All
@@ -111,6 +119,8 @@ static GLOBAL: Global = Global(UnsafeCell::new(None));
 pub(crate) struct Lock;
 impl Lock {
     pub(crate) fn acquire() -> Result<Self, i32> {
+        // SAFETY: `nv_rs_software_manager_lock` acquires the global sleepable C mutex and
+        // rejects atomic/IRQ contexts with a non-zero error code.
         let status = unsafe { nv_rs_software_manager_lock() };
         if status != 0 {
             Err(status)
@@ -121,6 +131,8 @@ impl Lock {
 }
 impl Drop for Lock {
     fn drop(&mut self) {
+        // SAFETY: `Lock` is constructed only after `nv_rs_software_manager_lock` succeeds and
+        // is dropped once on the acquiring task to release the matching mutex.
         unsafe { nv_rs_software_manager_unlock() };
     }
 }
@@ -130,7 +142,17 @@ fn nonzero(value: u64) -> NonZeroU64 {
 /// Before PCI registration. Retry resumes retained partial construction; it
 /// never discards existing children or reinitializes an already published owner.
 pub fn initialize(hypervisor_type: HypervisorType) -> Result<(), i32> {
+    initialize_detected(HypervisorDetection::from_kind(hypervisor_type))
+}
+
+/// Before PCI registration, recording both detected hypervisor type and passthrough capability.
+pub fn initialize_detected(detection: HypervisorDetection) -> Result<(), i32> {
     let _lock = Lock::acquire()?;
+    // SAFETY: `_lock` holds the exclusive C module-lifetime mutex protecting `GLOBAL`;
+    // `nv_rs_clock_store_alloc` returns aligned storage for `Stored` or null (checked via
+    // `NonNull::new`), each `Manager` field is initialized via raw writes tracked by
+    // `(*raw).fields` before `Phase::Ready` is published, and `Instances::prepare` writes
+    // only valid offsets within `(*manager).instances`.
     unsafe {
         let slot = &mut *GLOBAL.0.get();
         let pointer = if let Some(pointer) = *slot {
@@ -180,8 +202,10 @@ pub fn initialize(hypervisor_type: HypervisorType) -> Result<(), i32> {
                 .write(SystemPlatform::construct(nonzero(PLATFORM))?);
             (*raw).fields |= PFM;
         }
-        ptr::addr_of_mut!((*manager).hypervisor_type).write(hypervisor_type);
+        ptr::addr_of_mut!((*manager).hypervisor_type).write(detection.kind);
+        ptr::addr_of_mut!((*manager).passthru_capable).write(detection.allows_passthru());
         (*raw).phase = Phase::Ready;
+        PASSTHRU_CAPABLE.store(detection.allows_passthru(), Ordering::Release);
         Ok(())
     }
 }
@@ -192,6 +216,8 @@ pub fn initialize(hypervisor_type: HypervisorType) -> Result<(), i32> {
 /// teardown before entering that closing phase, preserving cleanup access.
 pub fn with<R>(callback: impl FnOnce(&mut Manager) -> Result<R, i32>) -> Result<R, i32> {
     let _lock = Lock::acquire()?;
+    // SAFETY: `_lock` holds the exclusive C module-lifetime mutex; `Phase::Ready` ensures all
+    // fields of `Manager` are initialized and no concurrent borrow or teardown can race `callback`.
     unsafe {
         let pointer = (*GLOBAL.0.get()).ok_or(-19)?;
         if pointer.as_ref().phase != Phase::Ready {
@@ -204,6 +230,10 @@ pub fn with<R>(callback: impl FnOnce(&mut Manager) -> Result<R, i32>) -> Result<
 /// child on failure. Parent must not unload module code until this succeeds.
 pub fn shutdown() -> Result<(), i32> {
     let _lock = Lock::acquire()?;
+    // SAFETY: `_lock` holds the exclusive C module-lifetime mutex; live/pending instances and
+    // external architecture references are rejected before transitioning to `Phase::Closing`,
+    // each field bit in `(*raw).fields` is closed and dropped in place at most once, and
+    // `nv_rs_clock_store_free` frees the `Stored` allocation before clearing `*slot`.
     unsafe {
         let slot = &mut *GLOBAL.0.get();
         let Some(pointer) = *slot else {
@@ -222,6 +252,7 @@ pub fn shutdown() -> Result<(), i32> {
             return Err(-16);
         }
         (*raw).phase = Phase::Closing;
+        PASSTHRU_CAPABLE.store(false, Ordering::Release);
         if (*raw).fields & PFM != 0 {
             (*manager).platform.close()?;
             ptr::drop_in_place(ptr::addr_of_mut!((*manager).platform));

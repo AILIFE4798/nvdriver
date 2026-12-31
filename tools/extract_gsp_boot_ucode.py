@@ -339,6 +339,13 @@ CHIPS = {
         "bootloader_image_stored": True,  # not deflated, unlike the older chips'
         "fmc": "kgspBinArchiveGspRmFmcGfwProdSigned_GB202",
     },
+    "gb20b": {
+        "bootloader": "kgspBinArchiveGspRmBoot_GB20B",
+        "bootloader_image_stored": True,
+        "fmc": "kgspBinArchiveGspRmFmcGfwProdSigned_GB20B",
+        "fmc_sig_size": 384,  # RSA-3K signature on GB20B/GB20C
+        "fmc_pkey_size": 384,  # RSA-3K public key on GB20B/GB20C
+    },
 }
 
 
@@ -387,7 +394,12 @@ def extract_chip_from_parsed(
             )
     if "fmc" in spec:
         sections = {}
-        for name, (label, size) in FMC_SECTIONS.items():
+        for name, (label, default_size) in FMC_SECTIONS.items():
+            size = default_size
+            if name == "signature" and "fmc_sig_size" in spec:
+                size = spec["fmc_sig_size"]
+            elif name == "publickey" and "fmc_pkey_size" in spec:
+                size = spec["fmc_pkey_size"]
             sym = f"{spec['fmc']}_BINDATA_LABEL_{label}_data"
             # all four are stored uncompressed (the image is what `hash` and `signature` cover)
             sections[name] = read_bindata(data, rodata_off, rodata_size, syms, sym, False, expected_len=size)

@@ -9,6 +9,8 @@ go to the **Security** tab of this repository and click **Report a vulnerability
 (or open https://github.com/nvdriver/nvdriver/security/advisories/new directly).
 Your report stays private between you and the maintainers until a fix is ready.
 
+Maintainers: see the [private security response runbook](docs/security-process.md).
+
 If private vulnerability reporting is unavailable for any reason, reach out to a
 maintainer privately instead of posting details in a public issue or PR.
 

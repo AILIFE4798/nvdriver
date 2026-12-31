@@ -34,7 +34,8 @@
 //! `T *` members.
 
 use super::gsp_rpc::GspAbiVersion;
-use crate::rmapi::escape;
+use crate::le::idx;
+use crate::rmapi::{escape, status};
 
 /// Every control the RM of 620.73.04 exports (the NVOC method tables, `generated/g_*_nvoc.c`)
 /// whose parameter struct holds an `NvP64`, directly or in a nested struct or union, less the
@@ -180,6 +181,39 @@ pub const POINTER_CONTROLS: [u32; 13] = [
     0x2080_1802, // NV2080_CTRL_CMD_BUS_GET_INFO
 ];
 
+pub const SET_MSA_PROPERTIES: u32 = 0x0073_136a;
+pub(crate) const MSA_DEBUG_BYTES: usize = 26;
+
+pub(crate) fn msa_debug_ptr(params: &[u8]) -> Option<u64> {
+    (params.len() == 64).then(|| idx::u64(params, 56))
+}
+
+/// Send even a disabled MSA override. Only the optional debug values come back to V1.
+/// [S] rmapi_deprecated_control.c:658–735, [D] _nv012972rm.
+#[inline(never)]
+pub fn set_msa_properties(
+    params: &[u8],
+    debug: &mut [u8],
+    control: impl FnOnce(u32, &mut [u8]) -> u32,
+) -> u32 {
+    let Some(ptr) = msa_debug_ptr(params) else {
+        return status::INVALID_ARGUMENT.0;
+    };
+    let expected = if ptr == 0 { 0 } else { MSA_DEBUG_BYTES };
+    if debug.len() != expected {
+        return status::INVALID_ARGUMENT.0;
+    }
+    let mut v2 = [0u8; 80];
+    idx::copy(&mut v2[..52], params);
+    v2[52] = u8::from(ptr != 0);
+    idx::copy(&mut v2[54..], debug);
+    let st = control(crate::rmapi::ctrl_ext9::CMD_DISP73_1381, &mut v2);
+    if st == 0 {
+        idx::copy(debug, &v2[54..]);
+    }
+    st
+}
+
 /// Whether the parameters of `cmd` hold a user pointer under `abi` that stock of that release
 /// does not send to GSP-RM flat, or stock never sends it flat for another reason:
 /// [`NVP64_CONTROLS_620`] or [`NVP64_CONTROLS_580`], and [`POINTER_CONTROLS`]. False for the three
@@ -198,6 +232,16 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
     !holds_user_pointer(abi, cmd)
 }
 
+/// The ROUTE_TO_PHYSICAL controls stock forwards flat although they hold an `NvP64` (module doc).
+pub const FLAT_NVP64_CONTROLS: [u32; 3] = [0x5080_0101, 0x5080_0104, 0xb06f_010d];
+
+/// Whether a VF guest's control `cmd` may go to GSP-RM as its flat block under `abi`: only when it
+/// holds no `NvP64` at all. The PF's flat exceptions are refused too, since stock copies their
+/// buffer in first and the VF mediator converts no pointer.
+pub fn vf_forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
+    forwards_flat(abi, cmd) && !FLAT_NVP64_CONTROLS.contains(&cmd)
+}
+
 /// The check `gsp_bringup::forward_escape` makes before it forwards an escape: whether the escape
 /// `escape` with the top-level block `top` may go to GSP-RM flat under `abi`. Only
 /// `NV_ESC_RM_CONTROL` with a full `NVOS54_PARAMETERS` block (0x20 bytes, the command at +8) is
@@ -213,7 +257,7 @@ pub fn escape_forwards_flat(abi: GspAbiVersion, escape: u32, top: &[u8]) -> bool
     if escape != escape::RM_CONTROL || top.len() < 0x20 {
         return true;
     }
-    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+    let cmd = crate::le::idx::u32(top, 8);
     !crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) && forwards_flat(abi, cmd)
 }
 

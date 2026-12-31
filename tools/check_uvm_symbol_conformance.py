@@ -20,25 +20,30 @@ same check can run against a locally built stock module set.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import argparse
 import json
 import os
-import re
-import shutil
-import struct
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
-from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
+import bridge_modversions as bm  # noqa: E402
+from bridge_modversions import (  # noqa: E402
+    MODVERSION_SECTION_NAMES,
+    VERSION_MK,
+    find_tool,
+    parse_symvers,
+    parse_versions_section,
+    read_extended_modversions,
+    read_reference_driver_version,
+    read_section_bytes,
+    run,
+    uncompressed_ko,
+)
 import stock_abi  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION_MK = ROOT / "version.mk"
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
 NVIDIA_RS_KO = ROOT / "kernel-open/nvidia_rs.ko"
 NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
@@ -46,6 +51,7 @@ BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
 REQUIRED_BRIDGE_HELPERS = frozenset({
+    "nv_rs_uvm_iface_abi_word",
     "nv_rs_uvm_iface_filter_live_channels",
     "nv_rs_uvm_iface_release_session_completions",
     "nv_rs_uvm_iface_retain_channel_pages",
@@ -61,6 +67,12 @@ R620_ACCESS_BITS_SYMBOLS = frozenset({
     "nvUvmInterfaceAccessBitsBufFree",
     "nvUvmInterfaceAccessBitsDump",
 })
+# Only 580 stock UVM imports these. A 620 bridge leaves them out, so the module loader refuses a 580
+# stock UVM there, which would read and write the smaller 580 structures.
+R580_ONLY_SYMBOLS = frozenset({
+    "nvUvmInterfaceDeRegisterUvmOps",
+    "nvUvmInterfaceRegisterUvmCallbacks",
+})
 R620_ACCESS_BITS_HANDLERS = (
     "nv_rs_uvm_iface_access_bits_buf_alloc",
     "nv_rs_uvm_iface_access_bits_buf_free",
@@ -68,161 +80,25 @@ R620_ACCESS_BITS_HANDLERS = (
 )
 
 
-def find_tool(name: str) -> str:
-    return shutil.which(name) or f"/sbin/{name}"
-
-
-def run(*args: str) -> str:
-    return subprocess.check_output(args, text=True)
-
-
-@contextmanager
-def uncompressed_ko(path: Path) -> Iterator[Path]:
-    suffix = path.suffix
-    if suffix not in (".zst", ".xz", ".gz"):
-        yield path
-        return
-    cmd = {".zst": ["zstd", "-dc"], ".xz": ["xz", "-dc"], ".gz": ["gzip", "-dc"]}[suffix]
-    with tempfile.TemporaryDirectory(prefix="nvrs-ko-") as tmpdir:
-        out = Path(tmpdir) / path.stem
-        out.write_bytes(subprocess.check_output(cmd + [str(path)]))
-        yield out
-
-
 def parse_elf_symbols(path: Path) -> tuple[set[str], set[str]]:
-    defined: set[str] = set()
-    undefined: set[str] = set()
-    with uncompressed_ko(path) as ko:
-        for line in run("readelf", "-sW", str(ko)).splitlines():
-            parts = line.split()
-            if len(parts) < 8 or not parts[0].endswith(":"):
-                continue
-            bind, ndx, name = parts[4], parts[6], parts[7]
-            if ndx == "UND":
-                undefined.add(name)
-            elif bind == "GLOBAL":
-                defined.add(name)
-    return defined, undefined
-
-
-MODVERSION_SECTION_NAMES = frozenset({
-    "__versions",
-    "__version_ext_crcs",
-    "__version_ext_names",
-})
-_SECTION_HEADER_RE = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)")
+    return bm.parse_elf_symbols(path, run_fn=run, uncompressed_ko_fn=uncompressed_ko)
 
 
 def has_modversions_section(ko_path: Path) -> bool:
-    for line in run("readelf", "-SW", str(ko_path)).splitlines():
-        m = _SECTION_HEADER_RE.match(line)
-        if m and m.group(1) in MODVERSION_SECTION_NAMES:
-            return True
-    return False
-
-
-def read_reference_driver_version(path: Path = VERSION_MK) -> str:
-    if not path.exists():
-        return ""
-    for line in path.read_text().splitlines():
-        if line.startswith("REFERENCE_DRIVER_VERSION"):
-            _, _, value = line.partition(":=")
-            if not value:
-                _, _, value = line.partition("=")
-            return value.strip()
-    return ""
-
-
-_SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
-
-
-# struct modversion_info { unsigned long crc; char name[MODULE_NAME_LEN - sizeof(unsigned long)]; }
-_MODULE_NAME_LEN = 64
-_ULONG_SIZE = struct.calcsize("N")
-
-
-def _parse_compact_versions(data: bytes) -> dict[str, str] | None:
-    """Variable-length {u32 len; u32 crc; char name[]} records, or None if absent."""
-    out: dict[str, str] = {}
-    offset = 0
-    while offset < len(data):
-        if data[offset:] == b"\0" * (len(data) - offset):
-            break
-        if offset + 8 > len(data):
-            return None
-        length, crc = struct.unpack_from("<II", data, offset)
-        if length < 9 or offset + length > len(data):
-            return None
-        name = data[offset + 8 : offset + length].split(b"\0")[0].decode("ascii", "replace")
-        if not _SYMBOL_NAME_RE.match(name):
-            return None
-        out[name] = f"0x{crc:08x}"
-        offset += length
-    return out or None
-
-
-def parse_versions_section(data: bytes) -> dict[str, str]:
-    """symbol -> CRC from a __versions section.
-
-    `modprobe --dump-modversions` only understands the fixed-layout records older kernels
-    emit: struct modversion_info is MODULE_NAME_LEN bytes, an unsigned long CRC followed by
-    the name padded to the rest. Kernels that moved to compact records store variable-length
-    {u32 len; u32 crc; char name[]} entries and kmod rejects the whole section with EINVAL,
-    so read both layouts here.
-    """
-    compact = _parse_compact_versions(data)
-    if compact is not None:
-        return compact
-    out: dict[str, str] = {}
-    for index in range(0, len(data) - len(data) % _MODULE_NAME_LEN, _MODULE_NAME_LEN):
-        crc = int.from_bytes(data[index : index + _ULONG_SIZE], "little") & 0xFFFFFFFF
-        name = data[index + _ULONG_SIZE : index + _MODULE_NAME_LEN]
-        name = name.split(b"\0")[0].decode("ascii", "replace")
-        if name:
-            out[name] = f"0x{crc:08x}"
-    return out
+    return bm.has_modversions_section(ko_path, run_fn=run)
 
 
 def parse_modversions(path: Path) -> dict[str, str] | None:
-    """Return imported symbol CRCs, or None if CONFIG_MODVERSIONS is off."""
-    out: dict[str, str] = {}
-    modprobe_bin = find_tool("modprobe")
-    with uncompressed_ko(path) as ko:
-        # Basic records omit long names even when kmod reports a successful dump.
-        extended = read_extended_modversions(ko)
-        if extended is not None:
-            return extended
-        proc = subprocess.run(
-            [modprobe_bin, "--dump-modversions", str(ko)],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            if not has_modversions_section(ko):
-                return None
-            section = read_section_bytes(ko, "__versions")
-            parsed = parse_versions_section(section) if section else {}
-            if parsed:
-                return parsed
-            if proc.stderr:
-                print(proc.stderr, file=sys.stderr, end="")
-            raise subprocess.CalledProcessError(
-                proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
-            )
-        for line in proc.stdout.splitlines():
-            parts = line.split()
-            if len(parts) == 2:
-                out[parts[1]] = parts[0]
-    return out
-
-
-def parse_symvers(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for line in path.read_text().splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            out[parts[1]] = parts[0]
-    return out
+    return bm.parse_modversions(
+        path,
+        find_tool_fn=find_tool,
+        uncompressed_ko_fn=uncompressed_ko,
+        read_extended_fn=read_extended_modversions,
+        has_modversions_fn=has_modversions_section,
+        read_section_fn=read_section_bytes,
+        parse_versions_fn=parse_versions_section,
+        subprocess_run_fn=subprocess.run,
+    )
 
 
 def evaluate_conformance(
@@ -315,6 +191,8 @@ def evaluate_conformance(
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
         "all_stock_uvm_modversions_crcs_match": (not modversions_mismatch) and not unexpected_crc_mismatches,
     }
+    if expected_symbol_count >= 79:
+        exact_checks["r580_only_symbols_not_exported"] = not R580_ONLY_SYMBOLS.intersection(bridge_symvers)
     internal_checks = {
         "all_expected_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == expected_backing_count
@@ -359,13 +237,7 @@ def evaluate_conformance(
 
 
 def stock_module(explicit: str | None, env: str, module: str) -> Path:
-    """Locate a stock module: explicit path, environment override, or modinfo."""
-    if explicit:
-        return Path(explicit)
-    from_env = os.environ.get(env)
-    if from_env:
-        return Path(from_env)
-    return Path(run(find_tool("modinfo"), "-n", module).strip())
+    return stock_abi.stock_module(explicit, env, module, run=run, find_tool=find_tool)
 
 
 def main() -> int:

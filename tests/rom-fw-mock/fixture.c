@@ -49,6 +49,7 @@ int nv_rs_pci_write32(struct nv_rs_pci *pci,u64 offset,u32 value)
 #include "../../kernel-open/nvidia/rom_fw_adapter.c"
 #undef lookup
 #define NV_RS_ROM_ACPI_HOST_FIXTURE
+#define NV_RS_PCI_HOST_FIXTURE
 #include "../../kernel-open/nvidia/rom_acpi_adapter.c"
 #undef kfree
 _Static_assert(sizeof(struct nv_rs_rom_fw_spec)==40,"create layout");

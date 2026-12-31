@@ -33,10 +33,14 @@ fn stock_controls_are_known_with_matching_sizes() {
         .map(|r| r[0].clone())
         .collect();
     let mut found = BTreeSet::new();
+    let mut saw_success = false;
     for r in rows("controls.tsv") {
         if hex(&r[2]) != 0 {
             continue;
         }
+        let count = r[3].parse::<u64>().expect("invalid control count");
+        assert!(count > 0, "control {} has zero occurrences", r[0]);
+        saw_success = true;
         let (cmd, size): (u32, u32) = (hex(&r[0]), r[1].parse().unwrap());
         let problem = if control_size_matches(cmd, size) {
             None
@@ -54,6 +58,7 @@ fn stock_controls_are_known_with_matching_sizes() {
             eprintln!("{problem}");
         }
     }
+    assert!(saw_success, "controls.tsv has no successful controls");
     let new: Vec<_> = found.difference(&known).collect();
     let stale: Vec<_> = known.difference(&found).collect();
     assert!(

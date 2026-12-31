@@ -19,7 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from rmapi_binary_emulator import Emulator, ORIGINAL, read_elf64_section  # noqa: E402
+import rmapi_binary_emulator as rbe  # noqa: E402
+from rmapi_binary_emulator import Emulator, read_original_section  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +402,7 @@ def check_disp_system_caps_unicorn(emu: Emulator) -> dict:
         [0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1],
     ]
     for vec in vectors:
-        for off, val in zip(offsets, vec):
+        for off, val in zip(offsets, vec):  # noqa: B905 (Python 3.9)
             emu.wb(objdisp + off, val)
         emu.write(out_caps, b"\x00\x00")
         emu.call("_nv023264rm", 0, objdisp, out_caps, 0)
@@ -552,7 +553,7 @@ def check_sor_head_ihub_regs_unicorn(emu: Emulator) -> dict:
 def check_rodata_class_db_and_nv0073_table() -> dict:
     """Verify `.rodata` per-chip display class tables and `NV0073` ctrl table sizes."""
     diffs = []
-    rodata = read_elf64_section(ORIGINAL, ".rodata")
+    rodata = read_original_section(".rodata")
 
     # Verify all 15 NV0073 control IDs & exact parameter sizes in .rodata+0x4d984e0
     found_ctrls: dict[int, int] = {}
@@ -665,7 +666,7 @@ def check_rm_kernel_rmapi_op_dispatch_unicorn(emu: Emulator) -> dict:
 def stock_drm_include_root() -> Path:
     override = os.environ.get("STOCK_NVIDIA_SRC")
     candidates = [Path(override).expanduser()] if override else [
-        ORIGINAL.parent.parent,
+        rbe.ORIGINAL.parent.parent,
         Path("/usr/src/nvidia-580.178.04"),
         Path("/usr/src/nvidia-srv-580.178.04"),
     ]
@@ -721,9 +722,10 @@ int main(void) {
         src.write_text(c_src)
         subprocess.check_call(
             ["gcc", "-O2", "-I", str(ROOT), "-I", str(stock_drm_include_root()),
-             "-I", "/usr/include/libdrm", str(src), "-o", str(exe)]
+             "-I", "/usr/include/libdrm", str(src), "-o", str(exe)],
+            timeout=120,
         )
-        out = subprocess.check_output([str(exe)], text=True)
+        out = subprocess.check_output([str(exe)], text=True, timeout=30)
     got = dict(line.split("=", 1) for line in out.strip().splitlines())
     for k, v in expected.items():
         if got.get(k) != v:

@@ -56,7 +56,7 @@ nvidia_egl_vendor_json() {
 run_gl_egl_gbm_probe() {
     local out vendor_json
     vendor_json="$(nvidia_egl_vendor_json)"
-    local node gles_line
+    local node pixel_line pixel_pattern gles_line
     node="$(find_nvidia_render_node)" && [ -e "${node}" ] || {
         echo "error: NVIDIA DRM render node not found" >&2
         return 1
@@ -66,9 +66,13 @@ run_gl_egl_gbm_probe() {
         timeout -k 2 15 "${PROBE}" "${node}"
     )" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}" || return 1
-    # a pixel match alone does not say which GPU rendered it: the probe's gles_result line carries the renderer
-    gles_line="$(grep -E '^gles_result=' <<<"${out}" | head -n 1 || true)"
+    # Match pixel_matches_expected() in desktop_gl_vk_probe.c and require the entire 64x64 readback.
+    pixel_pattern='^gl_pixel=6[0-8],(12[4-9]|13[0-2]),(18[89]|19[0-6]),25[0-5] gl_pixels_matched=4096/4096$'
+    pixel_line="$(grep '^gl_pixel=' <<<"${out}")" || return 1
+    [[ "$pixel_line" =~ $pixel_pattern ]] || return 1
+    # A single GBM run reports one renderer. Reject conflicting or repeated results.
+    gles_line="$(grep '^gles_result=' <<<"${out}" || true)"
+    [[ "$gles_line" != *$'\n'* ]] || return 1
     [ -n "${gles_line}" ] || { echo "error: probe printed no gles_result (rebuild ${PROBE})" >&2; return 1; }
     # match the pattern against the renderer name only (an anchored pattern such as ^NVIDIA must work as it does for Vulkan)
     grep -qE '^gles_result=PASS renderer=' <<<"${gles_line}" &&
@@ -82,29 +86,43 @@ REQUIRE_VAAPI="${REQUIRE_VAAPI:-0}"
 REQUIRE_AUDIO_ELD="${REQUIRE_AUDIO_ELD:-0}"
 
 find_nvidia_drm_card() {
-    if [ -n "${EXPECTED_DRM_CARD:-}" ]; then
-        printf '%s\n' "${EXPECTED_DRM_CARD}"
-        return 0
+    find_nvidia_drm_device card
+}
+
+find_nvidia_drm_device() {
+    local want="$1" card base vendor first="" rnode requested=""
+    if [ -n "${EXPECTED_RENDER_NODE:-}" ]; then
+        # Match the character device number, including through /dev/dri/by-path links.
+        [ -c "$EXPECTED_RENDER_NODE" ] || return 1
+        # Older GNU stat supports the hexadecimal device fields but not %Hr and %Lr.
+        requested="$(stat -Lc '%t:%T' -- "$EXPECTED_RENDER_NODE")" || return 1
+        [[ "$requested" =~ ^([0-9a-fA-F]{1,8}):([0-9a-fA-F]{1,8})$ ]] || return 1
+        requested="$((16#${BASH_REMATCH[1]})):$((16#${BASH_REMATCH[2]}))"
     fi
-    # one card for the mode check AND the render probes: the first NVIDIA card with a render node, else the first NVIDIA card
-    local card base vendor first=""
     for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
         [ -e "$card" ] || continue
-        base="$(basename -- "$card")"
-        case "$base" in
-            card*-*) continue ;;
-        esac
-        vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
-        if [ "${vendor,,}" = "0x10de" ]; then
-            [ -n "${first}" ] || first="${base}"
-            if compgen -G "${card}/device/drm/renderD*" >/dev/null; then
-                printf '%s\n' "$base"
-                return 0
+        base="${card##*/}"
+        [[ "$base" =~ ^card[0-9]+$ ]] || continue
+        [ -z "${EXPECTED_DRM_CARD:-}" ] || [ "$base" = "$EXPECTED_DRM_CARD" ] || continue
+        vendor="$(cat "$card/device/vendor" 2>/dev/null)" || continue
+        [ "${vendor,,}" = "0x10de" ] || continue
+        [ -n "$first" ] || first="$base"
+        for rnode in "$card/device/drm"/renderD*; do
+            [ -e "$rnode" ] || continue
+            if [ -n "$requested" ]; then
+                grep -qxF -- "$requested" "$rnode/dev" 2>/dev/null || continue
             fi
-        fi
+            if [ "$want" = card ]; then
+                printf '%s\n' "$base"
+            else
+                printf '%s\n' "${EXPECTED_RENDER_NODE:-/dev/dri/${rnode##*/}}"
+            fi
+            return 0
+        done
     done
-    [ -n "${first}" ] || return 1
-    printf '%s\n' "${first}"
+    # A display-only card still supports mode checks unless a render node was requested.
+    [[ "$want" == card && -z "$requested" && -n "$first" ]] || return 1
+    printf '%s\n' "$first"
 }
 
 nvidia_card_count() {
@@ -133,6 +151,22 @@ check_one_card() {
     fi
     check "$@"
 }
+# GNOME is the default. For Hyprland run from the logged-in session and optionally
+# supply a known-good layout. See tools/check_hyprland_outputs.py --help.
+desktop_process_running() {
+    pgrep -x "$1" >/dev/null
+}
+
+run_hyprland_outputs() {
+    local monitors
+    local args=()
+    if [ -n "${EXPECTED_HYPRLAND_LAYOUT:-}" ]; then
+        args=(--expect "${EXPECTED_HYPRLAND_LAYOUT}")
+    fi
+    monitors="$(timeout -k 2 5 hyprctl -j monitors)" || return $?
+    python3 "${REPO_ROOT}/tools/check_hyprland_outputs.py" "${args[@]}" <<<"${monitors}"
+}
+
 run_connected_mode_probe() {
     local card
     card="$(find_nvidia_drm_card)" || return 1
@@ -145,13 +179,33 @@ run_connected_mode_probe() {
 }
 
 extract_vulkan_device_names() {
+    # The loader version and another GPU's capabilities say nothing about
+    # the matched physical device. Keep all three fields in one GPU block.
     awk '
-        /^Devices:/ { in_dev = 1; next }
-        in_dev && /^[A-Za-z]/ && !/^GPU[0-9]+:/ { in_dev = 0 }
-        in_dev && /^[[:space:]]*deviceName[[:space:]]*=/ {
-            sub(/^[^=]*=[[:space:]]*/, "")
-            print
+        function finish(    v) {
+            if (gpu && name != "" && vendor == "0x10de" &&
+                api ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {
+                split(api, v, "[.]")
+                if (v[1] + 0 > 1 || (v[1] + 0 == 1 && v[2] + 0 >= 4))
+                    print name
+            }
+            name = api = vendor = ""
+            gpu = 0
         }
+        /^Devices:/ { finish(); devices = 1; next }
+        devices && /^GPU[0-9]+:/ { finish(); gpu = 1; next }
+        /^[A-Za-z]/ { finish(); devices = 0 }
+        gpu && /^[[:space:]]*(apiVersion|vendorID|deviceName)[[:space:]]*=/ {
+            key = $0
+            sub(/[[:space:]]*=.*/, "", key)
+            sub(/^[[:space:]]*/, "", key)
+            sub(/^[^=]*=[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            if (key == "apiVersion") api = $0
+            if (key == "vendorID") vendor = tolower($0)
+            if (key == "deviceName") name = $0
+        }
+        END { finish() }
     '
 }
 
@@ -159,7 +213,8 @@ run_vulkan_probe() {
     local out devices
     out="$(timeout -k 2 15 vulkaninfo --summary 2>/dev/null)" || return $?
     printf '%s\n' "${out}" >&2
-    devices="$(extract_vulkan_device_names <<<"${out}")"
+    devices="$(extract_vulkan_device_names <<<"${out}")" || return 1
+    [ -n "${devices}" ] || return 1
     grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${devices}"
 }
 
@@ -178,18 +233,7 @@ has_nvidia_vaapi_backend() {
 }
 
 find_nvidia_render_node() {
-    if [ -n "${EXPECTED_RENDER_NODE:-}" ]; then
-        printf '%s\n' "${EXPECTED_RENDER_NODE}"
-        return 0
-    fi
-    local card rnode
-    card="$(find_nvidia_drm_card)" || return 1
-    for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
-        [ -e "$rnode" ] || continue
-        printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
-        return 0
-    done
-    return 1
+    find_nvidia_drm_device render
 }
 
 driver_health_ok() {
@@ -205,21 +249,50 @@ driver_health_ok() {
 
 run_vaapi_probe() {
     local render_node="$1" out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}")" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
+    # vainfo lists one profile/entrypoint pair per row. An encoder alone
+    # cannot establish decode support, nor can a VLD row for another codec.
+    grep -qxE '[[:space:]]*VAProfile(H264|HEVC|AV1Profile)[[:alnum:]_]+[[:space:]]*:[[:space:]]*VAEntrypointVLD[[:space:]]*' <<<"${out}"
 }
 
 run_hda_eld_probe() {
-    local f
-    for f in "${ASOUND_PROC_ROOT:-/proc/asound}"/card*/eld#*; do
+    local gpu audio f card device eld line monitor
+    # Match the selected DRM function to its sibling HDA controller.
+    # ALSA card numbers have no relationship to DRM card numbers.
+    [ -n "${NV_DRM_CARD:-}" ] || return 1
+    gpu="$(realpath -e -- "${DRM_SYSFS_ROOT}/${NV_DRM_CARD}/device")" || return 1
+    [[ ${gpu##*/} =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.0$ ]] || return 1
+    audio="${gpu%.*}.1"
+    for f in "${ASOUND_PROC_ROOT:-/proc/asound}"/card[0-9]*/eld#*; do
         [ -r "$f" ] || continue
-        if grep -qE '^monitor_present[[:space:]]+1$' "$f" &&
-           grep -qE '^eld_valid[[:space:]]+1$' "$f"; then
-            grep -E '^(monitor_present|eld_valid|monitor_name|connection_type|sad0_rates)' "$f" >&2 || true
+        card="${f%/*}"
+        device="${SOUND_SYSFS_ROOT:-/sys/class/sound}/${card##*/}/device"
+        [[ "$device" -ef "$audio" ]] || continue
+        eld="$(cat -- "$f")" || continue
+        # The function may have gone away and its ALSA index been reused.
+        [[ "$device" -ef "$audio" ]] || continue
+        if grep -qE '^monitor_present[[:space:]]+1$' <<<"$eld" &&
+           grep -qE '^eld_valid[[:space:]]+1$' <<<"$eld"; then
+            if [ -n "${EXPECTED_AUDIO_MONITOR:-}" ]; then
+                monitor=""
+                # Trim field padding while preserving embedded whitespace.
+                while IFS= read -r line; do
+                    if [[ "$line" == monitor_name[[:space:]]* ]]; then
+                        monitor="${line#monitor_name}"
+                        monitor="${monitor#"${monitor%%[![:space:]]*}"}"
+                        monitor="${monitor%"${monitor##*[![:space:]]}"}"
+                    fi
+                done <<<"$eld"
+                [ "$monitor" = "$EXPECTED_AUDIO_MONITOR" ] || continue
+            fi
+            grep -E '^(monitor_present|eld_valid|monitor_name|connection_type|sad0_rates)' <<<"$eld" >&2 || true
             return 0
         fi
     done
+    if [ -n "${EXPECTED_AUDIO_MONITOR:-}" ]; then
+        printf 'error: no valid ELD for monitor %s on %s\n' "$EXPECTED_AUDIO_MONITOR" "$NV_DRM_CARD" >&2
+    fi
     return 1
 }
 
@@ -245,6 +318,8 @@ check "nvidia_rs_loaded" bash -c "lsmod | grep -q '^nvidia_rs '"
 echo "=== 2. Physical DRM connectors ==="
 NV_DRM_CARD="$(find_nvidia_drm_card || true)"
 if [ -n "${NV_DRM_CARD}" ]; then
+    # Keep later render lookups on the card selected for connector and audio checks.
+    EXPECTED_DRM_CARD="$NV_DRM_CARD"
     for c in "${DRM_SYSFS_ROOT}/${NV_DRM_CARD}"-*/status; do
         [ -e "$c" ] || continue
         d="$(dirname "$c")"
@@ -255,11 +330,26 @@ else
 fi
 check "connected_mode_present" run_connected_mode_probe
 
-echo "=== 3. GDM / GNOME Shell / Wayland health ==="
-ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Xwayland' || true
-check "gnome_shell_running" pgrep -x gnome-shell >/dev/null
-check "xwayland_running" pgrep -x Xwayland >/dev/null
-check "zero_lock_front_buffer_err" check_log_absent 'Failed to lock front buffer' journalctl -b -t gnome-shell --no-pager
+echo "=== 3. Compositor and Xwayland health ==="
+ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Hyprland|Xwayland' || true
+case "${DESKTOP_COMPOSITOR:-gnome}" in
+    gnome)
+        if [ -n "${EXPECTED_HYPRLAND_LAYOUT:-}" ]; then
+            echo "error: EXPECTED_HYPRLAND_LAYOUT requires DESKTOP_COMPOSITOR=hyprland" >&2
+            exit 2
+        fi
+        check "gnome_shell_running" desktop_process_running gnome-shell
+        check "zero_lock_front_buffer_err" check_log_absent 'Failed to lock front buffer' journalctl -b -t gnome-shell --no-pager
+        ;;
+    hyprland)
+        check "hyprland_outputs" run_hyprland_outputs
+        ;;
+    *)
+        echo "error: DESKTOP_COMPOSITOR must be gnome or hyprland" >&2
+        exit 2
+        ;;
+esac
+check "xwayland_running" desktop_process_running Xwayland
 check "zero_flip_timeouts" check_log_absent 'Flip event timeout' dmesg
 check "zero_rm_3d06_0x3b" check_log_absent 'cmd=0x3d06 status=0x3b' dmesg
 
@@ -269,6 +359,18 @@ if [ -x "${PROBE}" ]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
     echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
+fi
+
+# Opt in from the logged-in session with CHECK_GLX=1. A working EGL
+# render node and an Xwayland process do not establish direct GLX.
+run_glx_probe() {
+    local renderer
+    renderer="$(timeout -k 2 15 python3 "$REPO_ROOT/tools/probe_desktop_glx.py")" || return $?
+    printf 'GLX renderer=%s\n' "$renderer" >&2
+    grep -qE -- "$EXPECTED_GPU_PATTERN" <<<"$renderer"
+}
+if [ "${CHECK_GLX:-0}" = 1 ]; then
+    check_one_card --gpu "glx_render" run_glx_probe
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="
@@ -330,6 +432,8 @@ gl.glVertexAttribPointer.argtypes = [c_uint, c_int, c_uint, c_ubyte, c_int, c_vo
 gl.glUniform4f.argtypes = [c_int, c_float, c_float, c_float, c_float]
 gl.glDrawArrays.argtypes = [c_uint, c_int, c_int]
 gl.glFinish.argtypes = []
+gl.glDisable.argtypes = [c_uint]
+gl.glDisable.restype = None
 gl.glReadPixels.argtypes = [c_int, c_int, c_int, c_int, c_uint, c_uint, c_void_p]
 gl.glGetError.argtypes = []
 gl.glGetError.restype = c_uint
@@ -340,7 +444,8 @@ assert egl.eglInitialize(dpy, None, None)
 cfg_attr = (c_int * 15)(0x3033, 0x0001, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, 0x3038)
 cfg = c_void_p(); ncfg = c_int()
 assert egl.eglChooseConfig(dpy, cfg_attr, ctypes.byref(cfg), 1, ctypes.byref(ncfg)) and ncfg.value > 0
-surf = egl.eglCreatePbufferSurface(dpy, cfg, (c_int * 5)(0x3057, 64, 0x3056, 64, 0x3038))
+side = 64
+surf = egl.eglCreatePbufferSurface(dpy, cfg, (c_int * 5)(0x3057, side, 0x3056, side, 0x3038))
 assert surf
 ctx = egl.eglCreateContext(dpy, cfg, None, (c_int * 3)(0x3098, 2, 0x3038))
 assert ctx
@@ -354,23 +459,32 @@ want = os.environ["EXPECTED_GPU_PATTERN"]
 if subprocess.run(["grep", "-qE", "--", want], input=rend.encode(), check=False).returncode != 0:
     raise SystemExit(f"GL_RENDERER {rend!r} does not match {want!r}")
 
-def read_px():
-    px = (c_ubyte * 4)()
-    gl.glReadPixels(32, 32, 1, 1, 0x1908, 0x1401, px)
-    return list(px)
-
 def is_clear_px(px):
     return px[0] == 64 and 124 <= px[1] <= 132 and px[2] == 191 and px[3] == 255
 
-gl.glViewport(0, 0, 64, 64)
+def check_pixels(stage, *, green=False):
+    frame = (c_ubyte * (side * side * 4))()
+    # Zero is valid for red and blue after the green draw. Mark every byte unread.
+    ctypes.memset(frame, 0xAA, ctypes.sizeof(frame))
+    gl.glReadPixels(0, 0, side, side, 0x1908, 0x1401, frame)
+    for i in range(side * side):
+        px = frame[i * 4:i * 4 + 4]
+        matches = px == [0, 255, 0, 255] if green else is_clear_px(px)
+        if not matches:
+            raise AssertionError(f"{stage} unexpected pixel ({i % side},{i // side}): {px}")
+    # Keep reporting the center sample for existing log readers.
+    center = ((side // 2) * side + side // 2) * 4
+    return frame[center:center + 4]
+
+gl.glDisable(0x0BD0)  # GL_DITHER can vary the clear color across the surface.
+gl.glViewport(0, 0, side, side)
 gl.glClearColor(c_float(0.25), c_float(0.5), c_float(0.75), c_float(1.0))
 gl.glClearDepthf(c_float(0.5))
 gl.glClearStencil(0x5a)
 gl.glClear(0x4000 | 0x0100 | 0x0400)
 gl.glFinish()
-px = read_px()
+px = check_pixels("clear")
 print("depth_stencil_pixel=" + ",".join(str(x) for x in px))
-assert is_clear_px(px), f"unexpected clear pixel: {px}"
 
 def compile_shader(kind, src):
     sh = gl.glCreateShader(kind)
@@ -408,18 +522,17 @@ def draw_fullscreen(z_ndc, stencil_ref, r, g, b):
     gl.glVertexAttribPointer(loc_pos, 3, 0x1406, 0, 0, verts)
     gl.glDrawArrays(0x0004, 0, 3)
     gl.glFinish()
-    return read_px()
 
 # Depth fail (window z=0.75 > cleared 0.5) with matching stencil 0x5a must preserve clear color.
-px_dfail = draw_fullscreen(0.5, 0x5a, 1.0, 0.0, 0.0)
-assert is_clear_px(px_dfail), f"depth test failed to reject z=0.75 > 0.5: {px_dfail}"
+draw_fullscreen(0.5, 0x5a, 1.0, 0.0, 0.0)
+check_pixels("depth rejection")
 # Stencil fail (0x5b != cleared 0x5a) with passing depth (window z=0.25 < 0.5) must preserve clear color.
-px_sfail = draw_fullscreen(-0.5, 0x5b, 1.0, 0.0, 0.0)
-assert is_clear_px(px_sfail), f"stencil test failed to reject 0x5b != 0x5a: {px_sfail}"
+draw_fullscreen(-0.5, 0x5b, 1.0, 0.0, 0.0)
+check_pixels("stencil rejection")
 # Both depth (0.25 < 0.5) and stencil (0x5a == 0x5a) pass -> must write green.
-px_pass = draw_fullscreen(-0.5, 0x5a, 0.0, 1.0, 0.0)
+draw_fullscreen(-0.5, 0x5a, 0.0, 1.0, 0.0)
+px_pass = check_pixels("depth and stencil pass", green=True)
 print("depth_stencil_draw_pixel=" + ",".join(str(x) for x in px_pass))
-assert px_pass == [0, 255, 0, 255], f"depth+stencil pass draw failed: {px_pass}"
 assert gl.glGetError() == 0
 '
 
@@ -465,13 +578,16 @@ else
 fi
 
 echo "=== 5c. HDMI/DP audio ELD presence ==="
-if [ "${REQUIRE_AUDIO_ELD}" = "1" ]; then
+# REQUIRE_AUDIO_ELD=1 accepts any sink on the selected GPU. Set
+# EXPECTED_AUDIO_MONITOR to require a specific ALSA monitor_name instead.
+# Identically named displays cannot be distinguished. ELD does not prove playback.
+if [ "${REQUIRE_AUDIO_ELD}" = "1" ] || [ -n "${EXPECTED_AUDIO_MONITOR:-}" ]; then
     check "hda_hdmi_dp_eld_valid" run_hda_eld_probe
 else
-    echo "SKIP: HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 to require)"
+    echo "SKIP: HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 or EXPECTED_AUDIO_MONITOR)"
 fi
 
-echo "=== 6. CUDA coexistence while GDM/Wayland active ==="
+echo "=== 6. CUDA coexistence while the desktop is active ==="
 check_one_card --gpu "cuda_coexistence_h2d_d2h" env -u PYTHONOPTIMIZE timeout -k 2 15 python3 -c '
 import ctypes
 cu = ctypes.CDLL("libcuda.so.1")

@@ -43,12 +43,13 @@
 //! than one GPU in the broadcast loop (GPU+cac other than 0x20), and the
 //! Falcon reset branch for an engine without a configuration record
 //! (Falcon+544 clear) or without OBJMC.
+#[cfg(test)]
+use super::registers::RegisterIo;
 use super::{
-    clock_gating, falcon_imem,
+    clock_gating, falcon_dmem, falcon_imem,
     firmware_pack::{Pack, Record},
     firmware_signature,
     firmware_unpack::{self, Limits, Role, Workspace},
-    registers::RegisterIo,
 };
 use nv_rs_abi::NvStatus;
 
@@ -77,8 +78,6 @@ pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const NO_ENGINE: NvStatus = NvStatus(0x40);
 /// Status _nv046026rm returns when the VPR is still enabled after the run.
 pub const VPR_STILL_ENABLED: NvStatus = NvStatus(0x40);
-/// Status of the DMEM writer for an empty or unaligned transfer.
-pub const DMEM_ARGUMENT: NvStatus = NvStatus(0x1f);
 /// Bit of the Load flags that makes _nv046026rm skip the VPR check.
 pub const LOAD_FLAG_SKIP_VPR_CHECK: u32 = 0x20;
 /// Length of the OBJMC engine list.
@@ -107,14 +106,17 @@ pub const BOOTVEC: u32 = 0x104;
 pub const DMACTL: u32 = 0x10c;
 pub const HWCFG1: u32 = 0x12c;
 pub const CPUCTL_ALIAS: u32 = 0x130;
-pub const DMEMC: u32 = 0x1c0;
-pub const DMEMD: u32 = 0x1c4;
 /// Register relative to `Falcon::base2` that _nv028445rm ors 0x80 into.
 pub const BASE2_24: u32 = 0x24;
 
 pub const CPUCTL_STARTCPU: u32 = 2;
 pub const CPUCTL_HALTED: u32 = 0x10;
 pub const CPUCTL_ALIAS_EN: u32 = 0x40;
+
+/// A readable CPUCTL word that confirms the Falcon is halted.
+pub fn cpuctl_is_halted(word: u32) -> bool {
+    !super::bar0_poll::is_pri_fault_word(word) && word & CPUCTL_HALTED != 0
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -481,8 +483,9 @@ fn mc_reset<S: Io>(io: &mut S, listed: Option<u32>, enable: bool) -> Result<(), 
 }
 
 /// _nv055400rm: the condition _nv028785rm waits for.
-pub(super) fn scrub_done<S: Io>(io: &mut S, falcon: &Falcon) -> Result<bool, Error> {
-    Ok(rd(io, falcon, DMACTL)? & 6 == 0)
+pub(super) fn scrub_readback<S: Io>(io: &mut S, falcon: &Falcon) -> Result<(u32, bool), Error> {
+    let word = rd(io, falcon, DMACTL)?;
+    Ok((word, word & 6 == 0))
 }
 
 /// The two functions of the engine's interface vtable that _nv028467rm
@@ -519,11 +522,11 @@ pub(super) fn scrub_wait<S: Io>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> R
     let mailbox = rd(io, falcon, MAILBOX0)?;
     wr(io, falcon, MAILBOX0, mailbox)?;
     let mut timeout = io.timeout_start(0, 0)?;
-    while !scrub_done(io, falcon)? {
+    while !scrub_readback(io, falcon)?.1 {
         let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
         if status != NvStatus::OK {
             if status == TIMEOUT {
-                scrub_done(io, falcon)?;
+                scrub_readback(io, falcon)?;
             }
             break;
         }
@@ -615,20 +618,6 @@ pub fn falcon_slot_220<S: Io>(
     Ok(NvStatus::OK)
 }
 
-struct Relative<'a, S> {
-    io: &'a mut S,
-    base: u32,
-}
-
-impl<S: Io> RegisterIo for Relative<'_, S> {
-    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.io.read32(self.base.wrapping_add(offset))
-    }
-    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.io.write32(self.base.wrapping_add(offset), value)
-    }
-}
-
 /// _nv028523rm. An empty or unaligned transfer only logs in the original.
 pub(super) fn imem<S: Io>(
     io: &mut S,
@@ -637,7 +626,7 @@ pub(super) fn imem<S: Io>(
     transfer: falcon_imem::Transfer,
     max_words: u32,
 ) -> Result<(), Error> {
-    let mut relative = Relative {
+    let mut relative = falcon_imem::Relative {
         io,
         base: falcon.base,
     };
@@ -656,24 +645,14 @@ fn dmem<S: Io>(
     source: &[u8],
     bytes: u32,
 ) -> Result<NvStatus, Error> {
-    if bytes == 0 || destination & 3 != 0 {
-        return Ok(DMEM_ARGUMENT);
-    }
     let source = source.get(..bytes as usize).ok_or(Error::Layout)?;
-    wr(io, falcon, DMEMC, destination & 0xfffc | 0x0100_0000)?;
-    let (words, rest) = source.as_chunks::<4>();
-    for word in words {
-        wr(io, falcon, DMEMD, u32::from_le_bytes(*word))?;
-    }
-    if !rest.is_empty() {
-        let mut last = rd(io, falcon, DMEMD)?.to_le_bytes();
-        // Bytewise: a kernel build cannot call the compiler's copy routine.
-        for (destination, source) in last.iter_mut().zip(rest) {
-            *destination = core::hint::black_box(*source);
-        }
-        wr(io, falcon, DMEMD, u32::from_le_bytes(last))?;
-    }
-    Ok(NvStatus::OK)
+    falcon_dmem::write(
+        io,
+        falcon_dmem::Port::plain(falcon.base),
+        destination,
+        source,
+    )
+    .map_err(Error::Provider)
 }
 
 /// The tag 0x18, 0x19 or 0x1a record: nine dwords.
@@ -741,11 +720,7 @@ pub fn direct_load<S: Io>(
     let status = dmem(io, falcon, 0, data_source, data_bytes)?;
     wr(io, falcon, BOOTVEC, 0)?;
     // Falcon+1c8, _nv028764rm.
-    if rd(io, falcon, CPUCTL)? & CPUCTL_ALIAS_EN != 0 {
-        wr(io, falcon, CPUCTL_ALIAS, CPUCTL_STARTCPU)?;
-    } else {
-        wr(io, falcon, CPUCTL, CPUCTL_STARTCPU)?;
-    }
+    super::falcon_cpu::start(io, falcon.base)?;
     falcon_slot_220(io, falcon, inputs, true)?;
     Ok(status)
 }
@@ -826,14 +801,14 @@ pub(super) fn small<const N: usize>(
     }
     decode(record, buffer, bytes, workspace)?;
     let mut field = [0u8; N];
-    field.copy_from_slice(&buffer[..N]);
+    crate::le::idx::copy(&mut field, &buffer[..N]);
     Ok(field)
 }
 
 pub(super) fn words<const N: usize, const W: usize>(bytes: [u8; N]) -> [u32; W] {
     let mut out = [0u32; W];
     for (word, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *word = u32::from_le_bytes(*chunk);
+        *word = crate::le::idx::u32(chunk, 0);
     }
     out
 }
@@ -957,10 +932,7 @@ pub(super) fn prepare_tagged<'a>(
     let [patch_location] = words(small::<4>(&record(tags.location)?, workspace, buffer)?);
     let [patch_index] = words(small::<4>(&record(tags.index)?, workspace, buffer)?);
     let signature_bytes = record(tags.debug)?.header.decoded_size;
-    // Bytewise: a kernel build cannot call the compiler's fill routine.
-    for byte in signature_area.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(signature_area);
     let (debug_signature, production_signature) = signature_area.split_at_mut(MAX_SIGNATURE_BYTES);
     for (area, tag) in [&mut *debug_signature, &mut *production_signature]
         .into_iter()

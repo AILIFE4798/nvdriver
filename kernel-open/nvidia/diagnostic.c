@@ -22,6 +22,7 @@
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
+#include "nv-rs-profiles.h"
 extern u32 nv_rs_protocol_version(void);
 extern u64 nv_rs_gpu_capabilities(void);
 extern int nv_rs_event_selftest(void);
@@ -292,5 +293,7 @@ module_init(nvidia_rs_init);
 module_exit(nvidia_rs_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Clean-room Rust NVIDIA GPU driver (Maxwell-Blackwell)");
-MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
-MODULE_VERSION("0.3.2");
+MODULE_AUTHOR("nvdriver");
+MODULE_VERSION("0.5.0");
+/* The releases of the compiled-in driver profiles, for the desktop scripts (`modinfo -F nv_rs_profiles`). */
+MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES);

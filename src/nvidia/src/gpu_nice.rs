@@ -17,8 +17,8 @@ pub const MAX_TRACKED_PIDS: usize = 64;
 /// Maximum simultaneously tracked override-only PIDs (`active_tsgs == 0`), reserving at least
 /// `MAX_TRACKED_PIDS - MAX_OVERRIDE_ONLY_PIDS` slots for active GPU workloads.
 pub const MAX_OVERRIDE_ONLY_PIDS: usize = 16;
-/// Maximum simultaneously tracked active TSGs (`0xa06c`).
-pub const MAX_TRACKED_TSGS: usize = 256;
+/// Maximum simultaneously tracked active TSGs (`0xa06c`): as many as a GA10x GPU's kernel side keeps.
+pub const MAX_TRACKED_TSGS: usize = 512;
 /// Maximum simultaneously tracked channel handles across active TSGs: one per channel ID of a GPU.
 pub const MAX_TRACKED_CHANNELS: usize = 2048;
 /// Maximum runtime-configurable extra desktop/compositor comm names.
@@ -417,6 +417,76 @@ impl TsgSchedulePolicy {
         PreemptionHint {
             gfx: self.gfx_preempt_mode,
             compute: self.compute_preempt_mode,
+        }
+    }
+
+    /// GSP-RM fresh-TSG (`0xa06c`) hardware default interleave level across all supported
+    /// discrete GSP-RM branches (`580.178.04`, `615.71.09`, `620.73.04`, `620.85.02`, `621.73.07`):
+    ///
+    /// - **No allocation-parameter override exists in the `0xa06c` ABI**:
+    ///   `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (`src/common/sdk/nvidia/inc/nvos.h:2913-2923`,
+    ///   32 bytes) carries only `{hObjectError, hObjectEccError, hVASpace, engineType,
+    ///   bIsCallingContextVgpuPlugin, reserved, reserved2, internalFlags}` (where `internalFlags`
+    ///   carries only `TSG_ID_VALID`, `TSG_ID`, `GSP_OWNED` and is cleared before forwarding to
+    ///   GSP-RM per `kernel_channel_group_api.c:124-125,275-280`) — zero interleave fields.
+    /// - **Shared CPU-RM and GSP-RM (`RMCFG_FEATURE_PLATFORM_GSP`) constructor**:
+    ///   `kernel_channel_group_api.c` and `kernel_channel_group.c` compile into BOTH CPU-RM and
+    ///   GSP-RM firmware (`kernel_channel_group_api.c:246` `if (!RMCFG_FEATURE_PLATFORM_GSP)`,
+    ///   `:272` `// On GSP: decode tsgID and flags`). On every `0xa06c` construction,
+    ///   `kchangrpapiConstruct_IMPL` (`kernel_channel_group_api.c:293-298` in `580.178.04`,
+    ///   `:305-310` in `615.71.09`, `:304-309` in `620.73.04/620.85.02/621.73.07`) unconditionally
+    ///   programs `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM` via `kchangrpSetInterleaveLevel` /
+    ///   `kchangrpSetInterleaveLevelInternal` -> `kchangrpSetInterleaveLevelSched`
+    ///   (`kernel_channel_group.c:667-694` in `580.178.04`, `:696-729` in `620+`), with zero
+    ///   registry overrides or per-allocation branches. CPU-RM therefore never sends
+    ///   `SET_INTERLEAVE_LEVEL` on alloc and serves `GET_INTERLEAVE_LEVEL` directly from its
+    ///   local mirror (`kernel_channel_group_api.c:1424` / `:1452`).
+    pub const HW_DEFAULT_INTERLEAVE: InterleaveLevel = InterleaveLevel::Medium;
+
+    /// GSP-RM fresh-TSG (`0xa06c`) hardware default timeslice (`1024 us`) across all discrete
+    /// non-Tegra-display GPUs (Turing/Ampere/Ada/Hopper/Blackwell) in `580.178.04`, `615.71.09`,
+    /// `620.73.04`, `620.85.02`, and `621.73.07`:
+    ///
+    /// - **No allocation-parameter override exists in the `0xa06c` ABI** (`nvos.h:2913-2923`).
+    /// - **Shared CPU-RM and GSP-RM (`RMCFG_FEATURE_PLATFORM_GSP`) constructor**:
+    ///   `kchangrpInit_IMPL` (`kernel_channel_group.c:176-181` in `580.178.04`, `:190` in `620+`)
+    ///   unconditionally sets `pKernelChannelGroup->timesliceUs =
+    ///   kfifoChannelGroupGetDefaultTimeslice_HAL(pKernelFifo)` (and in `580.178.04` commits it
+    ///   immediately via `kfifoChannelGroupSetTimeslice(..., timesliceUs, NV_TRUE)` ->
+    ///   `kfifoChannelGroupSetTimesliceSched` at `kernel_fifo.c:1674-1705`). In every branch,
+    ///   `g_kernel_fifo_nvoc.c` has only two HALs for `kfifoChannelGroupGetDefaultTimeslice`: a
+    ///   zero stub for Tegra display-only SoCs (`T234D | T238D/T239D | T264D`) and the universal
+    ///   discrete `else` branch `kfifoChannelGroupGetDefaultTimeslice_GV100`
+    ///   (`kernel_fifo_gv100.c:46-52`), returning
+    ///   `NV_RAMRL_ENTRY_TSG_TIMESLICE_TIMEOUT_128 (0x80) << NV_RAMRL_ENTRY_TSG_TIMESLICE_SCALE_3 (3)`
+    ///   (`1024 us`), with zero registry overrides. Stock CPU-RM sends no `SET_TIMESLICE` RPC on
+    ///   alloc and serves `GET_TIMESLICE` from `pKernelChannelGroup->timesliceUs`
+    ///   (`kernel_channel_group_api.c:1290` / `:1308`).
+    ///
+    /// Scope: applies exclusively to discrete GSP-RM TSG allocations (`gsp_route` / `gsp_bringup`),
+    /// never Tegra display-only SoCs or native GV100 runlists.
+    pub const HW_DEFAULT_TIMESLICE_US: u64 = 1024;
+
+    /// Returns `true` when `self`'s hardware scheduling (`interleave` and `timeslice_us`)
+    /// matches GSP-RM's pinned fresh-TSG hardware defaults (`Medium`, `1024 us`),
+    /// independently of `default_normal()`'s software policy defaults.
+    pub const fn is_hw_default_scheduling(self) -> bool {
+        (self.interleave as u32) == (Self::HW_DEFAULT_INTERLEAVE as u32)
+            && self.timeslice_us == Self::HW_DEFAULT_TIMESLICE_US
+    }
+
+    /// Applies initial hardware scheduling for a newly allocated `0xa06c` GSP-RM TSG:
+    /// short-circuits directly to [`SchedSyncOutcome::Applied`] with zero RPCs when `self`
+    /// already matches GSP-RM's fresh-TSG hardware defaults, otherwise runs `apply_non_default`.
+    #[inline]
+    pub fn apply_initial_hw_scheduling(
+        self,
+        apply_non_default: impl FnOnce() -> SchedSyncOutcome,
+    ) -> SchedSyncOutcome {
+        if self.is_hw_default_scheduling() {
+            SchedSyncOutcome::Applied
+        } else {
+            apply_non_default()
         }
     }
 }
@@ -933,24 +1003,17 @@ impl Default for GpuNiceTable {
 
 #[inline]
 fn zero_comm_buf(dst: &mut [u8; 16]) {
-    let mut i = 0usize;
-    while i < 16 {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
-    }
+    crate::le::idx::zero(dst);
 }
 
 #[inline]
 fn copy_comm_buf(dst: &mut [u8; 16], src: &[u8]) {
-    let mut i = 0usize;
-    while i < 15 && i < src.len() && src[i] != 0 {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
+    let mut len = 0usize;
+    while len < 15 && len < src.len() && src[len] != 0 {
+        len += 1;
     }
-    while i < 16 {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
-    }
+    crate::le::idx::copy(&mut dst[..len], &src[..len]);
+    crate::le::idx::zero(&mut dst[len..]);
 }
 
 impl GpuNiceTable {
@@ -1810,7 +1873,8 @@ impl GpuNiceTable {
         None
     }
 
-    /// Records the outcome of applying `0x2080_1210` preemption modes to a channel.
+    /// Records the outcome of applying `0x2080_1210` preemption modes to `handle`: a channel, or a
+    /// group and then all its channels.
     ///
     /// On confirmed rejection (`Rejected`), leaves the corresponding `applied_*` field unchanged
     /// and sets `preempt_needs_sync = true`. On post-publication ambiguity (`Unknown`), marks the
@@ -1819,8 +1883,9 @@ impl GpuNiceTable {
     /// failure, or refreshes its dirty state on full success.
     pub fn record_channel_preempt_result(
         &mut self,
+        gpu: u32,
         client: u32,
-        channel_handle: u32,
+        handle: u32,
         gfx_result: Option<ChannelModeWriteResult<GfxPreemptMode>>,
         compute_result: Option<ChannelModeWriteResult<ComputePreemptMode>>,
     ) {
@@ -1829,8 +1894,10 @@ impl GpuNiceTable {
         let mut i = 0usize;
         while i < MAX_TRACKED_CHANNELS {
             if self.channels[i].active
+                && self.channels[i].gpu == gpu
                 && self.channels[i].client == client
-                && self.channels[i].channel_handle == channel_handle
+                && (self.channels[i].channel_handle == handle
+                    || self.channels[i].tsg_handle == handle)
             {
                 tsg_handle = self.channels[i].tsg_handle;
                 match gfx_result {
@@ -1859,7 +1926,6 @@ impl GpuNiceTable {
                 }
                 self.channels[i].preempt_needs_sync =
                     failed || self.channels[i].gfx_unknown || self.channels[i].compute_unknown;
-                break;
             }
             i += 1;
         }
@@ -1886,19 +1952,23 @@ impl GpuNiceTable {
         }
     }
 
-    /// Updates a channel's observed preemption modes after a userspace `0x2080_1210` succeeds.
+    /// Updates the observed preemption modes after a userspace `0x2080_1210` succeeds. `handle` names a
+    /// channel, or a group (as CUDA sends it) and then all its channels.
     pub fn observe_channel_preempt_ioctl(
         &mut self,
+        gpu: u32,
         client: u32,
-        channel_handle: u32,
+        handle: u32,
         gfx: Option<GfxPreemptMode>,
         compute: Option<ComputePreemptMode>,
     ) {
         let mut i = 0usize;
         while i < MAX_TRACKED_CHANNELS {
             if self.channels[i].active
+                && self.channels[i].gpu == gpu
                 && self.channels[i].client == client
-                && self.channels[i].channel_handle == channel_handle
+                && (self.channels[i].channel_handle == handle
+                    || self.channels[i].tsg_handle == handle)
             {
                 self.channels[i].has_gr_object = true;
                 if let Some(g) = gfx {
@@ -1909,7 +1979,6 @@ impl GpuNiceTable {
                     self.channels[i].applied_compute = Some(c);
                     self.channels[i].compute_unknown = false;
                 }
-                return;
             }
             i += 1;
         }
@@ -2282,6 +2351,20 @@ impl GpuNiceTable {
                 self.tsgs[t].subdevice_handle = 0;
             }
             t += 1;
+        }
+    }
+
+    /// The group `old` lives on under its handle `new`: so do its records.
+    pub fn rename_tsg(&mut self, client: u32, old: u32, new: u32) {
+        for tsg in self.tsgs.iter_mut() {
+            if tsg.active && (tsg.client, tsg.handle) == (client, old) {
+                tsg.handle = new;
+            }
+        }
+        for channel in self.channels.iter_mut() {
+            if channel.active && (channel.client, channel.tsg_handle) == (client, old) {
+                channel.tsg_handle = new;
+            }
         }
     }
 
@@ -2965,6 +3048,29 @@ impl GpuNiceTable {
         self.confirm_tsg_applied_with_fallback(client, handle, policy, false);
     }
 
+    /// Records the scheduling sync outcome of an initial `0xa06c` GSP-RM TSG allocation,
+    /// preserving the exact pre-existing caller contract (`Applied` confirms, `PartialUnknown`
+    /// marks partial unknown with conservative baseline, and any other outcome — including
+    /// `AppliedUnweightedFallback` and `UnchangedFailed` — schedules a retry via
+    /// `mark_tsg_needs_sync`).
+    pub fn record_initial_tsg_sync(
+        &mut self,
+        client: u32,
+        handle: u32,
+        policy: TsgSchedulePolicy,
+        outcome: SchedSyncOutcome,
+    ) {
+        match outcome {
+            SchedSyncOutcome::Applied => self.confirm_tsg_applied(client, handle, policy),
+            SchedSyncOutcome::PartialUnknown => {
+                self.mark_tsg_partial_unknown(client, handle, policy);
+            }
+            SchedSyncOutcome::AppliedUnweightedFallback | SchedSyncOutcome::UnchangedFailed => {
+                self.mark_tsg_needs_sync(client, handle);
+            }
+        }
+    }
+
     /// Refreshes the `interleave_fallback` flag on active TSGs from live runlist state so a later
     /// rebuild that fits weighted interleave clears stale fallback reporting.
     pub fn sync_interleave_fallbacks(
@@ -3367,42 +3473,45 @@ impl GpuNiceTable {
                             if rep_policy.is_none() {
                                 rep_policy = Some(self.compute_tsg_policy(pe, &self.tsgs[t]));
                             }
-                            if self.tsgs[t].channel_preempt_supported {
-                                let mut c = 0usize;
-                                while c < MAX_TRACKED_CHANNELS {
-                                    let ch = &self.channels[c];
-                                    if ch.active
-                                        && ch.client == self.tsgs[t].client
-                                        && ch.tsg_handle == self.tsgs[t].handle
-                                        && (self.tsgs[t].engine_kind == EngineKind::Graphics
-                                            || ch.has_gr_object)
-                                    {
-                                        let ch_gfx = ch.applied_gfx.unwrap_or(GfxPreemptMode::Wfi);
-                                        let ch_compute =
-                                            ch.applied_compute.unwrap_or(ComputePreemptMode::Wfi);
-                                        applied_preempt = Some(match applied_preempt {
-                                            None => PreemptionHint {
-                                                gfx: ch_gfx,
-                                                compute: ch_compute,
+                            let mut c = 0usize;
+                            while c < MAX_TRACKED_CHANNELS {
+                                let ch = &self.channels[c];
+                                if ch.active
+                                    && ch.gpu == self.tsgs[t].gpu_id
+                                    && ch.client == self.tsgs[t].client
+                                    && ch.tsg_handle == self.tsgs[t].handle
+                                    && (self.tsgs[t].engine_kind == EngineKind::Graphics
+                                        || ch.has_gr_object)
+                                {
+                                    let ch_gfx = ch
+                                        .applied_gfx
+                                        .filter(|_| !ch.gfx_unknown)
+                                        .unwrap_or(GfxPreemptMode::Wfi);
+                                    let ch_compute = ch
+                                        .applied_compute
+                                        .filter(|_| !ch.compute_unknown)
+                                        .unwrap_or(ComputePreemptMode::Wfi);
+                                    applied_preempt = Some(match applied_preempt {
+                                        None => PreemptionHint {
+                                            gfx: ch_gfx,
+                                            compute: ch_compute,
+                                        },
+                                        Some(cur) => PreemptionHint {
+                                            gfx: if (cur.gfx as u32) <= (ch_gfx as u32) {
+                                                cur.gfx
+                                            } else {
+                                                ch_gfx
                                             },
-                                            Some(cur) => PreemptionHint {
-                                                gfx: if (cur.gfx as u32) <= (ch_gfx as u32) {
-                                                    cur.gfx
-                                                } else {
-                                                    ch_gfx
-                                                },
-                                                compute: if (cur.compute as u32)
-                                                    <= (ch_compute as u32)
-                                                {
-                                                    cur.compute
-                                                } else {
-                                                    ch_compute
-                                                },
+                                            compute: if (cur.compute as u32) <= (ch_compute as u32)
+                                            {
+                                                cur.compute
+                                            } else {
+                                                ch_compute
                                             },
-                                        });
-                                    }
-                                    c += 1;
+                                        },
+                                    });
                                 }
+                                c += 1;
                             }
                             interleave_fallback |= self.tsgs[t].interleave_fallback;
                             match self.tsgs[t].engine_kind {
@@ -4063,6 +4172,7 @@ mod tests {
 
         // Simulate partial allocation-time 0x2080_1210 failure: CILP ok, GFXP failed
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0061,
             0x30,
             Some(ChannelModeWriteResult::Rejected),
@@ -4079,6 +4189,7 @@ mod tests {
         assert!(st.preempt_needs_sync);
         // Complete GFXP on retry
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0061,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -4106,6 +4217,7 @@ mod tests {
 
         // Once WFI is applied, further realtime change (-15 -> -20) skips redundant WFI writes
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0061,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Wfi)),
@@ -4170,6 +4282,7 @@ mod tests {
         // channel retry must NOT send a second nonblocking preempt
         let _ = tbl.attach_channel(0xc1d0_0062, 0x10, 0x30, true).unwrap();
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0062,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Wfi)),
@@ -4182,6 +4295,7 @@ mod tests {
         assert!(demote2.sched_now);
         assert!(demote2.preempt_now);
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0062,
             0x30,
             Some(ChannelModeWriteResult::Rejected),
@@ -4358,6 +4472,7 @@ mod tests {
         tbl.confirm_tsg_applied(0xc1d0_0072, 0x10, init);
         let _ = tbl.attach_channel(0xc1d0_0072, 0x10, 0x30, true).unwrap();
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0072,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -4500,6 +4615,7 @@ mod tests {
         tbl.set_tsg_subdevice(0xc1d0_0075, 0x10, 0x2080);
         let _ = tbl.attach_channel(0xc1d0_0075, 0x10, 0x31, true).unwrap();
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0075,
             0x31,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -4507,6 +4623,7 @@ mod tests {
         );
         // Complete channel 0x30 as well -> table is clean.
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0075,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -4538,6 +4655,7 @@ mod tests {
 
         // Ambiguous transport timeout on CILP_SET marks compute_unknown=true while keeping None.
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0076,
             0x30,
             None,
@@ -4564,6 +4682,7 @@ mod tests {
         // preserves None meaning hardware-default Wfi and skips Wfi when desired returns to Wfi.
         let _ = tbl.attach_channel(0xc1d0_0076, 0x10, 0x31, true).unwrap();
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_0076,
             0x31,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Wfi)),
@@ -5802,6 +5921,7 @@ mod tests {
         assert!(sync.channel_preempt_now);
         assert_eq!(sync.policy.gfx_preempt_mode, GfxPreemptMode::Gfxp);
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_6200,
             0x30,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -5993,6 +6113,85 @@ mod tests {
                 assert!(retry.preempt_now && retry.preempt_wait);
             }
         }
+    }
+
+    #[test]
+    fn group_preempt_ioctl_reaches_every_channel_and_the_summary() {
+        const CLIENT: u32 = 0xc1d0_007e;
+        let mut tbl = GpuNiceTable::new();
+        tbl.register_tsg(
+            77, 770, 1000, b"python3", false, 0, 1, CLIENT, 0x12, 0x20, 1,
+        )
+        .unwrap();
+        tbl.set_tsg_channel_preempt_supported(CLIENT, 0x12, false);
+        for channel in [0x19, 0x1f] {
+            let _ = tbl.attach_channel(CLIENT, 0x12, channel, true).unwrap();
+        }
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt,
+            PreemptionHint::WFI
+        );
+        // The same client number and handle on another GPU name another program's channels.
+        tbl.observe_channel_preempt_ioctl(0, CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
+        tbl.record_channel_preempt_result(
+            0,
+            CLIENT,
+            0x12,
+            None,
+            Some(ChannelModeWriteResult::Unknown),
+        );
+        let first = tbl.channel_preempt_state(CLIENT, 0x19).unwrap();
+        assert!(first.applied_compute.is_none() && !first.compute_unknown);
+        tbl.observe_channel_preempt_ioctl(1, CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt.compute,
+            ComputePreemptMode::Cilp
+        );
+        // A request for one channel leaves the other alone; the summary shows the weakest mode.
+        tbl.observe_channel_preempt_ioctl(1, CLIENT, 0x1f, None, Some(ComputePreemptMode::Cta));
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt.compute,
+            ComputePreemptMode::Cta
+        );
+        assert_eq!(
+            tbl.channel_preempt_state(CLIENT, 0x19)
+                .unwrap()
+                .applied_compute,
+            Some(ComputePreemptMode::Cilp)
+        );
+        // An unanswered group request leaves no channel with a confirmed mode, until the next answer.
+        tbl.record_channel_preempt_result(
+            1,
+            CLIENT,
+            0x12,
+            None,
+            Some(ChannelModeWriteResult::Unknown),
+        );
+        for channel in [0x19, 0x1f] {
+            assert!(
+                tbl.channel_preempt_state(CLIENT, channel)
+                    .unwrap()
+                    .compute_unknown
+            );
+        }
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt,
+            PreemptionHint::WFI
+        );
+        tbl.observe_channel_preempt_ioctl(1, CLIENT, 0x12, None, Some(ComputePreemptMode::Cilp));
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt.compute,
+            ComputePreemptMode::Cilp
+        );
+        // A group on another GPU that reuses both numbers does not inherit the mode of the channels left behind.
+        tbl.register_tsg(
+            77, 770, 1000, b"python3", false, 0, 0, CLIENT, 0x12, 0x20, 1,
+        )
+        .unwrap();
+        assert_eq!(
+            tbl.pid_summary(0).unwrap().applied_preempt,
+            PreemptionHint::WFI
+        );
     }
 
     #[test]
@@ -6457,6 +6656,7 @@ mod tests {
         );
 
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_9103,
             0x33,
             Some(ChannelModeWriteResult::Rejected),
@@ -6471,6 +6671,7 @@ mod tests {
         );
 
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_9103,
             0x33,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -6487,6 +6688,7 @@ mod tests {
             PreemptionHint::WFI
         );
         tbl.record_channel_preempt_result(
+            1,
             0xc1d0_9103,
             0x34,
             Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
@@ -6731,5 +6933,143 @@ mod tests {
             .unwrap();
         assert_eq!(after_remove_pol.class, GpuPrioClass::Normal);
         assert_eq!(after_remove_pol.interleave, InterleaveLevel::Medium);
+    }
+
+    #[test]
+    fn tsg_hw_default_scheduling_matches_normal_nice_zero_only() {
+        // Pin the hardware default contract independently of `default_normal()`.
+        assert_eq!(
+            TsgSchedulePolicy::HW_DEFAULT_INTERLEAVE,
+            InterleaveLevel::Medium
+        );
+        assert_eq!(TsgSchedulePolicy::HW_DEFAULT_TIMESLICE_US, 1024);
+        assert!(TsgSchedulePolicy::default_normal().is_hw_default_scheduling());
+
+        // Exact boundary checks: only (Medium, 1024 us) matches GSP-RM fresh-TSG defaults.
+        let mut probe = TsgSchedulePolicy::default_normal();
+        probe.interleave = InterleaveLevel::Low;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.interleave = InterleaveLevel::High;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.interleave = InterleaveLevel::Medium;
+        probe.timeslice_us = 1023;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.timeslice_us = 1025;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.timeslice_us = 1024;
+        assert!(probe.is_hw_default_scheduling());
+
+        let cfg = GlobalPolicyConfig::default_enabled();
+        let nice0_gr = policy_for(0, false, false, None, EngineKind::Graphics, cfg);
+        assert!(nice0_gr.is_hw_default_scheduling());
+
+        let nice0_ce = policy_for(0, false, false, None, EngineKind::Copy, cfg);
+        assert!(nice0_ce.is_hw_default_scheduling());
+
+        // Non-zero nice or desktop-boosted workloads diverge from Medium/1024 us defaults.
+        assert!(
+            !policy_for(1, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(0, true, false, None, EngineKind::Graphics, cfg).is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(-5, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(19, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+
+        // Confirming default_normal without initial RPCs leaves TSG clean, while later renice
+        // still pops a transition from Medium/1024 us to the demoted policy.
+        let mut tbl = GpuNiceTable::new();
+        let pol = tbl
+            .register_tsg(
+                300_000,
+                300_000,
+                1000,
+                b"deqp-vk",
+                false,
+                0,
+                0,
+                0xc1d0_3001,
+                0x10,
+                0x20,
+                1,
+            )
+            .unwrap();
+        assert!(pol.is_hw_default_scheduling());
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_3001, 0x10, false);
+        tbl.confirm_tsg_applied(0xc1d0_3001, 0x10, pol);
+        assert!(tbl.pop_next_sync().is_none());
+
+        assert_eq!(
+            tbl.update_linux_nice(300_000, 300_000, 19, Some(b"deqp-vk")),
+            1
+        );
+        let demote = tbl.pop_next_sync().expect("later renice still syncs");
+        assert!(demote.sched_now);
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
+
+        // Shared `apply_initial_hw_scheduling` helper short-circuits default policy without
+        // invoking the closure and forwards non-default policy outcomes verbatim.
+        let mut called = false;
+        assert_eq!(
+            pol.apply_initial_hw_scheduling(|| {
+                called = true;
+                SchedSyncOutcome::UnchangedFailed
+            }),
+            SchedSyncOutcome::Applied
+        );
+        assert!(!called);
+        let mut non_default_pol = TsgSchedulePolicy::default_normal();
+        non_default_pol.interleave = InterleaveLevel::High;
+        assert_eq!(
+            non_default_pol.apply_initial_hw_scheduling(|| {
+                called = true;
+                SchedSyncOutcome::AppliedUnweightedFallback
+            }),
+            SchedSyncOutcome::AppliedUnweightedFallback
+        );
+        assert!(called);
+
+        // `record_initial_tsg_sync` preserves the original initial-allocation contract:
+        // `AppliedUnweightedFallback` is treated like an unconfirmed sync and marked for retry.
+        let fb_pol = tbl
+            .register_tsg(
+                300_001,
+                300_001,
+                1000,
+                b"fb-worker",
+                false,
+                -5,
+                0,
+                0xc1d0_3002,
+                0x11,
+                0x21,
+                1,
+            )
+            .unwrap();
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_3002, 0x11, false);
+        tbl.record_initial_tsg_sync(
+            0xc1d0_3002,
+            0x11,
+            fb_pol,
+            SchedSyncOutcome::AppliedUnweightedFallback,
+        );
+        let retry_fb = tbl
+            .pop_next_sync()
+            .expect("AppliedUnweightedFallback on initial alloc must remain pending for retry");
+        assert!(retry_fb.sched_now);
+        assert_eq!(retry_fb.policy, fb_pol);
+        assert!(
+            tbl.tsgs
+                .iter()
+                .any(|t| t.active && t.handle == 0x11 && !t.interleave_fallback),
+            "AppliedUnweightedFallback on initial alloc must not confirm interleave_fallback"
+        );
     }
 }

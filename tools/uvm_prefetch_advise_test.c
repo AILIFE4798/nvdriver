@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -38,7 +39,7 @@ typedef uint64_t CUdeviceptr;
 /* 64 blocks x 256 threads touching 64 distinct 4 KiB pages (256 KiB total):
  * Each thread reads word, XORs with salt, adds block_id, writes back, and
  * thread 0 of each block atomically adds block_id+1 into sum_ptr[0]. */
-static const char PTX_MULTIPAGE_RW[] =
+static char PTX_MULTIPAGE_RW[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -80,6 +81,13 @@ static const char PTX_MULTIPAGE_RW[] =
     } \
 } while (0)
 
+static void record_first_rc(CUresult *dst, CUresult rc, const char *what) {
+    if (rc != 0) {
+        fprintf(stderr, "Teardown error %d in %s\n", rc, what);
+        if (*dst == 0) *dst = rc;
+    }
+}
+
 static void *must_sym(void *h, const char *name) {
     void *p = dlsym(h, name);
     if (!p) {
@@ -113,6 +121,9 @@ int main(int argc, char **argv) {
             mode = argv[++i];
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return 2;
+        } else if (argv[i][0] == '\0') {
+            fprintf(stderr, "empty PCI BDF argument\n");
             return 2;
         } else if (bdf[0] != '\0') {
             fprintf(stderr, "unexpected extra positional argument: %s\n", argv[i]);
@@ -157,11 +168,11 @@ int main(int argc, char **argv) {
     CHECK(cuInit(0));
     CUdevice dev = 0;
     if (bdf[0] != '\0') {
-        if (cuDeviceGetByPCIBusId(&dev, bdf) != 0)
-            CHECK(cuDeviceGet(&dev, 0));
+        CHECK(cuDeviceGetByPCIBusId(&dev, bdf));
     } else {
         CHECK(cuDeviceGet(&dev, 0));
     }
+    ptx_retarget_for_device(PTX_MULTIPAGE_RW, dev);
 
     CUcontext ctx = NULL;
     CHECK(cuCtxCreate(&ctx, 0, dev));
@@ -214,16 +225,17 @@ int main(int argc, char **argv) {
         }
         uint32_t digest = fnv1a_pages(h_pages, num_pages);
         uint32_t sum = h_sum[0];
-        int ok = (mismatches == 0 && sum == expected_block_sum);
+        CUresult rc_teardown = 0;
+        record_first_rc(&rc_teardown, cuMemFree(d_sum), "cuMemFree(d_sum)");
+        record_first_rc(&rc_teardown, cuMemFree(d_pages), "cuMemFree(d_pages)");
+        record_first_rc(&rc_teardown, cuModuleUnload(mod), "cuModuleUnload");
+        record_first_rc(&rc_teardown, cuStreamDestroy(stream), "cuStreamDestroy");
+        record_first_rc(&rc_teardown, cuCtxDestroy(ctx), "cuCtxDestroy");
+        dlclose(lib);
 
-        CHECK(cuMemFree(d_sum));
-        CHECK(cuMemFree(d_pages));
-        CHECK(cuModuleUnload(mod));
-        CHECK(cuStreamDestroy(stream));
-        CHECK(cuCtxDestroy(ctx));
-
-        printf("{\"passed\":%s,\"mode\":\"%s\",\"mismatches\":%u,\"sum\":%u,\"digest\":\"0x%08x\"}\n",
-               ok ? "true" : "false", mode, mismatches, sum, digest);
+        int ok = (mismatches == 0 && sum == expected_block_sum && rc_teardown == 0);
+        printf("{\"passed\":%s,\"mode\":\"%s\",\"mismatches\":%u,\"sum\":%u,\"digest\":\"0x%08x\",\"rc_teardown\":%d}\n",
+               ok ? "true" : "false", mode, mismatches, sum, digest, rc_teardown);
         return ok ? 0 : 1;
     }
 
@@ -369,13 +381,15 @@ int main(int argc, char **argv) {
                        pass1_mismatches == 0 && pass1_sum == expected_block_sum &&
                        pass2_mismatches == 0 && pass2_sum == expected_block_sum);
 
-    CHECK(cuMemFree(d_sum));
-    CHECK(cuMemFree(d_buf));
-    CHECK(cuModuleUnload(mod));
-    CHECK(cuStreamDestroy(stream));
-    CHECK(cuCtxDestroy(ctx));
+    CUresult rc_teardown = 0;
+    record_first_rc(&rc_teardown, cuMemFree(d_sum), "cuMemFree(d_sum)");
+    record_first_rc(&rc_teardown, cuMemFree(d_buf), "cuMemFree(d_buf)");
+    record_first_rc(&rc_teardown, cuModuleUnload(mod), "cuModuleUnload");
+    record_first_rc(&rc_teardown, cuStreamDestroy(stream), "cuStreamDestroy");
+    record_first_rc(&rc_teardown, cuCtxDestroy(ctx), "cuCtxDestroy");
+    dlclose(lib);
 
-    int passed = (advise_ok && prefetch_ok);
+    int passed = (advise_ok && prefetch_ok && rc_teardown == 0);
     printf("{\"passed\":%s,\"advise_ok\":%s,\"prefetch_ok\":%s,"
            "\"init_read_mostly\":%d,\"init_pref_loc\":%d,\"init_last_prefetch\":%d,"
            "\"set_read_mostly\":%d,\"set_pref_loc\":%d,\"set_accessed_by0\":%d,"
@@ -383,7 +397,8 @@ int main(int argc, char **argv) {
            "\"unset_read_mostly\":%d,\"unset_pref_loc\":%d,\"unset_accessed_by0\":%d,"
            "\"after_gpu_prefetch\":%d,\"after_cpu_prefetch\":%d,"
            "\"pass1_mismatches\":%u,\"pass1_sum\":%u,\"pass1_digest\":\"0x%08x\","
-           "\"pass2_mismatches\":%u,\"pass2_sum\":%u,\"pass2_digest\":\"0x%08x\"}\n",
+           "\"pass2_mismatches\":%u,\"pass2_sum\":%u,\"pass2_digest\":\"0x%08x\","
+           "\"rc_teardown\":%d}\n",
            passed ? "true" : "false",
            advise_ok ? "true" : "false",
            prefetch_ok ? "true" : "false",
@@ -393,6 +408,7 @@ int main(int argc, char **argv) {
            unset_read_mostly, unset_pref_loc, unset_accessed_by[0],
            after_gpu_prefetch, after_cpu_prefetch,
            pass1_mismatches, pass1_sum, pass1_digest,
-           pass2_mismatches, pass2_sum, pass2_digest);
+           pass2_mismatches, pass2_sum, pass2_digest,
+           rc_teardown);
     return passed ? 0 : 1;
 }

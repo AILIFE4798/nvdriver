@@ -33,6 +33,8 @@
 #define GBM_BO_USE_SCANOUT   (1U << 0)
 #define GBM_BO_USE_RENDERING (1U << 2)
 #define GBM_BO_USE_LINEAR    (1U << 4)
+#define DRM_FORMAT_MOD_LINEAR  0ULL
+#define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 
 typedef void *(*gbm_create_device_fn)(int fd);
 typedef void (*gbm_device_destroy_fn)(void *gbm);
@@ -110,6 +112,7 @@ typedef int (*eglDupNativeFenceFDANDROID_fn)(EGLDisplay dpy, EGLSync sync);
 typedef void (*glClearColor_fn)(float r, float g, float b, float a);
 typedef void (*glClear_fn)(unsigned int mask);
 typedef void (*glFinish_fn)(void);
+typedef unsigned int (*glGetError_fn)(void);
 typedef void (*glReadPixels_fn)(int x, int y, int w, int h, unsigned int fmt, unsigned int type, void *data);
 typedef const unsigned char *(*glGetString_fn)(unsigned int name);
 
@@ -583,6 +586,16 @@ static int pixel_matches_expected(const uint8_t px[4])
             px[3] >= 250);
 }
 
+/* Continue releasing resources even after a failure. Preserve an earlier error. */
+static void check_egl_cleanup(EGLBoolean ok, const char *operation, int *rc)
+{
+    if (!ok) {
+        fprintf(stderr, "%s failed\n", operation);
+        if (*rc == 0)
+            *rc = 7;
+    }
+}
+
 static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
                                    const char *expect_renderer,
                                    char renderer_str[256], int *have_renderer)
@@ -615,6 +628,12 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
         return 4;
     }
 
+    glGetError_fn p_glGetError = dlsym(libgles, "glGetError");
+    if (!p_glGetError) {
+        fprintf(stderr, "dlsym(libGLESv2) missing glGetError\n");
+        return 4;
+    }
+
     EGLint maj = 0, min = 0;
     if (dpy == EGL_NO_DISPLAY || !p_eglInitialize(dpy, &maj, &min)) {
         fprintf(stderr, "eglInitialize failed\n");
@@ -623,7 +642,11 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     const char *vendor = p_eglQueryString(dpy, EGL_VENDOR);
     printf("egl_version=%d.%d egl_vendor=%s\n", maj, min, vendor ? vendor : "null");
 
-    p_eglBindAPI(EGL_OPENGL_ES_API);
+    if (!p_eglBindAPI(EGL_OPENGL_ES_API)) {
+        fprintf(stderr, "eglBindAPI failed\n");
+        rc = 4;
+        goto out_egl;
+    }
     const EGLint cfg_attrs[] = {
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
@@ -667,7 +690,7 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     p_glClear(GL_COLOR_BUFFER_BIT);
 
     int fence_fd = -1;
-    if (p_eglCreateSync && p_eglGetProcAddress) {
+    if (p_eglCreateSync && p_eglDestroySync && p_eglGetProcAddress) {
         eglDupNativeFenceFDANDROID_fn p_dup_fence =
             (eglDupNativeFenceFDANDROID_fn)p_eglGetProcAddress("eglDupNativeFenceFDANDROID");
         if (p_dup_fence) {
@@ -677,7 +700,7 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
                 fence_fd = p_dup_fence(dpy, sync);
                 printf("egl_native_fence_fd=%d\n", fence_fd);
                 if (fence_fd >= 0) close(fence_fd);
-                p_eglDestroySync(dpy, sync);
+                check_egl_cleanup(p_eglDestroySync(dpy, sync), "eglDestroySync", &rc);
             }
         }
     }
@@ -686,6 +709,9 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     uint8_t img[64 * 64 * 4];
     memset(img, 0xAA, sizeof(img));
     p_glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, img);
+    unsigned int gl_error = p_glGetError();
+    if (gl_error)
+        fprintf(stderr, "glGetError after readback: 0x%x\n", gl_error);
     const uint8_t *center = &img[(32 * 64 + 32) * 4];
     uint32_t matched_px = 0;
     for (uint32_t i = 0; i < 64 * 64; i++) {
@@ -695,10 +721,6 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     printf("gl_pixel=%u,%u,%u,%u gl_pixels_matched=%u/4096\n",
            center[0], center[1], center[2], center[3], matched_px);
 
-    p_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    p_eglDestroyContext(dpy, ctx);
-    p_eglDestroySurface(dpy, surf);
-
     if (matched_px != 4096) {
         fprintf(stderr, "gl pixel mismatch: center=%u,%u,%u,%u matched=%u/4096\n",
                 center[0], center[1], center[2], center[3], matched_px);
@@ -706,18 +728,22 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     if (expect_renderer &&
         (!*have_renderer || strstr(renderer_str, expect_renderer) == NULL)) {
         rc = 8;
-    } else if (matched_px != 4096) {
+    } else if (gl_error || matched_px != 4096) {
         rc = 7;
     }
 
+    check_egl_cleanup(p_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT),
+                      "eglMakeCurrent (unbind)", &rc);
+    check_egl_cleanup(p_eglDestroyContext(dpy, ctx), "eglDestroyContext", &rc);
+    check_egl_cleanup(p_eglDestroySurface(dpy, surf), "eglDestroySurface", &rc);
 out_egl:
-    p_eglTerminate(dpy);
+    check_egl_cleanup(p_eglTerminate(dpy), "eglTerminate", &rc);
     return rc;
 }
 
 static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
 {
-    int rc = 0;
+    int rc = 1;
     int have_renderer = 0;
     char renderer_str[256] = "none";
     void *libgbm = dlopen("libgbm.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -725,8 +751,8 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     void *libgles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!libgbm || !libegl || !libgles) {
         fprintf(stderr, "dlopen failed: gbm=%p egl=%p gles=%p\n", libgbm, libegl, libgles);
-        printf("gles_result=FAIL renderer=%s\n", renderer_str);
-        return 1;
+        rc = 1;
+        goto out_libs;
     }
 
     gbm_create_device_fn p_gbm_create_device = dlsym(libgbm, "gbm_create_device");
@@ -741,35 +767,38 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     if (!p_gbm_create_device || !p_gbm_device_destroy || !p_gbm_bo_create || !p_gbm_bo_destroy ||
         !p_gbm_bo_get_fd || !p_gbm_bo_get_stride || !p_eglGetPlatformDisplay) {
         fprintf(stderr, "dlsym(libgbm/libEGL) missing core symbols\n");
-        printf("gles_result=FAIL renderer=%s\n", renderer_str);
-        return 1;
+        rc = 1;
+        goto out_libs;
     }
 
     int fd = open(drm_path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         perror("open drm");
-        printf("gles_result=FAIL renderer=%s\n", renderer_str);
-        return 2;
+        rc = 2;
+        goto out_libs;
     }
 
     void *gbm = p_gbm_create_device(fd);
     if (!gbm) {
         fprintf(stderr, "gbm_create_device(%s) failed\n", drm_path);
         close(fd);
-        printf("gles_result=FAIL renderer=%s\n", renderer_str);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
     const char *backend = p_gbm_backend ? p_gbm_backend(gbm) : "unknown";
     printf("gbm_backend=%s\n", backend ? backend : "null");
 
-    void *bo = p_gbm_bo_create(gbm, 256, 256, GBM_FORMAT_XRGB8888,
+    const uint32_t width = 256;
+    const uint32_t row_bytes = width * 4U; /* XRGB8888 */
+    void *bo = p_gbm_bo_create(gbm, width, 256, GBM_FORMAT_XRGB8888,
                                GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
     int bo_fd = -1;
     uint32_t stride = 0;
-    uint64_t modifier = 0;
+    uint64_t modifier = DRM_FORMAT_MOD_INVALID;
     if (bo) {
         stride = p_gbm_bo_get_stride(bo);
-        modifier = p_gbm_bo_get_modifier ? p_gbm_bo_get_modifier(bo) : 0;
+        if (p_gbm_bo_get_modifier)
+            modifier = p_gbm_bo_get_modifier(bo);
         bo_fd = p_gbm_bo_get_fd(bo);
         printf("gbm_bo_ok=1 stride=%u modifier=0x%llx dmabuf_fd=%d\n",
                stride, (unsigned long long)modifier, bo_fd);
@@ -787,7 +816,15 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     if (rc == 0 && (!bo || bo_fd < 0)) { /* a PASS line must not hide a failed GBM buffer or dma-buf export */
         fprintf(stderr, "GBM buffer or dma-buf export failed\n");
         rc = 10;
+    } else if (rc == 0 && modifier == DRM_FORMAT_MOD_LINEAR && stride < row_bytes) {
+        fprintf(stderr, "GBM linear XRGB8888 stride %u is smaller than %u bytes\n", stride, row_bytes);
+        rc = 10;
     }
+
+out_libs:
+    if (libgles) dlclose(libgles);
+    if (libegl) dlclose(libegl);
+    if (libgbm) dlclose(libgbm);
     printf("gles_result=%s renderer=%s\n", (rc == 0) ? "PASS" : "FAIL", renderer_str);
     return rc;
 }
@@ -800,16 +837,16 @@ static int test_egl_device_gles(const char *expect_renderer)
     void *libgles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!libegl || !libgles) {
         fprintf(stderr, "dlopen failed: egl=%p gles=%p\n", libegl, libgles);
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 1;
+        rc = 1;
+        goto out_libs;
     }
 
     eglGetProcAddress_fn p_eglGetProcAddress = dlsym(libegl, "eglGetProcAddress");
     eglGetPlatformDisplay_fn p_eglGetPlatformDisplay = dlsym(libegl, "eglGetPlatformDisplay");
     if (!p_eglGetProcAddress) {
         fprintf(stderr, "dlsym(eglGetProcAddress) failed\n");
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 1;
+        rc = 1;
+        goto out_libs;
     }
 
     eglQueryDevicesEXT_fn p_eglQueryDevicesEXT =
@@ -821,26 +858,26 @@ static int test_egl_device_gles(const char *expect_renderer)
 
     if (!p_eglQueryDevicesEXT || (!p_eglGetPlatformDisplay && !p_eglGetPlatformDisplayEXT)) {
         fprintf(stderr, "EGL_EXT_device_enumeration / platform_device unavailable\n");
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
 
     EGLDeviceEXT devices[256];
     EGLint num_devices = 0;
     if (!p_eglQueryDevicesEXT(0, NULL, &num_devices) || num_devices <= 0) {
         fprintf(stderr, "eglQueryDevicesEXT failed or returned 0 devices\n");
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
     if (num_devices > 256) {
         fprintf(stderr, "eglQueryDevicesEXT reports %d devices, probe holds 256: search would be incomplete\n", num_devices);
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
     if (!p_eglQueryDevicesEXT(256, devices, &num_devices) || num_devices <= 0) {
         fprintf(stderr, "eglQueryDevicesEXT failed on the second query\n");
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
     printf("egl_platform=device egl_device_count=%d\n", num_devices);
 
@@ -867,7 +904,7 @@ static int test_egl_device_gles(const char *expect_renderer)
             rc = 0;
             break;
         }
-        /* wrong pixels on the expected GPU (any GPU when none is expected) are final: a later device must not hide them */
+        /* A later GPU must not hide a render or cleanup failure on the expected device. */
         if (dev_rc == 7 && (!expect_renderer || (have_renderer && strstr(renderer_str, expect_renderer)))) {
             snprintf(best_renderer, sizeof(best_renderer), "%s", renderer_str);
             rc = dev_rc;
@@ -878,6 +915,9 @@ static int test_egl_device_gles(const char *expect_renderer)
             rc = dev_rc;
     }
 
+out_libs:
+    if (libgles) dlclose(libgles);
+    if (libegl) dlclose(libegl);
     printf("gles_result=%s renderer=%s\n", (rc == 0) ? "PASS" : "FAIL", best_renderer);
     return rc;
 }
@@ -885,7 +925,8 @@ static int test_egl_device_gles(const char *expect_renderer)
 static int find_memory_type(const VkPhysicalDeviceMemoryProperties *mem_props,
                             uint32_t type_bits, VkFlags required_flags)
 {
-    for (uint32_t i = 0; i < mem_props->memoryTypeCount; i++) {
+    uint32_t count = mem_props->memoryTypeCount < 32U ? mem_props->memoryTypeCount : 32U;
+    for (uint32_t i = 0; i < count; i++) {
         if ((type_bits & (1U << i)) &&
             (mem_props->memoryTypes[i].propertyFlags & required_flags) == required_flags) {
             return (int)i;
@@ -925,6 +966,7 @@ static int test_vulkan(const char *expect_renderer)
         !p_vkGetPhysicalDeviceMemoryProperties ||
         !p_vkCreateDevice || !p_vkGetDeviceProcAddr) {
         fprintf(stderr, "dlsym(libvulkan.so.1) missing core symbols\n");
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -945,6 +987,7 @@ static int test_vulkan(const char *expect_renderer)
     VkResult vres = p_vkCreateInstance(&ci, NULL, &inst);
     if (vres != VK_SUCCESS || !inst) {
         fprintf(stderr, "vkCreateInstance failed: %d\n", (int)vres);
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -955,6 +998,7 @@ static int test_vulkan(const char *expect_renderer)
         fprintf(stderr, "vkEnumeratePhysicalDevices count failed: res=%d count=%u\n",
                 (int)vres, dev_count);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -963,6 +1007,7 @@ static int test_vulkan(const char *expect_renderer)
     if (dev_count > 256) {
         fprintf(stderr, "vkEnumeratePhysicalDevices reports %u devices, probe holds 256: search would be incomplete\n", dev_count);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -971,6 +1016,7 @@ static int test_vulkan(const char *expect_renderer)
     if (vres != VK_SUCCESS) {  /* VK_INCOMPLETE means the list changed under us: not a "no match" result */
         fprintf(stderr, "vkEnumeratePhysicalDevices failed or incomplete: %d\n", (int)vres);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -1021,6 +1067,7 @@ static int test_vulkan(const char *expect_renderer)
             fprintf(stderr, "no Vulkan physical device matched expect_renderer=%s\n",
                     expect_renderer ? expect_renderer : "(any)");
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=%s\n", reported_name);
         return (name_matched || qfam_truncated) ? 1 : 9;
     }
@@ -1044,6 +1091,7 @@ static int test_vulkan(const char *expect_renderer)
     if (vres != VK_SUCCESS || !dev) {
         fprintf(stderr, "vkCreateDevice failed: %d\n", (int)vres);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=%s\n", reported_name);
         return 1;
     }
@@ -1455,6 +1503,7 @@ cleanup:
         if (img_mem) p_vkFreeMemory(dev, img_mem, NULL);
         if (dev && p_vkDestroyDevice) p_vkDestroyDevice(dev, NULL);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
     }
     printf("vk_result=%s device=%s\n", (rc == 0) ? "PASS" : "FAIL", reported_name);
     return rc;

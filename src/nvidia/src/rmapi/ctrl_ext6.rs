@@ -129,7 +129,10 @@ pub const CMD_BUS_1828: u32 = 0x2080_1828;
 pub const CMD_BUS_182E: u32 = 0x2080_182e;
 /// `_nv057468rm` -> `_nv057469rm` (32 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_BUS_182F: u32 = 0x2080_182f;
-/// `_nv057437rm` -> `_nv057438rm` (4 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
+/// `_nv057437rm` -> `_nv057438rm` (4 B): PF monolithic returns the BIF's cached PCIe completer-atomics
+/// mask (`OBJBIF+0xc64`); VF `_nv057439rm` writes 0. The mask stays 0: the `KernelBif+0x308` probe
+/// that would fill it is a no-op on every non-Blackwell chip and only `RMOverridePcieCplAtomicOps`
+/// writes it otherwise. Stock answers OK/0 on GM107 and GV100 [E] and on a P40 (GP102) [O].
 pub const CMD_BUS_1830: u32 = 0x2080_1830;
 /// `_nv057423rm` -> `_nv057424rm` (80 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x40`, `stA=0x40`).
 pub const CMD_BUS_1831: u32 = 0x2080_1831;
@@ -150,6 +153,8 @@ pub const CMD_PERF20_2092: u32 = 0x2080_2092;
 /// `_nv058513rm` -> `_nv058514rm` (1 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_PERF20_2093: u32 = 0x2080_2093;
 /// `_nv058393rm` -> `_nv058394rm` (55888 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
+/// `NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2`; Maxwell and Pascal answer from
+/// [`super::util_log::UtilLog`] before this table is asked.
 pub const CMD_PERF20_2096: u32 = 0x2080_2096;
 /// `_nv058632rm` -> `_nv058633rm` (4 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_RC_220D: u32 = 0x2080_220d;
@@ -354,27 +359,47 @@ fn nvlink_3044(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20803088` (`_nv058277rm`): zeroes `params[4..14]`, `u32@16`, `u64@24 = 2`, `u32@48 = 0`, `OK`.
+/// `0x20803088` (`_nv058277rm`) as recorded on a GPU without a PCI location or device id: zeroes
+/// `params[4..14]`, `u32@16`, `u64@24 = 2`, `u32@48 = 0`, `OK`.
 #[inline(never)]
 fn nvlink_3088(params: &mut [u8]) -> NvStatus {
+    nvlink_local_device_info(params, (0, 0, 0), 0)
+}
+
+/// `0x20803088` `NV2080_CTRL_CMD_NVLINK_GET_LOCAL_DEVICE_INFO` (56 bytes) of a GPU at PCI `(domain, bus, device)`
+/// with PCI device id `pci_device_id` (`(device << 16) | vendor`). `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL`
+/// (620.85.02 `kernel_nvlinkapi.c:475-523`) writes `domain` (+4), `bus` (+8, u16), `device` (+10, u16), `function`
+/// 0 (+12, u16), `pciDeviceId` (+16), `deviceType` GPU (2, +24, u64) and `fabricRecoveryStatusMask` 0 (+48), and
+/// sets `deviceIdFlags` (+0) to PCI (1) only for a non-zero device id. Padding and `deviceUUID` keep the caller's
+/// bytes.
+pub fn nvlink_local_device_info(
+    params: &mut [u8],
+    (domain, bus, device): (u32, u16, u16),
+    pci_device_id: u32,
+) -> NvStatus {
     if params.len() < 56 {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(&mut params[4..14]);
-    put_u32(params, 16, 0);
+    if pci_device_id != 0 {
+        put_u32(params, 0, 1);
+    }
+    put_u32(params, 4, domain);
+    put_u32(params, 8, u32::from(bus) | (u32::from(device) << 16));
+    zero_slice(&mut params[12..14]);
+    put_u32(params, 16, pci_device_id);
     put_u32(params, 24, 2);
     put_u32(params, 28, 0);
     put_u32(params, 48, 0);
     status::OK
 }
 
-/// `0x2080205a` (`_nv058413rm`): writes `u32@0 = 1`, returns `OK`.
+/// `0x2080205a` (`_nv058413rm`), `NV2080_CTRL_CMD_PERF_GET_POWERSTATE`: `powerState` 0 is AC, 1 is battery.
 #[inline(never)]
-fn perf_205a(params: &mut [u8]) -> NvStatus {
+pub fn perf_205a(params: &mut [u8], on_battery: bool) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put_u32(params, 0, 1);
+    put_u32(params, 0, u32::from(on_battery));
     status::OK
 }
 
@@ -443,9 +468,10 @@ fn check_u32_0_ok_unsup(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20801109` (`_nv057711rm`): `count = u32@0 <= 0x100`, each `idx <= 10` -> writes `0`, `OK`.
+/// `0x20801109` (`_nv057711rm`): `count = u32@0 <= 0x100`, each `idx <= 10` -> writes `value(idx)`,
+/// `OK`. `gpu.rs` gives the values of the GPU; [`dispatch`] has no GPU and writes 0.
 #[inline(never)]
-fn fifo_1109_ms(params: &mut [u8]) -> NvStatus {
+pub fn fifo_info(params: &mut [u8], value: &dyn Fn(u32) -> u32) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -458,10 +484,11 @@ fn fifo_1109_ms(params: &mut [u8]) -> NvStatus {
         if 12 + i * 8 > params.len() {
             return status::INVALID_PARAM_STRUCT;
         }
-        if get_u32(params, 4 + i * 8) > 10 {
+        let index = get_u32(params, 4 + i * 8);
+        if index > 10 {
             return status::INVALID_ARGUMENT;
         }
-        put_u32(params, 8 + i * 8, 0);
+        put_u32(params, 8 + i * 8, value(index));
         i += 1;
     }
     status::OK
@@ -719,7 +746,7 @@ fn ecc_3405_ms(params: &mut [u8]) -> NvStatus {
 #[inline(never)]
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
-        CMD_FIFO_1109 => fifo_1109_ms(params),
+        CMD_FIFO_1109 => fifo_info(params, &|_| 0),
         CMD_FIFO_110E => fifo_110e_ms(params),
         CMD_FIFO_1110 | CMD_GR_1212 | CMD_PERF20_205B | CMD_RC_220D => check_le1_ok_inv(params),
         CMD_FIFO_111A => fifo_111a_ms(params),
@@ -730,14 +757,14 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GR_120A => gr_120a_ms(params),
         CMD_GR_120E => gr_120e_ms(params),
         CMD_GR_1228 => gr_1228_ms(params),
-        CMD_GR_1236 | CMD_RC_220E => zero_and_return(params, 4, status::OK),
+        CMD_GR_1236 | CMD_RC_220E | CMD_BUS_1830 => zero_and_return(params, 4, status::OK),
         CMD_FB_1328 => fb_1328_ms(params),
         CMD_FB_1346 => fb_1346_ms(params),
         CMD_FB_1351 => fb_1351(params),
         CMD_FB_1356 | CMD_BIF3B_3B03 => check_ff_inv_else_unsup(params),
         CMD_BUS_1805 => check_1unsup_else_inv(params),
         CMD_PERF20_206F => perf_206f(params),
-        CMD_PERF20_205A => perf_205a(params),
+        CMD_PERF20_205A => perf_205a(params, false),
         CMD_PERF20_205D => perf_205d_ms(params),
         CMD_PERF20_2093 => perf_2093_ms(params),
         CMD_PMGR26_2608 => pmgr_2608_ms(params),
@@ -760,18 +787,22 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_FB_133C | CMD_FB_1344 | CMD_FB_1347 | CMD_FB_1348 | CMD_FB_1358 | CMD_FB_1362
         | CMD_MC17_170D | CMD_BUS_1812 | CMD_BUS_1815 | CMD_BUS_1816 | CMD_BUS_1818
         | CMD_BUS_1820 | CMD_BUS_1824 | CMD_BUS_1826 | CMD_BUS_1827 | CMD_BUS_1828
-        | CMD_BUS_182E | CMD_BUS_182F | CMD_BUS_1830 | CMD_PERF20_200B | CMD_PERF20_2092
-        | CMD_PERF20_2096 | CMD_PMGR26_2621 | CMD_CE_2A01 | CMD_CE_2A03 | CMD_NVLINK_3028
-        | CMD_NVLINK_3029 | CMD_NVLINK_3042 | CMD_NVLINK_3043 | CMD_NVLINK_3046
-        | CMD_LPWR31_3124 | CMD_LPWR31_3125 | CMD_FLA_3501 | CMD_FLA_3503 | CMD_VGPU_4004
-        | CMD_VGPU_4005 | CMD_VGPU_4006 | CMD_VGPU_4007 | CMD_VGPU_4009 | CMD_VGPU_400C
-        | CMD_VGPU_400E | CMD_VGPU_400F | CMD_PERF_A043 | CMD_PERF_A0AB | CMD_PERF_A0BC
-        | CMD_PERF_A0C5 | CMD_PERF_A0CD | CMD_PERF_A0E6 | CMD_PERF_A0E8 | CMD_PMGR_A643
-        | CMD_PMGR_A644 | CMD_PMGR_A645 | CMD_CTRL_2080A7_A7D7 | CMD_CTRL_2080B7_B703
-        | CMD_PERF_E0_E019 | CMD_PERF_E0_E08A | CMD_PERF_E0_E0E1 | CMD_PMGR_E6_E634
-        | CMD_PMGR_E6_E635 | CMD_PMGR_E6_E639 => status::NOT_SUPPORTED,
+        | CMD_BUS_182E | CMD_BUS_182F | CMD_PERF20_200B | CMD_PERF20_2092 | CMD_PERF20_2096
+        | CMD_PMGR26_2621 | CMD_CE_2A01 | CMD_CE_2A03 | CMD_NVLINK_3028 | CMD_NVLINK_3029
+        | CMD_NVLINK_3042 | CMD_NVLINK_3043 | CMD_NVLINK_3046 | CMD_LPWR31_3124
+        | CMD_LPWR31_3125 | CMD_FLA_3501 | CMD_FLA_3503 | CMD_VGPU_4004 | CMD_VGPU_4005
+        | CMD_VGPU_4006 | CMD_VGPU_4007 | CMD_VGPU_4009 | CMD_VGPU_400C | CMD_VGPU_400E
+        | CMD_VGPU_400F | CMD_PERF_A043 | CMD_PERF_A0AB | CMD_PERF_A0BC | CMD_PERF_A0C5
+        | CMD_PERF_A0CD | CMD_PERF_A0E6 | CMD_PERF_A0E8 | CMD_PMGR_A643 | CMD_PMGR_A644
+        | CMD_PMGR_A645 | CMD_CTRL_2080A7_A7D7 | CMD_CTRL_2080B7_B703 | CMD_PERF_E0_E019
+        | CMD_PERF_E0_E08A | CMD_PERF_E0_E0E1 | CMD_PMGR_E6_E634 | CMD_PMGR_E6_E635
+        | CMD_PMGR_E6_E639 => status::NOT_SUPPORTED,
         CMD_FIFO_1104 | CMD_FIFO_1122 | CMD_HSHUB3D_3D03 => status::OK,
         _ => return None,
     };
     Some(st)
 }
+
+#[cfg(test)]
+#[path = "ctrl_ext6_tests.rs"]
+mod tests;

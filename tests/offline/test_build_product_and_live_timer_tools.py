@@ -9,6 +9,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -46,6 +48,44 @@ class BuildProductAndLiveTimerToolsTest(unittest.TestCase):
             ):
                 mod.main(["--receipt", str(receipt)])
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_live_timer_init_rejects_unmatched_default(self):
+        mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = shutil.copytree(ROOT / "reports/original-live-timer-init", Path(tmp) / "capture")
+            self.assertEqual(mod.main([str(root)]), 0)
+
+            # Orphan the last repeated default without disturbing any initial sequence.
+            script = root / "perf-script.txt"
+            prefix, symbol, tail = script.read_text().rpartition("_nv059507rm")
+            self.assertTrue(symbol)
+            script.write_text(prefix + symbol + re.sub(r"SI:0x[0-9a-f]+", "SI:0x1", tail, count=1))
+            self.assertEqual(mod.main([str(root)]), 1)
+            checks = json.loads((root / "validation.json").read_text())["checks"]
+            self.assertTrue(checks["all_28_samples_parsed"])
+            self.assertFalse(checks["all_samples_grouped_by_load_owner"])
+
+    def test_live_timer_init_rejects_duplicate_owner_offsetting_orphans(self):
+        mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = shutil.copytree(ROOT / "reports/original-live-timer-init", Path(tmp) / "capture")
+            self.assertEqual(mod.main([str(root)]), 0)
+            groups = json.loads((root / "validation.json").read_text())["gpu_groups"]
+            kept, orphaned = [g["gpu_owner"] for g in groups if len(g["timeout_us"]) == 1][:2]
+
+            # Point one load at another load's GPU. The kept owner's samples are then
+            # counted twice, which hides the orphaned owner's samples in the total.
+            script = root / "perf-script.txt"
+            head, *loads = script.read_text().split("_nv059665rm")
+            loads = [re.sub(rf"DI:{orphaned}\b", f"DI:{kept}", load, count=1)
+                     if re.search(r"DI:(0x[0-9a-f]+)", load).group(1) == orphaned else load
+                     for load in loads]
+            script.write_text("_nv059665rm".join([head, *loads]))
+            self.assertEqual(mod.main([str(root)]), 1)
+            report = json.loads((root / "validation.json").read_text())
+            self.assertEqual([g["gpu_owner"] for g in report["gpu_groups"]].count(kept), 2)
+            self.assertTrue(report["checks"]["all_28_samples_parsed"])
+            self.assertFalse(report["checks"]["all_samples_grouped_by_load_owner"])
 
     def test_live_timer_init_handles_empty_timeout_us_without_index_error(self):
         mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")
@@ -127,6 +167,24 @@ class BuildProductAndLiveTimerToolsTest(unittest.TestCase):
             self.assertEqual(len(val["rejected"]), 2)
             self.assertTrue(any("default sample" in r for r in val["rejected"]))
             self.assertTrue(any("config sample" in r for r in val["rejected"]))
+
+    def test_extract_modinfo_version_uses_only_exact_key_inside_section(self):
+        mod = _load("gpu_engine_dispatch_sites", "tools/gpu_engine_dispatch_sites.py")
+        prefix = b"version=outside-before\x00"
+        suffix = b"version=outside-after\x00"
+        for blob, expected in (
+            (b"srcversion=build-id\x00version= test-1.2 \x00", "test-1.2"),
+            (b"srcversion=build-id\x00description=version=embedded\x00", None),
+            (b"", None),
+        ):
+            with self.subTest(blob=blob):
+                raw = prefix + blob + suffix
+                sections = [(".modinfo", (0, 0, 0, 0, len(prefix), len(blob), 0, 0, 0, 0))]
+                self.assertEqual(mod.extract_modinfo_version(raw, sections, {".modinfo": 0}), expected)
+
+    def test_extract_modinfo_version_returns_none_without_section(self):
+        mod = _load("gpu_engine_dispatch_sites", "tools/gpu_engine_dispatch_sites.py")
+        self.assertIsNone(mod.extract_modinfo_version(b"version=outside\x00", [], {}))
 
     def test_gpu_engine_dispatch_sites_rejects_mismatched_driver_version_or_offsets(self):
         mod = _load("gpu_engine_dispatch_sites", "tools/gpu_engine_dispatch_sites.py")

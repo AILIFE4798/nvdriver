@@ -306,8 +306,15 @@ check_load() { # mid-run: an already failed load ends the run; the result that c
 # detected the unplug, never verifies the overlap
 AC_SEEN=0 LOADED_AFTER_AC=0 READY_BEFORE_AC=0
 note_load_running() { latch_ready; [ "$AC_SEEN" != 1 ] || [ "$READY_BEFORE_AC" != 1 ] || LOADED_AFTER_AC=1; }
-END=$(( $(date +%s) + DUR )); prev=1
-while [ "$(date +%s)" -lt "$END" ]; do
+# Preserve the fractional start time instead of rounding the capture window down by up to one second.
+capture_deadline_ms() {
+  echo "$(( $(date +%s%3N) + $1 * 1000 ))"
+}
+capture_remaining_ms() {
+  echo "$(( $1 - $(date +%s%3N) ))"
+}
+END=$(capture_deadline_ms "$DUR"); prev=1
+while [ "$(capture_remaining_ms "$END")" -gt 0 ]; do
   check_load
   # health gate again: the unplug itself may oops the stock driver
   health_gate || { sync; exit 1; }
@@ -334,9 +341,9 @@ while [ "$(date +%s)" -lt "$END" ]; do
   [ "$ac" != 1 ] || READY_ONLINE=$READY_PRE # readiness known before a sample that still saw AC online
   sync "$OUT/samples.csv" || { echo "cannot flush $OUT/samples.csv to disk" >&2; exit 1; }
   # never sleep past the end of the capture (the load keeps running meanwhile)
-  rem=$(( END - $(date +%s) ))
+  rem=$(capture_remaining_ms "$END")
   [ "$rem" -gt 0 ] || break
-  sleep "$(awk -v i="$INT" -v r="$rem" 'BEGIN { print (i < r ? i : r) }')"
+  sleep "$(LC_ALL=C awk -v i="$INT" -v r="$rem" 'BEGIN { r /= 1000; print (i < r ? i : r) }')"
 done
 helpers_alive || { echo "a logger helper exited before the end; capture incomplete" >&2; sync; exit 1; }
 [ "$(wc -l < "$OUT/samples.csv")" -gt 1 ] || { echo "no sample was recorded in the capture window: run FAILED" >&2; sync; exit 1; }

@@ -24,6 +24,7 @@
 //!
 //! The outer `Err` is a provider failure; `Outcome::status` is the status the
 //! original returns.
+use super::{falcon_dmem, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 pub const PMU_BASE: u32 = 0x10_a000;
@@ -92,8 +93,6 @@ pub const SURFACE_TAG: u32 = 0xe;
 pub const ARGUMENT_BYTES: usize = 0x30;
 /// Transfer index selecting the PMU address space in a memory descriptor.
 pub const DMA_INDEX_VIRTUAL: u32 = 1;
-const AUTO_WRITE: u32 = 1 << 24;
-const PROTECTED: u32 = 1 << 28;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Memory {
@@ -224,11 +223,11 @@ pub struct Arguments {
 impl Arguments {
     pub fn to_bytes(self) -> [u8; ARGUMENT_BYTES] {
         let mut out = [0; ARGUMENT_BYTES];
-        out[..4].copy_from_slice(&self.cpu_frequency_hz.to_le_bytes());
-        out[0x1c..0x24].copy_from_slice(&self.surface_address.to_le_bytes());
-        out[0x24..0x28].copy_from_slice(&self.surface_params.to_le_bytes());
-        out[0x28..0x2c].copy_from_slice(&self.flags.to_le_bytes());
-        out[0x2c..].copy_from_slice(&self.word_cb0.to_le_bytes());
+        crate::le::idx::put_u32(&mut out, 0, self.cpu_frequency_hz);
+        crate::le::idx::put_u64(&mut out, 0x1c, self.surface_address);
+        crate::le::idx::put_u32(&mut out, 0x24, self.surface_params);
+        crate::le::idx::put_u32(&mut out, 0x28, self.flags);
+        crate::le::idx::put_u32(&mut out, 0x2c, self.word_cb0);
         out
     }
 }
@@ -416,23 +415,28 @@ pub const fn dmem_bytes(hwcfg: u32) -> u32 {
     hwcfg >> 1 & 0x1_ff00
 }
 
+struct PortIo<'a, S>(&'a mut S);
+impl<S: Io> RegisterIo for PortIo<'_, S> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read32(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write32(offset, value)
+    }
+}
+
 /// The DMEM port write Falcon+1e0 as the argument writer uses it.
 fn write_arguments<S: Io>(
     io: &mut S,
     offset: u32,
     bytes: &[u8; ARGUMENT_BYTES],
-) -> Result<(), NvStatus> {
-    let boundary = io.read32(DMEM_BOUNDARY)? << 8;
-    let protected = offset.wrapping_add(ARGUMENT_BYTES as u32) > boundary;
-    let mode = if protected { PROTECTED } else { 0 };
-    io.write32(DMEMC, (offset & 0xffff) | AUTO_WRITE | mode)?;
-    for word in bytes.as_chunks::<4>().0 {
-        io.write32(DMEMD, u32::from_le_bytes(*word))?;
-        if protected {
-            io.read32(DMEMC)?;
-        }
-    }
-    Ok(())
+) -> Result<NvStatus, NvStatus> {
+    falcon_dmem::write(
+        &mut PortIo(io),
+        falcon_dmem::Port::extended(PMU_BASE),
+        offset,
+        bytes,
+    )
 }
 
 struct Run {
@@ -483,11 +487,14 @@ fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     arguments.surface_address = run.surface_va;
     arguments.surface_params = DMA_INDEX_VIRTUAL << 29 | inputs.surface_bytes;
     run.arguments = arguments.to_bytes();
-    write_arguments(
+    let status = write_arguments(
         io,
         bytes.wrapping_sub(ARGUMENT_BYTES as u32),
         &run.arguments,
     )?;
+    if status != NvStatus::OK {
+        return Ok(status);
+    }
     io.write32(BOOTVEC, inputs.boot_vector)?;
     let value = io.read32(CPUCTL)?;
     io.write32(CPUCTL, value | 2)?;

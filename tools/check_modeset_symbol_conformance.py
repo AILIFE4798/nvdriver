@@ -16,6 +16,15 @@ Checks:
 5. `nvidia_rs.ko` itself does NOT export `nvidia_get_rm_ops` directly (preserving
    side-by-side Dual-GPU Parity compatibility with stock `nvidia.ko` on the host).
 
+`--release` (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`) names the release the
+bridge is built for (580.178.04, another 580.x, or a driver profile's such as 615.71.09); the
+exact stock gate runs when the stock nvidia.ko is that release (default: `REFERENCE_DRIVER_VERSION`
+of version.mk). With a target stock ABI, even a major-only one, the stock nvidia.ko must be exactly
+that release: stock nvidia-modeset.ko accepts only its own release at load. Without CONFIG_MODVERSIONS the CRC checks pass vacuously: run the check without
+`--stock-symvers` there. The stock nvidia-drm.ko <- nvidia-modeset.ko pair comparison reads the DRM
+module's import CRC records, which only a CONFIG_MODVERSIONS build has; `--stock-symvers` makes that
+comparison required, so without the records the check fails.
+
 By default the stock modules are the ones installed on the host
 (`modinfo -n nvidia-modeset` / `nvidia-drm` / `nvidia`).  `--stock-modeset-ko`,
 `--stock-drm-ko` and `--stock-nvidia-ko` (or the `NV_RS_STOCK_MODESET_KO`,
@@ -25,25 +34,30 @@ locally built stock module set.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import argparse
 import json
 import os
-import re
-import shutil
-import struct
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
-from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
+import bridge_modversions as bm  # noqa: E402
+from bridge_modversions import (  # noqa: E402
+    MODVERSION_SECTION_NAMES,
+    VERSION_MK,
+    find_tool,
+    parse_symvers,
+    parse_versions_section,
+    read_extended_modversions,
+    read_reference_driver_version,
+    read_section_bytes,
+    run,
+    uncompressed_ko,
+)
 import stock_abi  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION_MK = ROOT / "version.mk"
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
 NVIDIA_RS_KO = ROOT / "kernel-open/nvidia_rs.ko"
 NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
@@ -52,163 +66,31 @@ BRIDGE_SYMVERS = ROOT / "kernel-open/modeset_bridge/Module.symvers"
 UVM_BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 UVM_BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/modeset-symbol-conformance.json"
-
-
-def find_tool(name: str) -> str:
-    return shutil.which(name) or f"/sbin/{name}"
-
-
-def run(*args: str) -> str:
-    return subprocess.check_output(args, text=True)
-
-
-@contextmanager
-def uncompressed_ko(path: Path) -> Iterator[Path]:
-    suffix = path.suffix
-    if suffix not in (".zst", ".xz", ".gz"):
-        yield path
-        return
-    cmd = {".zst": ["zstd", "-dc"], ".xz": ["xz", "-dc"], ".gz": ["gzip", "-dc"]}[suffix]
-    with tempfile.TemporaryDirectory(prefix="nvrs-ko-") as tmpdir:
-        out = Path(tmpdir) / path.stem
-        out.write_bytes(subprocess.check_output(cmd + [str(path)]))
-        yield out
+PROFILE_DIR = ROOT / "src/nvidia/src/profile"
+# nv_rs_modeset_* the bridge imports in either interface form: get_rm_ops_form, alloc_stack, free_stack,
+# enumerate_gpus, open_gpu_reset_aware, close_gpu_reset_aware, op, set_callbacks, interface.
+BRIDGE_RUST_FFI_COUNT = 9
 
 
 def parse_elf_symbols(path: Path) -> tuple[set[str], set[str]]:
-    defined: set[str] = set()
-    undefined: set[str] = set()
-    with uncompressed_ko(path) as ko:
-        for line in run("readelf", "-sW", str(ko)).splitlines():
-            parts = line.split()
-            if len(parts) < 8 or not parts[0].endswith(":"):
-                continue
-            bind, ndx, name = parts[4], parts[6], parts[7]
-            if ndx == "UND":
-                undefined.add(name)
-            elif bind == "GLOBAL":
-                defined.add(name)
-    return defined, undefined
-
-
-MODVERSION_SECTION_NAMES = frozenset({
-    "__versions",
-    "__version_ext_crcs",
-    "__version_ext_names",
-})
-_SECTION_HEADER_RE = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)")
+    return bm.parse_elf_symbols(path, run_fn=run, uncompressed_ko_fn=uncompressed_ko)
 
 
 def has_modversions_section(ko_path: Path) -> bool:
-    for line in run("readelf", "-SW", str(ko_path)).splitlines():
-        m = _SECTION_HEADER_RE.match(line)
-        if m and m.group(1) in MODVERSION_SECTION_NAMES:
-            return True
-    return False
-
-
-def read_reference_driver_version(path: Path = VERSION_MK) -> str:
-    if not path.exists():
-        return ""
-    for line in path.read_text().splitlines():
-        if line.startswith("REFERENCE_DRIVER_VERSION"):
-            _, _, value = line.partition(":=")
-            if not value:
-                _, _, value = line.partition("=")
-            return value.strip()
-    return ""
-
-
-_SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
-
-
-# struct modversion_info { unsigned long crc; char name[MODULE_NAME_LEN - sizeof(unsigned long)]; }
-_MODULE_NAME_LEN = 64
-_ULONG_SIZE = struct.calcsize("N")
-
-
-def _parse_compact_versions(data: bytes) -> dict[str, str] | None:
-    """Variable-length {u32 len; u32 crc; char name[]} records, or None if absent."""
-    out: dict[str, str] = {}
-    offset = 0
-    while offset < len(data):
-        if data[offset:] == b"\0" * (len(data) - offset):
-            break
-        if offset + 8 > len(data):
-            return None
-        length, crc = struct.unpack_from("<II", data, offset)
-        if length < 9 or offset + length > len(data):
-            return None
-        name = data[offset + 8 : offset + length].split(b"\0")[0].decode("ascii", "replace")
-        if not _SYMBOL_NAME_RE.match(name):
-            return None
-        out[name] = f"0x{crc:08x}"
-        offset += length
-    return out or None
-
-
-def parse_versions_section(data: bytes) -> dict[str, str]:
-    """symbol -> CRC from a __versions section.
-
-    `modprobe --dump-modversions` only understands the fixed-layout records older kernels
-    emit: struct modversion_info is MODULE_NAME_LEN bytes, an unsigned long CRC followed by
-    the name padded to the rest. Kernels that moved to compact records store variable-length
-    {u32 len; u32 crc; char name[]} entries and kmod rejects the whole section with EINVAL,
-    so read both layouts here.
-    """
-    compact = _parse_compact_versions(data)
-    if compact is not None:
-        return compact
-    out: dict[str, str] = {}
-    for index in range(0, len(data) - len(data) % _MODULE_NAME_LEN, _MODULE_NAME_LEN):
-        crc = int.from_bytes(data[index : index + _ULONG_SIZE], "little") & 0xFFFFFFFF
-        name = data[index + _ULONG_SIZE : index + _MODULE_NAME_LEN]
-        name = name.split(b"\0")[0].decode("ascii", "replace")
-        if name:
-            out[name] = f"0x{crc:08x}"
-    return out
+    return bm.has_modversions_section(ko_path, run_fn=run)
 
 
 def parse_modversions(path: Path) -> dict[str, str] | None:
-    """Return imported symbol CRCs, or None if CONFIG_MODVERSIONS is off."""
-    out: dict[str, str] = {}
-    modprobe_bin = find_tool("modprobe")
-    with uncompressed_ko(path) as ko:
-        # Basic records omit long names even when kmod reports a successful dump.
-        extended = read_extended_modversions(ko)
-        if extended is not None:
-            return extended
-        proc = subprocess.run(
-            [modprobe_bin, "--dump-modversions", str(ko)],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            if not has_modversions_section(ko):
-                return None
-            section = read_section_bytes(ko, "__versions")
-            parsed = parse_versions_section(section) if section else {}
-            if parsed:
-                return parsed
-            if proc.stderr:
-                print(proc.stderr, file=sys.stderr, end="")
-            raise subprocess.CalledProcessError(
-                proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
-            )
-        for line in proc.stdout.splitlines():
-            parts = line.split()
-            if len(parts) == 2:
-                out[parts[1]] = parts[0]
-    return out
-
-
-def parse_symvers(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for line in path.read_text().splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            out[parts[1]] = parts[0]
-    return out
+    return bm.parse_modversions(
+        path,
+        find_tool_fn=find_tool,
+        uncompressed_ko_fn=uncompressed_ko,
+        read_extended_fn=read_extended_modversions,
+        has_modversions_fn=has_modversions_section,
+        read_section_fn=read_section_bytes,
+        parse_versions_fn=parse_versions_section,
+        subprocess_run_fn=subprocess.run,
+    )
 
 
 def evaluate_conformance(
@@ -252,33 +134,25 @@ def evaluate_conformance(
         else []
     )
 
-    if modversions_enabled:
-        assert stock_ms_crcs is not None and stock_drm_crcs is not None and bridge_modvers is not None
-        stock_required_crcs = {**stock_drm_crcs, **stock_ms_crcs}
-        crc_mismatches = [
-            {"symbol": s, "stock_crc": stock_required_crcs.get(s), "bridge_crc": combined_symvers.get(s)}
-            for s in required_from_nvidia
-            if stock_required_crcs.get(s) != combined_symvers.get(s)
-        ]
-    elif modversions_mismatch:
-        stock_required_crcs = {**(stock_drm_crcs or {}), **(stock_ms_crcs or {})}
-        if bridge_modvers is not None:
-            crc_mismatches = [
-                {
-                    "symbol": s,
-                    "stock_crc": stock_required_crcs.get(s),
-                    "bridge_crc": combined_symvers.get(s),
-                }
-                for s in required_from_nvidia
-                if s in stock_required_crcs
-                and s in combined_symvers
-                and stock_required_crcs.get(s) != combined_symvers.get(s)
-            ]
-        else:
-            crc_mismatches = []
-    else:
-        stock_required_crcs = {}
-        crc_mismatches = []
+    stock_required_crcs = {}
+    crc_mismatches = []
+    for consumer, imports, crcs in (
+        ("stock_drm", stock_drm_und, stock_drm_crcs),
+        ("stock_modeset", stock_ms_und, stock_ms_crcs),
+    ):
+        if crcs is None or bridge_modvers is None:
+            continue
+        for symbol in sorted(imports & stock_nv_def):
+            stock_crc = crcs.get(symbol)
+            bridge_crc = combined_symvers.get(symbol)
+            if stock_crc is not None:
+                stock_required_crcs[symbol] = stock_crc
+            if not modversions_enabled and (stock_crc is None or bridge_crc is None):
+                continue
+            if stock_crc is None or stock_crc != bridge_crc:
+                crc_mismatches.append({
+                    "symbol": symbol, "consumer": consumer, "stock_crc": stock_crc, "bridge_crc": bridge_crc,
+                })
 
     missing_bridge_exports = [
         s for s in required_from_nvidia if s not in combined_symvers or s not in combined_def
@@ -339,7 +213,7 @@ def evaluate_conformance(
             and (stock_pair_checked or not require_stock_pair_check)
         ),
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 8
+            len(bridge_nv_rs_imports) == BRIDGE_RUST_FFI_COUNT
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
@@ -367,7 +241,9 @@ def evaluate_conformance(
         "stock_drm_modeset_nvkmskapi_crc_mismatches": stock_pair_crc_mismatches,
         "required_symbol_count": len(required_from_nvidia),
         "bridge_exported_count": len(required_from_nvidia) - len(missing_bridge_exports),
-        "exact_crc_match_count": (len(required_from_nvidia) - len(crc_mismatches)) if modversions_enabled else 0,
+        "exact_crc_match_count": (
+            len(required_from_nvidia) - len({m["symbol"] for m in crc_mismatches}) if modversions_enabled else 0
+        ),
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "symbol_crcs": {
             s: {
@@ -388,13 +264,7 @@ def evaluate_conformance(
 
 
 def stock_module(explicit: str | None, env: str, module: str) -> Path:
-    """Locate a stock module: explicit path, environment override, or modinfo."""
-    if explicit:
-        return Path(explicit)
-    from_env = os.environ.get(env)
-    if from_env:
-        return Path(from_env)
-    return Path(run(find_tool("modinfo"), "-n", module).strip())
+    return stock_abi.stock_module(explicit, env, module, run=run, find_tool=find_tool)
 
 
 def main() -> int:
@@ -416,6 +286,13 @@ def main() -> int:
         help=(
             "stock release to conform to: 580, 620 or a full release such as 620.73.04 "
             f"(default: ${stock_abi.ENV}); makes the exact gate mandatory"
+        ),
+    )
+    parser.add_argument(
+        "--release",
+        help=(
+            "release the bridge must be built for (NV_RS_MODESET_RELEASE): checked against the "
+            "bridge's MODULE_VERSION, which is the release used (default: that version)"
         ),
     )
     parser.add_argument(
@@ -443,7 +320,8 @@ def main() -> int:
     args = parser.parse_args()
 
     report_out = Path(args.report) if args.report else REPORT_OUT
-    target = stock_abi.target_abi(args.target_stock_abi)
+    # The modeset bridge also serves the driver profiles' releases (e.g. 615.71.09), which the UVM bridge does not.
+    target = stock_abi.target_abi(args.target_stock_abi, stock_abi.modeset_majors(PROFILE_DIR))
 
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
@@ -460,9 +338,51 @@ def main() -> int:
         if not p.exists():
             print(f"ERROR: missing stock module: {p}", file=sys.stderr)
             return 2
-    reference_version = read_reference_driver_version()
+    # The release the bridge was built for is the one it carries (NV_RS_MODESET_RELEASE as its MODULE_VERSION), not
+    # what the caller says: a `--release` that names another one is refused, so the report never vouches for a bridge
+    # of the other form (without CONFIG_MODVERSIONS no CRC would tell them apart).
+    bridge_version = run(modinfo_bin, "-F", "version", str(BRIDGE_KO)).strip()
+    if not bridge_version:
+        print(f"ERROR: the bridge {BRIDGE_KO} carries no version (MODULE_VERSION)", file=sys.stderr)
+        return 2
+    if args.release and bridge_version != args.release:
+        print(
+            f"ERROR: the bridge is built for {bridge_version} but --release names {args.release}",
+            file=sys.stderr,
+        )
+        return 2
+    reference_version = bridge_version
     stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
     stock_abi.require_stock_release(target, stock_nvidia_version)
+    if target is not None and not stock_abi.matches(target, reference_version):
+        print(
+            f"ERROR: the bridge is built for {reference_version} but the target stock ABI is {target}",
+            file=sys.stderr,
+        )
+        return 2
+    # Both releases inside the target major is not enough: stock nvidia-modeset.ko accepts only its own exact
+    # release in the RM ops handshake, so a bridge built and labelled for another patch release of the same major
+    # would pass the symbol and CRC checks here and still be refused at load.
+    if target is not None and stock_nvidia_version != reference_version:
+        print(
+            f"ERROR: the bridge is built for {reference_version} but the stock nvidia.ko is "
+            f"{stock_nvidia_version or 'of unknown version'} (target stock ABI {target}); stock modules accept "
+            "only their exact release, so build the bridge for it (NV_RS_MODESET_RELEASE=<stock release>) "
+            "or name that release as the target",
+            file=sys.stderr,
+        )
+        return 2
+    # The stock nvidia-modeset.ko is the RM ops consumer and is selected on its own (flag or environment): it is held
+    # to the bridge's release too, so a report never passes for a set mixing releases.
+    stock_modeset_version = run(modinfo_bin, "-F", "version", str(stock_modeset_ko)).strip()
+    if target is not None and stock_modeset_version != reference_version:
+        print(
+            f"ERROR: the bridge is built for {reference_version} but the stock nvidia-modeset.ko is "
+            f"{stock_modeset_version or 'of unknown version'} (target stock ABI {target}); it accepts only its own "
+            "release in the RM ops handshake",
+            file=sys.stderr,
+        )
+        return 2
     strict_conformance = (
         target is not None
         or os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"

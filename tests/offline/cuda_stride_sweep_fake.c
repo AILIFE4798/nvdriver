@@ -8,15 +8,18 @@
  * when the file cannot be written), FAKE_FAIL_DESTROY (cuCtxDestroy fails), FAKE_TRACE (file
  * that records every context, module and memory call with its status), FAKE_FAIL_MODULE_LOAD
  * (cuModuleLoadData fails), FAKE_FAIL_READ_AT (the sweep_read launch with this number, from 1,
- * fails), FAKE_FAIL_FREE (cuMemFree and cuModuleUnload fail).
+ * fails), FAKE_FAIL_FREE (cuMemFree and cuModuleUnload fail), FAKE_ALLOC_ALIGN and
+ * FAKE_ALLOC_PHASE (an allocation of 1 MiB or more starts FAKE_ALLOC_PHASE bytes after a
+ * FAKE_ALLOC_ALIGN boundary, to give address-pattern mode a known VA). pattern_read launches
+ * count as read launches and are logged to FAKE_LOG as "loads mask table".
  *
  * FAKE_VIRTUAL_MS_STEP gives the tool a clock that does not depend on the machine. The test
  * loads this library with LD_PRELOAD as well, so the tool's clock_gettime is the one below.
  * Time then moves only in two ways: 1 microsecond per clock read, and n times the step, in
  * milliseconds, for sweep_read launch number n (from 1). FAKE_VIRTUAL_SYNC_MS adds that many
- * milliseconds to every cuCtxSynchronize, and FAKE_VIRTUAL_ALLOC_MS to every cuMemAlloc of
- * 1 MiB or more. Nothing sleeps, so scheduling cannot change what
- * the tool measures or when its deadline passes. */
+ * milliseconds to every cuCtxSynchronize, FAKE_VIRTUAL_FILL_MS to every sweep_fill launch, and
+ * FAKE_VIRTUAL_ALLOC_MS to every cuMemAlloc of 1 MiB or more. Nothing sleeps, so scheduling
+ * cannot change what the tool measures or when its deadline passes. */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -98,24 +101,48 @@ int cuMemGetInfo_v2(size_t *free_bytes, size_t *total) {
     *free_bytes = (size_t)env_long("FAKE_FREE_BYTES", 2147483647L);
     return 0;
 }
+/* Placed allocations (FAKE_ALLOC_ALIGN): the pointer handed out and the one malloc returned. */
+static struct { uint64_t pointer; void *memory; } placed[16];
+
 int cuMemAlloc_v2(uint64_t *pointer, size_t bytes) {
+    size_t align = (size_t)env_long("FAKE_ALLOC_ALIGN", 0), phase = (size_t)env_long("FAKE_ALLOC_PHASE", 0);
     if (getenv("FAKE_VIRTUAL_MS_STEP") && bytes >= (1u << 20))
         virtual_ns += env_long("FAKE_VIRTUAL_ALLOC_MS", 0) * 1000000ll;
     if (bytes > (size_t)env_long("FAKE_FREE_BYTES", 2147483647L))
         return trace("mem_alloc", bytes, 2);
-    void *memory = malloc(bytes);
+    int place = align && bytes >= (1u << 20);
+    void *memory = malloc(place ? bytes + align + phase : bytes);
     if (!memory)
         return trace("mem_alloc", bytes, 2);
     allocated++;
     *pointer = (uint64_t)(uintptr_t)memory;
+    if (place) {
+        *pointer = (*pointer + align - 1) / align * align + phase;
+        for (size_t i = 0; i < 16; i++)
+            if (!placed[i].memory) {
+                placed[i].pointer = *pointer;
+                placed[i].memory = memory;
+                break;
+            }
+    }
     return trace("mem_alloc", bytes, 0);
 }
 int cuMemFree_v2(uint64_t pointer) {
+    for (size_t i = 0; i < 16; i++)
+        if (placed[i].memory && placed[i].pointer == pointer) {
+            pointer = (uint64_t)(uintptr_t)placed[i].memory;
+            placed[i].memory = NULL;
+            break;
+        }
     free((void *)(uintptr_t)pointer);
     allocated--;
     return trace("mem_free", 0, getenv("FAKE_FAIL_FREE") ? 1 : 0);
 }
 int cuMemcpyDtoH_v2(void *host, uint64_t device, size_t bytes) { memcpy(host, (void *)(uintptr_t)device, bytes); return 0; }
+int cuMemcpyHtoD_v2(uint64_t device, const void *host, size_t bytes) {
+    memcpy((void *)(uintptr_t)device, host, bytes);
+    return trace("copy_to_device", bytes, 0);
+}
 
 /* The module must be the tool's PTX, retargeted to this device (sm_70 stays for Volta and up). */
 int cuModuleLoadData(void **module, const void *image) {
@@ -133,9 +160,9 @@ int cuModuleLoadData(void **module, const void *image) {
 }
 int cuModuleUnload(void *module) { (void)module; modules--; return trace("module_unload", 0, getenv("FAKE_FAIL_FREE") ? 1 : 0); }
 int cuModuleGetFunction(void **function, void *module, const char *name) {
-    static const char *names[] = {"sweep_fill", "sweep_read", "sweep_clock"};
+    static const char *names[] = {"sweep_fill", "sweep_read", "sweep_clock", "pattern_read"};
     (void)module;
-    for (size_t i = 0; i < 3; i++)
+    for (size_t i = 0; i < 4; i++)
         if (!strcmp(name, names[i])) {
             *function = (void *)names[i];
             return 0;
@@ -157,14 +184,20 @@ int cuLaunchKernel(void *function, unsigned gx, unsigned gy, unsigned gz, unsign
         long corrupt = env_long("FAKE_CORRUPT_WORD", -1);
         if (corrupt >= 0 && (unsigned long)corrupt < count)
             words[corrupt] ^= 1;
-    } else if (!strcmp(name, "sweep_read")) {
+        virtual_ns += env_long("FAKE_VIRTUAL_FILL_MS", 0) * 1000000ll;
+    } else if (!strcmp(name, "sweep_read") || !strcmp(name, "pattern_read")) {
+        /* pattern_read: (words, table, loads, slot_mask, out); the word index comes from the table. */
+        int pattern = !strcmp(name, "pattern_read");
         const uint32_t *words = (const uint32_t *)(uintptr_t)*(uint64_t *)params[0];
-        unsigned loads = *(unsigned *)params[1], mask = *(unsigned *)params[2], stride = *(unsigned *)params[3];
+        const uint32_t *table = pattern ? (const uint32_t *)(uintptr_t)*(uint64_t *)params[1] : NULL;
+        unsigned loads = *(unsigned *)params[1 + pattern], mask = *(unsigned *)params[2 + pattern];
+        unsigned stride = pattern ? 0 : *(unsigned *)params[3];
         uint32_t *out = (uint32_t *)(uintptr_t)*(uint64_t *)params[4];
         const char *log = getenv("FAKE_LOG");
         if (log) {
             FILE *file = fopen(log, "a");
-            int bad = !file || fprintf(file, "%u %u %u\n", loads, mask, stride) < 0;
+            int bad = !file || (pattern ? fprintf(file, "%u %u table\n", loads, mask)
+                                        : fprintf(file, "%u %u %u\n", loads, mask, stride)) < 0;
             if (file && fclose(file))
                 bad = 1;
             if (bad) {
@@ -177,8 +210,10 @@ int cuLaunchKernel(void *function, unsigned gx, unsigned gy, unsigned gz, unsign
             return 700; /* CUDA_ERROR_LAUNCH_FAILED */
         for (unsigned lane = 0; lane < lanes; lane++) {
             uint32_t sum = 0;
-            for (uint64_t i = lane; i < loads; i += lanes)
-                sum += words[(((uint32_t)i * 0x9e3779b1u) & mask) * stride];
+            for (uint64_t i = lane; i < loads; i += lanes) {
+                uint32_t slot = ((uint32_t)i * 0x9e3779b1u) & mask;
+                sum += words[pattern ? table[slot] : slot * stride];
+            }
             out[lane] = sum;
         }
     } else {

@@ -4,3 +4,17 @@
 # EXPORT_SYMBOL(nvidia_get_rm_ops) namespace.
 obj-m += nvidia_rs_modeset_bridge.o
 nvidia_rs_modeset_bridge-y := modeset_bridge.o
+
+# NV_RS_MODESET_RELEASE: the release of the stock nvidia-modeset.ko / nvidia-drm.ko the bridge serves
+# (MODULE_VERSION). A 580.x release builds the 580.178.04 interface form; a release with a compiled-in
+# driver profile (src/nvidia/src/profile/v<release>.rs, used with ga10x_gsp_rm=<release>) builds the
+# 615 form, which every profile has (nv_rs_core::gpu::display::ModesetInterface).
+NV_RS_MODESET_RELEASE ?= 580.178.04
+ifneq ($(filter 580.%,$(NV_RS_MODESET_RELEASE)),)
+NV_RS_MODESET_INTERFACE := 580
+else ifneq ($(wildcard $(src)/../../src/nvidia/src/profile/v$(subst .,_,$(NV_RS_MODESET_RELEASE)).rs),)
+NV_RS_MODESET_INTERFACE := 615
+else
+$(error NV_RS_MODESET_RELEASE=$(NV_RS_MODESET_RELEASE) is neither a 580.x release nor a compiled-in driver profile (src/nvidia/src/profile/v*.rs))
+endif
+ccflags-y += -DNV_RS_MODESET_INTERFACE=$(NV_RS_MODESET_INTERFACE) -DNV_RS_MODESET_RELEASE='"$(NV_RS_MODESET_RELEASE)"'

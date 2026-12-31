@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["src/common/abi", "src/nvidia", "src/tools/nvdriver-tune"]
+members = ["src/common/abi", "src/nvidia", "src/tools/nvdriver-tune", "src/tools/nv-rs-rmapi-probe"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,9 @@ version = "0.1.0"
 # Edition 2024 makes clippy suggest let chains for every nested `if`; keep the migration behavior-neutral.
 [workspace.lints.clippy]
 collapsible_if = "allow"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nv_rs_uvm_abi_620)"] }
 
 [profile.release]
 panic = "abort"

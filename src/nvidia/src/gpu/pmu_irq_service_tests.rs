@@ -26,6 +26,11 @@ pub(crate) struct Model {
     pub passes: u32,
     pub tick: u32,
     pub handler_status: u32,
+    pub reset_pending: bool,
+    pub deferred_unmaps: u32,
+    halt_result: Result<(), NvStatus>,
+    fail_read: Option<u32>,
+    fail_write: Option<u32>,
 }
 
 pub(crate) fn unhex(text: &str) -> Vec<u8> {
@@ -105,18 +110,29 @@ impl Model {
             passes: 0,
             tick: 0x1000,
             handler_status: 0,
+            reset_pending: false,
+            deferred_unmaps: 0,
+            halt_result: Ok(()),
+            fail_read: None,
+            fail_write: None,
         }
     }
 
-    /// A PMU after INIT, as the harness's `start`: the INIT message is the
-    /// queue harness's, and the message tail is then set to `tail`.
-    pub fn started(tail: u32, head: u32) -> (Self, Transport) {
+    fn queued_init(status: u8) -> Self {
         let mut model = Self::new(0, 1);
         let mut init = [0u8; 0x40];
         init[0] = 0x0f;
         init[1] = 0x3c;
         init[0x20..0x26].copy_from_slice(&[0x00, 0x01, 0x00, 0x02, 0x34, 0x12]);
+        init[0x26] = status;
         model.put(&[(MSGQ_OFFSET as usize, init.to_vec())]);
+        model
+    }
+
+    /// A PMU after INIT, as the harness's `start`: the INIT message is the
+    /// queue harness's, and the message tail is then set to `tail`.
+    pub fn started(tail: u32, head: u32) -> (Self, Transport) {
+        let mut model = Self::queued_init(0);
         let mut transport = Transport::default();
         assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
         model.trace.clear();
@@ -139,12 +155,25 @@ impl Model {
     pub fn joined(&self) -> String {
         self.trace.join(" ")
     }
+
+    fn unmap_or_defer(&mut self, bit: u32, entry: String) -> Result<(), NvStatus> {
+        if self.reset_pending {
+            self.deferred_unmaps |= 1 << bit;
+        } else {
+            self.trace.push(entry);
+        }
+        Ok(())
+    }
 }
 
 impl Io for Model {
     type Timeout = ();
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.fail_read == Some(offset) {
+            self.trace.push(format!("failed-read:{offset:x}"));
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let values = self
             .reads
             .get_mut(&offset)
@@ -160,6 +189,9 @@ impl Io for Model {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.trace.push(format!("w:{offset:x}:{value:x}"));
+        if self.fail_write == Some(offset) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         if [MSGQ_TAIL, LPQ_HEAD, HPQ_HEAD].contains(&offset) {
             self.reads.insert(offset, vec![value]);
         }
@@ -275,7 +307,7 @@ impl Io for Model {
 
     fn halted(&mut self) -> Result<(), NvStatus> {
         self.trace.push("halt".to_string());
-        Ok(())
+        self.halt_result
     }
 }
 
@@ -291,18 +323,15 @@ impl pmu_unload::Io for Model {
     }
 
     fn surface_cpu_unmap(&mut self) -> Result<(), NvStatus> {
-        self.trace.push(format!("u:{SURFACE:x}:1"));
-        Ok(())
+        self.unmap_or_defer(0, format!("u:{SURFACE:x}:1"))
     }
 
     fn surface_unmap(&mut self) -> Result<(), NvStatus> {
-        self.trace.push(format!("vu:4000000:{SURFACE:x}:0"));
-        Ok(())
+        self.unmap_or_defer(1, format!("vu:4000000:{SURFACE:x}:0"))
     }
 
     fn buffer_unmap(&mut self) -> Result<(), NvStatus> {
-        self.trace.push(format!("vu:5000000:{BUFFER:x}:0"));
-        Ok(())
+        self.unmap_or_defer(2, format!("vu:5000000:{BUFFER:x}:0"))
     }
 }
 
@@ -516,4 +545,164 @@ fn compare_original_requests_through_service() {
         }
     }
     assert_eq!(rows.len(), 39);
+}
+
+fn runtime_pass(model: &mut Model, transport: &mut Transport) -> Result<Pass, NvStatus> {
+    let gate = transport.interrupt_entry.unwrap();
+    let result = service(model, transport, &gate, &mut []);
+    assert!(!transport.has_failed());
+    assert_eq!(
+        crate::gpu::gv100_p0_boost::unconfirmed_rail_margin_uv(false, transport.has_failed()),
+        Some(25_000)
+    );
+    result
+}
+
+#[test]
+fn mixed_irq_message_failure_keeps_first_error_and_allows_retry() {
+    for halt in [Ok(()), Err(NvStatus::NOT_SUPPORTED)] {
+        // Out-of-range tail makes receive fail before reading the surface.
+        let (mut model, mut transport) = Model::started(pmu_fbq::ELEMENTS, 1);
+        model.reads.insert(IRQSTAT, vec![BIT_MESSAGE | BIT_HALT]);
+        model.halt_result = halt;
+        for _ in 0..2 {
+            model.trace.clear();
+            assert_eq!(runtime_pass(&mut model, &mut transport), Err(INVALID_STATE));
+            assert_eq!(
+                model.joined(),
+                "r:10a008:50 r:10a018:387d r:10a01c:10072 r:10a094:0 r:10a4c8:1 r:10a4cc:10 halt"
+            );
+        }
+        model.reads.insert(IRQSTAT, vec![BIT_MESSAGE]);
+        model.reads.insert(MSGQ_TAIL, vec![1]);
+        assert_eq!(
+            runtime_pass(&mut model, &mut transport).unwrap().pending,
+            BIT_MESSAGE
+        );
+    }
+}
+
+#[test]
+fn mixed_irq_external_error_marker_halt_then_ack() {
+    let (mut model, mut transport) = Model::started(1, 1);
+    model
+        .reads
+        .insert(IRQSTAT, vec![BIT_EXTERNAL_ERROR | BIT_MESSAGE | BIT_HALT]);
+    model.reads.insert(MAILBOX0, vec![MAILBOX_MARKER]);
+    for (halt, fail_write, result, suffix) in [
+        (
+            Err(NvStatus::NOT_SUPPORTED),
+            None,
+            Err(NvStatus::NOT_SUPPORTED),
+            "",
+        ),
+        (
+            Ok(()),
+            Some(IRQSCLR),
+            Err(NvStatus::INVALID_ARGUMENT),
+            " w:10a004:70",
+        ),
+        (
+            Ok(()),
+            None,
+            Ok(true),
+            " w:10a004:70 r:10a008:70 r:10a018:387d r:10a01c:10072",
+        ),
+    ] {
+        model.trace.clear();
+        model.halt_result = halt;
+        model.fail_write = fail_write;
+        assert_eq!(
+            runtime_pass(&mut model, &mut transport).map(|pass| pass.marker),
+            result
+        );
+        assert_eq!(model.joined(), format!(
+            "r:10a008:70 r:10a018:387d r:10a01c:10072 dump:1 r:10a16c:80000005 w:10a16c:5 r:10a094:feedfeed w:10a094:0 halt{suffix}"
+        ));
+    }
+}
+
+#[test]
+fn mixed_irq_faults_before_halt_preserve_the_error() {
+    for offset in [EXTERNAL_ERROR, MAILBOX0, MSGQ_HEAD] {
+        let (mut model, mut transport) = Model::started(1, 1);
+        model
+            .reads
+            .insert(IRQSTAT, vec![BIT_EXTERNAL_ERROR | BIT_MESSAGE | BIT_HALT]);
+        model.fail_read = Some(offset);
+        model.halt_result = Err(NvStatus::NOT_SUPPORTED);
+        assert_eq!(
+            runtime_pass(&mut model, &mut transport),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(model
+            .joined()
+            .ends_with(&format!("failed-read:{offset:x} halt")));
+        assert_eq!(model.trace.iter().filter(|s| *s == "halt").count(), 1);
+    }
+}
+
+#[test]
+fn mixed_irq_invalid_pending_words_never_dispatch() {
+    for reg in [IRQSTAT, IRQMASK, IRQDEST] {
+        let (mut model, mut transport) = Model::started(1, 1);
+        model.fail_read = Some(reg);
+        assert_eq!(
+            runtime_pass(&mut model, &mut transport),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(model.joined().ends_with(&format!("failed-read:{reg:x}")));
+
+        // A fault in the final snapshot must not repeat the callback or ack.
+        model.fail_read = None;
+        model.trace.clear();
+        model.reads.insert(IRQSTAT, vec![BIT_HALT]);
+        model.reads.insert(reg, vec![model.register(reg), u32::MAX]);
+        assert_eq!(
+            runtime_pass(&mut model, &mut transport),
+            Err(crate::gpu::stage::GPU_IS_LOST)
+        );
+        assert_eq!(&model.trace[3..5], &["halt", "w:10a004:10"]);
+        assert_eq!(model.trace.len(), 8);
+
+        for bad in [u32::MAX, 0xbad0_0050, 0xbadf_0070] {
+            let (mut model, mut transport) = Model::started(1, 1);
+            model.reads.insert(IRQSTAT, vec![BIT_MESSAGE | BIT_HALT]);
+            model.reads.insert(reg, vec![bad]);
+            assert_eq!(
+                runtime_pass(&mut model, &mut transport),
+                Err(crate::gpu::stage::GPU_IS_LOST)
+            );
+            assert_eq!(model.trace.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn mixed_irq_init_firmware_failure_is_distinct_from_io_failure() {
+    for (status, fail_read, expected, failed) in [
+        (0, None, Ok(Some(NvStatus::OK)), false),
+        (1, None, Err(INVALID_STATE), true),
+        (0, Some(MSGQ_TAIL), Err(NvStatus::INVALID_ARGUMENT), false),
+    ] {
+        let mut model = Model::queued_init(status);
+        model.reads.insert(IRQSTAT, vec![BIT_MESSAGE | BIT_HALT]);
+        model.fail_read = fail_read;
+        let mut transport = Transport::default();
+        let result = service(
+            &mut model,
+            &mut transport,
+            &Gate::running(STATE_STARTED),
+            &mut [],
+        );
+        assert_eq!(result.map(|pass| pass.init), expected);
+        assert_eq!(transport.has_failed(), failed);
+        assert_eq!(transport.is_ready(), expected.is_ok());
+        let tail = model.joined();
+        if fail_read.is_some() {
+            assert!(tail.ends_with("failed-read:10a4cc halt"));
+        } else {
+            assert!(tail.contains("halt w:10a004:50"));
+        }
+    }
 }

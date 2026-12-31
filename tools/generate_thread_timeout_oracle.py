@@ -3,7 +3,7 @@
 import argparse
 import hashlib
 import json
-import os
+import runpy
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,32 +11,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REL_SOURCE = Path("src/nvidia/src/kernel/core/thread_state.c")
 
+# Load this copy's sibling without adding tools/ to the caller's import path.
+discover_source = runpy.run_path(str(Path(__file__).resolve().with_name("_timeout_source.py")))["discover_source"]
+
 
 def _discover_thread_state_source(explicit=None) -> Path:
-    if explicit is not None:
-        p = Path(explicit).expanduser()
-        return (p / REL_SOURCE if p.is_dir() else p).resolve()
-    candidates = []
-    for env_var in ("NV_RS_OPEN_GPU_SRC", "OPEN_GPU_ROOT"):
-        val = os.environ.get(env_var)
-        if val:
-            candidates.append(Path(val).expanduser() / REL_SOURCE)
-    env_analysis = os.environ.get("NV_RS_ANALYSIS_ROOT")
-    if env_analysis:
-        candidates.append(
-            Path(env_analysis).expanduser()
-            / "reference/open-gpu-kernel-modules-580.178.04"
-            / REL_SOURCE
-        )
-    candidates.append(
-        Path.home()
-        / "nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04"
-        / REL_SOURCE
-    )
-    for cand in candidates:
-        if cand.is_file():
-            return cand.resolve()
-    return candidates[0].resolve()
+    return discover_source(REL_SOURCE, explicit)
 
 
 def _extract_function(text: str, name: str, prefix: str) -> str:
@@ -146,9 +126,11 @@ def main(argv=None) -> int:
             + HARNESS
         )
         subprocess.run(
-            ["cc", "-std=c11", "-Werror", str(c), "-o", str(binary)], check=True
+            ["cc", "-std=c11", "-Werror", str(c), "-o", str(binary)],
+            check=True,
+            timeout=120,
         )
-        rows = subprocess.check_output([str(binary)], text=True).splitlines()
+        rows = subprocess.check_output([str(binary)], text=True, timeout=60).splitlines()
 
     generated = "// Unchanged original-public thread policy; service calls are mocked.\n"
     for kind, name, width in (("I", "INIT", 9), ("C", "CHECK", 13)):
@@ -172,7 +154,7 @@ def main(argv=None) -> int:
                 "tests/oracles/timeout-shim.h",
             )
         },
-        "compiler_version": subprocess.check_output(["cc", "--version"], text=True),
+        "compiler_version": subprocess.check_output(["cc", "--version"], text=True, timeout=30),
         "compile_flags": ["-std=c11", "-Werror"],
         "limitations": [
             "Unchanged matching public policy functions with mocked clock/current-node/logging services.",

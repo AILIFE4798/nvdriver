@@ -22,7 +22,7 @@ S0ixPowerManagementVideoMemoryThreshold: 256
 DynamicPowerManagement: 3
 DynamicPowerManagementVideoMemoryThreshold: 200
 RegisterPCIDriver: 1
-EnablePCIERelaxedOrderingMode: 0
+EnablePCIERelaxedOrderingMode: 1
 EnableResizableBar: 0
 EnableGpuFirmware: 18
 EnableGpuFirmwareLogs: 2
@@ -32,7 +32,7 @@ OpenRmEnableUnsupportedGpus: 1
 DmaRemapPeerMmio: 1
 ImexChannelCount: 2048
 CreateImexChannel0: 0
-GrdmaPciTopoCheckOverride: 0
+GrdmaPciTopoCheckOverride: 1
 CoherentGPUMemoryMode: ""
 RegistryDwords: "RMForceP2PType=2;RmLogonRC=0"
 RegistryDwordsPerDevice: "pci=0000:01:00.0;EnableMSI=0"

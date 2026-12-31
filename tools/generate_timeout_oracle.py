@@ -3,7 +3,7 @@
 import argparse
 import hashlib
 import json
-import os
+import runpy
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,32 +11,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REL_SOURCE = Path("src/nvidia/src/kernel/gpu/gpu_timeout.c")
 
+# Load this copy's sibling without adding tools/ to the caller's import path.
+discover_source = runpy.run_path(str(Path(__file__).resolve().with_name("_timeout_source.py")))["discover_source"]
+
 
 def _discover_timeout_source(explicit=None) -> Path:
-    if explicit is not None:
-        p = Path(explicit).expanduser()
-        return (p / REL_SOURCE if p.is_dir() else p).resolve()
-    candidates = []
-    for env_var in ("NV_RS_OPEN_GPU_SRC", "OPEN_GPU_ROOT"):
-        val = os.environ.get(env_var)
-        if val:
-            candidates.append(Path(val).expanduser() / REL_SOURCE)
-    env_analysis = os.environ.get("NV_RS_ANALYSIS_ROOT")
-    if env_analysis:
-        candidates.append(
-            Path(env_analysis).expanduser()
-            / "reference/open-gpu-kernel-modules-580.178.04"
-            / REL_SOURCE
-        )
-    candidates.append(
-        Path.home()
-        / "nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04"
-        / REL_SOURCE
-    )
-    for cand in candidates:
-        if cand.is_file():
-            return cand.resolve()
-    return candidates[0].resolve()
+    return discover_source(REL_SOURCE, explicit)
 
 
 HARNESS = r"""
@@ -134,8 +114,9 @@ def main(argv=None) -> int:
         subprocess.run(
             ["cc", "-std=c11", "-Werror", "-Wno-error=cpp", str(c), "-o", str(binary)],
             check=True,
+            timeout=120,
         )
-        output = subprocess.check_output([str(binary)], text=True)
+        output = subprocess.check_output([str(binary)], text=True, timeout=60)
 
     rows = output.splitlines()
     destination = ROOT / "tests/oracles/timeout-vectors.rs"
@@ -162,7 +143,7 @@ def main(argv=None) -> int:
         "test_service_sha256": hashlib.sha256(
             (ROOT / "tests/oracles/timeout-shim.h").read_bytes()
         ).hexdigest(),
-        "compiler_version": subprocess.check_output(["cc", "--version"], text=True),
+        "compiler_version": subprocess.check_output(["cc", "--version"], text=True, timeout=30),
         "compile_flags": ["-std=c11", "-Werror", "-Wno-error=cpp"],
         "limitations": [
             "Clock/thread services are test inputs, not original RM execution.",

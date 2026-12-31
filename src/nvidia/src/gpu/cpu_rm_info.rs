@@ -26,7 +26,13 @@
 //! `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (subdevice_ctrl_gpu_kernel.c `getGpuInfos`): `DMABUF_CAPABILITY` (0x3d) is YES
 //! when `osDmabufIsSupported()` (`CONFIG_DMA_SHARED_BUFFER`; nvidia_rs always builds its dma-buf exporter, so the
 //! kernel has it) and the CPU is not ppc64le; `GPU_CXL_DEVICE` (0x48, added in 620) is NO (0) on PCIe GPUs.
+//! `COMPR_BIT_BACKING_COPY_TYPE` (0x45) is PHYSICAL (0) unless the GPU is virtual or the kernel-side memory manager
+//! has `bUseVirtualCopyOnSuspend`, which its HAL init (`g_mem_mgr_nvoc.c`, PF_KERNEL_ONLY branch, the same in 580.178.04
+//! and 620.85.02) clears for TU10x, GA100, GA10x and AD10x. GSP-RM's own answer is VIRTUAL (1) on GA102 (stock
+//! 620.85.02 answered 0 on an RTX 3090 [O]), so the CPU-RM's answer wins on those families; other families keep
+//! GSP-RM's.
 
+use super::bar0_poll::is_pri_fault_word;
 use super::chip_arch::{ArchFamily, MmuFormat};
 
 /// The registers the CPU-RM reads from PCI config space for the link-capability and
@@ -41,8 +47,68 @@ pub struct LinkCaps {
     pub gpu_ctrl_status: u32,
     /// The root port's PCIe Link Control/Status (0 without one).
     pub root_ctrl_status: u32,
+    /// The GPU's Linux interrupt number (`pci_dev.irq`), not a register.
+    pub irq: u32,
+    /// GM107..GV100 only: the BAR0 words behind `PCIE_GEN_INFO` (`0x2d`).
+    pub gen_regs: Option<PcieGenRegs>,
 }
 
+/// The BAR0 words stock reads for `PCIE_GEN_INFO` on GM107..GV100: `_nv017502rm` (`0x88610`, the FUSE word) and
+/// `_nv017281rm` (the same two and `0x8c1c0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcieGenRegs {
+    /// `0x88610`: Gen2 capable (bit 0), Gen3 capable (bit 12).
+    pub strap: u32,
+    /// FUSE `0x21250`: bit 0 set takes Gen3 away (`_nv017821rm`).
+    pub fuse: u32,
+    /// `0x8c1c0`: stock reads bits 23:20 and writes back what it read there.
+    pub speed_cap: u32,
+}
+
+impl PcieGenRegs {
+    /// `None` for a chip other than GM107..GV100, and for a word that cannot be read (failed read, all ones, PRI
+    /// error).
+    pub fn read_with(
+        family: Option<ArchFamily>,
+        mut rd: impl FnMut(u32) -> Option<u32>,
+    ) -> Option<Self> {
+        if !matches!(
+            family,
+            Some(
+                ArchFamily::Maxwell1
+                    | ArchFamily::Maxwell2
+                    | ArchFamily::Pascal
+                    | ArchFamily::Volta
+            )
+        ) {
+            return None;
+        }
+        let mut word = |off| rd(off).filter(|&v| !is_pri_fault_word(v));
+        Some(Self {
+            strap: word(0x8_8610)?,
+            fuse: word(0x2_1250)?,
+            speed_cap: word(0x8_c1c0)?,
+        })
+    }
+
+    /// Stock's `(GPU_GEN, GEN)` codes (0 = Gen1) for a GPU with the Gen3 strap and a clear FUSE bit
+    /// (`_nv017513rm`, `_nv017281rm`); `None` otherwise, where stock's GPU_GEN takes a branch not read here.
+    /// The host bridge, registry and object flags that lower stock's GEN further are not read (stock divergence
+    /// SD-206).
+    pub const fn stock_gen(self) -> Option<(u32, u32)> {
+        if self.strap & (1 << 12) == 0 || self.fuse & 1 != 0 {
+            return None;
+        }
+        let gen_code = match (self.speed_cap >> 20) & 0xf {
+            0 => 2,
+            1 => self.strap & 1,
+            _ => 0,
+        };
+        Some((2, gen_code))
+    }
+}
+
+pub const BUS_INFO_INDEX_INTLINE: u32 = 0x01;
 pub const BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS: u32 = 0x03;
 pub const BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS: u32 = 0x04;
 pub const BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS: u32 = 0x05;
@@ -58,16 +124,18 @@ pub const BUS_INFO_INDEX_GPU_GART_SIZE_HI: u32 = 0x32;
 pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS: u32 = 0x16;
 pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CTRL_STATUS: u32 = 0x17;
 pub const GPU_INFO_INDEX_DMABUF_CAPABILITY: u32 = 0x3d;
+pub const GPU_INFO_INDEX_COMPR_BIT_BACKING_COPY_TYPE: u32 = 0x45;
 pub const GPU_INFO_INDEX_GPU_CXL_DEVICE: u32 = 0x48;
 
 /// CTXDMA (0:0) | GPUGART (2:2)
 const DMA_FLAGS_CTXDMA_GPUGART: u32 = 0x5;
 
-/// Whether a bus-info index needs the config-space registers.
+/// Whether a bus-info index needs [`LinkCaps`].
 pub const fn bus_info_needs_link_caps(index: u32) -> bool {
     matches!(
         index,
-        BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
+        BUS_INFO_INDEX_INTLINE
+            | BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CAPS
@@ -84,6 +152,8 @@ pub const fn bus_info_needs_link_caps(index: u32) -> bool {
 /// (non-Tegra) host; `None` for an index whose answer is GSP-RM's.
 pub const fn bus_info(index: u32, caps: LinkCaps) -> Option<u32> {
     match index {
+        // `pGpu->busInfo.IntLine` (kern_bus_ctrl.c `getBusInfos`); GSP-RM does not know the host's number.
+        BUS_INFO_INDEX_INTLINE => Some(caps.irq),
         BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
         | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS
         | BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS => Some(caps.gpu),
@@ -123,18 +193,21 @@ pub const fn bus_gart_info(index: u32, family: Option<ArchFamily>) -> Option<u32
 }
 
 /// The CPU-RM's own answer for a GPU-info index; `None` for one whose answer is GSP-RM's.
-pub const fn gpu_info(index: u32) -> Option<u32> {
+pub const fn gpu_info(index: u32, family: Option<ArchFamily>) -> Option<u32> {
     match index {
         GPU_INFO_INDEX_DMABUF_CAPABILITY => Some(1),
         GPU_INFO_INDEX_GPU_CXL_DEVICE => Some(0),
+        // `getGpuInfos`: `!IS_VIRTUAL && !bUseVirtualCopyOnSuspend` -> COMP_BIT_BACKING_COPY_TYPE_PHYSICAL (0).
+        GPU_INFO_INDEX_COMPR_BIT_BACKING_COPY_TYPE => match family {
+            Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada) => Some(0),
+            _ => None,
+        },
         _ => None,
     }
 }
 
 fn put(entry: &mut [u8], v: u32) {
-    for (k, b) in v.to_le_bytes().into_iter().enumerate() {
-        entry[4 + k] = b;
-    }
+    crate::le::idx::put_u32(entry, 4, v);
 }
 
 /// Rewrites the `{ index, data }` entries (8 bytes each, from `at`) of an info list whose answer is the CPU-RM's;
@@ -157,7 +230,7 @@ pub fn patch_bus_info_list(
         if entry.len() < 8 {
             return;
         }
-        let index = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let index = crate::le::idx::u32(entry, 0);
         let c = if bus_info_needs_link_caps(index) {
             *read.get_or_insert_with(&mut caps)
         } else {
@@ -169,8 +242,17 @@ pub fn patch_bus_info_list(
     }
 }
 
+/// Mask for `NV2080_CTRL_GPU_INFO_INDEX_INDEX` (bits `23:0`, `ctrl2080gpu.h:65`).
+pub const GPU_INFO_INDEX_MASK: u32 = 0x00ff_ffff;
+
+/// Extracts the 24-bit base index from a `GPU_GET_INFO_V2` entry's raw index word.
+#[inline]
+pub const fn gpu_info_base_index(raw: u32) -> u32 {
+    raw & GPU_INFO_INDEX_MASK
+}
+
 /// As [`patch_bus_info_list`] for `NV2080_CTRL_CMD_GPU_GET_INFO_V2`.
-pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize) {
+pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize, family: Option<ArchFamily>) {
     for i in 0..count {
         let Some(off) = i.checked_mul(8).and_then(|o| o.checked_add(at)) else {
             return;
@@ -181,8 +263,8 @@ pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize) {
         if entry.len() < 8 {
             return;
         }
-        let index = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        if let Some(v) = gpu_info(index) {
+        let index = gpu_info_base_index(crate::le::idx::u32(entry, 0));
+        if let Some(v) = gpu_info(index, family) {
             put(entry, v);
         }
     }

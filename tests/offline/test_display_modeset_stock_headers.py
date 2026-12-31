@@ -17,7 +17,7 @@ class StockHeaderTests(unittest.TestCase):
                 header = tree / "nvidia-drm/nvidia-drm-ioctl.h"
                 header.parent.mkdir(parents=True)
                 header.touch()
-            with patch.object(oracle, "ORIGINAL", base / "binary tree/nvidia/nv-kernel.o_binary"):
+            with patch.object(oracle.rbe, "ORIGINAL", base / "binary tree/nvidia/nv-kernel.o_binary", create=True):
                 with patch.dict(os.environ, {}, clear=True):
                     self.assertEqual(oracle.stock_drm_include_root(), base / "binary tree")
                 with patch.dict(os.environ, STOCK_NVIDIA_SRC=str(base / "explicit tree")):

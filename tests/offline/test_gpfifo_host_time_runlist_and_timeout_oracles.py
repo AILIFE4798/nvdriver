@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,37 @@ def _load_module(relpath: str, name: str):
     return mod
 
 
+def _run_bounded(cmd: list[str], *, timeout: float = 120) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        env = dict(os.environ, TMPDIR=tmpdir)
+        with subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                raise
+            return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
     def test_modules_import_cleanly(self):
         for i, rel in enumerate(SCRIPTS):
@@ -45,10 +77,9 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
     def test_runlist_check_passes_live_under_python_O_without_clobbering_report(self):
         report_path = ROOT / "reports/native-fifo-runlist-header-oracle.json"
         before = report_path.read_bytes()
-        proc = subprocess.run(
+        proc = _run_bounded(
             [sys.executable, "-O", str(ROOT / "tools/generate_native_runlist_oracle.py"), "--check"],
-            capture_output=True,
-            text=True,
+            timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(report_path.read_bytes(), before)
@@ -67,11 +98,7 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
             "tools/generate_host_time_oracle.py",
             "tools/generate_native_gpfifo_oracle.py",
         ):
-            proc = subprocess.run(
-                [sys.executable, "-O", str(ROOT / rel), "--check"],
-                capture_output=True,
-                text=True,
-            )
+            proc = _run_bounded([sys.executable, "-O", str(ROOT / rel), "--check"], timeout=120)
             self.assertEqual(
                 proc.returncode,
                 0,
@@ -80,6 +107,53 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
             self.assertNotIn("SKIP:", proc.stdout)
         for p, data in before.items():
             self.assertEqual(p.read_bytes(), data, f"--check modified {p}")
+
+    def test_timeout_sources_do_not_require_a_home_directory(self):
+        for script, method in (
+            ("generate_timeout_oracle", "_discover_timeout_source"),
+            ("generate_thread_timeout_oracle", "_discover_thread_state_source"),
+        ):
+            before = [p for p in sys.path if p != str(ROOT / "tools")]
+            with mock.patch.object(sys, "path", before.copy()):
+                mod = _load_module(f"tools/{script}.py", script)
+                self.assertEqual(sys.path, before)
+            discover = getattr(mod, method)
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                analysis = root / "reference/open-gpu-kernel-modules-580.178.04"
+                first = root / "first"
+                second = root / "second"
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    with mock.patch.object(Path, "home", side_effect=RuntimeError):
+                        with self.assertRaisesRegex(SystemExit, "--source"):
+                            discover()
+                        os.environ["NV_RS_OPEN_GPU_SRC"] = str(first)
+                        self.assertEqual(discover(), (first / mod.REL_SOURCE).resolve())
+                    os.environ.update(OPEN_GPU_ROOT=str(second), NV_RS_ANALYSIS_ROOT=td)
+                    for candidate in (analysis, second, first):
+                        path = candidate / mod.REL_SOURCE
+                        path.parent.mkdir(parents=True)
+                        path.touch()
+                        with mock.patch.object(Path, "home", side_effect=AssertionError):
+                            self.assertEqual(discover(), path.resolve())
+                    self.assertEqual(discover(second), (second / mod.REL_SOURCE).resolve())
+                    self.assertEqual(discover(path), path.resolve())
+
+    def test_timeout_source_missing_override_still_tries_home(self):
+        mod = _load_module("tools/generate_timeout_oracle.py", "timeout_gen")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fallback = (root / "nvidia-driver/analysis-580.178.04/reference"
+                        / "open-gpu-kernel-modules-580.178.04" / mod.REL_SOURCE)
+            fallback.parent.mkdir(parents=True)
+            fallback.touch()
+            with mock.patch.object(Path, "home", return_value=root):
+                with mock.patch.dict(os.environ, {"OPEN_GPU_ROOT": td}, clear=True):
+                    self.assertEqual(mod._discover_timeout_source(), fallback.resolve())
+                    fallback.unlink()
+                    self.assertEqual(mod._discover_timeout_source(), (root / mod.REL_SOURCE).resolve())
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(mod._discover_timeout_source(), fallback.resolve())
 
     def test_timeout_oracle_discovery_and_missing_source_exit(self):
         t_mod = _load_module("tools/generate_timeout_oracle.py", "timeout_gen")

@@ -10,7 +10,8 @@ that need REA-first porting (AGENTS.md section 1).
                                          | --nv-kernel nv-kernel.o_binary | --rmapi-tables tables.json)
                                         [--firmware-dir DIR] [--base RELEASE]
     python3 tools/driver_profile.py generate [--check]
-    python3 tools/driver_profile.py report RELEASE [--base RELEASE]
+    python3 tools/driver_profile.py report RELEASE [--base RELEASE]   # the first profile: its items, no file
+    python3 tools/driver_profile.py registry [--profile-rs PATH]
 
 `add` needs the open-gpu-kernel-modules checkout at the release's tag (`git clone --branch <release>
 https://github.com/NVIDIA/open-gpu-kernel-modules`) and the release's RM object: the `.run` (unpacked here with its
@@ -20,9 +21,11 @@ NVIDIA publishes as `--run-sha256`, required, so a different file is refused bef
 `analysis/driver-profiles/<release>/` (every extracted fact, as JSON), the oracle vectors
 `src/nvidia/src/profile/v<release>/vectors/`, renders the Rust (`generate`) and writes the report
 (`reports/driver-profiles/<release>.md`). `generate` renders every profile from `analysis/driver-profiles/*` without
-any source tree (`--check`: fail when a rendered file is stale; a step of its own, not part of `make check`). In a
-checkout without the Rust profile module (`src/nvidia/src/profile.rs`) `add` publishes the extracted files and says
-that the Rust step was left out.
+any source tree (`--check`: fail when a rendered file is stale; a step of its own, not part of `make check`).
+`registry` prints the releases the registry (`src/nvidia/src/profile.rs`) compiles in, oldest first, and fails unless
+its generated block is exactly what `generate` writes for them (the desktop scripts' supported releases,
+tools/desktop_release.sh). In a checkout without the Rust profile module (`src/nvidia/src/profile.rs`) `add`
+publishes the extracted files and says that the Rust step was left out.
 
 A release's extracted files and its vectors are one generation: `facts.json`, written last, lists the digest of each,
 and a release whose files do not match it (an interrupted or overlapping `add`) is refused until `add` runs again.
@@ -44,9 +47,54 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+
+EXTRACT_TIMEOUT = 120
+DECODE_TIMEOUT = 300
+ORACLE_TIMEOUT = 180
+RUSTFMT_TIMEOUT = 60
+
+
+def _run_bounded(cmd, *, timeout, cwd=None, input=None):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
+    except BaseException:
+        try:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, ValueError):
+                pass
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -54,24 +102,30 @@ sys.path.insert(0, str(TOOLS))
 import gmc_class_db  # noqa: E402
 import gmc_facts  # noqa: E402
 import gmc_keys  # noqa: E402
+import gsp_rpc_profile  # noqa: E402
 
 DATA = ROOT / "analysis/driver-profiles"
 PROFILE_RS = ROOT / "src/nvidia/src/profile.rs"
 PROFILE_DIR = ROOT / "src/nvidia/src/profile"
 KEYS_TYPE = PROFILE_DIR / "gmc_keys.rs"
+# the releases of the compiled-in profiles as nvidia_rs.ko states them (`modinfo -F nv_rs_profiles`)
+MODINFO_H = ROOT / "kernel-open/nvidia/nv-rs-profiles.h"
 REPORTS = ROOT / "reports/driver-profiles"
 IOCTL_RS = ROOT / "src/nvidia/src/uvm/ioctl.rs"
 # the oracle tools and the vectors file each writes (name under v<release>/vectors/)
 ORACLES = {"msgq": "msgq.rs", "msgq_elem": "msgq_elem.rs", "nvkv": "nvkv.rs", "gmcapi": "gmcapi.rs",
            "static_info": "static_info.rs", "sysinfo": "sysinfo.rs", "hs_binary": "hs_binary.rs"}
 # the data files of a release's generation besides facts.json, which records them
-GENERATION_DATA = ["class-db.json", "keys.json", "references.json", "rmapi-tables-open.json", "sources.json",
-                   "uvm.json"]
+GENERATION_DATA = ["class-db.json", "keys.json", "references.json", "rmapi-tables-open.json", "rpc.json",
+                   "sources.json", "uvm.json"]
 # Rust sources whose comments cite reference functions
 CITING = [ROOT / "src/nvidia/src", ROOT / "src/nvidia/kernel", ROOT / "kernel-open/nvidia"]
 GENERATED = "// Generated by tools/driver_profile.py from analysis/driver-profiles/{}; do not edit."
 BEGIN = "// BEGIN profiles (generated by tools/driver_profile.py; do not edit)"
 END = "// END profiles"
+BEGIN_R580_HEAP = "// BEGIN r580_fw_heap (generated by tools/driver_profile.py from analysis/r580_fw_heap.json; do not edit)"
+END_R580_HEAP = "// END r580_fw_heap"
+R580_FW_HEAP_JSON = ROOT / "analysis/r580_fw_heap.json"
 
 
 def die(msg):
@@ -158,7 +212,23 @@ def check_generation(version: str):
             bad.append(name)
     if bad:
         die(f"{version}: {', '.join(bad)} are not the generation facts.json records (an interrupted or "
-            f"overlapping `add`); run `add` for it again")
+            f"overlapping `add`, or one by an earlier nvdriver that did not write them); run `add` for it again")
+
+
+def profile_fields() -> set:
+    """Every profile field `add` extracts (`tools/gmc_facts.py`), which the Rust profile renders."""
+    return (set(gmc_facts.PROFILE_FACTS) | set(gmc_facts.PROFILE_SOURCE_FACTS)
+            | set(gmc_facts.PROFILE_SOURCE_FACTS_IF_USED) | set(gmc_facts.PROFILE_SOURCE_CHOICE)
+            | set(gmc_facts.PROFILE_SOURCE_EXPR))
+
+
+def missing_profile_fields(facts: dict) -> list:
+    """The profile fields a release's facts lack, sorted: a release extracted before a field existed (the digests
+    still match, as nothing it wrote changed) would otherwise stop the renderer at that field before any profile is
+    written. Checked by the Rust step only ([`generate_locked`]): comparing releases (`report`, the base `add` picks)
+    needs no profile field, and works in a checkout without the Rust profile module."""
+    have = facts.get("profile", {})
+    return sorted(f for f in profile_fields() if f not in have)
 
 
 def generation_signature(version: str) -> dict:
@@ -194,7 +264,7 @@ def published_class_selection(version: str):
         if data["source_version"] != version:
             return None
         gmc_class_db.chip_ids(data)
-        return set(data["chips"]) - set(gmc_class_db.CHIPS)
+        return set(data["chips"]) - set(gmc_class_db.DEFAULT_CHIPS)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
 
@@ -238,7 +308,10 @@ def unpack_run(run: Path, tmp: Path, expected_sha256: str) -> "tuple[Path, str]"
     if digest != expected_sha256.strip().lower():
         die(f"{run}: sha256 {digest} is not the expected {expected_sha256}: not executed")
     target = tmp / "run"
-    r = subprocess.run(["sh", str(copy), "--extract-only", "--target", str(target)], capture_output=True, text=True)
+    r = _run_bounded(
+        ["sh", str(copy), "--extract-only", "--target", str(target)],
+        timeout=EXTRACT_TIMEOUT,
+    )
     if r.returncode != 0 or not target.is_dir():
         die(f"{run}: --extract-only failed: {r.stderr[-2000:]}")
     copy.unlink()
@@ -246,8 +319,11 @@ def unpack_run(run: Path, tmp: Path, expected_sha256: str) -> "tuple[Path, str]"
 
 
 def decode_tables(obj: Path, tree: Path, out: Path, label: str):
-    r = subprocess.run([sys.executable, str(TOOLS / "decode_rmapi_tables.py"), str(obj), "--out", str(out),
-                        "--names", str(tree)], capture_output=True, text=True)
+    r = _run_bounded(
+        [sys.executable, str(TOOLS / "decode_rmapi_tables.py"), str(obj), "--out", str(out),
+         "--names", str(tree)],
+        timeout=DECODE_TIMEOUT,
+    )
     if r.returncode != 0:
         die(f"decode_rmapi_tables.py failed: {r.stdout[-2000:]}{r.stderr[-2000:]}")
     # the decoder records the object's path, here a temporary directory (`--run`) or a local file: the published
@@ -553,6 +629,8 @@ def cmd_add(args) -> int:
             die("NVKV sequence keys not consecutive: " + "; ".join(
                 f"{macro} {[f'{k}={v}' for k, v in got]}" for macro, got in bad_seq) + "; port the encoder first")
         (out / "keys.json").write_text(json.dumps(keys, indent=1) + "\n")
+        print("  GSP-RM RPC interface (functions, events, event dispatch, structure layouts)")
+        (out / "rpc.json").write_text(json.dumps(gsp_rpc_profile.extract(tree), indent=1, sort_keys=True) + "\n")
         print("  UVM interface")
         (out / "uvm.json").write_text(json.dumps(uvm_profile(tree), indent=1, sort_keys=True) + "\n")
         print("  reference functions cited by nvdriver")
@@ -566,8 +644,11 @@ def cmd_add(args) -> int:
         staged_vectors.mkdir()
         for tool, name in ORACLES.items():
             print(f"  oracle vectors: {name}")
-            r = subprocess.run([sys.executable, str(TOOLS / f"oracle_gmc_{tool}.py"), "--root", str(tree),
-                                "--out", str(staged_vectors / name)], capture_output=True, text=True)
+            r = _run_bounded(
+                [sys.executable, str(TOOLS / f"oracle_gmc_{tool}.py"), "--root", str(tree),
+                 "--out", str(staged_vectors / name)],
+                timeout=ORACLE_TIMEOUT,
+            )
             if r.returncode != 0:
                 print(r.stdout[-3000:] + r.stderr[-3000:])
                 die(f"oracle_gmc_{tool}.py failed on {version}: the reference code changed shape; port it first")
@@ -597,8 +678,10 @@ def cmd_add(args) -> int:
     else:
         generate_if_present()
         print("  first profile: no report")
-        for i in open_items(version):
-            print(f"  OPEN {i['text']}")
+        # the generation this run published (or a later `add`'s, checked), listed whole
+        with reading_data():
+            check_generation(version)
+            print_first_items(version)
     return 0
 
 
@@ -902,7 +985,8 @@ def render_class_db(version: str, data: dict) -> str:
 
 STRUCTS = {"layout": "Layout", "layout.queue": "QueueParams", "layout.rm_args": "RmArgs", "layout.gmc": "Gmc",
            "layout.hs": "HsParams", "layout.rm": "RmLayout", "layout.rm.channel_alloc": "ChannelAlloc",
-           "rusd": "Rusd", "defaults": "Defaults"}
+           "layout.fw_heap": "FwHeap", "layout.fmc": "FmcLayout", "rusd": "Rusd", "rusd.telemetry": "RusdTelemetry",
+           "defaults": "Defaults", "uvm_faults": "UvmFaults"}
 
 
 def nest(values: dict) -> dict:
@@ -926,6 +1010,8 @@ def render_struct(prefix: str, node: dict, indent: int) -> list:
             out.append(f"{pad}{key}: {STRUCTS[path]} {{")
             out += render_struct(path, v, indent + 4)
             out.append(f"{pad}}},")
+        elif isinstance(v, bool):
+            out.append(f"{pad}{key}: {str(v).lower()},")
         else:
             out.append(f"{pad}{key}: {v:#x},")
     return out
@@ -941,7 +1027,7 @@ def invariant_items(facts: dict) -> list:
 def open_items(version: str) -> list:
     """The blocking report items not yet reviewed, recomputed from the current inputs against the report's base
     (a saved report can be older than the data or nvdriver's code); without a report (the first profile) the
-    fixed invariants.
+    fixed invariants and the GSP-RM RPC interface against the one built into nvdriver (`RPC_BASE`).
 
     A report compares a release with its base only, so what is still open in the base (and, through its report, in
     the base's base) is open in the release too: those items are added, each id once. A review closes an item only
@@ -959,12 +1045,28 @@ def open_items(version: str) -> list:
         if base:
             die(f"{version}: no report against {base}; run `python3 tools/driver_profile.py report {version} "
                 f"--base {base}`")
-        items = invariant_items(load(version, "facts.json"))
+        items = first_items(version)
     own = [i for i in items if i["blocking"] and not review_closes(version, i)]
     if base is None:
         return own
     ids = {i["id"] for i in own}
     return own + [i for i in open_items(base) if i["id"] not in ids]
+
+
+def first_items(version: str) -> list:
+    """The items of the first profile, which has no report: its invariants, and its GSP-RM RPC interface against the
+    580.178.04 one nvdriver is written for (`RPC_BASE`, which has no profile; the other sections have nothing to
+    compare with)."""
+    return invariant_items(load(version, "facts.json")) + rpc_items(version, RPC_BASE)
+
+
+def print_first_items(version: str) -> None:
+    """Each blocking item of the first profile with the id and evidence digest its `reviewed.json` entry needs, and
+    whether a review closes it."""
+    for i in first_items(version):
+        if i["blocking"]:
+            state = "reviewed" if review_closes(version, i) else "OPEN"
+            print(f"  {state} {i['id']} (evidence {i['evidence']}): {i['text']}")
 
 
 def review_closes(version: str, it: dict) -> bool:
@@ -984,21 +1086,62 @@ def review_closes(version: str, it: dict) -> bool:
     return True
 
 
+# The profile modules `generate` may alias to an earlier profile's: the generated file, the JSON it comes from, and
+# the statics the profile reads from it.
+ALIASABLE = {"keys": ("keys.json", ("KEYS",)),
+             "tables": ("rmapi-tables-open.json", ("ANCESTORS", "METHODS", "RESOURCES")),
+             "class_db": ("class-db.json", ("CHIPS",))}
+
+
+def code_of(text: str) -> str:
+    """A rendered profile file without its leading comment lines (the release's name and the digest of its RM
+    object are in those), so two releases' files compare equal when their tables are."""
+    lines = text.splitlines()
+    first = next((i for i, line in enumerate(lines) if line.strip() and not line.startswith("//")), len(lines))
+    return "\n".join(lines[first:])
+
+
+def render_alias(version: str, kind: str, target: str) -> str:
+    """The file of `kind` for `version` when its tables are those of `target` (an earlier release): the same
+    statics under the profile's own module path, so the object keeps one copy."""
+    json_name, names = ALIASABLE[kind]
+    return "\n".join([
+        GENERATED.format(version) + f" ({json_name})",
+        f"//! The {kind.replace('_', '-')} of {version} equal those of {target} entry for entry: its statics, not a copy.",
+        "",
+        f"pub use crate::profile::{module(target)}::{kind}::{{{', '.join(names)}}};", ""])
+
+
+def alias_equal_tables(files: list) -> dict:
+    """(release, kind) -> the file to write, for `files` = [(release, kind, rendered text)] oldest release first: a
+    file whose tables equal an older release's (`code_of`) becomes an alias of the oldest such release's file."""
+    out, first_with = {}, {}  # (kind, body) -> the oldest release whose file has that body
+    for v, kind, text in files:
+        target = first_with.setdefault((kind, code_of(text)), v)
+        if target != v:
+            print(f"  {module(v)}/{kind}.rs aliases {module(target)}/{kind}.rs "
+                  f"(its {len(code_of(text))} source bytes of tables are not a second copy in the object)")
+            text = render_alias(v, kind, target)
+        out[(v, kind)] = text
+    return out
+
+
 def render_profile(version: str) -> str:
     facts = load(version, "facts.json")
     uvm = load(version, "uvm.json")
     ident = facts["identity"]
     if ident["version"] != version:
         die(f"{version}: facts.json is for {ident['version']}")
-    values = nest({k: v for k, v in facts["profile"].items() if k.split(".")[0] in ("layout", "rusd", "defaults")})
+    values = nest({k: v for k, v in facts["profile"].items() if k.split(".")[0] in ("layout", "rusd", "defaults", "uvm_faults")})
     items = open_items(version)
     lines = [
         GENERATED.format(version),
         f"//! Driver profile of NVIDIA {version} (`crate::profile`, `docs/DRIVER_PROFILES.md`).",
         "",
-        "mod class_db;",
-        "mod keys;",
-        "mod tables;",
+        "pub(super) mod class_db;",
+        "pub(super) mod keys;",
+        "mod rpc;",
+        "pub(super) mod tables;",
         "",
         "use crate::profile::*;",
         "use crate::uvm::ioctl::{route, Route};",
@@ -1025,21 +1168,38 @@ def render_profile(version: str) -> str:
               f"    driver_changelist: {ident['official_changelist']},",
               "    firmware: Firmware {",
               f"        gsp_ga10x: {rust_bytes(f'nvidia/{version}/gsp_ga10x.bin', nul=True)},",
-              f"        ucodes_ga10x: {rust_bytes(f'nvidia/{version}/ucodes_ga10x.bin', nul=True)},",
+              f"        ucodes_ga10x: {rust_bytes(f'nvidia/{version}/ucodes_ga10x.bin', nul=True)},"]
+    # GB20x FSP/FMC request paths from analysis/driver-profiles/<ver>/gb20x-firmware.json (NUL paths),
+    # filled when the release ships those images — never a version == '…' branch in this renderer.
+    gb20x = {}
+    gb20x_path = DATA / version / "gb20x-firmware.json"
+    if gb20x_path.is_file():
+        gb20x = json.loads(gb20x_path.read_text())
+    fmc, bootloader = (rust_bytes(gb20x[k], nul=True) if gb20x.get(k) else 'b""' for k in ("fmc", "bootloader"))
+    lines += [f"        gsp_fmc_gb20x: {fmc},",
+              f"        gsp_bootloader_gb20x: {bootloader},",
               "    },",
               "    layout: Layout {"]
     lines += render_struct("layout", values["layout"], 8)
     lines += ["    },", "    keys: &keys::KEYS,", "    tables: Tables {", "        methods: &tables::METHODS,",
               "        ancestors: &tables::ANCESTORS,", "        resources: &tables::RESOURCES,", "    },",
-              "    class_db: &class_db::CHIPS,", "    uvm: Uvm {", "        routes: &UVM_ROUTES,",
+              "    class_db: &class_db::CHIPS,", "    rpc: &rpc::RPC,", "    uvm: Uvm {", "        routes: &UVM_ROUTES,",
               f"        removed: &[{', '.join(f'{c:#x}' for c in uvm['removed'])}],",
               f"        unregister_channel_client: {uvm['unregister_channel_client']:#x},", "    },",
               "    rusd: Rusd {"]
     lines += render_struct("rusd", values["rusd"], 8)
     lines += ["    },", "    defaults: Defaults {"]
     lines += render_struct("defaults", values["defaults"], 8)
+    lines += ["    },", "    uvm_faults: UvmFaults {"]
+    lines += render_struct("uvm_faults", values["uvm_faults"], 8)
     lines += ["    },", f"    open_items: {len(items)},", "};", ""]
     return "\n".join(lines)
+
+
+def render_rpc(version: str, data: dict) -> str:
+    return (GENERATED.format(version) + "\n//! The GSP-RM RPC interface of this release (`crate::gpu::gsp_event`).\n\n"
+            "use crate::gpu::gsp_event::{Boot, Dispatch, Field, RpcAbi, Struct};\n\n"
+            + gsp_rpc_profile.render_abi("RPC", version, data))
 
 
 def render_registry(versions: list) -> str:
@@ -1062,11 +1222,27 @@ def render_registry(versions: list) -> str:
     return "\n".join(lines)
 
 
+def render_modinfo_header(versions: list) -> str:
+    """The C header behind nvidia_rs.ko's `nv_rs_profiles` (MODULE_INFO in kernel-open/nvidia/diagnostic.c): the
+    releases `render_registry` compiles in, oldest first, separated by one space. The desktop scripts read it from
+    the module they install or load (tools/desktop_release.sh `nv_rs_check_core_profile`)."""
+    return ("/* Generated by tools/driver_profile.py; do not edit. */\n"
+            "#ifndef NV_RS_PROFILES_H\n"
+            "#define NV_RS_PROFILES_H\n"
+            "/* The releases of the driver profiles compiled into src/nvidia/src/profile.rs, oldest first. */\n"
+            f'#define NV_RS_PROFILES "{" ".join(versions)}"\n'
+            "#endif\n")
+
+
 def rustfmt(files: list):
     """Formats each file through stdin, so rustfmt does not go looking for the `mod x;` children of a profile."""
     for path in files:
-        r = subprocess.run(["rustfmt", "--edition", "2024", "--config-path", str(ROOT / "rustfmt.toml")],
-                           input=path.read_text(), capture_output=True, text=True, cwd=ROOT)
+        r = _run_bounded(
+            ["rustfmt", "--edition", "2024", "--config-path", str(ROOT / "rustfmt.toml")],
+            input=path.read_text(),
+            cwd=ROOT,
+            timeout=RUSTFMT_TIMEOUT,
+        )
         if r.returncode != 0:
             die(f"rustfmt failed on {path.name}: {r.stderr[-3000:]}")
         path.write_text(r.stdout)
@@ -1114,6 +1290,24 @@ def generate(check: bool) -> int:
         return generate_locked(check)
 
 
+def render_r580_fw_heap() -> str:
+    """`R580_FW_HEAP` from analysis/r580_fw_heap.json (ogkm-580.178.04 `gsp_fw_heap.h`)."""
+    if not R580_FW_HEAP_JSON.is_file():
+        die(f"{R580_FW_HEAP_JSON.relative_to(ROOT)} missing: python3 tools/driver_profile.py r580-heap --ogkm "
+            "<ogkm-580.178.04>")
+    data = json.loads(R580_FW_HEAP_JSON.read_text())
+    fw = data["fw_heap"]
+    lines = [
+        BEGIN_R580_HEAP,
+        "/// 580.178.04 `gsp_fw_heap.h` macros — the no-profile / `ga10x_gsp_rm=580` heap inputs.",
+        "pub const R580_FW_HEAP: FwHeap = FwHeap {",
+    ]
+    for key in sorted(fw):
+        lines.append(f"    {key}: {fw[key]:#x},")
+    lines += ["};", END_R580_HEAP, ""]
+    return "\n".join(lines)
+
+
 def generate_locked(check: bool) -> int:
     versions = releases()
     if not versions:
@@ -1123,6 +1317,11 @@ def generate_locked(check: bool) -> int:
     used = used_keys()
     if used is None:
         die(f"{GSP_GMC_RS.relative_to(ROOT)} is not in this checkout: the keys nvdriver uses are not known")
+    incomplete = {v: m for v in versions if (m := missing_profile_fields(load(v, "facts.json")))}
+    if incomplete:
+        die("; ".join(f"{v}: facts.json has no {', '.join(m)}" for v, m in incomplete.items())
+            + " (extracted by an nvdriver that did not read them yet): run `add` for each again from its source tree; "
+            "no profile was rendered")
     for v, keys in all_keys.items():
         for g in ("si", "sc"):
             have = {snake(k[0]) for k in keys[g]}
@@ -1130,13 +1329,20 @@ def generate_locked(check: bool) -> int:
             if lost:
                 die(f"{v} lacks NVKV keys nvdriver uses ({g}: {', '.join(lost)}): port the change first")
     outputs = {KEYS_TYPE: render_keys_type(union)}
+    files = []
     for v in versions:
-        d = PROFILE_DIR / module(v)
         outputs[PROFILE_DIR / f"{module(v)}.rs"] = render_profile(v)
-        outputs[d / "keys.rs"] = render_keys(v, all_keys[v], union)
-        outputs[d / "tables.rs"] = render_tables(v, load(v, "rmapi-tables-open.json"))
-        outputs[d / "class_db.rs"] = render_class_db(v, load(v, "class-db.json"))
+        files += [(v, "keys", render_keys(v, all_keys[v], union)),
+                  (v, "tables", render_tables(v, load(v, "rmapi-tables-open.json"))),
+                  (v, "class_db", render_class_db(v, load(v, "class-db.json")))]
+    for (v, kind), text in alias_equal_tables(files).items():
+        outputs[PROFILE_DIR / module(v) / f"{kind}.rs"] = text
+    for v in versions:
+        outputs[PROFILE_DIR / module(v) / "rpc.rs"] = render_rpc(v, load(v, "rpc.json"))
     text = PROFILE_RS.read_text()
+    # R580 heap const, then the compiled-in profile registry
+    ra, rb = text.index(BEGIN_R580_HEAP), text.index(END_R580_HEAP) + len(END_R580_HEAP)
+    text = text[:ra] + render_r580_fw_heap().rstrip("\n") + text[rb:]
     a, b = text.index(BEGIN), text.index(END) + len(END)
     outputs[PROFILE_RS] = text[:a] + render_registry(versions) + text[b:]  # formatted like the rest
     with tempfile.TemporaryDirectory() as tmpd:
@@ -1148,6 +1354,7 @@ def generate_locked(check: bool) -> int:
             staged[path] = s
         rustfmt(list(staged.values()))
         rendered = {path: s.read_text() for path, s in staged.items()}
+    rendered[MODINFO_H] = render_modinfo_header(versions)  # C, not through rustfmt
     stale = [p for p, c in rendered.items() if not p.is_file() or p.read_text() != c]
     for v in versions:
         path = REPORTS / f"{v}.json"
@@ -1422,6 +1629,141 @@ def report_items(version: str, base: str) -> list:
         items.append(item("functions", f"function:{name}", f"`{name}` {what}; cited in "
                           f"{', '.join(cited.get(name, ['?'])[:5])}", True,
                           evidence={"base": [base, a], "release": b}))
+    # 8. GSP-RM RPC interface (tools/gsp_rpc_profile.py; decoded by name in crate::gpu::gsp_event)
+    items += rpc_items(version, base)
+    return items
+
+
+GSP_EVENT_RS = ROOT / "src/nvidia/src/gpu/gsp_event.rs"
+
+
+def gsp_event_lists():
+    """`HANDLED` and `REQUIRED` of gsp_event.rs: the events nvidia_rs acts on and the fields it reads; None without
+    the file or before it declares them (the RPC tables without the event decoder)."""
+    if not GSP_EVENT_RS.is_file():
+        return None
+    text = GSP_EVENT_RS.read_text()
+    if "pub const HANDLED" not in text:
+        return None
+    handled = set(re.findall(r'"(\w+)"', text[text.index("pub const HANDLED"):text.index("];", text.index("pub const HANDLED"))]))
+    req_text = text[text.index("pub const REQUIRED"):text.index("];\n", text.index("pub const REQUIRED"))]
+    required = {}
+    for ev, body in re.findall(r'\(\s*"(\w+)",\s*&\[(.*?)\],?\s*\)', req_text, re.S):
+        required[ev] = [(f, int(sz), shape, opt == "true") for f, sz, shape, opt
+                        in re.findall(r'\("(\w+)",\s*(\d+),\s*Shape::(\w+),\s*(true|false)\)', body)]
+    return handled, required
+
+
+GSP_RPC_RS = ROOT / "src/nvidia/src/gpu/gsp_rpc.rs"
+
+
+def fixed_functions() -> set:
+    """The `NV_VGPU_MSG_FUNCTION_*` names nvidia_rs uses with the number compiled into `gsp_rpc::func` (580.178.04's)
+    rather than the release's, looked up by name (`RpcAbi::function`): every `func::<NAME>` outside that module and
+    outside tests. A release that renumbers or removes one of them needs a port."""
+    used = set()
+    for path in sorted((ROOT / "src/nvidia").glob("**/*.rs")):
+        rel = path.relative_to(ROOT / "src/nvidia")
+        if path == GSP_RPC_RS or path.name.endswith("_tests.rs") or path.name == "tests.rs" or rel.parts[0] == "tests":
+            continue
+        used.update(re.findall(r"\bfunc::([A-Z][A-Z0-9_]*)\b", path.read_text()))
+    return used
+
+
+# The release whose GSP-RM RPC interface is built into nvdriver (`gsp_rpc_profile.BASE_JSON`, `gsp_rpc::func`): the
+# RPC base of the first profile, which has no earlier profile to compare with.
+RPC_BASE = "580.178.04"
+
+
+def load_rpc(version: str) -> dict:
+    """`rpc.json` of a profile, or for `RPC_BASE` the built-in interface (`analysis/gsp-rpc/580.178.04.json`)."""
+    if version == RPC_BASE:
+        return json.loads(gsp_rpc_profile.BASE_JSON.read_text())
+    return load(version, "rpc.json")
+
+
+def rpc_items(version: str, base: str) -> list:
+    items = []
+    new, old = load_rpc(version), load_rpc(base)
+    lists = gsp_event_lists()
+    handled, required = lists if lists else (None, {})
+    fixed = fixed_functions()
+    # a name the base's table lacks could never be compared: the extraction missed it (as X(GSP, ...) once was)
+    unknown = sorted(fixed - set(old["functions"]))
+    if unknown:
+        die(f"{base}: rpc.json has no `NV_VGPU_MSG_FUNCTION_` {', '.join(unknown)}, which nvidia_rs sends with a fixed "
+            f"number; fix tools/gsp_rpc_profile.py enums() and run `add` again")
+    for kind in ("functions", "events"):
+        a, b = old[kind], new[kind]
+        for name in sorted(set(a) | set(b)):
+            if a.get(name) == b.get(name) or name.startswith("NUM_"):
+                continue
+            what = "new" if name not in a else "removed" if name not in b else f"renumbered {a[name]:#x} -> {b[name]:#x}"
+            # events, and functions looked up by name, take the profile's number: informational. A function sent with
+            # the number compiled into `gsp_rpc::func` still sends the old one (or one the release no longer has).
+            sent = kind == "functions" and name in a and name in fixed
+            # bound to the numbers compared, not to the text: "removed" reads the same for any base or old number
+            items.append(item("rpc", f"rpc:{kind}:{name}", f"`NV_VGPU_MSG_{kind[:-1].upper()}_{name}` {what}"
+                              + (" (nvidia_rs sends it with a fixed number: port it)" if sent else ""), sent,
+                              evidence={"base": [base, a.get(name)], "release": [version, b.get(name)]}))
+    od = {d["event"]: d for d in old["dispatch"]}
+    nd = {d["event"]: d for d in new["dispatch"]}
+
+    def structure(rpc, d):
+        # the layout of the structure the handler reads: a decision on the handler is bound to it as well, and a
+        # layout change under an unchanged handler is an item of its own
+        return rpc["layouts"].get(d["structure"]) if d and d["structure"] else None
+
+    for name in sorted(set(od) | set(nd)):
+        a, b = od.get(name), nd.get(name)
+        la, lb = structure(old, a), structure(new, b)
+        if a == b and la == lb:
+            continue
+        evidence = {"base": [base, a, la], "release": [b, lb]}
+        if b is None:
+            items.append(item("rpc", f"rpc:dispatch:{name}", f"`_kgspProcessRpcEvent` no longer dispatches `{name}`",
+                              False, evidence=evidence))
+            continue
+        known = handled is None or name in handled
+        what = ("newly dispatched" if a is None else
+                f"handler `{b['handler']}` body changed" if a["body_sha256"] != b["body_sha256"] else
+                f"handler or structure changed ({a['handler']}/{a['structure']} -> {b['handler']}/{b['structure']})"
+                if a != b else f"structure `{b['structure']}` layout changed")
+        note = "" if known else " (not in gsp_event::HANDLED: port it)"
+        items.append(item("rpc", f"rpc:dispatch:{name}", f"`{name}`: {what}{note}", True, evidence=evidence))
+    for name, fields in sorted(required.items()):
+        d = nd.get(name)
+        if not d:
+            continue
+        # an event still dispatched whose structure the extraction did not find has none of the fields (as
+        # gsp_event::missing_field, which then rejects the release)
+        lay = new["layouts"].get(d["structure"], {"fields": []}) if d["structure"] else {"fields": []}
+        have = {f["name"]: f for f in lay["fields"]}
+        # as gsp_event::missing_field: a field present must have its element size and shape (one element is not an
+        # array; a byte array may have any count, 0 when flexible), an absent one is lost unless optional
+        lost = [f for f, size, shape, opt in fields
+                if (have[f]["size"] != size or (shape == "One" and have[f].get("count", 1) != 1)
+                    if f in have else not opt)]
+        if lost:
+            items.append(item("rpc", f"rpc:layout:{name}", f"`{d['structure'] or name + ' (no structure found)'}` lacks or resized "
+                              f"{', '.join(lost)}, which gsp_event::decode reads (size or shape)", True,
+                              evidence={"release": lay}))
+    # the requests nvidia_rs sends (SENT): its senders encode the base layout, so a field added or moved is ported
+    for prefix in sorted(set(old.get("sent", {})) | set(new.get("sent", {}))):
+        sa, sb = old.get("sent", {}).get(prefix), new.get("sent", {}).get(prefix)
+        la = old["layouts"].get(sa) if sa else None
+        lb = new["layouts"].get(sb) if sb else None
+        if la == lb:
+            continue
+        what = "removed" if lb is None else "new" if la is None else f"layout changed ({sa} -> {sb})"
+        items.append(item("rpc", f"rpc:request:{prefix}", f"request `{prefix}` {what} (sender encodes the base layout)",
+                          True, evidence={"base": [base, la], "release": lb}))
+    # what kgspInitRm sends once GSP-RM answers (gsp_event::Boot)
+    ba, bb = old.get("boot", {}), new.get("boot", {})
+    for key in sorted(set(ba) | set(bb)):
+        if ba.get(key) != bb.get(key):
+            items.append(item("rpc", f"rpc:boot:{key}", f"kgspInitRm `{key}`: {ba.get(key)} -> {bb.get(key)}",
+                              key != "vgx_version", evidence={"base": [base, ba.get(key)], "release": bb.get(key)}))
     return items
 
 
@@ -1457,6 +1799,9 @@ SECTIONS = [
     ("controls", "RM controls nvdriver answers itself", "Commands nvdriver names in its own code whose table "
      "entry changed."),
     ("uvm", "UVM interface", "Ioctls added, removed or changed (the routes are in the profile; the handlers are not)."),
+    ("rpc", "GSP-RM RPC interface", "Events `_kgspProcessRpcEvent` dispatches whose handler changed, newly "
+     "dispatched events, renumbered functions and events, and structures `gsp_event::decode` reads that lost a "
+     "field (`tools/gsp_rpc_profile.py`; numbers and layouts are carried by the profile)."),
     ("functions", "Reference functions", "Functions nvdriver cites as the source of its procedures whose body "
      "changed: re-read each and port what changed."),
     ("data", "Data carried by the profile", "Changed values the profile now carries; nothing to do."),
@@ -1488,10 +1833,115 @@ def render_report(version: str, base: str, items: list) -> str:
     return "\n".join(lines)
 
 
+def rust_code(text: str):
+    """The code of `text` (Rust source) with comments dropped and each string, byte, C or char literal (raw ones too)
+    emptied (`""`); None when `text` ends inside a comment or a literal. Lifetimes and labels (`'a`) are not char
+    literals."""
+    out, depth, i, n = [], 0, 0, len(text)
+    while i < n:
+        two = text[i:i + 2]
+        if depth:
+            if two == "*/":
+                depth, i = depth - 1, i + 2
+            elif two == "/*":
+                depth, i = depth + 1, i + 2
+            else:
+                i += 1
+            continue
+        raw = re.match(r'[bc]?r(#*)"', text[i:])  # raw string, raw byte string, raw C string
+        if two == "//":
+            j = text.find("\n", i)
+            if j < 0:
+                return None
+            out.append("\n")
+            i = j + 1
+        elif two == "/*":
+            out.append(" ")
+            depth, i = 1, i + 2
+        elif raw and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = text.find('"' + raw.group(1), i + raw.end())
+            if j < 0:
+                return None
+            out.append('""')
+            i = j + 1 + len(raw.group(1))
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                return None
+            out.append('""')
+            i = j + 1
+        elif text[i] == "'" and (lit := re.match(r"'(\\(x..|u\{[0-9a-fA-F]+\}|.)|[^\\'])'", text[i:], re.DOTALL)):
+            out.append("''")
+            i += lit.end()
+        else:
+            out.append(text[i])
+            i += 1
+    return None if depth else "".join(out)
+
+
+def registered(profile_rs: Path) -> list:
+    """The releases the registry compiles in, oldest first: the `pub mod` items of its generated block, which must be
+    exactly what `generate` writes for them and start an item of their own: the code before the block ends a line,
+    outside any comment or literal, with every bracket closed and its last item finished (`;` or `}`), so no outer
+    attribute is pending over the block's first item, however it is spaced, split or followed by comments."""
+    text = profile_rs.read_text()
+    if text.count(BEGIN) != 1 or text.count(END) != 1:
+        die(f"{profile_rs}: no generated profile block ({BEGIN!r} ... {END!r})")
+    a, b = text.index(BEGIN), text.index(END) + len(END)
+    block, before = text[a:b], text[:a]
+    code = rust_code(before)
+    if (a > b or not (before == "" or before.endswith("\n")) or code is None
+            or any(code.count(o) != code.count(c) for o, c in ("()", "[]", "{}"))
+            or code.rstrip()[-1:] not in ("", ";", "}")):
+        die(f"{profile_rs}: the generated profile block does not start an item (the code before it ends inside a "
+            "comment, a literal or an unfinished item, or with an attribute that would apply to the block)")
+    versions = [m[1:].replace("_", ".") for m in re.findall(r"^pub mod (v\d+_\d+_\d+);$", block, re.MULTILINE)]
+    if versions != sorted(set(versions), key=version_key):
+        die(f"{profile_rs}: the generated profile block lists releases out of order or twice; run `python3 "
+            "tools/driver_profile.py generate`")
+    if block != render_registry(versions):
+        die(f"{profile_rs}: the generated profile block was edited by hand; run `python3 tools/driver_profile.py "
+            "generate`")
+    return versions
+
+
+def cmd_registry(args) -> int:
+    for version in registered(Path(args.profile_rs) if args.profile_rs else PROFILE_RS):
+        print(version)
+    return 0
+
+
+def cmd_r580_heap(args) -> int:
+    """Write (or with --check, compare) analysis/r580_fw_heap.json from an ogkm-580.178.04 checkout."""
+    tree = gmc_facts.checkout_release(args.ogkm, "--ogkm", "580.178.04")
+    data = {"fw_heap": gmc_facts.fw_heap(tree), "source": "ogkm-580.178.04/src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
+            "version": "580.178.04"}
+    text = json.dumps(data, indent=1, sort_keys=True) + "\n"
+    rel = R580_FW_HEAP_JSON.relative_to(ROOT)
+    if args.check:
+        if R580_FW_HEAP_JSON.read_text() != text:
+            die(f"{rel} differs from {tree}: run without --check")
+        print(f"{rel}: current")
+        return 0
+    R580_FW_HEAP_JSON.write_text(text)
+    print(f"wrote {rel}; then `generate`")
+    return 0
+
+
 def cmd_report(args) -> int:
     base = args.base or previous(args.release)
     if not base:
-        die(f"no profile older than {args.release} to compare with")
+        # the first profile: no report file (its sections other than the RPC interface have no base), its items
+        # printed with what `analysis/driver-profiles/<release>/reviewed.json` needs to close them; the checked
+        # generation is the one listed (no `add` publishes in between)
+        with reading_data():
+            check_generation(args.release)
+            print(f"  {args.release}: first profile, compared with the {RPC_BASE} RPC interface built into nvdriver "
+                  f"(no report written)")
+            print_first_items(args.release)
+        return 0
     write_report(args.release, base)
     return 0
 
@@ -1515,7 +1965,14 @@ def main() -> int:
     r = sub.add_parser("report", help="write the report of a release against another")
     r.add_argument("release")
     r.add_argument("--base")
+    rg = sub.add_parser("registry", help="print the releases the profile registry compiles in")
+    rg.add_argument("--profile-rs", help=f"the registry (default {PROFILE_RS.relative_to(ROOT)})")
+    h = sub.add_parser("r580-heap", help="extract analysis/r580_fw_heap.json from ogkm-580.178.04 gsp_fw_heap.h")
+    h.add_argument("--ogkm", required=True, help="open-gpu-kernel-modules checkout at 580.178.04")
+    h.add_argument("--check", action="store_true")
     args = ap.parse_args()
+    if args.cmd == "r580-heap":
+        return cmd_r580_heap(args)
     if args.cmd == "add":
         if args.run_sha256 and not args.run:
             ap.error("--run-sha256 is the digest of --run")
@@ -1524,6 +1981,8 @@ def main() -> int:
         return cmd_add(args)
     if args.cmd == "generate":
         return generate(args.check)
+    if args.cmd == "registry":
+        return cmd_registry(args)
     return cmd_report(args)
 
 

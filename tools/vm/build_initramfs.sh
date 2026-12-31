@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
 mkdir -p "$OUT"
@@ -84,7 +84,7 @@ mirror_lib_dir_links() {
             continue
         fi
         mkdir -p "$m_root$m_target" "$m_root$m_parent"
-        rm -rf "$m_root/$m_dir"
+        rm -rf "${m_root:?}/${m_dir:?}"
         ln -s "$m_rel" "$m_root/$m_dir"
     done
 }
@@ -160,6 +160,21 @@ drop_stale_lib_dir_links "$FS"
 cp "$BUSYBOX_BIN" "$FS/bin/busybox"
 stage_elf_deps "$BUSYBOX_BIN" "$FS"
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
+# Check the staged bytes. A separate module build may replace the source after verification.
+python3 - "$FS/test.ko" "$ROOT/reports/vm-rust-object-validation.json" <<'PYTHON'
+import hashlib, json, sys
+from pathlib import Path
+
+module, report = map(Path, sys.argv[1:])
+try:
+    verdict = json.loads(report.read_text())
+except (OSError, ValueError) as exc:
+    sys.exit(f"error: cannot read guest verification report: {exc}")
+if not isinstance(verdict, dict) or verdict.get("passed") is not True:
+    sys.exit("error: guest module did not pass verification")
+if verdict.get("module_sha256") != hashlib.sha256(module.read_bytes()).hexdigest():
+    sys.exit("error: staged guest module differs from the verified build")
+PYTHON
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 stage_elf_deps "$FS/rmapi_test" "$FS"
 
@@ -208,19 +223,26 @@ for irq_mode in 2 4; do
     else
         set -- NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
-    if insmod /test.ko irq_allowed=$irq_mode "$@"; then
+    if insmod /test.ko irq_allowed=$irq_mode gtt=1 NVreg_GTTsize=1 "$@"; then
         mark NV_RS_VM_MODULE_LOADED_$irq_mode
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
-        /rmapi_test || mark NV_RS_VM_RMAPI_FAIL exit $?
+        /rmapi_test "$irq_mode" || mark NV_RS_VM_RMAPI_FAIL exit $?
         if rmmod nv_rs_edu_test; then mark NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else mark NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
     else
         mark NV_RS_VM_MODULE_FAIL_$irq_mode
     fi
 done
+# The GP100 profile (tests/vm/gp100_profile.c). Its start needs the engines, which this build leaves off.
+if insmod /test.ko gp100=1 runtime_engines=1 && rmmod nv_rs_edu_test; then
+    mark NV_RS_VM_GP100_CLEAN_UNLOAD
+else
+    mark NV_RS_VM_GP100_LOAD_OR_UNLOAD_FAIL
+fi
 INIT
 cat "$ROOT/tools/vm/guest_poweroff.sh" >> "$FS/init"
 echo guest_poweroff >> "$FS/init"
-chmod +x "$FS/init"
+# Restored build artifacts can lose execute bits. Set them on the guest copies.
+chmod +x "$FS/init" "$FS/bin/busybox" "$FS/rmapi_test"
 # Check each writer before publishing either boot file. A POSIX pipeline only
 # returns the last command's status, so gzip can hide a failed archive build.
 (

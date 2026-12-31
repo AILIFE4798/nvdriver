@@ -19,9 +19,10 @@ use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
 use super::memory::{
-    os_desc_prepin, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
+    os_desc_prepin_ioctl, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
 };
 use super::node::{Call, ControlNode, Step};
+use super::providers::class_db::DisplayFuse;
 use super::server::Caller;
 use super::status;
 use super::system::Gpu;
@@ -44,7 +45,7 @@ impl<const C: usize, const R: usize> ControlNode<C, R> {
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> i32 {
-        let mut slot = os_desc_prepin(call.escape, top).map(|request| {
+        let mut slot = os_desc_prepin_ioctl(call.escape, top, call.control_node).map(|request| {
             let (token, status) =
                 match os.lock_user_pages(request.address, request.pages, request.writable) {
                     Ok(token) => (token, 0),
@@ -57,6 +58,7 @@ impl<const C: usize, const R: usize> ControlNode<C, R> {
                 status,
                 writable: request.writable,
                 taken: false,
+                created_id: 0,
             }
         });
         let result = self.execute_full_with_file_owner(
@@ -102,6 +104,7 @@ struct Recorder {
     events: Vec<String>,
     flushes: usize,
     context_status: u32,
+    page_tables: bool,
     lock_status: u32,
 }
 
@@ -142,6 +145,11 @@ impl OsMemory for Recorder {
         self.events
             .push(format!("os kernel-map {pages:x} 0 0 {size:x}"));
         Ok(())
+    }
+    fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {
+        self.events
+            .push(format!("os page-structs {pages:x} {out:x} {max:x}"));
+        Ok(max.min((self.bytes[&pages] >> 12) as u32))
     }
     fn kernel_map_va(
         &mut self,
@@ -263,11 +271,15 @@ impl OsMemory for Recorder {
             .push(format!("os unregister-user-pages {pages:x} {count:x}"));
     }
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+        if self.page_tables {
+            return status::OK;
+        }
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
-    fn flush_gpu_cache(&mut self, _: u32) {
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
         self.flushes += 1;
+        Ok(())
     }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)
@@ -304,8 +316,8 @@ fn v100() -> Gpu {
     }
 }
 
-fn run(
-    node: &mut Node,
+fn run<const R: usize>(
+    node: &mut ControlNode<8, R>,
     os: &mut Recorder,
     call: &Call,
     request: &[u8],
@@ -605,6 +617,9 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100()).unwrap();
     node.gpu_open(0).unwrap();
+    // Display (NISO) memory needs a GPU whose display engine is not fused off.
+    let gpu = v100().card.gpu_id;
+    node.gpus.facts_mut(gpu).unwrap().display_fuse = Some(DisplayFuse { jtag: 8, fuse: 0 });
     let mut os = Recorder::default();
     let who = Caller {
         owner: 0x4d4f_4445_5345_5400,
@@ -669,6 +684,62 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     assert_eq!((rc, word(&top, 0x28)), (0, status::OK.0));
     let memory = word(&top, 8);
     assert_ne!(memory, 0);
+
+    // `nvKmsKapiAllocateSystemMemory` for an offscreen surface: OS32 flags NO_SCANOUT, attr WRITE_COMBINE |
+    // NONCONTIGUOUS | PCI | BLOCK_LINEAR. The attributes stand as sent: the pages are not contiguous.
+    let mut surface = mem_params.to_vec();
+    surface[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+    surface[0x18..0x1c].copy_from_slice(&0x4a02_0000u32.to_le_bytes());
+    surface[0x1c..0x20].copy_from_slice(&8u32.to_le_bytes());
+    surface[0x40..0x48].copy_from_slice(&0xf0_0000u64.to_le_bytes());
+    let (rc, top) = run_kernel(&mut node, &mut os, &alloc_call, &mem, &mut surface);
+    assert_eq!((rc, word(&top, 0x28)), (0, status::OK.0));
+    assert_eq!(
+        os.events.last().unwrap(),
+        "os alloc-pages f00 1000 0 2 1 0 ffffffff = 1"
+    );
+
+    // `GetMemoryPages` (nvkms-kapi.c) of that surface: the page count, then the page list.
+    let surface = word(&top, 8);
+    let mut control = |caller, cmd: u32, params: &mut Vec<u8>| {
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&surface.to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[16..24].copy_from_slice(&1u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = run_kernel(&mut node, &mut os, &call, &top, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let mut count = [0u8; 4].to_vec();
+    assert_eq!(control(who, 0x3e_0102, &mut count), status::OK.0);
+    assert_eq!(word(&count, 0), 0xf00);
+    let mut list = [0u8; 16].to_vec();
+    list[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(
+        control(who, 0x3e_0103, &mut list),
+        status::INVALID_ARGUMENT.0
+    );
+    list[0..8].copy_from_slice(&0xffff_8880_0000_0000u64.to_le_bytes());
+    assert_eq!(control(who, 0x3e_0103, &mut list), status::OK.0);
+    assert_eq!(word(&list, 8), 0xf00);
+    assert_eq!(
+        os.events.last().unwrap(),
+        "os page-structs 1 ffff888000000000 1000"
+    );
+    // Both store through or describe kernel memory: not even an administrator's process may call them.
+    for cmd in [0x3e_0102, 0x3e_0103] {
+        let method = crate::rmapi::server::control_info(cmd).unwrap();
+        assert!(method
+            .caller_check(crate::rmapi::control_access::PrivLevel::of_user(true))
+            .is_err());
+    }
 
     // RM_MAP_MEMORY (NVOS33, 0x38) through the kernel entry point: offset 0,
     // length 0x1000, no descriptor (there is no file to attach a context to).
@@ -738,46 +809,15 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     );
 }
 
-/// `_nv015907rm` makes the class-0x3e constructor derive the attribute words from the
-/// request flags (`_nv000741rm`); the kernel display client leaves them as 0xaa000000 /
-/// 0x10008, which the constructor overwrites.
+/// The sysmem cache type comes from the allocation's coherency bits (`attr[31:29]`),
+/// not from the NVOS33 mmap flags: 0 uncached, 1 cached, 2 write-combined map to
+/// `NV_MEMORY_UNCACHED` (1), `CACHED` (0), `WRITECOMBINED` (2).
 #[test]
-fn derive_attrs_matches_the_memory_class_constructor() {
-    let mut block = [0u8; 128];
-    block[0x18..0x1c].copy_from_slice(&0xaa00_0000u32.to_le_bytes());
-    block[0x1c..0x20].copy_from_slice(&0x1_0008u32.to_le_bytes());
-    assert_eq!(super::memory::derive_attrs(&mut block, 0x3e, 0), Ok(()));
-    // flags 0: LOCATION system, contiguous (LOCATION_HINT 0), cached coherency,
-    // attr2 = GPU_CACHEABLE bit 3.
-    assert_eq!(word(&block, 24), 0x1200_0000);
-    assert_eq!(word(&block, 28), 8);
-    assert_eq!(word(&block, 8), 0);
-
-    // CACHE_TYPE 1 (bit 12), LOCATION_HINT non-zero (bit 4), bit 27: attr keeps LOCATION
-    // system and turns non-contiguous/uncached; attr2 keeps bit 3 and adds 31.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x3e, (1 << 12) | (1 << 4) | 0x800_0000),
-        Ok(())
-    );
-    assert_eq!(word(&block, 24), (1 << 25) | (1 << 27) | (1 << 29));
-    assert_eq!(word(&block, 28), 8 | 0x8000_0000);
-
-    // A video class is framebuffer memory (LOCATION 0); MAXIMIZE (0x80000) rewrites the
-    // request flags to 0x2000000, as the constructor does.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x40, 0x8_0000),
-        Ok(())
-    );
-    assert_eq!(word(&block, 24) & (3 << 25), 0);
-    assert_eq!(word(&block, 8), 0x200_0000);
-
-    // CACHE_TYPE 6 does not exist.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x3e, 6 << 12),
-        Err(status::INVALID_FLAGS)
-    );
+fn sysmem_cache_type_is_fixed_at_allocation_coherency() {
+    assert_eq!(super::memory::sysmem_cache(0), 1); // uncached -> UNCACHED
+    assert_eq!(super::memory::sysmem_cache(1), 0); // cached -> CACHED
+    assert_eq!(super::memory::sysmem_cache(2), 2); // write-combined -> WRITECOMBINED
 }
-
 /// RUSD (`rmapi::rusd`): every `0xde` object of a GPU with a buffer maps that one buffer (no pages of its own),
 /// `sizeof(NV00DE_SHARED_DATA)` long and read-only whatever the caller asked; freeing the objects keeps it, the
 /// GPU's release frees it. A GPU without a buffer keeps the per-object zeroed pages.
@@ -1111,4 +1151,697 @@ fn rusd_shadow_buffer_is_mapped_by_r620_userspace_only() {
         None
     );
     assert!(!node.classes.rusd.r620_caller);
+}
+
+/// `NV_ESC_RM_MAP_MEMORY` returns the 580 caching-type field (`NVOS33_FLAGS_CACHING_TYPE` 25:23, forced to
+/// DEFAULT, `0x300_0000`) to 580 userspace only. 620.85.02 removed the field, so a file that negotiated R620
+/// gets those bits back as it sent them; every other bit (ACCESS, MAPPING) is the same answer. Stock 620.85.02
+/// on a GA102 (ioctl capture of a Vulkan CTS case) returns `0x8000` for a request with flags 0 where nvdriver
+/// returned `0x300_8000`.
+#[test]
+fn map_memory_returns_the_caching_type_to_580_userspace_only() {
+    let (r620, r580) = (0x6200u64, 0x5800u64);
+    let replies = map_memory_replies(
+        b"580.178.04",
+        0,
+        &[(r620, b"620.85.02"), (r580, b"580.178.04")],
+        &[(r620, r620), (r580, r580)],
+    );
+    // system memory maps DIRECT (MAPPING 16:15 = 1) for both; 580 adds the DEFAULT caching type
+    let expected = [
+        (r620, 0, 0x8000),
+        (r620, 1, 0x8001),
+        (r620, 0x380_0000, 0x380_8000),
+        (r620, 0, 0),
+        (r580, 0, 0x300_8000),
+        (r580, 1, 0x300_8001),
+        (r580, 0x380_0000, 0x300_8000),
+        (r580, 0, 0x300_0000),
+    ];
+    assert_eq!(replies, expected);
+}
+
+/// The reply follows the issuing file: a file that negotiated R580 and is registered to an R620 control file
+/// (`NV_ESC_REGISTER_FD`, so the caller is the R620 file's owner) gets the 580 flags, and the reverse gets the
+/// 620 ones.
+#[test]
+fn map_memory_reply_follows_the_issuing_files_negotiation() {
+    let (r620, r580) = (0x6200u64, 0x5800u64);
+    let replies = map_memory_replies(
+        b"580.178.04",
+        0,
+        &[(r620, b"620.85.02"), (r580, b"580.178.04")],
+        &[(r580, r620), (r620, r580)],
+    );
+    assert_eq!(
+        &replies[..2],
+        &[(r580, 0, 0x300_8000), (r580, 1, 0x300_8001)]
+    );
+    assert_eq!(&replies[4..6], &[(r620, 0, 0x8000), (r620, 1, 0x8001)]);
+}
+
+/// A caller that never negotiated keeps the 580 flags even when the driver advertises R620.
+#[test]
+fn map_memory_gives_an_unnegotiated_caller_the_580_flags() {
+    let owner = 0x7000u64;
+    let replies = map_memory_replies(b"620.85.02", 0, &[], &[(owner, owner)]);
+    assert_eq!(
+        &replies[..2],
+        &[(owner, 0, 0x300_8000), (owner, 1, 0x300_8001)]
+    );
+}
+
+/// Another file of the same process that negotiated R620 does not make an unnegotiated issuing file R620.
+#[test]
+fn map_memory_ignores_another_files_negotiation_in_the_same_process() {
+    let (r620, quiet) = (0x6200u64, 0x7000u64);
+    let replies = map_memory_replies(
+        b"580.178.04",
+        4242,
+        &[(r620, b"620.85.02")],
+        &[(quiet, quiet)],
+    );
+    assert_eq!(
+        &replies[..2],
+        &[(quiet, 0, 0x300_8000), (quiet, 1, 0x300_8001)]
+    );
+}
+
+/// Negotiates each `(owner, version)` (every call from process `pid`), then for each `(issuing file, caller)` makes a client, a device and a
+/// system memory object as the caller and maps it four times (flags 0, read-only, every caching-type bit, and a
+/// refused map) from the issuing file. Returns `(issuing file, sent flags, reply flags)` per map.
+fn map_memory_replies(
+    driver_version: &[u8],
+    pid: u32,
+    negotiate: &[(u64, &[u8])],
+    maps: &[(u64, u64)],
+) -> Vec<(u64, u32, u32)> {
+    use nv_rs_abi::{RmApiVersion, Wire};
+    let mut node = Box::new(Node::new());
+    let mut os = Recorder::default();
+    node.configure_version_for_test(false, true, driver_version);
+    node.gpus.add(v100()).unwrap();
+    node.gpu_open(0).unwrap();
+    let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let call = |owner: u64, escape| Call {
+        caller: Caller {
+            owner,
+            pid,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        escape,
+        control_node: true,
+    };
+    for &(owner, text) in negotiate {
+        let mut version_string = [0u8; 64];
+        version_string[..text.len()].copy_from_slice(text);
+        let mut buf = [0u8; 72];
+        RmApiVersion {
+            cmd: 0,
+            reply: 0,
+            version_string,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        let (result, _) = run(
+            &mut node,
+            &mut os,
+            &call(owner, super::system::ESC_CHECK_VERSION_STR),
+            &buf,
+            &mut Vec::new(),
+        );
+        assert_eq!(result, 0);
+    }
+    let mut replies = Vec::new();
+    for &(file, owner) in maps {
+        let (result, top) = run(
+            &mut node,
+            &mut os,
+            &call(owner, escape::RM_ALLOC),
+            &[0u8; 0x30],
+            &mut Vec::new(),
+        );
+        assert_eq!((result, word(&top, 40)), (0, 0));
+        let client = word(&top, 8);
+        let mut alloc = |parent: u32, handle: u32, class: u32, params: &[u8]| {
+            let mut request = [0u8; 0x30];
+            request[0..4].copy_from_slice(&client.to_le_bytes());
+            request[4..8].copy_from_slice(&parent.to_le_bytes());
+            request[8..12].copy_from_slice(&handle.to_le_bytes());
+            request[12..16].copy_from_slice(&class.to_le_bytes());
+            request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let (result, top) = run(
+                &mut node,
+                &mut os,
+                &call(owner, escape::RM_ALLOC),
+                &request,
+                &mut params.to_vec(),
+            );
+            assert_eq!((result, word(&top, 40)), (0, 0));
+            word(&top, 8)
+        };
+        let mut device = [0u8; 56];
+        device[4..8].copy_from_slice(&client.to_le_bytes());
+        device[48] = 2;
+        let device = alloc(client, 0, 0x80, &device);
+        let mut sys = [0u8; crate::rmapi::memory::PARAMS];
+        sys[0..4].copy_from_slice(&client.to_le_bytes());
+        sys[0x08..0x0c].copy_from_slice(&0xc001u32.to_le_bytes());
+        sys[0x18..0x1c].copy_from_slice(&0x3a00_0000u32.to_le_bytes());
+        sys[0x40..0x48].copy_from_slice(&0x5000u64.to_le_bytes());
+        let memory = alloc(
+            device,
+            0x5500_003e,
+            crate::rmapi::memory::CLASS_SYSTEM,
+            &sys,
+        );
+        let mut map = |request: &[u8]| {
+            let mut top = request.to_vec();
+            let call = call(owner, escape::RM_MAP_MEMORY);
+            assert!(matches!(node.prepare(&call, &mut top), Step::Copy { .. }));
+            let result = node.execute_full_with_file_owner(
+                &mut os,
+                &mut NoEngine,
+                &call,
+                file,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                None,
+            );
+            (result, top)
+        };
+        // flags 0, read-only, and one with every caching-type bit set (580 forces them to DEFAULT)
+        for sent in [0u32, 1, 0x380_0000] {
+            let mut request = [0u8; 0x38];
+            request[0..4].copy_from_slice(&client.to_le_bytes());
+            request[4..8].copy_from_slice(&device.to_le_bytes());
+            request[8..12].copy_from_slice(&memory.to_le_bytes());
+            request[24..32].copy_from_slice(&0x5000u64.to_le_bytes());
+            request[44..48].copy_from_slice(&sent.to_le_bytes());
+            request[48..52].copy_from_slice(&10u32.to_le_bytes());
+            let (result, top) = map(&request);
+            assert_eq!((result, word(&top, 40)), (0, 0));
+            replies.push((file, sent, word(&top, 44)));
+        }
+        // a refused map (offset past the end) returns the flags as well
+        let mut bad = [0u8; 0x38];
+        bad[0..4].copy_from_slice(&client.to_le_bytes());
+        bad[4..8].copy_from_slice(&device.to_le_bytes());
+        bad[8..12].copy_from_slice(&memory.to_le_bytes());
+        bad[16..24].copy_from_slice(&0x6000u64.to_le_bytes());
+        bad[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        bad[48..52].copy_from_slice(&10u32.to_le_bytes());
+        let (result, top) = map(&bad);
+        assert_eq!(result, 0);
+        assert_eq!(word(&top, 40), status::INVALID_BASE.0);
+        replies.push((file, 0, word(&top, 44)));
+    }
+    replies
+}
+
+/// `NVOS32_FUNCTION_ALLOC_SIZE` requests of the 620.73.04 GL, Vulkan and GBM libraries and the replies of the stock
+/// driver on a TU104 (ioctl captures). The offset of video and virtual memory depends on what else is allocated, so
+/// it is not compared.
+#[test]
+fn vid_heap_replies_match_the_stock_capture() {
+    const VA: (u64, u64) = (0x400_0000, 0xdf_ffff_ffff);
+    const ANY: (u64, u64) = (0, u64::MAX);
+    // type, flags, attr, attr2, size, alignment, range -> attr, format, attr2, size
+    #[rustfmt::skip]
+    let recorded = [
+        // System memory: GENERIC_MEMORY (6), although every request asks for FORMAT_PITCH.
+        (0, 0x8000, 0x0a00_0000, 0, 0x1000u64, 0u64, (0, 0), 0x0a80_0000, 6, 0x9, 0x1000u64),
+        (0, 0xc100, 0x0208_0004, 0x4_0004, 0x1fa_4000, 0x1000, (0, 0), 0x0a88_0004, 6, 0x4_0005, 0x1fa_4000),
+        (0, 0x400d, 0x4200_0000, 0x8, 0x2_0000, 0, ANY, 0x4a80_0000, 6, 0x9, 0x2_0000),
+        (0, 0x400d, 0x2200_0000, 0x8, 0x1_2180, 0, ANY, 0x2a80_0000, 6, 0x9, 0x1_3000),
+        // Video memory: plain, compressed color, compressed and plain depth.
+        (0, 0xc100, 0x000a_0004, 0x4_0004, 0x1fe_0000, 0x1000, (0, 0), 0x118a_0004, 6, 0x14_0005, 0x200_0000),
+        (0, 0xc10d, 0x0100_2000, 0x4, 0x1_0000, 0x1_0000, ANY, 0x1100_1000, 8, 0x6, 0x1_0000),
+        (1, 0xc000, 0x0022_2004, 0x4, 0x7_2000, 0, (0, 0), 0x1122_1004, 0xc, 0x6, 0x8_0000),
+        (1, 0xc000, 0x000a_0004, 0x4, 0x200, 0, (0, 0), 0x110a_0004, 3, 0x5, 0x1_0000),
+        // Virtual memory: COMPR (attr 13:12) stays as sent, ANY (2) and REQUIRED (1).
+        (0, 0xa_0000, 0x4a80_0000, 0x9, 0x2_0000, 0, VA, 0x5680_0000, 6, 0x9, 0x2_0000),
+        (2, 0x40a_c10d, 0x0102_2004, 0x4, 0x1_0000, 0x1_0000, VA, 0x1702_2004, 8, 0x5, 0x1_0000),
+        (0, 0xa_0100, 0x1100_1000, 0x6, 0x1_0000, 0x1_0000, VA, 0x1700_1000, 8, 0x5, 0x1_0000),
+        (0, 0xa_0000, 0x1182_1005, 0x10_0006, 0xa0_0000, 0, VA, 0x1782_1005, 8, 0x10_0005, 0xa0_0000),
+    ];
+    let (mut node, who, client) = tu104_node();
+    for (kind, flags, attr, attr2, size, align, range, out_attr, format, out_attr2, out_size) in
+        recorded
+    {
+        let mut request = [0u8; 0xb8];
+        for (at, value) in [
+            (8, 2u32),
+            (0x28, 0x474c_0000), // owner
+            (0x30, kind),
+            (0x34, flags & !0x4000), // no handle of its own: the server picks one
+            (0x38, attr),
+            (0x90, attr2),
+        ] {
+            request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [
+            (0x58, size),
+            (0x60, align),
+            (0x80, range.0),
+            (0x88, range.1),
+        ] {
+            request[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut expected = request;
+        for (at, value) in [
+            (0x38, out_attr),
+            (0x3c, format),
+            (0x48, 256), // partitionStride
+            (0x90, out_attr2),
+        ] {
+            expected[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+        }
+        expected[0x58..0x60].copy_from_slice(&out_size.to_le_bytes());
+        expected[0x70..0x78].copy_from_slice(&(out_size - 1).to_le_bytes());
+
+        let mut reply = vid_heap(&mut node, who, client, &request);
+        let system = flags & 0x8_0000 == 0 && attr >> 25 & 3 == 1;
+        if system {
+            assert_eq!(reply[0x68..0x70], [0; 8], "attr {attr:#x}: offset");
+        }
+        reply[0x68..0x70].fill(0);
+        assert_eq!(word(&reply, 0x14), 0, "attr {attr:#x}: status");
+        assert_eq!(
+            reply[0x30..],
+            expected[0x30..],
+            "type {kind} flags {flags:#x} attr {attr:#x}"
+        );
+    }
+}
+
+/// `memmgrChooseKind_TU102` (580.178.04 and 620.73.04, read, not recorded) knows no kind for three memory types.
+#[test]
+fn types_without_a_kind_reply_the_invalid_kind_uncompressed() {
+    let (mut node, who, client) = tu104_node();
+    // system memory; video memory with 64 KiB pages and COMPR_ANY; with 4 KiB pages and COMPR_REQUIRED, which
+    // `memmgrAllocHal_GM107` refuses for a type with a compressible kind; and the status for VIDEO (3)
+    for (attr, video) in [
+        (0x0a00_0000u32, 0),
+        (0x0100_2000, 0),
+        (0x0080_1000, status::NOT_SUPPORTED.0),
+    ] {
+        for (kind, format) in [(4u32, 7), (7, 7), (9, 7), (3, 0)] {
+            let mut request = [0u8; 0xb8];
+            for (at, value) in [
+                (8, 2),
+                (0x28, 0x474c_0000),
+                (0x30, kind),
+                (0x34, 0x8000),
+                (0x38, attr),
+            ] {
+                request[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            }
+            request[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            let reply = vid_heap(&mut node, who, client, &request);
+            let expected = if format != 0 { 0 } else { video };
+            assert_eq!(
+                word(&reply, 0x14),
+                expected,
+                "type {kind} attr {attr:#x}: status"
+            );
+            if format != 0 {
+                assert_eq!(word(&reply, 0x3c), format, "type {kind} attr {attr:#x}");
+                assert_eq!(
+                    word(&reply, 0x38) >> 12 & 3,
+                    0,
+                    "type {kind} attr {attr:#x}: COMPR"
+                );
+            } else {
+                assert_ne!(word(&reply, 0x3c), 7, "VIDEO has a kind, attr {attr:#x}");
+            }
+        }
+    }
+}
+
+/// A TU104 with 7.5 GiB of client video memory, a client of it and its device, handle 0x101.
+fn tu104_node() -> (Box<Node>, Caller, u32) {
+    tu104_node_with()
+}
+
+/// [`tu104_node`] with room for `R` resources (0: no limit, as the kernel's node).
+fn tu104_node_with<const R: usize>() -> (Box<ControlNode<8, R>>, Caller, u32) {
+    let mut node = Box::new(ControlNode::<8, R>::new());
+    let mut gpu = v100();
+    let mut facts = GpuFacts::new(0x1640_00a1, 0x1e87_10de, 0x1e87_10de, 0xa1);
+    facts.video = Some(VideoRegion {
+        base: 0x80_0000,
+        last: 0x1_dfff_ffff,
+    });
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = Caller {
+        owner: 0x1001,
+        pid: 0,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut os = Recorder::default();
+    let (rc, top) = run(&mut node, &mut os, &call, &[0; 0x30], &mut Vec::new());
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    let client = word(&top, 8);
+    let mut request = [0u8; 0x30];
+    for (at, value) in [
+        (0, client),
+        (4, client),
+        (8, 0x101),
+        (12, 0x80),
+        (16, 0x1000),
+    ] {
+        request[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+    }
+    let mut params = std::vec![0u8; 56];
+    params[4..8].copy_from_slice(&client.to_le_bytes());
+    let (rc, top) = run(&mut node, &mut os, &call, &request, &mut params);
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    (node, who, client)
+}
+
+/// The reply to an `NVOS32_PARAMETERS` block, sent by `client` for its device 0x101.
+fn vid_heap<const R: usize>(
+    node: &mut ControlNode<8, R>,
+    who: Caller,
+    client: u32,
+    request: &[u8],
+) -> Vec<u8> {
+    let mut top = request.to_vec();
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_VID_HEAP_CONTROL,
+        control_node: true,
+    };
+    let mut os = Recorder {
+        page_tables: true,
+        ..Default::default()
+    };
+    let (rc, reply) = run(node, &mut os, &call, &top, &mut Vec::new());
+    assert_eq!(rc, 0);
+    reply
+}
+
+/// What a Vulkan heap allocation costs with `n` of them live (`dEQP-VK.memory.allocation.basic.size_8KiB.forward.count_4000`
+/// sends, per allocation, the `NVOS32_FUNCTION_ALLOC_SIZE` of its video memory and of a ranged virtual range, and a
+/// `NV_ESC_RM_MAP_MEMORY_DMA` of one into the other; then the unmap and both frees). Prints the mean per call in blocks
+/// of 500 as the count of live allocations grows to 4000 and shrinks back, twice. A cost that climbs with the block is
+/// a term linear (or worse) in the live allocations. Timing, so not run by default:
+/// `cargo test --release -p nv-rs-core vulkan_heap_allocation_cost_by_live_count -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn vulkan_heap_allocation_cost_by_live_count() {
+    const LIVE: usize = 4000;
+    const BLOCK: usize = 500;
+    let (mut node, who, client) = tu104_node_with::<0>();
+    // time what the driver does, not the tests' check of the occupied extents it keeps
+    node.classes.memory.check_space_unions = false;
+    let mut os = Recorder {
+        page_tables: true,
+        ..Default::default()
+    };
+    let mut escape = |node: &mut ControlNode<8, 0>, escape: u32, top: &[u8], status_at: usize| {
+        let call = Call {
+            caller: who,
+            escape,
+            control_node: true,
+        };
+        let (rc, reply) = run(node, &mut os, &call, top, &mut Vec::new());
+        assert_eq!((rc, word(&reply, status_at)), (0, 0), "escape {escape:#x}");
+        reply
+    };
+    // the video memory and the virtual range of one allocation (the flags, attributes and range as the CTS sends)
+    let alloc = |node: &mut ControlNode<8, 0>, virt: bool| {
+        let (flags, attr, attr2, size, align, range) = if virt {
+            (
+                0xa_0100u32,
+                0x1100_1000u32,
+                0x6u32,
+                0x1_0000u64,
+                0x1_0000u64,
+                (0x400_0000u64, 0xdf_ffff_ffffu64),
+            )
+        } else {
+            (0x8100, 0x000a_0004, 0x4_0004, 0x2000, 0x1000, (0, 0))
+        };
+        let mut request = [0u8; 0xb8];
+        for (at, value) in [
+            (8, 2u32),
+            (0x28, 0x474c_0000),
+            (0x34, flags),
+            (0x38, attr),
+            (0x90, attr2),
+        ] {
+            request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [
+            (0x58, size),
+            (0x60, align),
+            (0x80, range.0),
+            (0x88, range.1),
+        ] {
+            request[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let reply = vid_heap(node, who, client, &request);
+        assert_eq!(word(&reply, 0x14), 0, "alloc virtual {virt}");
+        word(&reply, 0x2c)
+    };
+    // NVOS46 / NVOS47 / NVOS00: hClient, hDevice, hDma, hMemory, ...
+    let handles = |dma: u32, memory: u32| {
+        let mut top = [0u8; 0x40];
+        for (at, value) in [(0, client), (4, 0x101), (8, dma), (12, memory)] {
+            top[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+        }
+        top
+    };
+    let names = [
+        "alloc video",
+        "alloc virtual",
+        "map",
+        "unmap",
+        "free video",
+        "free virtual",
+    ];
+    for pass in 0..2 {
+        let mut lines: [String; 6] = Default::default();
+        let mut spent = [std::time::Duration::ZERO; 6];
+        let block_done = |spent: &mut [std::time::Duration; 6],
+                          lines: &mut [String; 6],
+                          ops: core::ops::Range<usize>| {
+            for k in ops {
+                lines[k] += &format!(" {:6.1}", spent[k].as_secs_f64() * 1e6 / BLOCK as f64);
+                spent[k] = std::time::Duration::ZERO;
+            }
+        };
+        let mut live = Vec::new();
+        for i in 0..LIVE {
+            let t = std::time::Instant::now();
+            let video = alloc(&mut node, false);
+            spent[0] += t.elapsed();
+            let t = std::time::Instant::now();
+            let virt = alloc(&mut node, true);
+            spent[1] += t.elapsed();
+            let mut top = handles(virt, video);
+            top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+            let t = std::time::Instant::now();
+            let reply = escape(&mut node, 0x57, &top, 0x38); // NV_ESC_RM_MAP_MEMORY_DMA
+            spent[2] += t.elapsed();
+            live.push((
+                video,
+                virt,
+                u64::from_le_bytes(reply[0x30..0x38].try_into().unwrap()),
+            ));
+            if i % BLOCK == BLOCK - 1 {
+                block_done(&mut spent, &mut lines, 0..3);
+            }
+        }
+        for (i, &(video, virt, va)) in live.iter().enumerate() {
+            let mut top = handles(virt, video);
+            top[0x18..0x20].copy_from_slice(&va.to_le_bytes());
+            let t = std::time::Instant::now();
+            escape(&mut node, 0x58, &top[..0x30], 0x28); // NV_ESC_RM_UNMAP_MEMORY_DMA
+            spent[3] += t.elapsed();
+            for (k, handle) in [(4, video), (5, virt)] {
+                let top = handles(handle, 0); // hRoot, hObjectParent, hObjectOld
+                let t = std::time::Instant::now();
+                escape(&mut node, escape::RM_FREE, &top[..0x10], 12);
+                spent[k] += t.elapsed();
+            }
+            if i % BLOCK == BLOCK - 1 {
+                block_done(&mut spent, &mut lines, 3..6);
+            }
+        }
+        for (name, line) in names.iter().zip(&lines) {
+            std::println!("pass {pass} {name:>13}, us per call by {BLOCK}:{line}");
+        }
+    }
+}
+
+/// Like [`vulkan_heap_allocation_cost_by_live_count`], for the mix of video memory, virtual and sparse ranges and maps
+/// a Vulkan CTS process keeps live: per allocation the `NVOS32_FUNCTION_ALLOC_SIZE` of video memory, of a ranged
+/// virtual range and of two sparse ranges (`NVOS32_ALLOC_FLAGS_SPARSE`, placed from the top of the range down while
+/// the virtual ones go from the bottom up, so their extents interleave in the order they are kept), and a
+/// `NV_ESC_RM_MAP_MEMORY_DMA` of the video memory into each; then the unmaps and the four frees. Every range of a live
+/// allocation is then an occupied extent of the address space a new range is placed in. Timing, so not run by default:
+/// `cargo test --release -p nv-rs-core vulkan_sparse_mix_cost_by_live_count -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn vulkan_sparse_mix_cost_by_live_count() {
+    const LIVE: usize = 4000;
+    const BLOCK: usize = 500;
+    let (mut node, who, client) = tu104_node_with::<0>();
+    // time what the driver does, not the tests' check of the occupied extents it keeps
+    node.classes.memory.check_space_unions = false;
+    let mut os = Recorder {
+        page_tables: true,
+        ..Default::default()
+    };
+    let mut escape = |node: &mut ControlNode<8, 0>, escape: u32, top: &[u8], status_at: usize| {
+        let call = Call {
+            caller: who,
+            escape,
+            control_node: true,
+        };
+        let (rc, reply) = run(node, &mut os, &call, top, &mut Vec::new());
+        assert_eq!((rc, word(&reply, status_at)), (0, 0), "escape {escape:#x}");
+        reply
+    };
+    // video memory (`kind` 0), a virtual range (1) or a sparse one (2), with the flags, attributes and range the CTS
+    // sends (`0x40a_c10d` for a sparse one, here without `NVOS32_ALLOC_FLAGS_MEMORY_HANDLE_PROVIDED`: the reply names it)
+    let alloc = |node: &mut ControlNode<8, 0>, kind: u32| {
+        let virt = kind != 0;
+        let (flags, attr, attr2, size, align, range) = if kind == 2 {
+            (
+                0x40a_810du32,
+                0x0102_2004u32,
+                0x4u32,
+                0x1_0000u64,
+                0x1_0000u64,
+                (0x400_0000u64, 0xdf_ffff_ffffu64),
+            )
+        } else if virt {
+            (
+                0xa_0100u32,
+                0x1100_1000u32,
+                0x6u32,
+                0x1_0000u64,
+                0x1_0000u64,
+                (0x400_0000u64, 0xdf_ffff_ffffu64),
+            )
+        } else {
+            (0x8100, 0x000a_0004, 0x4_0004, 0x2000, 0x1000, (0, 0))
+        };
+        let mut request = [0u8; 0xb8];
+        for (at, value) in [
+            (8, 2u32),
+            (0x30, if kind == 2 { 2 } else { 0 }),
+            (0x28, 0x474c_0000),
+            (0x34, flags),
+            (0x38, attr),
+            (0x90, attr2),
+        ] {
+            request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [
+            (0x58, size),
+            (0x60, align),
+            (0x80, range.0),
+            (0x88, range.1),
+        ] {
+            request[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let reply = vid_heap(node, who, client, &request);
+        assert_eq!(word(&reply, 0x14), 0, "alloc kind {kind}");
+        word(&reply, 0x2c)
+    };
+    // NVOS46 / NVOS47 / NVOS00: hClient, hDevice, hDma, hMemory, ...
+    let handles = |dma: u32, memory: u32| {
+        let mut top = [0u8; 0x40];
+        for (at, value) in [(0, client), (4, 0x101), (8, dma), (12, memory)] {
+            top[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+        }
+        top
+    };
+    let names = [
+        "alloc video",
+        "alloc virtual",
+        "alloc sparse",
+        "map",
+        "unmap",
+        "free",
+    ];
+    for pass in 0..2 {
+        let mut lines: [String; 6] = Default::default();
+        let mut spent = [std::time::Duration::ZERO; 6];
+        let block_done = |spent: &mut [std::time::Duration; 6],
+                          lines: &mut [String; 6],
+                          ops: core::ops::Range<usize>| {
+            for k in ops {
+                lines[k] += &format!(" {:6.1}", spent[k].as_secs_f64() * 1e6 / BLOCK as f64);
+                spent[k] = std::time::Duration::ZERO;
+            }
+        };
+        let mut live = Vec::new();
+        for i in 0..LIVE {
+            let t = std::time::Instant::now();
+            let video = alloc(&mut node, 0);
+            spent[0] += t.elapsed();
+            let t = std::time::Instant::now();
+            let virt = alloc(&mut node, 1);
+            spent[1] += t.elapsed();
+            let t = std::time::Instant::now();
+            let s1 = alloc(&mut node, 2);
+            let s2 = alloc(&mut node, 2);
+            spent[2] += t.elapsed() / 2;
+            let mut vas = [0u64; 3];
+            for (n, dma) in [virt, s1, s2].into_iter().enumerate() {
+                let mut top = handles(dma, video);
+                top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+                let t = std::time::Instant::now();
+                let reply = escape(&mut node, 0x57, &top, 0x38);
+                spent[3] += t.elapsed() / 3;
+                vas[n] = u64::from_le_bytes(reply[0x30..0x38].try_into().unwrap());
+            }
+            live.push((video, [virt, s1, s2], vas));
+            if i % BLOCK == BLOCK - 1 {
+                block_done(&mut spent, &mut lines, 0..4);
+            }
+        }
+        for (i, &(video, dmas, vas)) in live.iter().enumerate() {
+            for (dma, va) in dmas.into_iter().zip(vas) {
+                let mut top = handles(dma, video);
+                top[0x18..0x20].copy_from_slice(&va.to_le_bytes());
+                let t = std::time::Instant::now();
+                escape(&mut node, 0x58, &top[..0x30], 0x28);
+                spent[4] += t.elapsed() / 3;
+            }
+            for handle in [video, dmas[0], dmas[1], dmas[2]] {
+                let top = handles(handle, 0);
+                let t = std::time::Instant::now();
+                escape(&mut node, escape::RM_FREE, &top[..0x10], 12);
+                spent[5] += t.elapsed() / 4;
+            }
+            if i % BLOCK == BLOCK - 1 {
+                block_done(&mut spent, &mut lines, 4..6);
+            }
+        }
+        for (name, line) in names.iter().zip(&lines) {
+            std::println!("pass {pass} {name:>13}, us per call by {BLOCK}:{line}");
+        }
+    }
 }

@@ -1,0 +1,25 @@
+Source: nvdriver
+Section: kernel
+Priority: optional
+Maintainer: nvdriver maintainers <eric@quixi.ai>
+Build-Depends: debhelper-compat (= 13), dh-sequence-dkms
+Standards-Version: 4.7.0
+Homepage: https://github.com/nvdriver/nvdriver
+Vcs-Git: https://github.com/nvdriver/nvdriver.git
+Vcs-Browser: https://github.com/nvdriver/nvdriver
+Rules-Requires-Root: no
+
+Package: nvdriver-dkms
+Architecture: amd64 arm64
+Depends: ${misc:Depends}, dkms, build-essential, binutils, kmod, python3, zstd
+Recommends: mokutil
+Description: Open-source Rust Linux kernel driver for NVIDIA GPUs (DKMS)
+ nvdriver builds clean-room #![no_std] Rust kernel modules (nvidia_rs,
+ nvidia_rs_modeset, nvidia_rs_drm, and nvidia_rs_peermem) for Maxwell
+ through Blackwell and Rubin GPUs, targeting unmodified NVIDIA userspace.
+ .
+ By default this package installs module options only and does NOT
+ blacklist or disable the stock nvidia driver at boot (matching
+ install.sh's safe AUTOLOAD=0 default). Building via DKMS requires the
+ pinned Rust toolchain specified in rust-toolchain.toml and matching
+ NVIDIA userspace libraries.

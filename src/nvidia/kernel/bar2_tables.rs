@@ -73,6 +73,8 @@ impl Pool for LinuxPool {
         offset: u64,
         bytes: &mut [u8],
     ) -> Result<(), BackendError> {
+        // SAFETY: `CpuPage` is minted only by `arena_tables::Tree` while the page tree is
+        // unpublished or thawed, so no GPU walker can concurrently write this DMA backing.
         unsafe {
             self.dma.read_backing(
                 page.page().backing.as_ref().ok_or(BackendError(-22))?,
@@ -87,6 +89,8 @@ impl Pool for LinuxPool {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), BackendError> {
+        // SAFETY: `CpuPage` is minted only by `arena_tables::Tree` while the page tree is
+        // unpublished or thawed, so no GPU walker can concurrently read or write this backing.
         unsafe {
             self.dma.write_backing(
                 page.page().backing.as_ref().ok_or(BackendError(-22))?,
@@ -137,6 +141,9 @@ impl LinuxArena {
         arch: Architecture,
         ats: bool,
     ) -> Result<Self, Failure> {
+        // SAFETY: Caller upholds `prepare`'s `# Safety` contract (owned PCI lease, module pin,
+        // DMA-mask agreement, process context). Process context and `count` are validated before
+        // allocating `Workspace` and initializing every field via raw pointers before `build`.
         unsafe {
             if !nv_rs_clock_store_process_context() || !(5..=4096).contains(&count) {
                 return Err(Failure {
@@ -172,9 +179,13 @@ impl LinuxArena {
         }
     }
     fn work(&self) -> Result<&Workspace, Error> {
+        // SAFETY: `self.pointer` is an owned, fully initialized `Workspace` allocation that
+        // remains live until `close` clears it, and `&self` prevents mutable aliasing.
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
     }
     fn work_mut(&mut self) -> Result<&mut Workspace, Error> {
+        // SAFETY: `self.pointer` is an owned, fully initialized `Workspace` allocation that
+        // remains live until `close` clears it, and `&mut self` guarantees exclusive access.
         Ok(unsafe { self.pointer.as_mut().ok_or(Error::State)?.as_mut() })
     }
     unsafe fn build(
@@ -184,6 +195,9 @@ impl LinuxArena {
         arch: Architecture,
         ats: bool,
     ) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare` in verified process context with caller's owned
+        // PCI/DMA-mask contract; `nodes`, `edits`, and `new_nodes` are initialized slot-by-slot
+        // before being borrowed by `w.tree` (which is dropped in `close` before they are freed).
         unsafe {
             let w = self.work_mut()?;
             let bytes = mem::size_of::<NodeSlot<Page>>()
@@ -337,6 +351,8 @@ impl LinuxArena {
         let Some(mut pointer) = self.pointer else {
             return Ok(());
         };
+        // SAFETY: `pointer` is the owned, initialized `Workspace` allocation, and `&mut self`
+        // guarantees exclusive access until `nv_rs_clock_store_free` below.
         let w = unsafe { pointer.as_mut() };
         if let Some(tree) = w.tree.as_mut() {
             tree.drain().map_err(Error::Tree)?;
@@ -352,6 +368,8 @@ impl LinuxArena {
         }
         w.pending = None;
         if let Some(p) = w.nodes {
+            // SAFETY: `w.tree` was drained and dropped above so no reference borrows `p`;
+            // `p` came from `nv_rs_clock_store_alloc` in `build`, and `w.nodes` is cleared on 0.
             let code = unsafe { nv_rs_clock_store_free(p.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Memory(code));
@@ -359,6 +377,8 @@ impl LinuxArena {
             w.nodes = None;
         }
         if let Some(p) = w.edits {
+            // SAFETY: `w.tree` was dropped above so no reference borrows `p`; `p` came from
+            // `nv_rs_clock_store_alloc` in `build`, and `w.edits` is cleared on 0.
             let code = unsafe { nv_rs_clock_store_free(p.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Memory(code));
@@ -366,12 +386,16 @@ impl LinuxArena {
             w.edits = None;
         }
         if let Some(p) = w.new_nodes {
+            // SAFETY: `w.tree` was dropped above so no reference borrows `p`; `p` came from
+            // `nv_rs_clock_store_alloc` in `build`, and `w.new_nodes` is cleared on 0.
             let code = unsafe { nv_rs_clock_store_free(p.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Memory(code));
             }
             w.new_nodes = None;
         }
+        // SAFETY: `w` is no longer accessed, all child buffers were released above, `pointer`
+        // came from `nv_rs_clock_store_alloc` in `prepare`, and `self.pointer` is cleared on 0.
         let code = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
         if code != 0 {
             return Err(Error::Memory(code));
@@ -385,3 +409,208 @@ impl Drop for LinuxArena {
         let _ = self.close();
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use nv_rs_core::mmu::{Aperture, Protection};
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_live_dma() -> u32;
+        fn fixture_fail_context_closes(count: u32);
+        fn fixture_fault_cpu_fail_alloc(fail: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_event_process(value: bool);
+    }
+
+    struct FixtureReset;
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            // SAFETY: Restores single-threaded mock fixture toggles after each test.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+                fixture_fail_context_closes(0);
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_invalid_context_counts_oom_and_cleans_partial_workspace() {
+        let _reset = FixtureReset;
+        // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+        let base_cpu = unsafe { fixture_fault_cpu_live() };
+        // SAFETY: `fixture_pci_create` allocates a mock PCI lease for this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+
+        // Non-process context is rejected before any allocation.
+        // SAFETY: Configures single-threaded mock process-context flag.
+        unsafe { fixture_event_process(false) };
+        // SAFETY: Testing pre-allocation refusal in non-process context.
+        let fail_ctx = unsafe { LinuxArena::prepare(pci, 40, 16, Architecture::Volta, false) };
+        match fail_ctx {
+            Err(f) => {
+                assert_eq!(f.error, Error::State);
+                assert!(f.owner.is_none());
+            }
+            Ok(_) => panic!("non-process context must fail"),
+        }
+        // SAFETY: Restores mock process-context flag.
+        unsafe { fixture_event_process(true) };
+
+        // Out-of-range node counts (below 5 or above 4096) are rejected.
+        for bad_count in [0usize, 4, 4097] {
+            // SAFETY: Testing pre-allocation node-count validation.
+            let res =
+                unsafe { LinuxArena::prepare(pci, 40, bad_count, Architecture::Volta, false) };
+            match res {
+                Err(f) => {
+                    assert_eq!(f.error, Error::State);
+                    assert!(f.owner.is_none());
+                }
+                Ok(_) => panic!("count {bad_count} must fail"),
+            }
+        }
+
+        // Workspace OOM returns Error::Memory(-12) with no owner.
+        // SAFETY: Configures mock CPU allocation failure toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        // SAFETY: Testing OOM refusal during Workspace allocation.
+        let fail_oom = unsafe { LinuxArena::prepare(pci, 40, 16, Architecture::Volta, false) };
+        match fail_oom {
+            Err(f) => {
+                assert_eq!(f.error, Error::Memory(-12));
+                assert!(f.owner.is_none());
+            }
+            Ok(_) => panic!("OOM must fail"),
+        }
+        // SAFETY: Restores mock CPU allocation toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+
+        // Null PCI fails inside build() after allocating Workspace/nodes/edits/new_nodes;
+        // explicit close() on the returned partial owner releases every allocation.
+        // SAFETY: Null PCI triggers LinuxDma::from_owned_pci(-EINVAL) without touching hardware.
+        let fail_pci = unsafe {
+            LinuxArena::prepare(core::ptr::null_mut(), 40, 16, Architecture::Volta, false)
+        };
+        let mut partial = match fail_pci {
+            Err(f) => {
+                assert_eq!(f.error, Error::Backend(BackendError(-22)));
+                f.owner.expect("partial workspace owner")
+            }
+            Ok(_) => panic!("null pci must fail"),
+        };
+        assert_eq!(partial.state(), Err(Error::State));
+        assert_eq!(partial.close(), Ok(()));
+        assert_eq!(partial.close(), Ok(()));
+
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_cpu
+        );
+        assert_eq!(
+            // SAFETY: `fixture_live_dma` reads a plain test counter.
+            unsafe { fixture_live_dma() },
+            0
+        );
+        // SAFETY: `pci` was allocated by `fixture_pci_create` and has no live DMA contexts.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn arena_map_sparsify_freeze_thaw_and_close_retry_lifecycle() {
+        let _reset = FixtureReset;
+        // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+        let base_cpu = unsafe { fixture_fault_cpu_live() };
+        // SAFETY: `fixture_pci_create` allocates a mock PCI lease for this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+
+        // SAFETY: `pci` is a live mock PCI lease with 40-bit DMA mask in process context.
+        let mut arena = unsafe { LinuxArena::prepare(pci, 40, 16, Architecture::Volta, false) }
+            .ok()
+            .expect("prepare arena");
+        assert_eq!(arena.state(), Ok(arena_tables::State::Editable));
+        let root = arena.root_address().expect("root_address");
+        assert_ne!(root, 0);
+        assert_eq!(arena.table_count(), Ok(1));
+
+        let va = 0x0020_4000u64;
+        let pte = Pte {
+            address: 0x0001_0000_0000,
+            aperture: Aperture::SystemCoherent,
+            protection: Protection::ReadWrite,
+            cached: true,
+            access_counters_disabled: false,
+        };
+        assert_eq!(arena.map_4k(va, pte), Ok(()));
+        assert_eq!(arena.table_count(), Ok(5));
+
+        let entries = arena.inspect_4k(va).expect("inspect_4k mapped");
+        assert!(entries.iter().all(|&entry| entry != 0));
+        let addrs = arena.inspect_addresses_4k(va).expect("inspect_addresses_4k");
+        assert_eq!(addrs[0], root);
+        assert!(addrs.iter().all(|&addr| addr != 0));
+
+        // Transition mapped entry to sparse and verify leaf PTE changes.
+        assert_eq!(arena.restore_sparse_4k(va), Ok(()));
+        let sparse_entries = arena.inspect_4k(va).expect("inspect_4k sparse");
+        assert_ne!(sparse_entries[4], entries[4]);
+
+        // Sparsify a second VA in the same leaf table (no new table pages needed).
+        let va2 = va + 4096;
+        assert_eq!(arena.sparsify_4k(va2), Ok(()));
+        assert_eq!(arena.table_count(), Ok(5));
+        let va2_entries = arena.inspect_4k(va2).expect("inspect_4k va2");
+        assert_eq!(va2_entries[4], sparse_entries[4]);
+
+        // Freeze blocks edits and close until quiescence thaw.
+        assert_eq!(arena.freeze(), Ok(()));
+        assert_eq!(arena.state(), Ok(arena_tables::State::Frozen));
+        assert!(matches!(arena.map_4k(va, pte), Err(Error::Tree(_))));
+        assert!(matches!(arena.close(), Err(Error::Tree(_))));
+
+        // SAFETY: No hardware GPU page walker runs during this mock unit test.
+        assert_eq!(unsafe { arena.thaw_after_gpu_quiescence() }, Ok(()));
+        assert_eq!(arena.state(), Ok(arena_tables::State::Editable));
+
+        // Transient DMA context close failure leaves Workspace alive for retry.
+        // SAFETY: Configures single-threaded mock DMA close failure counter.
+        unsafe { fixture_fail_context_closes(1) };
+        assert!(matches!(arena.close(), Err(Error::Backend(_))));
+
+        // Transient CPU free failure retains remaining Workspace buffers for retry.
+        // SAFETY: Configures single-threaded mock CPU free failure counter.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert_eq!(arena.close(), Err(Error::Memory(-11)));
+
+        // Final close succeeds and is idempotent; post-close accessors fail with Error::State.
+        assert_eq!(arena.close(), Ok(()));
+        assert_eq!(arena.close(), Ok(()));
+        assert_eq!(arena.state(), Err(Error::State));
+        assert_eq!(arena.root_address(), Err(Error::State));
+        assert_eq!(arena.table_count(), Err(Error::State));
+        assert_eq!(arena.recover(), Err(Error::State));
+
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_cpu
+        );
+        assert_eq!(
+            // SAFETY: `fixture_live_dma` reads a plain test counter.
+            unsafe { fixture_live_dma() },
+            0
+        );
+        // SAFETY: `pci` was allocated by `fixture_pci_create` and all DMA contexts are closed.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+}
+

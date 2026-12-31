@@ -84,7 +84,8 @@ pub mod function {
     pub const GET_STATIC_PSTATE_INFO: u32 = 55;
     pub const TRANSLATE_GUEST_GPU_PTES: u32 = 56;
     pub const RESERVED_57: u32 = 57;
-    pub const RESERVED_58: u32 = 58;
+    /// 620.85.02 renames it `RESERVED_58` (`rpc_global_enums.h`).
+    pub const RESET_CURRENT_GR_CONTEXT: u32 = 58;
     pub const SET_SEMA_MEM_VALIDATION_STATE: u32 = 59;
     pub const GET_ENGINE_UTILIZATION: u32 = 60;
     pub const UPDATE_GPU_PDES: u32 = 61;
@@ -262,7 +263,9 @@ pub mod function {
     pub const NUM_FUNCTIONS: u32 = 233;
 }
 
-/// All `NV_VGPU_MSG_EVENT_*` GSP-RM async event IDs (R580 `0x1000..=0x1023` + R620 `0x1024..=0x102e`).
+/// All `NV_VGPU_MSG_EVENT_*` GSP-RM async event IDs (R580 `0x1000..=0x1022` + R6xx `0x1023..=0x102e`). 580.178.04
+/// numbers `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE` 0x1023; 615.71.09 and later give 0x1023 to `TRIGGER_BUGCHECK` and move
+/// the NVLink event to 0x102d, which is the numbering kept here (`gpu::gsp_event` has each release's).
 pub mod event {
     pub const FIRST_EVENT: u32 = 0x1000;
     pub const GSP_INIT_DONE: u32 = 0x1001;
@@ -821,8 +824,8 @@ pub const RPC_DESCRIPTORS: &[RpcDescriptor] = &[
         r620_addition: false,
     },
     RpcDescriptor {
-        id: function::RESERVED_58,
-        name: "RESERVED_58",
+        id: function::RESET_CURRENT_GR_CONTEXT,
+        name: "RESET_CURRENT_GR_CONTEXT",
         unit: RpcUnit::Rm,
         deprecated: true,
         r620_addition: false,
@@ -2269,7 +2272,7 @@ pub const EVENT_DESCRIPTORS: &[EventDescriptor] = &[
         id: event::TRIGGER_BUGCHECK,
         name: "TRIGGER_BUGCHECK",
         sentinel: false,
-        r620_addition: false,
+        r620_addition: true,
     },
     EventDescriptor {
         id: event::BIND_BAR2,
@@ -2401,11 +2404,10 @@ pub fn encode_rpc_message(
     put_u32(out, 0x14, rpc_result_private);
     put_u32(out, 0x18, sequence);
     put_u32(out, 0x1c, spare);
-    let mut i = 0;
-    while i < payload.len() {
-        out[RPC_HEADER_BYTES + i] = core::hint::black_box(payload[i]);
-        i += 1;
-    }
+    crate::le::idx::copy(
+        &mut out[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload.len()],
+        payload,
+    );
     Ok(total)
 }
 

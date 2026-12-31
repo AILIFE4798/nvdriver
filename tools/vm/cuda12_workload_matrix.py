@@ -23,7 +23,6 @@ from contextlib import ExitStack
 import ctypes
 import multiprocessing
 import os
-import sys
 
 SEARCH_LIB_DIRS = (
     "/usr/local/cuda/lib64",
@@ -107,6 +106,17 @@ class CUmemAccessDesc(ctypes.Structure):
     _fields_ = [("location", CUmemLocation), ("flags", ctypes.c_int)]
 
 
+def _defer_checked(stack, function, *args):
+    """Report a cleanup error on success, without hiding an earlier CUDA failure."""
+    def release(exc_type, exc, tb):
+        if exc_type is None:
+            _checked_call(function, *args)
+        else:
+            function(*args)
+
+    stack.push(release)
+
+
 def _acquire(stack, create, destroy, *args):
     handle = ctypes.c_void_p()
     _checked_call(create, ctypes.byref(handle), *args)
@@ -188,21 +198,24 @@ def _ipc_child(mbytes, ebytes, q):
 
 
 def main():
-    cu = _find_lib(("libcuda.so.1", "libcuda.so"))
-    rt = _find_lib(("libcudart.so.12", "libcudart.so"))
-    blas = _find_lib(("libcublas.so.12", "libcublas.so"))
-    lt = _find_lib(("libcublasLt.so.12", "libcublasLt.so"))
+    unavailable = {}
 
-    _checked_call(rt.cudaSetDevice, 0)
-    failures = []
-
-    def run_case(name, fn):
+    def load(group, *names):
         try:
-            detail = fn()
-            print(f"WORKLOAD_PASS {name} {detail or ''}", flush=True)
-        except Exception as exc:
-            print(f"WORKLOAD_FAIL {name} {exc}", flush=True)
-            failures.append((name, str(exc)))
+            return _find_lib(names)
+        except RuntimeError as exc:
+            unavailable[group] = str(exc)
+            return None
+
+    cu = load("driver", "libcuda.so.1", "libcuda.so")
+    rt = load("runtime", "libcudart.so.12", "libcudart.so")
+    blas = load("cublas", "libcublas.so.12", "libcublas.so")
+    lt = load("cublaslt", "libcublasLt.so.12", "libcublasLt.so")
+    if rt is not None:
+        try:
+            _checked_call(rt.cudaSetDevice, 0)
+        except (AssertionError, AttributeError) as exc:
+            unavailable["runtime"] = str(exc)
 
     def test_cublas_gemms():
         with ExitStack() as resources:
@@ -282,37 +295,27 @@ def main():
     def test_streams_events_pinned():
         n = 4096
         sz = n * 4
-        hp = ctypes.c_void_p()
-        _checked_call(rt.cudaMallocHost, ctypes.byref(hp), sz)
-        arr = (ctypes.c_uint32 * n).from_address(hp.value)
-        for i in range(n):
-            arr[i] = 0x5A000000 + i
-        d1, d2 = ctypes.c_void_p(), ctypes.c_void_p()
-        _checked_call(rt.cudaMalloc, ctypes.byref(d1), sz)
-        _checked_call(rt.cudaMalloc, ctypes.byref(d2), sz)
-        s1, s2 = ctypes.c_void_p(), ctypes.c_void_p()
-        e1, e2 = ctypes.c_void_p(), ctypes.c_void_p()
-        _checked_call(rt.cudaStreamCreate, ctypes.byref(s1))
-        _checked_call(rt.cudaStreamCreate, ctypes.byref(s2))
-        _checked_call(rt.cudaEventCreate, ctypes.byref(e1))
-        _checked_call(rt.cudaEventCreate, ctypes.byref(e2))
-        _checked_call(rt.cudaMemcpyAsync, d1, hp, sz, 1, s1)
-        _checked_call(rt.cudaEventRecord, e1, s1)
-        _checked_call(rt.cudaStreamWaitEvent, s2, e1, 0)
-        _checked_call(rt.cudaMemcpyAsync, d2, d1, sz, 3, s2)
-        out = (ctypes.c_uint32 * n)()
-        _checked_call(rt.cudaMemcpyAsync, out, d2, sz, 2, s2)
-        _checked_call(rt.cudaEventRecord, e2, s2)
-        _checked_call(rt.cudaEventSynchronize, e2)
-        ms = ctypes.c_float()
-        _checked_call(rt.cudaEventElapsedTime, ctypes.byref(ms), e1, e2)
-        rt.cudaEventDestroy(e1)
-        rt.cudaEventDestroy(e2)
-        rt.cudaStreamDestroy(s1)
-        rt.cudaStreamDestroy(s2)
-        rt.cudaFree(d1)
-        rt.cudaFree(d2)
-        rt.cudaFreeHost(hp)
+        with ExitStack() as resources:
+            hp = _acquire(resources, rt.cudaMallocHost, rt.cudaFreeHost, sz)
+            arr = (ctypes.c_uint32 * n).from_address(hp.value)
+            for i in range(n):
+                arr[i] = 0x5A000000 + i
+            d1, d2 = [_acquire(resources, rt.cudaMalloc, rt.cudaFree, sz) for _ in range(2)]
+            s1, s2 = [_acquire(resources, rt.cudaStreamCreate, rt.cudaStreamDestroy) for _ in range(2)]
+            e1, e2 = [_acquire(resources, rt.cudaEventCreate, rt.cudaEventDestroy) for _ in range(2)]
+            # Either stream may have pending work if the event chain fails.
+            for stream in (s1, s2):
+                _defer_checked(resources, rt.cudaStreamSynchronize, stream)
+            _checked_call(rt.cudaMemcpyAsync, d1, hp, sz, 1, s1)
+            _checked_call(rt.cudaEventRecord, e1, s1)
+            _checked_call(rt.cudaStreamWaitEvent, s2, e1, 0)
+            _checked_call(rt.cudaMemcpyAsync, d2, d1, sz, 3, s2)
+            out = (ctypes.c_uint32 * n)()
+            _checked_call(rt.cudaMemcpyAsync, out, d2, sz, 2, s2)
+            _checked_call(rt.cudaEventRecord, e2, s2)
+            _checked_call(rt.cudaEventSynchronize, e2)
+            ms = ctypes.c_float()
+            _checked_call(rt.cudaEventElapsedTime, ctypes.byref(ms), e1, e2)
         _check_copy("pinned stream", out, 0x5A000000)
         return f"elapsed_ms={ms.value:.3f}"
 
@@ -368,16 +371,16 @@ def main():
                     rt.cudaFree(p)
 
     def test_malloc_async():
-        s = ctypes.c_void_p()
-        _checked_call(rt.cudaStreamCreate, ctypes.byref(s))
-        p = ctypes.c_void_p()
-        _checked_call(rt.cudaMallocAsync, ctypes.byref(p), 1024 * 1024, s)
-        _checked_call(rt.cudaMemsetAsync, p, 0xAB, 4096, s)
-        out = (ctypes.c_uint8 * 4096)()
-        _checked_call(rt.cudaMemcpyAsync, out, p, 4096, 2, s)
-        _checked_call(rt.cudaFreeAsync, p, s)
-        _checked_call(rt.cudaStreamSynchronize, s)
-        rt.cudaStreamDestroy(s)
+        with ExitStack() as resources:
+            s = _acquire(resources, rt.cudaStreamCreate, rt.cudaStreamDestroy)
+            p = ctypes.c_void_p()
+            _checked_call(rt.cudaMallocAsync, ctypes.byref(p), 1024 * 1024, s)
+            # Queue the free on the owning stream, then drain it before destroy.
+            _defer_checked(resources, rt.cudaStreamSynchronize, s)
+            _defer_checked(resources, rt.cudaFreeAsync, p, s)
+            _checked_call(rt.cudaMemsetAsync, p, 0xAB, 4096, s)
+            out = (ctypes.c_uint8 * 4096)()
+            _checked_call(rt.cudaMemcpyAsync, out, p, 4096, 2, s)
         _check_copy("stream-ordered allocation", out, 0xAB, step=0)
         return "bytes=1MiB"
 
@@ -390,21 +393,22 @@ def main():
         _checked_call(cu.cuMemGetAllocationGranularity, ctypes.byref(gran), ctypes.byref(prop), 0)
         sz = gran.value
         handle, ptr = ctypes.c_uint64(), ctypes.c_uint64()
-        _checked_call(cu.cuMemCreate, ctypes.byref(handle), sz, ctypes.byref(prop), 0)
-        _checked_call(cu.cuMemAddressReserve, ctypes.byref(ptr), sz, 0, 0, 0)
-        _checked_call(cu.cuMemMap, ptr, sz, 0, handle, 0)
-        desc = CUmemAccessDesc()
-        desc.location.type = 1
-        desc.location.id = 0
-        desc.flags = 3
-        _checked_call(cu.cuMemSetAccess, ptr, sz, ctypes.byref(desc), 1)
-        src = (ctypes.c_uint32 * 1024)(*[0xCAFE0000 + i for i in range(1024)])
-        dst = (ctypes.c_uint32 * 1024)()
-        _checked_call(cu.cuMemcpyHtoD_v2, ptr, src, 4096)
-        _checked_call(cu.cuMemcpyDtoH_v2, dst, ptr, 4096)
-        _checked_call(cu.cuMemUnmap, ptr, sz)
-        _checked_call(cu.cuMemRelease, handle)
-        _checked_call(cu.cuMemAddressFree, ptr, sz)
+        with ExitStack() as resources:
+            _checked_call(cu.cuMemCreate, ctypes.byref(handle), sz, ctypes.byref(prop), 0)
+            _defer_checked(resources, cu.cuMemRelease, handle)
+            _checked_call(cu.cuMemAddressReserve, ctypes.byref(ptr), sz, 0, 0, 0)
+            _defer_checked(resources, cu.cuMemAddressFree, ptr, sz)
+            _checked_call(cu.cuMemMap, ptr, sz, 0, handle, 0)
+            _defer_checked(resources, cu.cuMemUnmap, ptr, sz)
+            desc = CUmemAccessDesc()
+            desc.location.type = 1
+            desc.location.id = 0
+            desc.flags = 3
+            _checked_call(cu.cuMemSetAccess, ptr, sz, ctypes.byref(desc), 1)
+            src = (ctypes.c_uint32 * 1024)(*[0xCAFE0000 + i for i in range(1024)])
+            dst = (ctypes.c_uint32 * 1024)()
+            _checked_call(cu.cuMemcpyHtoD_v2, ptr, src, 4096)
+            _checked_call(cu.cuMemcpyDtoH_v2, dst, ptr, 4096)
         _check_copy("virtual memory", dst, 0xCAFE0000)
         return f"gran={sz}"
 
@@ -473,16 +477,15 @@ def main():
             rt.cudaFree(dpitch)
 
         buf = (ctypes.c_uint32 * 1024)(*[0xA5A50000 + i for i in range(1024)])
-        _checked_call(rt.cudaHostRegister, buf, 4096, 2)
-        dptr = ctypes.c_void_p()
-        _checked_call(rt.cudaHostGetDevicePointer, ctypes.byref(dptr), buf, 0)
-        d = ctypes.c_void_p()
-        _checked_call(rt.cudaMalloc, ctypes.byref(d), 4096)
-        _checked_call(rt.cudaMemcpy, d, dptr, 4096, 3)
-        out = (ctypes.c_uint32 * 1024)()
-        _checked_call(rt.cudaMemcpy, out, d, 4096, 2)
-        rt.cudaFree(d)
-        rt.cudaHostUnregister(buf)
+        with ExitStack() as resources:
+            _checked_call(rt.cudaHostRegister, buf, 4096, 2)
+            _defer_checked(resources, rt.cudaHostUnregister, buf)
+            dptr = ctypes.c_void_p()
+            _checked_call(rt.cudaHostGetDevicePointer, ctypes.byref(dptr), buf, 0)
+            d = _acquire(resources, rt.cudaMalloc, rt.cudaFree, 4096)
+            _checked_call(rt.cudaMemcpy, d, dptr, 4096, 3)
+            out = (ctypes.c_uint32 * 1024)()
+            _checked_call(rt.cudaMemcpy, out, d, 4096, 2)
         _check_copy("host-registered", out, 0xA5A50000)
         return f"pitch={pitch.value} host_register_ok"
 
@@ -580,22 +583,35 @@ def main():
             notes.append("nvml=skipped")
         return " ".join(notes)
 
-    run_case("cublas_f32_fp16_bf16_tc", test_cublas_gemms)
-    run_case("cublaslt_matmul", test_cublaslt)
-    run_case("streams_events_pinned", test_streams_events_pinned)
-    run_case("cuda_graphs_5x", test_cuda_graphs)
-    run_case("cuda_malloc_async", test_malloc_async)
-    run_case("cuda_vmm", test_vmm)
-    run_case("managed_attach_policy_kernel", test_managed_memory_attach_and_kernel)
-    run_case("memcpy2d_and_host_register", test_memcpy2d_and_host_register)
-    run_case("multiprocess_4x_cublas", test_multiprocess_cublas)
-    run_case("cuda_ipc_mem_and_event", test_cuda_ipc)
-    run_case("ggml_cuda_and_nvml", test_optional_ggml_and_nvml)
-
+    # Driver API cases use the context initialized by cudaSetDevice above.
+    cases = (
+        ("cublas_f32_fp16_bf16_tc", test_cublas_gemms, ("runtime", "cublas")),
+        ("cublaslt_matmul", test_cublaslt, ("runtime", "cublaslt")),
+        ("streams_events_pinned", test_streams_events_pinned, ("runtime",)),
+        ("cuda_graphs_5x", test_cuda_graphs, ("runtime", "cublas")),
+        ("cuda_malloc_async", test_malloc_async, ("runtime",)),
+        ("cuda_vmm", test_vmm, ("runtime", "driver")),
+        ("managed_attach_policy_kernel", test_managed_memory_attach_and_kernel, ("runtime", "cublas")),
+        ("memcpy2d_and_host_register", test_memcpy2d_and_host_register, ("runtime",)),
+        ("multiprocess_4x_cublas", test_multiprocess_cublas, ("runtime", "cublas")),
+        ("cuda_ipc_mem_and_event", test_cuda_ipc, ("runtime", "driver")),
+        ("ggml_cuda_and_nvml", test_optional_ggml_and_nvml, ()),
+    )
+    failures = 0
+    for name, run, groups in cases:
+        missing = [f"{group}: {unavailable[group]}" for group in groups if group in unavailable]
+        try:
+            if missing:
+                raise RuntimeError("; ".join(missing))
+            detail = run()
+            print(f"WORKLOAD_PASS {name} {detail or ''}", flush=True)
+        except Exception as exc:
+            print(f"WORKLOAD_FAIL {name} {exc}", flush=True)
+            failures += 1
     if failures:
-        print(f"CUDA12_MATRIX_FAIL count={len(failures)}", flush=True)
+        print(f"CUDA12_MATRIX_FAIL count={failures}", flush=True)
         return 1
-    print("CUDA12_MATRIX_PASS all=11", flush=True)
+    print(f"CUDA12_MATRIX_PASS all={len(cases)}", flush=True)
     return 0
 
 

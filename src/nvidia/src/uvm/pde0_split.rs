@@ -204,8 +204,9 @@ pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
 }
 
 /// Unmaps the whole window of `entry`: every PTE of its 4 KiB table is written to 0, or, without a table, both halves
-/// of the entry are written to 0 and the record of unmapped pages is dropped.
-pub fn unmap_2m<E: Pde0Entry>(entry: &mut E) {
+/// of the entry are written to 0 and the record of unmapped pages is dropped. The page tree unmaps whole windows itself
+/// (`SysmemPageTree::unmap_pde0_2m_run`, several entries per write); [`unmap_4k_now`] uses this for a single entry.
+pub(super) fn unmap_2m<E: Pde0Entry>(entry: &mut E) {
     if let Some(table) = entry.table() {
         for i in 0..512u16 {
             entry.write_pte(table, i, 0);

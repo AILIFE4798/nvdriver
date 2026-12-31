@@ -8,10 +8,17 @@ namespace the command sees:
   /dev                       a read-only, nodev tmpfs holding only generic nodes
                              (null, zero, ...), /dev/nvidiactl and /dev/nvidia<N>
                              bind-mounted from the Rust nodes, and the
-                             /dev/char/195:<minor> symlinks
+                             /dev/char/195:<minor> symlinks; /dev/nvidia-uvm and
+                             /dev/nvidia-modeset are bind-mounted from the Rust
+                             UVM and modeset nodes (--uvm-node / --modeset-node)
+                             when those nodes exist
   /proc/driver/nvidia        a staged directory: params (ModifyDeviceFiles: 0)
                              and gpus/<bdf>/
   /sys/module/<m>/initstate  left alone when the host has it, otherwise staged
+
+The bind mounts are a snapshot taken when the namespace starts: if the Rust
+modeset or UVM module is reloaded while the command runs, the node inside the
+namespace is stale — restart the launcher after a module reload.
 
 Why this shape (libcuda.so.580.178.04, addresses are file virtual addresses):
 
@@ -35,7 +42,10 @@ Dry run (no mount, no open of a device node, no privileged call):
 Real mode needs root. It never creates, removes or chmods anything under the
 host's /dev, /proc or /sys: every file is staged below --workdir, and every
 mount happens after the process has verified that it left the parent's mount
-namespace.
+namespace. When --workdir is omitted, the launcher mounts a namespace-private
+tmpfs over the auto-created temporary directory, detaches it and removes the
+empty directory before exec so the host keeps no rmapi-ns-* tree and the kernel
+reclaims the tmpfs on namespace exit. An explicit --workdir stays caller-managed.
 """
 
 import argparse
@@ -54,6 +64,9 @@ NVIDIA_MAJOR = 195  # hard-coded in libcuda: mov $0xc3,%edi at 0x4961a4
 CTL_MINOR = 255
 DEFAULT_CTL_NODE = "/dev/nvidia-rs-rmapi-ctl"
 DEFAULT_UVM_NODE = "/dev/nvidia-rs-uvm"
+DEFAULT_MODESET_NODE = "/dev/nvidia-rs-modeset"
+# "<major>:<minor>" of the Rust UVM node when it stands in for nvidia-uvm (absent while it is a misc device).
+RUST_UVM_RDEV_PATH = "/sys/class/nvidia-rs-compat/nvidia-rs-uvm/dev"
 MODPROBE = "/usr/bin/nvidia-modprobe"
 PARAMS_PATH = "/proc/driver/nvidia/params"
 MODULES = ("nvidia", "nvidia_uvm")
@@ -80,6 +93,7 @@ FINAL_MOUNT_TARGETS = frozenset({"/dev", "/proc/driver", "/proc/driver/nvidia", 
 
 MOUNT_FLAGS = {"rdonly": 1, "nosuid": 2, "nodev": 4, "noexec": 8, "remount": 32,
                "bind": 4096, "move": 8192, "rec": 16384, "private": 1 << 18}
+MNT_DETACH = 2
 CLONE_NEWNS = 0x00020000
 
 PLANNED = "planned"
@@ -118,11 +132,13 @@ class Config:
     ctl_node: str
     gpu_nodes: Dict[int, str]
     uvm_node: str
+    modeset_node: str
     bdfs: Dict[int, str]
     workdir: str
     user: Optional[Tuple[int, int]]
     strace_out: Optional[str]
     command: List[str]
+    auto_workdir: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -135,6 +151,7 @@ class HostFacts:
     module_initstate: Dict[str, Optional[str]]
     sys_module_entries: List[str]
     chrdev_majors: Dict[str, int]
+    rust_uvm_rdev: Optional[str]
     modprobe_exists: bool
     strace_path: Optional[str]
     env: Dict[str, str]
@@ -206,7 +223,7 @@ def parse_chrdev_majors(proc_devices: str) -> Dict[str, int]:
 
 
 def gather_host_facts(config: Config) -> HostFacts:
-    paths = [config.ctl_node, config.uvm_node, *config.gpu_nodes.values()]
+    paths = [config.ctl_node, config.uvm_node, config.modeset_node, *config.gpu_nodes.values()]
     paths += ["/dev/" + name for name in GENERIC_NODES]
     initstate = {}
     for module in MODULES:
@@ -220,6 +237,7 @@ def gather_host_facts(config: Config) -> HostFacts:
         module_initstate=initstate,
         sys_module_entries=list_dir("/sys/module"),
         chrdev_majors=parse_chrdev_majors(read_text("/proc/devices") or ""),
+        rust_uvm_rdev=read_text(RUST_UVM_RDEV_PATH),
         modprobe_exists=os.path.lexists(MODPROBE),
         strace_path=shutil.which("strace"),
         env={name: os.environ[name] for name in REPORTED_ENV if name in os.environ},
@@ -243,11 +261,37 @@ def render_params(host_text: Optional[str]) -> str:
     return "\n".join(out) + "\n"
 
 
+LINUX_DEV_MAJOR_LIMIT = 1 << 12
+LINUX_DEV_MINOR_LIMIT = 1 << 20
+LINUX_ID_LIMIT = (1 << 32) - 1
+
+
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def _parse_ascii_uint(text: str, *, limit: int) -> Optional[int]:
+    if not _is_ascii_digits(text):
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    if value >= limit:
+        return None
+    return value
+
+
 def forbidden_majors(facts: HostFacts) -> List[int]:
-    """Majors owned by the original driver stack; no such node may be presented."""
+    """Majors owned by the original driver stack; no such node may be presented. The Rust driver
+    registers "nvidia-uvm" itself when it stands in for that module, and that major is its own."""
+    major_text, sep, minor_text = (facts.rust_uvm_rdev or "").strip().partition(":")
+    major = _parse_ascii_uint(major_text, limit=LINUX_DEV_MAJOR_LIMIT) if sep else None
+    minor = _parse_ascii_uint(minor_text, limit=LINUX_DEV_MINOR_LIMIT) if sep else None
+    rust_uvm = major if major is not None and minor is not None else -1
     majors = {NVIDIA_MAJOR}
     majors.update(major for name, major in facts.chrdev_majors.items()
-                  if name in ORIGINAL_CHRDEV_NAMES)
+                  if name in ORIGINAL_CHRDEV_NAMES and major != rust_uvm)
     return sorted(majors)
 
 
@@ -285,14 +329,20 @@ def _symlink(path: str, target: str) -> Step:
 
 
 def _bind_node(stage_dev: str, name: str, source: str, node: NodeInfo, what: str) -> List[Step]:
-    """An empty file in the staged /dev and a bind mount of a host node over it."""
+    """An empty file in the staged /dev and a bind mount of a host node over it.
+
+    The mount is read-only: the libraries, run as root, can then not chown or chmod the host's node.
+    That does not affect opening a device node for writing.
+    """
     target = os.path.join(stage_dev, name)
     placeholder = _file(target, "", 0o644, "empty mount point for /dev/" + name)
     mount = _mount("bind %s (%s; %s) as /dev/%s" % (source, what, node.describe(), name),
                    source, target, None, ["bind"])
+    protect = _mount("make /dev/%s read-only: chown and chmod fail on it" % name,
+                     None, target, None, ["remount", "bind", "rdonly"])
     if not (node.exists and node.is_chr):
-        placeholder.status = mount.status = SOURCE_MISSING
-    return [placeholder, mount]
+        placeholder.status = mount.status = protect.status = SOURCE_MISSING
+    return [placeholder, mount, protect]
 
 
 def _cover_steps(parent: str, cover: str, host_entries: Sequence[str],
@@ -351,6 +401,10 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
                       "from its value before the call and from the parent process's"))
     steps.append(_mount("make every mount private so nothing propagates to the host", None, "/",
                         None, ["rec", "private"]))
+    if config.auto_workdir:
+        steps.append(_mount("private tmpfs on the auto-created staging directory (reclaimed on "
+                            "namespace exit)", "tmpfs", workdir, "tmpfs",
+                            ["nosuid", "nodev", "noexec"], "mode=0755,size=4096k"))
 
     # --- /dev -------------------------------------------------------------
     steps.append(_mkdir(stage_dev))
@@ -387,6 +441,22 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
             "/proc/devices>:0), which fails on the read-only /dev; its open fails with ENOENT "
             "and CUDA initialisation is expected to fail (error code not established)."
             % config.uvm_node, status=SKIPPED))
+
+    if not config.gpu_nodes:
+        steps.append(Step(
+            "note", "/dev/nvidia-modeset is not presented: no --gpu-node given "
+            "(control-node-only run)", status=SKIPPED))
+    else:
+        modeset = check_source(config.modeset_node, "modeset node", required=False)
+        if modeset.exists:
+            steps.extend(_bind_node(stage_dev, "nvidia-modeset", config.modeset_node, modeset,
+                                    "Rust modeset node"))
+        else:
+            steps.append(Step(
+                "note", "/dev/nvidia-modeset is not presented: %s does not exist. libcuda's Vulkan "
+                "path opens /dev/nvidia-modeset (stock `vulkaninfo --summary` issues 142 ioctls on "
+                "it, #172); without it vkEnumeratePhysicalDevices is expected to fail "
+                "(ERROR_INITIALIZATION_FAILED)." % config.modeset_node, status=SKIPPED))
 
     steps.append(_mkdir(os.path.join(stage_dev, "char")))
     for name, minor in presented.items():
@@ -460,6 +530,9 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
                       "Rust control node",
                       detail={"forbidden_majors": blocked,
                               "ctl_rdev": [ctl.major, ctl.minor] if ctl.exists else None}))
+    if config.auto_workdir:
+        steps.append(Step("cleanup_workdir", "detach staging tmpfs and remove empty auto-created "
+                          + workdir, detail={"path": workdir}))
 
     # --- environment, privileges, exec -----------------------------------------
     steps.append(Step("environment", "environment is inherited unchanged; the launcher sets no "
@@ -533,6 +606,8 @@ class Executor:
         self.plan = plan
         self.workdir = plan.workdir
         self.in_private_namespace = False
+        self.workdir_tmpfs_mounted = False
+        self.workdir_removed = False
         self.libc = ctypes.CDLL(None, use_errno=True)
 
     def run(self) -> None:
@@ -575,11 +650,17 @@ class Executor:
         flags = 0
         for name in detail["flags"]:
             flags |= MOUNT_FLAGS[name]
+        if "remount" in detail["flags"]:
+            # In a user namespace the kernel refuses a remount that drops one of these. statvfs() reports
+            # them with the values mount() takes.
+            flags |= os.statvfs(target).f_flag & (os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC)
         source, fstype, data = (None if detail[key] is None else str(detail[key]).encode()
                                 for key in ("source", "fstype", "data"))
         if self.libc.mount(source, target.encode(), fstype, ctypes.c_ulong(flags), data) != 0:
             raise LauncherError("mount on %s failed: %s" % (target,
                                                             os.strerror(ctypes.get_errno())))
+        if target == self.workdir and detail.get("fstype") == "tmpfs":
+            self.workdir_tmpfs_mounted = True
 
     def do_mkdir(self, detail: Dict[str, object]) -> None:
         path = str(detail["path"])
@@ -619,6 +700,25 @@ class Executor:
             raise LauncherError("/dev/nvidiactl is not the Rust control node (%s); aborting"
                                 % ctl.describe())
 
+    def do_cleanup_workdir(self, detail: Dict[str, object]) -> None:
+        if not self.in_private_namespace:
+            raise LauncherError("workdir cleanup requested before the namespace check; aborting")
+        path = str(detail["path"])
+        if os.path.normpath(path) != path or path != self.workdir:
+            raise LauncherError("refusing workdir cleanup on unexpected path: " + path)
+        if not self.workdir_tmpfs_mounted:
+            raise LauncherError("refusing workdir cleanup without a mounted staging tmpfs: " + path)
+        if self.libc.umount2(path.encode(), ctypes.c_int(MNT_DETACH)) != 0:
+            raise LauncherError("umount2(%s, MNT_DETACH) failed: %s"
+                                % (path, os.strerror(ctypes.get_errno())))
+        self.workdir_tmpfs_mounted = False
+        try:
+            os.rmdir(path)
+        except OSError as exc:
+            raise LauncherError("failed to remove auto-created staging directory %s: %s"
+                                % (path, exc)) from exc
+        self.workdir_removed = True
+
     def do_environment(self, _detail: Dict[str, object]) -> None:
         pass
 
@@ -634,17 +734,40 @@ class Executor:
         os.execvp(argv[0], argv)
 
 
+def _cleanup_auto_workdir(workdir: str, executor: Optional[Executor] = None) -> None:
+    """Best-effort cleanup for an auto-created workdir when real mode aborts before exec."""
+    if executor is not None and executor.workdir_tmpfs_mounted:
+        try:
+            if executor.libc.umount2(workdir.encode(), ctypes.c_int(MNT_DETACH)) == 0:
+                executor.workdir_tmpfs_mounted = False
+        except OSError:
+            pass
+    if executor is None or not executor.workdir_removed:
+        try:
+            os.rmdir(workdir)
+            if executor is not None:
+                executor.workdir_removed = True
+        except OSError:
+            pass
+
+
 def run_real(config: Config) -> None:
-    if os.path.exists(config.workdir):
-        if os.listdir(config.workdir):
-            raise LauncherError("--workdir %s is not empty" % config.workdir)
-    else:
-        os.mkdir(config.workdir, 0o700)
-    plan = build_plan(config, gather_host_facts(config))
-    sys.stderr.write(render_text(plan, dry_run=False))
-    if plan.problems:
-        raise LauncherError("refusing to run: " + "; ".join(plan.problems))
-    Executor(plan).run()
+    executor: Optional[Executor] = None
+    try:
+        if os.path.exists(config.workdir):
+            if os.listdir(config.workdir):
+                raise LauncherError("--workdir %s is not empty" % config.workdir)
+        else:
+            os.mkdir(config.workdir, 0o700)
+        plan = build_plan(config, gather_host_facts(config))
+        sys.stderr.write(render_text(plan, dry_run=False))
+        if plan.problems:
+            raise LauncherError("refusing to run: " + "; ".join(plan.problems))
+        executor = Executor(plan)
+        executor.run()
+    finally:
+        if config.auto_workdir:
+            _cleanup_auto_workdir(config.workdir, executor)
 
 
 # ---------------------------------------------------------------------------
@@ -656,21 +779,24 @@ def parse_indexed(values: Sequence[str], option: str) -> Dict[int, str]:
     result: Dict[int, str] = {}
     for value in values:
         index, sep, rest = value.partition("=")
-        if not sep or not index.isdigit() or not rest or int(index) >= CTL_MINOR:
+        minor = _parse_ascii_uint(index, limit=CTL_MINOR) if sep else None
+        if minor is None or not rest:
             raise LauncherError("%s expects N=VALUE with N in 0..254, got %r" % (option, value))
-        if int(index) in result:
+        if minor in result:
             raise LauncherError("%s given twice for minor %s" % (option, index))
-        result[int(index)] = rest
+        result[minor] = rest
     return result
 
 
 def parse_user(value: Optional[str]) -> Optional[Tuple[int, int]]:
     if value is None:
         return None
-    uid, sep, gid = value.partition(":")
-    if not sep or not uid.isdigit() or not gid.isdigit():
+    uid_text, sep, gid_text = value.partition(":")
+    uid = _parse_ascii_uint(uid_text, limit=LINUX_ID_LIMIT) if sep else None
+    gid = _parse_ascii_uint(gid_text, limit=LINUX_ID_LIMIT) if sep else None
+    if uid is None or gid is None:
         raise LauncherError("--user expects numeric UID:GID, got %r" % value)
-    return int(uid), int(gid)
+    return uid, gid
 
 
 def make_config(args: argparse.Namespace) -> Config:
@@ -689,42 +815,57 @@ def make_config(args: argparse.Namespace) -> Config:
             raise LauncherError("--bdf given for minor %d, which has no --gpu-node" % minor)
     if len(set(bdfs.values())) != len(bdfs):
         raise LauncherError("--bdf: the same PCI address is given for two minors")
-    for path in [args.ctl_node, args.uvm_node, *gpu_nodes.values()]:
+    for path in [args.ctl_node, args.uvm_node, args.modeset_node, *gpu_nodes.values()]:
         if not os.path.isabs(path) or os.path.normpath(path) != path:
             raise LauncherError("node path must be absolute and normalised: %r" % path)
     if not args.command:
         raise LauncherError("no command given; put it after --")
     if args.json and not args.dry_run:
         raise LauncherError("--json is only meaningful with --dry-run")
-    if args.workdir is not None:
+    user = parse_user(args.user)
+    auto_workdir = args.workdir is None
+    if not auto_workdir:
         workdir = os.path.realpath(args.workdir)
     elif args.dry_run:
-        workdir = os.path.join(tempfile.gettempdir(), "rmapi-ns-XXXXXXXX")  # not created
+        workdir = os.path.join(os.path.realpath(tempfile.gettempdir()),
+                               "rmapi-ns-XXXXXXXX")  # not created
     else:
+        temp_root = os.path.realpath(tempfile.gettempdir())
+        if any(is_under(temp_root, root) for root in HOST_PSEUDO_ROOTS):
+            raise LauncherError("--workdir must not be under /dev, /proc or /sys: " + temp_root)
         workdir = os.path.realpath(tempfile.mkdtemp(prefix="rmapi-ns-"))
     if any(is_under(workdir, root) for root in HOST_PSEUDO_ROOTS):
+        if auto_workdir and not args.dry_run:
+            _cleanup_auto_workdir(workdir)
         raise LauncherError("--workdir must not be under /dev, /proc or /sys: " + workdir)
-    return Config(ctl_node=args.ctl_node, gpu_nodes=gpu_nodes, uvm_node=args.uvm_node, bdfs=bdfs,
-                  workdir=workdir, user=parse_user(args.user), strace_out=args.strace_out,
-                  command=list(args.command))
+    return Config(ctl_node=args.ctl_node, gpu_nodes=gpu_nodes, uvm_node=args.uvm_node,
+                  modeset_node=args.modeset_node, bdfs=bdfs,
+                  workdir=workdir, user=user, strace_out=args.strace_out,
+                  command=list(args.command), auto_workdir=auto_workdir)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run a command in a private mount namespace that presents the Rust driver's "
-                    "nodes as /dev/nvidiactl, /dev/nvidia<N> and /dev/nvidia-uvm.")
+                    "nodes as /dev/nvidiactl, /dev/nvidia<N>, /dev/nvidia-uvm and "
+                    "/dev/nvidia-modeset.")
     parser.add_argument("--ctl-node", default=DEFAULT_CTL_NODE,
                         help="Rust control node (default %(default)s)")
     parser.add_argument("--gpu-node", action="append", default=[], metavar="N=PATH",
                         help="Rust per-GPU node presented as /dev/nvidia<N>; repeatable")
     parser.add_argument("--allow-no-gpu", action="store_true",
-                        help="allow running with no --gpu-node (control-node-only testing)")
+                        help="allow running with no --gpu-node (control-node-only testing; the "
+                             "modeset node is then not presented)")
     parser.add_argument("--uvm-node", default=DEFAULT_UVM_NODE,
                         help="Rust UVM node; optional, skipped when absent (default %(default)s)")
+    parser.add_argument("--modeset-node", default=DEFAULT_MODESET_NODE,
+                        help="Rust modeset node presented as /dev/nvidia-modeset; optional, "
+                             "skipped when absent (default %(default)s)")
     parser.add_argument("--bdf", action="append", default=[], metavar="N=BDF",
                         help="PCI address of GPU N, for /proc/driver/nvidia/gpus/<bdf>; repeatable")
-    parser.add_argument("--workdir", help="empty or new directory for the staged files "
-                                          "(default: a fresh temporary directory)")
+    parser.add_argument("--workdir", help="empty or new caller-managed directory for the staged "
+                                          "files (default: a temporary directory backed by a "
+                                          "namespace-private tmpfs, removed before exec)")
     parser.add_argument("--user", metavar="UID:GID",
                         help="drop to this numeric uid:gid before exec; the Rust nodes must then "
                              "be openable by it")
@@ -779,18 +920,20 @@ def self_check() -> None:
     def facts(**changes) -> HostFacts:
         base = HostFacts(
             nodes={DEFAULT_CTL_NODE: rust, "/dev/rs-gpu0": rust,
-                   DEFAULT_UVM_NODE: NodeInfo(False), **generic},
+                   DEFAULT_UVM_NODE: NodeInfo(False), DEFAULT_MODESET_NODE: NodeInfo(False),
+                   **generic},
             params_text="RmLogonRC: 1\nModifyDeviceFiles: 1\nDeviceFileMode: 438\n",
             proc_driver_nvidia_exists=True, proc_driver_entries=["nvidia", "rtc"],
             module_initstate={"nvidia": "live", "nvidia_uvm": "live"},
             sys_module_entries=["kernel", "nvidia", "nvidia_uvm"],
             chrdev_majors={"misc": 10, "nvidia": 195, "nvidia-uvm": 510},
-            modprobe_exists=False, strace_path="/usr/bin/strace", env={})
+            rust_uvm_rdev=None, modprobe_exists=False, strace_path="/usr/bin/strace", env={})
         return dataclasses.replace(base, **changes)
 
     def config(**changes) -> Config:
         base = Config(ctl_node=DEFAULT_CTL_NODE, gpu_nodes={0: "/dev/rs-gpu0"},
-                      uvm_node=DEFAULT_UVM_NODE, bdfs={0: "0000:b3:00.0"}, workdir=work,
+                      uvm_node=DEFAULT_UVM_NODE, modeset_node=DEFAULT_MODESET_NODE,
+                      bdfs={0: "0000:b3:00.0"}, workdir=work,
                       user=None, strace_out=None, command=["/bin/true"])
         return dataclasses.replace(base, **changes)
 
@@ -821,6 +964,7 @@ def self_check() -> None:
         if step.kind in ("mkdir", "write_file", "symlink"):
             check_stage_path(str(step.detail["path"]), work)
     assert any(s.kind == "note" and "nvidia-uvm is not presented" in s.summary for s in plan.steps)
+    assert any(s.kind == "note" and "nvidia-modeset is not presented" in s.summary for s in plan.steps)
     assert not any("numa_status" in str(s.detail.get("path", "")) for s in plan.steps)
     json.dumps(plan.to_json())
     render_text(plan, dry_run=True)
@@ -830,13 +974,16 @@ def self_check() -> None:
                                      "/dev/rs-gpu0": NodeInfo(False)})
     plan = build_plan(config(), facts(nodes=missing))
     assert len(plan.problems) == 2, plan.problems
-    assert sum(s.status == SOURCE_MISSING for s in plan.steps) == 4
+    assert sum(s.status == SOURCE_MISSING for s in plan.steps) == 6
 
     # A node of the original driver is never presented.
     original = dict(facts().nodes, **{DEFAULT_CTL_NODE: NodeInfo(True, True, 195, 255, 0o666)})
     assert "original driver" in build_plan(config(), facts(nodes=original)).problems[0]
     uvm_original = dict(facts().nodes, **{DEFAULT_UVM_NODE: NodeInfo(True, True, 510, 0, 0o666)})
     assert "original driver" in build_plan(config(), facts(nodes=uvm_original)).problems[0]
+    modeset_original = dict(facts().nodes,
+                            **{DEFAULT_MODESET_NODE: NodeInfo(True, True, 195, 254, 0o666)})
+    assert "original driver" in build_plan(config(), facts(nodes=modeset_original)).problems[0]
 
     # Original driver not loaded: procfs and sysfs parents are covered.
     plan = build_plan(config(), facts(params_text=None, proc_driver_nvidia_exists=False,
@@ -864,6 +1011,18 @@ def self_check() -> None:
     with_uvm = dict(facts().nodes, **{DEFAULT_UVM_NODE: rust})
     plan = build_plan(config(), facts(nodes=with_uvm))
     assert work + "/dev/nvidia-uvm" in [m["target"] for m in mounts(plan)]
+    with_modeset = dict(facts().nodes, **{DEFAULT_MODESET_NODE: rust})
+    plan = build_plan(config(), facts(nodes=with_modeset))
+    assert work + "/dev/nvidia-modeset" in [m["target"] for m in mounts(plan)]
+    assert not any(s.kind == "note" and "nvidia-modeset is not presented" in s.summary
+                   for s in plan.steps)
+    # Control-node-only run (--allow-no-gpu): the modeset node is not presented even when present,
+    # and its source is not validated (a root-only node must not block a --user run).
+    plan = build_plan(config(gpu_nodes={}, bdfs={}), facts(nodes=with_modeset))
+    assert work + "/dev/nvidia-modeset" not in [m["target"] for m in mounts(plan)]
+    assert any(s.kind == "note" and "control-node-only run" in s.summary for s in plan.steps)
+    plan = build_plan(config(gpu_nodes={}, bdfs={}, user=(1000, 1000)), facts(nodes=with_modeset))
+    assert not any("modeset" in problem for problem in plan.problems), plan.problems
 
     # Guards and parsers.
     for bad in ("/dev/null", "/proc/driver/x", work, work + "/../etc", "/tmp/other/file"):
@@ -879,17 +1038,34 @@ def self_check() -> None:
             continue
         raise AssertionError("check_mount_target accepted " + bad)
     assert parse_indexed(["0=/a", "3=/b"], "--gpu-node") == {0: "/a", 3: "/b"}
-    for bad in (["x=/a"], ["255=/a"], ["0"], ["0=/a", "0=/b"]):
+    for bad in (["x=/a"], ["²=/a"], ["255=/a"], ["9" * 5000 + "=/a"], ["0"], ["0=/a", "0=/b"]):
         try:
             parse_indexed(bad, "--gpu-node")
         except LauncherError:
             continue
         raise AssertionError("parse_indexed accepted %r" % bad)
     assert parse_user("1000:1000") == (1000, 1000) and parse_user(None) is None
+    assert parse_user("4294967294:4294967294") == (4294967294, 4294967294)
+    for bad in ("²:0", "0:²", "abc:0", "4294967295:0", "0:4294967295", "9" * 5000 + ":0", "0"):
+        try:
+            parse_user(bad)
+        except LauncherError:
+            continue
+        raise AssertionError("parse_user accepted %r" % bad)
     assert parse_chrdev_majors("Character devices:\n 10 misc\n195 nvidia\n\nBlock devices:\n"
                                "  8 sd\n") == {"misc": 10, "nvidia": 195}
     assert render_params("A: 1\n") == "ModifyDeviceFiles: 0\nA: 1\n"
     assert forbidden_majors(facts()) == [195, 510]
+    for bad_rdev in ("", "bad\n", "510\n", "510:bad\n", "²:0\n", "510:1048576\n", "4096:0\n", "9" * 5000 + ":0\n"):
+        assert forbidden_majors(facts(rust_uvm_rdev=bad_rdev)) == [195, 510], bad_rdev
+    assert forbidden_majors(facts(rust_uvm_rdev="510:1048575\n")) == [195]
+    # The Rust driver stands in for nvidia-uvm: the same node is presented.
+    stand_in = facts(nodes=uvm_original, rust_uvm_rdev="510:0\n")
+    assert forbidden_majors(stand_in) == [195]
+    plan = build_plan(config(), stand_in)
+    assert plan.problems == []
+    assert [m["flags"] for m in mounts(plan) if m["target"] == work + "/dev/nvidia-uvm"] == \
+        [["bind"], ["remount", "bind", "rdonly"]]
 
     # Omitting --gpu-node fails with a clear usage error unless --allow-no-gpu is passed (#57).
     parser = build_parser()
@@ -903,7 +1079,29 @@ def self_check() -> None:
         raise AssertionError("make_config accepted empty --gpu-node without --allow-no-gpu")
     allowed_args = parser.parse_args(["--dry-run", "--allow-no-gpu", "--", "/bin/true"])
     allowed_args.command = allowed_args.command[1:]
-    assert make_config(allowed_args).gpu_nodes == {}
+    allowed_cfg = make_config(allowed_args)
+    assert allowed_cfg.gpu_nodes == {} and allowed_cfg.auto_workdir
+
+    explicit_args = parser.parse_args(
+        ["--dry-run", "--allow-no-gpu", "--workdir", work, "--", "/bin/true"]
+    )
+    explicit_args.command = explicit_args.command[1:]
+    assert not make_config(explicit_args).auto_workdir
+
+    # Auto-created workdir mounts a private tmpfs and cleans up before drop_privileges/exec.
+    auto_plan = build_plan(config(auto_workdir=True, user=(1000, 1000)), facts())
+    auto_mounts = mounts(auto_plan)
+    assert auto_mounts[0]["target"] == "/"
+    assert auto_mounts[1]["target"] == work and auto_mounts[1]["fstype"] == "tmpfs"
+    assert auto_mounts[-1]["target"] == "/dev"
+    step_kinds = [s.kind for s in auto_plan.steps]
+    assert step_kinds.index("verify_dev") < step_kinds.index("cleanup_workdir")
+    assert step_kinds.index("cleanup_workdir") < step_kinds.index("drop_privileges")
+    assert step_kinds.index("drop_privileges") < step_kinds.index("exec")
+    # Caller-managed --workdir keeps neither tmpfs on workdir nor cleanup_workdir.
+    manual_plan = build_plan(config(auto_workdir=False), facts())
+    assert not any(m["target"] == work for m in mounts(manual_plan))
+    assert not any(s.kind == "cleanup_workdir" for s in manual_plan.steps)
 
 
 if __name__ == "__main__":

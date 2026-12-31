@@ -17,8 +17,24 @@ pub struct Descriptors<const N: usize> {
     pub(super) count: usize,
 }
 impl<const N: usize> Descriptors<N> {
+    pub const EMPTY: Self = Self {
+        image_base: 0,
+        entries: [Descriptor {
+            relative_offset: 0,
+            bytes: 0,
+            extension_offset: 0,
+            code_type: 0,
+        }; N],
+        count: 0,
+    };
+
     pub fn entries(&self) -> &[Descriptor] {
         &self.entries[..self.count]
+    }
+
+    /// Whether descriptor offsets are already relative to the default PROM window.
+    pub const fn is_zero_based(&self) -> bool {
+        self.image_base == 0
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +158,7 @@ pub fn normalize_prefix(data: &mut [u8]) -> Result<Normalized, SafetyError> {
         }
         data.copy_within(base.., 0);
         bytes -= base;
-        data[bytes..].fill(0);
+        crate::le::idx::zero(&mut data[bytes..]);
     }
     let status = if is_image_signature(word(data, 0)?.into()) {
         NvStatus::OK

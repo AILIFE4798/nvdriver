@@ -44,7 +44,7 @@
 //! such a refusal or a provider failure; the inner status is what the
 //! original returns.
 use super::{
-    acr_inputs, clock_gating,
+    acr_inputs, clock_gating, falcon_dmem,
     nvdec_hs_run::{self as flcn, GpuFlags},
     wpr_blob,
 };
@@ -67,7 +67,6 @@ pub const IRQMSET: u32 = 0x10;
 pub const IRQDEST: u32 = 0x1c;
 pub const OS: u32 = 0x80;
 pub const HWCFG: u32 = 0x108;
-pub const DMEM_BOUNDARY: u32 = 0x268;
 pub const READY_STATE: u32 = 0x294;
 pub const ENGINE_RESET: u32 = 0x3c0;
 /// Written by the FECS start: Graphics+1368 with index 0 and the FECS
@@ -93,8 +92,6 @@ pub const HALT_CHECK_LINE: u32 = 0x294;
 pub const SEC2_SERVICE_STATUS: NvStatus = NvStatus(0x56);
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
-const DMEM_ARGUMENT: NvStatus = NvStatus(0x1f);
-const DMEM_FAULT: NvStatus = NvStatus(0x3f);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -329,8 +326,7 @@ pub fn sec2_boot_descriptor<'a>(
 /// The word `_nv028398rm` writes to the OS register: dword +c of a decoded
 /// loader descriptor record (`wpr_blob::gv100::SEC2_LOADER` for SEC2).
 pub fn loader_os_word(record: &[u8]) -> Option<u32> {
-    let word = record.get(0xc..0x10)?;
-    Some(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+    crate::le::get::u32(record, 0xc)
 }
 
 fn refuse_common(falcon: &LsFalcon, environment: &Environment) -> Result<(), Error> {
@@ -462,14 +458,7 @@ fn slot_1c8<S: Io>(io: &mut S, falcon: &LsFalcon) -> Result<(), Error> {
         return Err(Error::Unsupported("Falcon+2a0 start"));
     }
     let base = falcon.falcon.base;
-    let control = io.read32(base.wrapping_add(flcn::CPUCTL))?;
-    let register = if control & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::CPUCTL_ALIAS
-    } else {
-        flcn::CPUCTL
-    };
-    io.write32(base.wrapping_add(register), flcn::CPUCTL_STARTCPU)?;
-    Ok(())
+    Ok(super::falcon_cpu::start(io, base)?)
 }
 
 /// The DMEM writer Falcon+1e0 as `_nv028530rm` uses it (port 0, write).
@@ -479,33 +468,12 @@ fn dmem_write<S: Io>(
     destination: u32,
     source: &[u8],
 ) -> Result<NvStatus, NvStatus> {
-    let bytes = source.len() as u32;
-    if bytes == 0 || destination & 3 != 0 {
-        return Ok(DMEM_ARGUMENT);
-    }
-    let Some(end) = destination.checked_add(bytes) else {
-        return Ok(DMEM_ARGUMENT);
-    };
-    let boundary = io.read32(falcon.base.wrapping_add(DMEM_BOUNDARY))? << 8;
-    if destination < boundary && boundary < end {
-        return Ok(DMEM_ARGUMENT);
-    }
-    let checked = boundary <= destination;
-    let mut control = destination & 0xfffc | 0x0100_0000;
-    if checked {
-        control |= 0x1000_0000;
-    }
-    io.write32(falcon.base.wrapping_add(flcn::DMEMC), control)?;
-    for word in source.as_chunks::<4>().0 {
-        io.write32(
-            falcon.base.wrapping_add(flcn::DMEMD),
-            u32::from_le_bytes(*word),
-        )?;
-        if checked && io.read32(falcon.base.wrapping_add(flcn::DMEMC))? & 0xe000_0000 != 0 {
-            return Ok(DMEM_FAULT);
-        }
-    }
-    Ok(NvStatus::OK)
+    falcon_dmem::write(
+        io,
+        falcon_dmem::Port::extended(falcon.base),
+        destination,
+        source,
+    )
 }
 
 /// `_nv028398rm` for SEC2: descriptor, MAILBOX0, CPU start, OS word.
@@ -519,12 +487,14 @@ fn start_with_descriptor<S: Io>(
     // builds the descriptor, whose argument address is interface +40
     // (_nv028810rm): the DMEM size of Falcon+198 less interface +28.
     let dmem = wpr_blob::dmem_bytes(io.read32(base.wrapping_add(HWCFG))?);
-    // Byte by byte: the kernel build may not call the compiler's copy routine.
-    let mut descriptor: [u8; BOOT_DESCRIPTOR_BYTES] =
-        core::array::from_fn(|index| core::hint::black_box(boot.descriptor[index]));
-    descriptor[DESCRIPTOR_ARGC..DESCRIPTOR_ARGC + 4].copy_from_slice(&1u32.to_le_bytes());
-    descriptor[DESCRIPTOR_ARGV..DESCRIPTOR_ARGV + 4]
-        .copy_from_slice(&dmem.wrapping_sub(SEC2_ARGUMENT_BYTES).to_le_bytes());
+    let mut descriptor = [0u8; BOOT_DESCRIPTOR_BYTES];
+    crate::le::idx::copy(&mut descriptor, boot.descriptor);
+    crate::le::idx::put_u32(&mut descriptor, DESCRIPTOR_ARGC, 1);
+    crate::le::idx::put_u32(
+        &mut descriptor,
+        DESCRIPTOR_ARGV,
+        dmem.wrapping_sub(SEC2_ARGUMENT_BYTES),
+    );
     // The writer's status is only logged.
     dmem_write(io, &falcon.falcon, 0, &descriptor)?;
     // Falcon+208 (_nv028529rm) does nothing for a light-secure Falcon;

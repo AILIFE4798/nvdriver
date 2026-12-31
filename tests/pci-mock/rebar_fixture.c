@@ -82,6 +82,25 @@ int main(void)
     struct nv_rs_pci *lease = NULL;
     struct resource child_fb = {0};
 
+    /* A 64-bit BAR0 shifts the PF resource indices. BAR1 failure must not
+     * prevent BAR3 reassignment, and an untouched BAR3 must stay untouched. */
+    p = gb202_rebar_dev();
+    reset_rebar_mocks(&p);
+    const int bar1 = nv_rs_pci_bar_index(&p, 1);
+    const int bar3 = nv_rs_pci_bar_index(&p, 2);
+    const int failures[] = {-1, bar1, bar3};
+    for (size_t i = 0; i < sizeof failures / sizeof failures[0]; i++) {
+        pf_fail_bar = failures[i];
+        dev_debugs = pf_assign_count = 0;
+        nv_rs_pci_reassign_moved_bars(&p, bar1, bar3, true);
+        CHECK(pf_assign_count == 2 && pf_assign_history[0] == 2 && pf_assign_history[1] == 4);
+        CHECK(dev_debugs == (pf_fail_bar >= 0));
+    }
+    pf_fail_bar = bar3;
+    dev_debugs = pf_assign_count = 0;
+    nv_rs_pci_reassign_moved_bars(&p, bar1, bar3, false);
+    CHECK(pf_assign_count == 1 && pf_assign_history[0] == 2 && !dev_debugs);
+
     /* 1. Default VGA primary GPU: never disables PCI_COMMAND_MEMORY or releases BAR1/BAR3. */
     p = base_rebar_dev();
     reset_rebar_mocks(&p);

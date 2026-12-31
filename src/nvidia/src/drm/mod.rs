@@ -376,6 +376,40 @@ pub const fn validate_semsurf_fence_attach(
     Ok(())
 }
 
+/// Validates `DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT` (620 ABI) in the order of stock
+/// `nv_drm_semsurf_export_to_syncobj_point_ioctl` (620.73.04 `nvidia-drm-fence.c:1846-1881`).
+pub const fn validate_semsurf_export_to_syncobj_point(
+    modeset_enabled: bool,
+    ctx_type: Option<GemObjectType>,
+    syncobj_found: bool,
+) -> Result<(), i32> {
+    if !modeset_enabled {
+        return Err(EOPNOTSUPP);
+    }
+    if !matches!(ctx_type, Some(GemObjectType::SemSurf)) {
+        return Err(EINVAL);
+    }
+    if !syncobj_found {
+        return Err(ENOENT);
+    }
+    Ok(())
+}
+
+/// Validates `DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD` (620 ABI) in the order of stock
+/// `nv_drm_syncobj_get_syncfd_ioctl` (620.73.04 `nvidia-drm-fence.c:1948-1962`).
+pub const fn validate_syncobj_get_syncfd(
+    modeset_enabled: bool,
+    syncobj_found: bool,
+) -> Result<(), i32> {
+    if !modeset_enabled {
+        return Err(EOPNOTSUPP);
+    }
+    if !syncobj_found {
+        return Err(ENOENT);
+    }
+    Ok(())
+}
+
 /// Monotonic 64-bit semaphore-surface timeline tracker used by semsurf fences.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SemSurfTimeline {
@@ -582,5 +616,25 @@ mod tests {
             Err(EINVAL)
         );
         assert_eq!(GemObjectType::PrimeFenceCtx.to_uapi(), 0x7fff_ffff);
+    }
+
+    #[test]
+    fn syncobj_ioctls_of_620_report_the_first_error_in_stock_order() {
+        use GemObjectType::{NvkmsMemory, PrimeFenceCtx, SemSurf};
+
+        let export = validate_semsurf_export_to_syncobj_point;
+        assert_eq!(export(false, None, false), Err(EOPNOTSUPP));
+        assert_eq!(export(false, Some(SemSurf), true), Err(EOPNOTSUPP));
+        for wrong in [None, Some(NvkmsMemory), Some(PrimeFenceCtx)] {
+            assert_eq!(export(true, wrong, false), Err(EINVAL));
+            assert_eq!(export(true, wrong, true), Err(EINVAL));
+        }
+        assert_eq!(export(true, Some(SemSurf), false), Err(ENOENT));
+        assert_eq!(export(true, Some(SemSurf), true), Ok(()));
+
+        assert_eq!(validate_syncobj_get_syncfd(false, false), Err(EOPNOTSUPP));
+        assert_eq!(validate_syncobj_get_syncfd(false, true), Err(EOPNOTSUPP));
+        assert_eq!(validate_syncobj_get_syncfd(true, false), Err(ENOENT));
+        assert_eq!(validate_syncobj_get_syncfd(true, true), Ok(()));
     }
 }

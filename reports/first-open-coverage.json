@@ -1,6 +1,14 @@
 {
  "evidence_category": "derived table: the callback walk is an instruction-emulation oracle; statuses and dependencies restate module headers and the integration plan; the ranking is a planning aid",
  "tool": "tools/first_open_coverage.py",
+ "input_identity": {
+  "stock_object_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "callback_walk_sha256": "a8bfb75fc719681c0ee04de9da24ffa4bf7347356ba5525b860ffac0bd3fdcd3",
+  "spine_sha256": "1bb08d8530410faed1732070f78673c8cad80eed3765cd5e821ecdb3578d51d6",
+  "survey_sha256": "e119f7bc2c8d5ed048aa91511a225ef96efc44fad9994332eea2f88ff15b1486",
+  "call_trees_sha256": "346fd9d9b910469a0b49955fa8468bf894d5c94362ab24e209a7be0aa28c273d",
+  "segment_map_sha256": "38fb18d4736d2d973bc42f83323b51f0e348fc111103a3d96e1df028171a94ad"
+ },
  "walk": "target/gpu-stage/original-engine-live.txt (189 callbacks on the emulated attach) plus KernelNvlink's three on a physical V100",
  "counts_by_pass": {
   "PreInit": {
@@ -51,6 +59,396 @@
   "verified-blocked": 2,
   "part": 2,
   "none": 4
+ },
+ "survey_worker_results": {
+  "totals": {
+   "requested": 146,
+   "returned_identity_verified": 144,
+   "timed_out": 2,
+   "harness_error": 0,
+   "missing_identity": 0,
+   "incomplete": 2,
+   "completed": 102,
+   "timeout_seconds_per_job": 240,
+   "timeout_cause": "unknown; no partial worker diagnostics are returned"
+  },
+  "completion_totals": {
+   "callbacks": 146,
+   "completed": 102,
+   "completed_ok": 96,
+   "completed_with_fixtures": 4
+  },
+  "timeouts": [
+   {
+    "class": "MemorySystem",
+    "slot": "Load",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   },
+   {
+    "class": "MemorySystem",
+    "slot": "PostLoad",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   }
+  ],
+  "incomplete_jobs": [
+   {
+    "class": "OBJVOLT",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "earlier pass 31215 returned 0xffff",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "MemorySystem",
+    "slot": "Load",
+    "worker_result_state": "timeout",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   },
+   {
+    "class": "MemorySystem",
+    "slot": "PostLoad",
+    "worker_result_state": "timeout",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   },
+   {
+    "class": "MemoryManager",
+    "slot": "PreInitLocked",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x104cc795 _nv044123rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "MemoryManager",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x104cc795 _nv044123rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "MemoryManager",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x104cc795 _nv044123rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "MemoryManager",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x104cc795 _nv044123rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelGmmu",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014d3e1 _nv039500rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelGmmu",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014d3e1 _nv039500rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelBus",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelBus",
+    "slot": "PreLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelBus",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelBus",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJFBFLCN",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "earlier pass 31217 returned 0x40",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelDisplay",
+    "slot": "PreInitLocked",
+    "worker_result_state": "returned",
+    "stopped": "target callback was not dispatched in the three stock passes",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelDisplay",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "target callback was not dispatched in the three stock passes",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelDisplay",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "target callback was not dispatched in the three stock passes",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Graphics",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1048d877 _nv045272rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelGraphics",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJLSFM",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105c3a67 _nv043696rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJACR",
+    "slot": "PreInitLocked",
+    "worker_result_state": "returned",
+    "stopped": "register 0x10a0a4 has no transcript value",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJACR",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "register 0x10a0a4 has no transcript value",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJACR",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "register 0x10a0a4 has no transcript value",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJINFOROM",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "target callback was not dispatched in the three stock passes",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJINFOROM",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "target callback was not dispatched in the three stock passes",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Pmu",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1004b483 _nv034563rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Pmu",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1004b483 _nv034563rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Pmu",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1004b483 _nv034563rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Lpwr",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x109cb34b _nv060963rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Lpwr",
+    "slot": "PreLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x109cb34b _nv060963rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Lpwr",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x109cb34b _nv060963rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Lpwr",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x109cb34b _nv060963rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "GCX",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory fetch (UC_ERR_FETCH_UNMAPPED) at 0x0 None",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "GCX",
+    "slot": "PreLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory fetch (UC_ERR_FETCH_UNMAPPED) at 0x0 None",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "GCX",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory fetch (UC_ERR_FETCH_UNMAPPED) at 0x0 None",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Perf",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1085237f _nv050980rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Perf",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1085237f _nv050980rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "Perf",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1085237f _nv050980rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "KernelCE",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "earlier pass 31217 returned 0x1a",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJSEC2",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "earlier pass 31217 returned 0x40",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJFIFO",
+    "slot": "InitLocked",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105112d1 _nv040234rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJFIFO",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105112d1 _nv040234rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJFIFO",
+    "slot": "PostLoad",
+    "worker_result_state": "returned",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105112d1 _nv040234rm",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   },
+   {
+    "class": "OBJHWPM",
+    "slot": "Load",
+    "worker_result_state": "returned",
+    "stopped": "earlier pass 31215 returned 0x51",
+    "context_state": "returned",
+    "transcript_identity_verified": true
+   }
+  ],
+  "incomplete_jobs_visibility": "Every target callback that did not complete, plus every worker-incomplete result, is listed here, including jobs outside the missing-body ranking."
  },
  "connected": [
   "OBJVBIOS PreInitLocked _nv060193rm",
@@ -2096,8 +2494,22 @@
    },
    "survey": {
     "completed": false,
+    "incomplete": true,
+    "target_attempted": null,
+    "target_dispatched": null,
+    "target_statuses": [],
+    "target_error": "no end within 240 s; worker record not returned",
+    "instances": null,
+    "instances_expected": null,
+    "instances_dispatched": null,
+    "worker_result_state": "timeout",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false,
+    "mode": "context",
     "statuses": null,
-    "stopped": "no end within 240 s (a wait the fixtures never satisfy)",
+    "stopped": "no end within 240 s; worker record not returned",
+    "stopped_in": null,
+    "earlier_callbacks_context": null,
     "reads": null,
     "writes": null,
     "callee_calls": null,
@@ -2398,8 +2810,40 @@
    },
    "survey": {
     "completed": false,
+    "incomplete": false,
+    "target_attempted": true,
+    "target_dispatched": true,
+    "target_statuses": [
+     null
+    ],
+    "target_error": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm",
+    "instances": 1,
+    "instances_expected": 1,
+    "instances_dispatched": 1,
+    "worker_result_state": "returned",
+    "context_state": "returned",
+    "transcript_identity_verified": true,
+    "mode": "context",
     "statuses": [],
-    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662df1 _nv032933rm",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm",
+    "stopped_in": {
+     "slot": "PostLoad",
+     "body": 41068
+    },
+    "earlier_callbacks_context": [
+     {
+      "slot": "InitLocked",
+      "executed": true,
+      "completed": true,
+      "status": "0"
+     },
+     {
+      "slot": "Load",
+      "executed": true,
+      "completed": true,
+      "status": "0"
+     }
+    ],
     "reads": 41,
     "writes": 0,
     "callee_calls": 1,

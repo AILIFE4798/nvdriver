@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw")
+PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw", "gp104-runtime.fw")
 FIRMWARE = Path("nvidia-rs/580.178.04")
 STAGED = Path("target/firmware") / FIRMWARE
 RM_OBJECT = Path("nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -56,7 +56,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
         ]
-        probe = subprocess.run([*cls.sandbox, "/usr/bin/true"], capture_output=True, timeout=15)
+        probe = subprocess.run([*cls.sandbox, "/usr/bin/true"], check=False, capture_output=True, timeout=15)
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
@@ -87,6 +87,10 @@ class InstallPreGspFirmware(unittest.TestCase):
             for name in staged:
                 (work / STAGED / name).write_bytes(b"staged")
             (work / "tools").mkdir()
+            shutil.copyfile(ROOT / "tools/install_host_helpers.sh", work / "tools/install_host_helpers.sh")
+            # install.sh sources the AD102 boot-firmware stager (#502); it has its own test (test_stage_ad102.py) and
+            # stages nothing for the pre-GSP packs checked here
+            (work / "tools/stage_ad102_firmware.sh").write_text("stage_ad102_firmware() { :; }\n")
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
 from pathlib import Path
 import sys
@@ -115,7 +119,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--setenv", "NVDRIVER_POLICY_LOCK", "/work/policy.lock",
                 *options,
                 "/bin/bash", "/work/install.sh",
-            ], capture_output=True, text=True, timeout=15)
+            ], check=False, capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             log = work / "systemctl.log"
             self.last_systemctl = log.read_text().splitlines() if log.exists() else []
@@ -152,7 +156,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 )
 
     def test_extracts_maxwell_and_pascal_when_only_volta_is_staged(self):
-        self.assert_extracts_missing_packs(["gv100.fw"], ["gm20x", "gp100", "gp10x"])
+        self.assert_extracts_missing_packs(["gv100.fw"], ["gm20x", "gp100", "gp10x", "gp104-runtime"])
 
     def test_extracts_with_no_staging_directory(self):
         self.assert_extracts_missing_packs([], ["all"])
@@ -209,7 +213,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1", AUTOLOAD="1")
         self.assertIn("blacklist nvidia\n", config)
         self.assertIn("install nvidia /bin/false\n", config)
-        self.assertEqual(autoload.splitlines()[0], "nvidia_rs")
+        # nvidia_rs imports from nvidia_rs_dma_retention, which is listed before it.
+        self.assertEqual(autoload.splitlines()[:2], ["nvidia_rs_dma_retention", "nvidia_rs"])
         self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
 
         # A rerun with BIND_DEV_NODES=0 installs nothing, but must still disable the unit

@@ -452,3 +452,80 @@ pub const MAXWELL_PASCAL_PROFILES: [chip::ChipProfile; 11] = [
         gpfifo_class: 0xc06f,
     },
 ];
+
+/// Kepler GK10x identity profiles sourced from the NVIDIA 470.256.02 oracle
+/// (`analysis/closed-driver-470/KEPLER_FACTS.md`), kept separate from the
+/// 580.178.04 Maxwell/Pascal table (`MAXWELL_PASCAL_PROFILES`) because 470 HAL
+/// slot numbering is different and the 580 driver has no Kepler entries.
+///
+/// Only identity and class IDs are REA-verified. The 470 Kepler pre-GSP HAL
+/// (devinit, MMU/TLB, FIFO/runlist, GR/FECS/PMU/ACR, firmware route) has not
+/// been ported, so capability fields that would enter those paths carry their
+/// explicit conservative values and `boot_maxwell_pascal_pre_gsp_inner` refuses
+/// Kepler with `-EOPNOTSUPP` before consuming them. `hal_index` values are
+/// reserved unique identity indices, not 580 HAL slots.
+pub const KEPLER_PROFILES: [chip::ChipProfile; 3] = [
+    // GK104: 470 tuple (arch 0x0e, impl 0x04), class set A.
+    chip::ChipProfile {
+        id: chip::ChipId::Gk104,
+        hal_index: 0x0f,
+        arch: 0x0e,
+        impl_id: 0x04,
+        mmu_version: chip::MmuVersion::V1,
+        va_bits: 40,
+        supports_sparse: false,
+        supports_per_vas_big_page: false,
+        acr_target: chip::AcrFalconTarget::None,
+        acr_bundle_offset: 0,
+        pmu_pri_reset: false,
+        runlist_entry_bytes: 0,
+        max_channels: 0,
+        fault_buffer_class: 0,
+        gr_class: 0xa097,
+        compute_class: 0xa0c0,
+        copy_class: 0xa0b5,
+        gpfifo_class: 0xa06f,
+    },
+    // GK106: 470 tuple (arch 0x0e, impl 0x06), class set A.
+    chip::ChipProfile {
+        id: chip::ChipId::Gk106,
+        hal_index: 0x10,
+        arch: 0x0e,
+        impl_id: 0x06,
+        mmu_version: chip::MmuVersion::V1,
+        va_bits: 40,
+        supports_sparse: false,
+        supports_per_vas_big_page: false,
+        acr_target: chip::AcrFalconTarget::None,
+        acr_bundle_offset: 0,
+        pmu_pri_reset: false,
+        runlist_entry_bytes: 0,
+        max_channels: 0,
+        fault_buffer_class: 0,
+        gr_class: 0xa097,
+        compute_class: 0xa0c0,
+        copy_class: 0xa0b5,
+        gpfifo_class: 0xa06f,
+    },
+    // GK107: 470 tuple (arch 0x0e, impl 0x07), class set A (NVS 510 10de:0ffd).
+    chip::ChipProfile {
+        id: chip::ChipId::Gk107,
+        hal_index: 0x11,
+        arch: 0x0e,
+        impl_id: 0x07,
+        mmu_version: chip::MmuVersion::V1,
+        va_bits: 40,
+        supports_sparse: false,
+        supports_per_vas_big_page: false,
+        acr_target: chip::AcrFalconTarget::None,
+        acr_bundle_offset: 0,
+        pmu_pri_reset: false,
+        runlist_entry_bytes: 0,
+        max_channels: 0,
+        fault_buffer_class: 0,
+        gr_class: 0xa097,
+        compute_class: 0xa0c0,
+        copy_class: 0xa0b5,
+        gpfifo_class: 0xa06f,
+    },
+];

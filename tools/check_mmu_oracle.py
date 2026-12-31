@@ -8,15 +8,26 @@ from pathlib import Path
 
 R = Path(__file__).resolve().parents[1]
 D = R / "abi/mmu"
+COMPILE_TIMEOUT = 60
+ORACLE_TIMEOUT = 30
+ORACLE_ARCHES = ("maxwell", "pascal", "volta", "turing", "hopper")
 
 
 def verify_provenance(mmu_dir=D):
+    seen = set()
     for rec in json.loads((mmu_dir / "provenance.json").read_text()):
-        actual = hashlib.sha256((mmu_dir / rec["copy"]).read_bytes()).hexdigest()
+        name = rec["copy"]
+        if name in seen:
+            raise SystemExit(f"duplicate provenance entry for {name}")
+        seen.add(name)
+        actual = hashlib.sha256((mmu_dir / name).read_bytes()).hexdigest()
         if actual != rec["sha256"]:
             raise SystemExit(
                 f"provenance SHA-256 mismatch for {rec['copy']}: {actual} != {rec['sha256']}"
             )
+    required = {f"{arch}_{suffix}" for arch in ORACLE_ARCHES for suffix in ("mmu.c", "dev_mmu.h")}
+    if missing := required - seen:
+        raise SystemExit(f"missing provenance entries: {', '.join(sorted(missing))}")
 
 
 def function(text, name):
@@ -68,7 +79,7 @@ typedef uint64_t NvU64;typedef uint8_t NvU8;typedef int uvm_aperture_t;typedef i
 def main():
     verify_provenance(D)
     vectors = []
-    for idx, arch in enumerate(["maxwell", "pascal", "volta", "turing", "hopper"]):
+    for idx, arch in enumerate(ORACLE_ARCHES):
         source = (D / f"{arch}_mmu.c").read_text()
         body = function(source, "make_pte_" + arch)
         unmapped_arch = "pascal" if arch in ("volta", "turing") else arch
@@ -95,7 +106,7 @@ def main():
                 main_src = main_src.replace("printf(", "if(!(a==0 && n==3))printf(", 1)
         main_src = (
             main_src[:-1]
-            + f'for(int n=0;n<2;n++)printf("255 0 0 %llu %llu\\n",n?65536ULL:4096ULL,'
+            + 'for(int n=0;n<2;n++)printf("255 0 0 %llu %llu\\n",n?65536ULL:4096ULL,'
             + f'(unsigned long long)unmapped_pte_{unmapped_arch}(n?65536:4096));}}'
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,8 +115,9 @@ def main():
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-O2", str(p / "oracle.c"), "-o", str(p / "oracle")],
                 check=True,
+                timeout=COMPILE_TIMEOUT,
             )
-            out = subprocess.check_output([str(p / "oracle")], text=True)
+            out = subprocess.check_output([str(p / "oracle")], text=True, timeout=ORACLE_TIMEOUT)
         for line in out.splitlines():
             ap, prot, flags, addr, bits = map(int, line.split())
             vectors.append((idx, ap, prot, flags, addr, bits))
@@ -151,8 +163,9 @@ def main():
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Werror", "-O2", str(p / "pde.c"), "-o", str(p / "pde")],
             check=True,
+            timeout=COMPILE_TIMEOUT,
         )
-        out = subprocess.check_output([str(p / "pde")], text=True)
+        out = subprocess.check_output([str(p / "pde")], text=True, timeout=ORACLE_TIMEOUT)
     pdes = [tuple(map(int, line.split())) for line in out.splitlines()]
     (R / "src/nvidia/src/mmu/pde_oracle_vectors.rs").write_text(
         "// Actual shipped Volta C PDE helpers\npub const PDE_VECTORS:&[(u8,u8,u8,u8,u64)]=&[\n"

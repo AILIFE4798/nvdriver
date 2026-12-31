@@ -5,6 +5,15 @@ contribution fits. This page defines that. It does not replace [docs/PARITY_AND_
 (per-device verification status) or [docs/PARITY_LEDGER.md](PARITY_LEDGER.md) (operation-level parity inventory);
 each milestone names the evidence document that decides when it is met.
 
+```mermaid
+flowchart LR
+    M1["M1 Pre-GSP parity<br/>Maxwell, Pascal, Volta"] --> M5
+    M2["M2 Turing/Ampere<br/>GSP parity"] --> M5
+    M3["M3 Ada parity"] --> M5
+    M4["M4 Blackwell 2<br/>bring-up"] --> M5
+    M5["M5 Desktop<br/>daily driver"] --> M6["M6 Validation and<br/>release hygiene"]
+```
+
 ## How a milestone is defined
 
 - One milestone per **target**, not per subsystem. A subsystem PR belongs to the milestone of the architecture it
@@ -22,7 +31,7 @@ explanation.
 **Exit criteria.** `tools/validate_all.sh` on a quiet tree reports PASS for every step it currently runs (the
 script prints one PASS/FAIL/SKIP line per step and no aggregate summary; the documented SKIP reasons for the
 stock-binary parity ledger and for `--offline` do not count as failures, and a step added to the script must be
-added here and to AGENTS.md §1.4 together); the field reports for every enabled pre-GSP tuple reach `nvidia-smi`
+added here and to AGENTS.md §1.5 together); the field reports for every enabled pre-GSP tuple reach `nvidia-smi`
 and a CUDA round trip with stock parity digests; GPU support matrix rows for Maxwell 1/2, Pascal and Volta show
 "verified" in every column cell the matrix defines for the tuple (boot, MMU mapping, CUDA, UVM, hwmon, display where
 applicable), not "partial" in any of them; and every open pre-GSP issue named in the target is either fixed with a field report or
@@ -69,7 +78,7 @@ corresponding rows of `docs/PARITY_AND_UNLOCKS.md` are updated from the report.
 
 ## M6 - Validation and release hygiene
 
-**Target.** The 36-step gate, the kernel-object gate and the VM tests are the only release gate; no merge lands
+**Target.** The full `tools/validate_all.sh` gate, the kernel-object gate and the VM tests are the only release gate; no merge lands
 without an automated review on the head.
 
 **Exit criteria.** `tools/validate_all.sh` runs green on CI-equivalent hardware for every release candidate, not

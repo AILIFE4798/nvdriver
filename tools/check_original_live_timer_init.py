@@ -97,9 +97,12 @@ def main(argv=None):
         "function_addresses_match_snapshot": all(
             e["address"] == e["ip"] == before["symbols"].get(e["symbol"]) for e in events
         ),
-        "ordered_perf_timestamps": all(a["perf_time_ns"] <= b["perf_time_ns"] for a, b in zip(events, events[1:])),
+        "ordered_perf_timestamps": all(a["perf_time_ns"] <= b["perf_time_ns"] for a, b in zip(events, events[1:], strict=False)),
         "no_reported_loss_or_throttle": not any(losses.values()),
         "eight_distinct_gpu_and_timer_owners": len(groups) == len({g["gpu_owner"] for g in groups}) == len({g["timer_owner"] for g in groups}) == 8,
+        "all_samples_grouped_by_load_owner": len({g["gpu_owner"] for g in groups}) == len(groups) and sum(
+            1 + len(g["default_data_offsets"]) + len(g["timeout_us"]) for g in groups
+        ) == len(events),
         "per_owner_default_then_thread_config_then_timer_load": bool(groups) and all(g["initial_order"] for g in groups),
         "all_observed_data_to_gpu_argument_offsets_match_1e08": bool(groups) and all(g["default_data_offsets"] and all(v == 0x1e08 for v in g["default_data_offsets"]) for g in groups),
         "all_initial_configs_4s_os_timer_and_load_flags_zero": bool(groups) and all(

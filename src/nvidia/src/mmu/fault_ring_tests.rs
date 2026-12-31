@@ -35,8 +35,8 @@ impl Backing for Memory {
         self.event(1, i)?;
         Ok(self.packets[i as usize].0[7])
     }
-    fn acquire_payload(&mut self) -> Result<(), NvStatus> {
-        self.event(2, 0)
+    fn acquire_payload(&mut self, i: u32) -> Result<(), NvStatus> {
+        self.event(2, i)
     }
     fn packet(&mut self, i: u32) -> Result<Packet, NvStatus> {
         self.event(3, i)?;
@@ -99,7 +99,7 @@ fn wrapped_transfer_orders_copy_clear_fences_pending_and_get() {
         vec![
             (0, 0),
             (1, 2),
-            (2, 0),
+            (2, 2),
             (3, 2),
             (1, 0),
             (2, 0),

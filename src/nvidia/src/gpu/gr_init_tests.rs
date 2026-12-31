@@ -1049,4 +1049,25 @@ mod level {
             || event.starts_with("w:409014")
             || event.starts_with("w:41a014")));
     }
+
+    #[test]
+    fn compute_tile_map_bounds_output_prefix_and_leaves_noop_maps_unchanged() {
+        let mut short = [0x1fu8; 1];
+        assert_eq!(compute_tile_map(&[1, 1], 2, &mut short), 1);
+        assert_eq!(short, [0]);
+
+        let mut empty = [];
+        assert_eq!(compute_tile_map(&[1, 1], 2, &mut empty), 1);
+
+        let mut unchanged = [0x1fu8; 4];
+        assert_eq!(compute_tile_map(&[1, 1], 0, &mut unchanged), 1);
+        assert_eq!(unchanged, [0x1f; 4]);
+        assert_eq!(compute_tile_map(&[0, 0], 2, &mut unchanged), 1);
+        assert_eq!(unchanged, [0x1f; 4]);
+
+        // Only the first MAX_GPCS (6) counts are considered; extra entries are ignored.
+        let mut capped = [0x1fu8; 6];
+        assert_eq!(compute_tile_map(&[1, 1, 1, 1, 1, 1, 9], 6, &mut capped), 5);
+        assert!(capped.iter().all(|&gpc| gpc < 6));
+    }
 }

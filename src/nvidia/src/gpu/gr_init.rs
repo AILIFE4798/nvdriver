@@ -250,8 +250,15 @@ fn gpc_mask<I: Io>(io: &mut I, bus: &Bus) -> Step<Result<u32, NvStatus>, I> {
     Ok(Ok(value & (1u32 << (count & 31)).wrapping_sub(1)))
 }
 
-/// `_nv033211rm` on a new object: the row offset and the map.
-fn tile_map(counts: &[u32], total: u32, map: &mut [u8; TILE_CAPACITY]) -> u32 {
+/// `_nv033211rm` / `_nv033215rm` on a new object: computes the tile-map row
+/// offset for `total` tiles and writes at most `min(total as usize, map.len())`
+/// owning GPC indices into `map` (caller pre-fills unused entries with `0x1f`).
+///
+/// Only the first `MAX_GPCS` (6) entries of `counts` are considered; callers
+/// must not assume `map[..total]` is valid when `map.len() < total`. Leaves
+/// `map` unchanged when `total == 0`, `map` is empty, or all considered counts
+/// are zero.
+pub fn compute_tile_map(counts: &[u32], total: u32, map: &mut [u8]) -> u32 {
     let row_offset = if total == 3 {
         2
     } else {
@@ -280,9 +287,9 @@ fn tile_map(counts: &[u32], total: u32, map: &mut [u8; TILE_CAPACITY]) -> u32 {
         }
         value
     };
-    let gpcs = counts.len();
+    let gpcs = counts.len().min(MAX_GPCS);
     let mut sorted = [(0u32, 0u8); MAX_GPCS];
-    for (index, &count) in counts.iter().enumerate() {
+    for (index, &count) in counts.iter().enumerate().take(gpcs) {
         sorted[index] = (count, index as u8);
     }
     // The original's exchange sort: descending, equal counts keep their order.
@@ -293,7 +300,11 @@ fn tile_map(counts: &[u32], total: u32, map: &mut [u8; TILE_CAPACITY]) -> u32 {
             }
         }
     }
-    let largest = counts.iter().copied().max().unwrap_or(0) as i32; // _nv032979rm
+    let largest = counts.iter().take(gpcs).copied().max().unwrap_or(0) as i32; // _nv032979rm
+    let limit = usize::try_from(total).map_or(map.len(), |n| n.min(map.len()));
+    if limit == 0 || largest == 0 {
+        return row_offset;
+    }
     let gpc_count = gpcs as i32;
     let factor = (gpc_count.wrapping_mul(largest) & 1) + 1;
     let denominator = gpc_count.wrapping_mul(largest).wrapping_mul(factor);
@@ -308,11 +319,13 @@ fn tile_map(counts: &[u32], total: u32, map: &mut [u8; TILE_CAPACITY]) -> u32 {
         running[index] = start.wrapping_add(fraction[index]);
     }
     let mut tile = 0usize;
-    while (tile as u32) < total {
+    while tile < limit {
         for index in 0..gpcs {
             if running[index].wrapping_mul(2) >= denominator {
-                map[tile] = sorted[index].1;
-                tile += 1;
+                if tile < limit {
+                    map[tile] = sorted[index].1;
+                    tile += 1;
+                }
                 running[index] = running[index]
                     .wrapping_add(fraction[index])
                     .wrapping_sub(denominator);
@@ -322,6 +335,11 @@ fn tile_map(counts: &[u32], total: u32, map: &mut [u8; TILE_CAPACITY]) -> u32 {
         }
     }
     row_offset
+}
+
+/// `_nv033211rm` on a new object: the row offset and the map.
+fn tile_map(counts: &[u32], total: u32, map: &mut [u8; TILE_CAPACITY]) -> u32 {
+    compute_tile_map(counts, total, map)
 }
 
 /// `_nv032936rm(gpu, graphics, gpc, unit)`: the TPC mask of a PPC unit.
@@ -412,6 +430,11 @@ fn sm_score(
     Ok(((least * 0x400 + world) * 0x400 + balance) as i32)
 }
 
+/// The position of the set bit of `mask` that has `n` set bits below it.
+pub(crate) fn nth_set_bit(mask: u32, n: u32) -> Option<u32> {
+    (0..32).filter(|bit| mask >> bit & 1 != 0).nth(n as usize)
+}
+
 /// Graphics+a90 `_nv032985rm(gpu, graphics, gpc, tpc, &index)`: the position
 /// of the TPC among the TPCs of the GPC's PPC units. `Err` is status 0x40.
 fn tpc_position(geometry: &Geometry, chip: &Chip, gpc: usize, tpc: u32) -> Result<u32, NvStatus> {
@@ -477,9 +500,7 @@ fn sm_ids(geometry: &mut Geometry, chip: &Chip) -> Result<(), NvStatus> {
         let position = tpc_position(geometry, chip, usize::from(entry.gpc), u32::from(entry.tpc))?;
         // The bit of the fuse TPC mask (record +18) with that many set bits below it.
         let mask = geometry.records[usize::from(entry.gpc)].tpc_mask;
-        let physical = (0..32u32)
-            .filter(|bit| mask >> bit & 1 != 0)
-            .nth(position as usize);
+        let physical = nth_set_bit(mask, position);
         geometry.sm_tpcs[slot].physical = physical.map_or(-1, |bit| bit as i8);
     }
     Ok(())
@@ -532,9 +553,7 @@ pub fn init_locked_into<I: Io>(
     geometry.grinfo_558 = 0;
     geometry.grinfo_55c = chip.grinfo_55c;
     geometry.grinfo_560 = 0;
-    for byte in geometry.tile_map.iter_mut() {
-        *byte = black_box(0x1f);
-    }
+    crate::le::idx::fill(&mut geometry.tile_map, 0x1f);
     geometry.late_reads = [0; 3];
     for entry in geometry.sm_tpcs.iter_mut() {
         *entry = black_box(SmTpc::default());
@@ -551,7 +570,7 @@ pub fn init_locked_into<I: Io>(
         if mask == 0 {
             return Ok(Err(INVALID_STATE));
         }
-        let Some(physical) = (0..32).filter(|bit| mask >> bit & 1 != 0).nth(index) else {
+        let Some(physical) = nth_set_bit(mask, index as u32) else {
             return Ok(Err(INVALID_ARGUMENT));
         };
         // Graphics+cd0 _nv033254rm accepts every GPC and reports its TPC count.

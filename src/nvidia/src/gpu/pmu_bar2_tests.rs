@@ -676,21 +676,41 @@ fn traced_load_is_reproduced_from_the_placement() {
 struct Quiet {
     next: u64,
     fail_at: Option<u32>,
+    /// Every call of this service fails with `REMOVAL_ERROR`.
+    fail_removal: Option<Removal>,
     allocated: u32,
     released: u32,
     unbound: u32,
     writes: u32,
 }
+
+/// The fallible services of a mapping's removal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Removal {
+    Fill,
+    ReleaseLevel,
+    Unbind,
+}
+const REMOVAL_ERROR: NvStatus = NvStatus(0x999);
+
 impl Quiet {
     fn new() -> Self {
         Self {
             next: 0x10_0000,
             fail_at: None,
+            fail_removal: None,
             allocated: 0,
             released: 0,
             unbound: 0,
             writes: 0,
         }
+    }
+
+    fn removal(&self, service: Removal) -> Result<(), NvStatus> {
+        if self.fail_removal == Some(service) {
+            return Err(REMOVAL_ERROR);
+        }
+        Ok(())
     }
 }
 impl bar2_setup::Io for Quiet {
@@ -723,6 +743,7 @@ impl Io for Quiet {
         Ok(())
     }
     fn bar2_fill(&mut self, _: u32, _: u8, _: u32) -> Result<(), NvStatus> {
+        self.removal(Removal::Fill)?;
         self.writes += 1;
         Ok(())
     }
@@ -739,13 +760,127 @@ impl Io for Quiet {
         Ok(Ok(self.next))
     }
     fn release_level(&mut self, _: u64) -> Result<(), NvStatus> {
+        self.removal(Removal::ReleaseLevel)?;
         self.released += 1;
         Ok(())
     }
     fn unbind(&mut self) -> Result<NvStatus, NvStatus> {
+        self.removal(Removal::Unbind)?;
         self.unbound += 1;
         Ok(NvStatus::OK)
     }
+}
+
+fn map_claim_test_surface(space: &mut Space, io: &mut Quiet, plan: &Plan) -> u32 {
+    space.instance_block_zero(io, plan, 0x5000).unwrap();
+    space.surface_zero(io, plan, 0x100_0000, 0x3000).unwrap();
+    assert_eq!(space.map_begin(io, plan), Ok(Ok(VA_START)));
+    assert_eq!(space.map_finish(io, plan), Ok(NvStatus::OK));
+    space.surface_cpu_map(io, plan).unwrap()
+}
+
+#[test]
+fn revoked_surface_claim_stays_invalid_across_same_offset_remap() {
+    let plan = v100_plan();
+    let mut io = Quiet::new();
+    let mut space = Space::new(0x2000, 2);
+    assert_eq!(space.claim_surface(), None);
+    let base = map_claim_test_surface(&mut space, &mut io, &plan);
+    let extent = space.extent(2);
+    assert_eq!(extent, Some((base, 0x3000)));
+    let old = space.claim_surface().unwrap();
+    assert_eq!(space.claim_surface(), Some(old));
+    assert_eq!(space.claimed_surface_offset(old), Some(base));
+
+    let writes = io.writes;
+    space.revoke_surface_claims();
+    space.revoke_surface_claims();
+    assert_eq!(space.claimed_surface_offset(old), None);
+    assert_eq!(space.claim_surface(), None);
+    assert_eq!(space.surface_offset(), Some(base));
+    assert!(space.in_use());
+    assert_eq!(space.surface_cpu_map(&mut io, &plan), Ok(base));
+    assert_eq!(io.writes, writes);
+    assert_eq!(space.release(), Err(NvStatus::NOT_SUPPORTED));
+    assert_eq!(space.claim_surface(), None);
+
+    space.surface_cpu_unmap(&mut io).unwrap();
+    assert_eq!(space.unmap(&mut io, &plan, VA_START), Ok(NvStatus::OK));
+    space.release().unwrap();
+    assert_eq!(space.claim_surface(), None);
+    assert_eq!(map_claim_test_surface(&mut space, &mut io, &plan), base);
+    assert_eq!(space.extent(2), extent);
+    let new = space.claim_surface().unwrap();
+    assert!(new.0 > old.0);
+    assert_eq!(space.claimed_surface_offset(old), None);
+    assert_eq!(space.claimed_surface_offset(new), Some(base));
+
+    let mut replacement = Space::new(0x2000, 2);
+    let mut replacement_io = Quiet::new();
+    assert_eq!(
+        map_claim_test_surface(&mut replacement, &mut replacement_io, &plan),
+        base
+    );
+    let replacement_claim = replacement.claim_surface().unwrap();
+    assert!(replacement_claim.0 > new.0);
+    assert_eq!(replacement.claimed_surface_offset(new), None);
+    assert_eq!(space.claimed_surface_offset(replacement_claim), None);
+}
+
+#[test]
+fn surface_unmap_paths_revoke_claims_while_the_cpu_offset_stays_reserved() {
+    let plan = v100_plan();
+    // `surface_cpu_unmap` has no fallible access, so only `unmap` can fail.
+    for (cpu_unmap, fail_removal) in [
+        (true, None),
+        (false, None),
+        (false, Some(Removal::Fill)),
+        (false, Some(Removal::ReleaseLevel)),
+        (false, Some(Removal::Unbind)),
+    ] {
+        let mut io = Quiet::new();
+        let mut space = Space::new(0x2000, 2);
+        let base = map_claim_test_surface(&mut space, &mut io, &plan);
+        let claim = space.claim_surface().unwrap();
+        let aux_va = space
+            .map_system(&mut io, &plan, 0x20_0000, 0x1000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(space.unmap(&mut io, &plan, aux_va), Ok(NvStatus::OK));
+        assert_eq!(space.claimed_surface_offset(claim), Some(base));
+        if cpu_unmap {
+            space.surface_cpu_unmap(&mut io).unwrap();
+        } else {
+            io.fail_removal = fail_removal;
+            assert_eq!(
+                space.unmap(&mut io, &plan, VA_START),
+                fail_removal.map_or(Ok(NvStatus::OK), |_| Err(REMOVAL_ERROR))
+            );
+        }
+        assert_eq!(space.surface_offset(), Some(base));
+        assert_eq!(
+            space.claimed_surface_offset(claim),
+            None,
+            "claim after cpu_unmap={cpu_unmap}, failed removal {fail_removal:?}"
+        );
+        assert_eq!(space.claim_surface(), None);
+    }
+}
+
+#[test]
+fn surface_claim_generation_does_not_wrap() {
+    let next = AtomicU64::new(u64::MAX - 2);
+    assert_eq!(
+        SurfaceClaim::allocate(&next),
+        Some(SurfaceClaim(u64::MAX - 2))
+    );
+    assert_eq!(
+        SurfaceClaim::allocate(&next),
+        Some(SurfaceClaim(u64::MAX - 1))
+    );
+    assert_eq!(SurfaceClaim::allocate(&next), None);
+    assert_eq!(SurfaceClaim::allocate(&next), None);
+    assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
 }
 
 #[test]

@@ -8,8 +8,8 @@
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
-#include <linux/interrupt.h>
 #include <linux/version.h>
+#include "clock_store_adapter.h"
 #include "nano_timer_adapter.h"
 struct nv_rs_nano_timer {
     struct hrtimer timer;
@@ -29,11 +29,9 @@ static inline int nv_rs_timer_delete_sync(struct timer_list *t)
     return del_timer_sync(t);
 #endif
 }
-static bool process_context(void)
-{ return !in_interrupt() && !irqs_disabled() && !in_atomic(); }
 void *nv_rs_nano_payload_alloc(size_t bytes)
 {
-    if (!process_context() || !bytes) return NULL;
+    if (!nv_rs_clock_store_process_context() || !bytes) return NULL;
     return kzalloc(bytes,GFP_KERNEL);
 }
 void nv_rs_nano_payload_free(void *payload) { kfree(payload); }
@@ -58,7 +56,7 @@ static int create(nv_rs_nano_callback callback,void *payload,
     if (!out) return -EINVAL;
     *out=NULL;
     if (!callback || !payload) return -EINVAL;
-    if (!process_context()) return -EWOULDBLOCK;
+    if (!nv_rs_clock_store_process_context()) return -EWOULDBLOCK;
     owner=kzalloc(sizeof(*owner),GFP_KERNEL);
     if (!owner) return -ENOMEM;
     mutex_init(&owner->stop_lock);
@@ -97,7 +95,7 @@ int nv_rs_nano_cancel(struct nv_rs_nano_timer *owner,u32 *was_active)
     unsigned long flags;
     int active;
     if (!owner || !was_active) return -EINVAL;
-    if (!process_context()) return -EWOULDBLOCK;
+    if (!nv_rs_clock_store_process_context()) return -EWOULDBLOCK;
     mutex_lock(&owner->stop_lock);
     spin_lock_irqsave(&owner->state_lock,flags);
     if (owner->closed) {
@@ -117,7 +115,7 @@ int nv_rs_nano_destroy(struct nv_rs_nano_timer *owner)
 {
     unsigned long flags;
     if (!owner) return -EINVAL;
-    if (!process_context()) return -EWOULDBLOCK;
+    if (!nv_rs_clock_store_process_context()) return -EWOULDBLOCK;
     /* Owning Rust requires exclusive access and prevents further API calls
      * after this point. Serialized cancel/destroy must not run from fire(). */
     mutex_lock(&owner->stop_lock);

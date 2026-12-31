@@ -9,12 +9,17 @@ from test_desktop_boot_grub import DESKTOP_MODULES
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
+PAIR = (
+    "python3() { case \"$*\" in *check_module_pair.py*) return 0 ;; esac; command python3 \"$@\"; }\n"
+    "command -v readelf >/dev/null 2>&1 || readelf() { :; }\n"
+)
 
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopInstallModules(unittest.TestCase):
-    def exercise(self, missing=None, initramfs=True):
-        """No /etc/os-release: the generic GRUB path, whose entries name the kernel's initramfs in /boot."""
+    def exercise(self, missing=None, initramfs=True, bridge_release="580.178.04"):
+        """No /etc/os-release: the generic GRUB path, whose entries name the kernel's initramfs in /boot. The bridge
+        carries `bridge_release` as its version; every other modinfo answer is a fixture."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "boot").mkdir()
@@ -34,7 +39,11 @@ class DesktopInstallModules(unittest.TestCase):
             (work / "fixture.der").touch()
             (work / "hooks.sh").write_text(
                 "uname() { echo test-kernel; }\ndepmod() { return 85; }\n"
-                "mokutil() { :; }\nmodinfo() { echo fixture; }\nupdate-grub() { :; }\n"
+                + PAIR +
+                "mokutil() { :; }\nupdate-grub() { :; }\n"
+                "modinfo() { case \"$*\" in\n"
+                f"    *'-F version '*nvidia_rs_modeset_bridge.ko) echo '{bridge_release}' ;;\n"
+                "    *) echo fixture ;;\nesac; }\n"
             )
             for relative in DESKTOP_MODULES:
                 source = work / "kernel-open" / relative
@@ -47,7 +56,7 @@ class DesktopInstallModules(unittest.TestCase):
                 [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
                  "--die-with-parent", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr",
                  "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                 "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
+                 "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
                  "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--bind", str(work / "boot"), "/boot",
                  # systemd (tools/desktop_release.sh, nv_rs_init_system); /run also holds the install lock
@@ -59,7 +68,7 @@ class DesktopInstallModules(unittest.TestCase):
                  "--setenv", "MOK_KEY", "/work/fixture.key", "--setenv", "MOK_CERT", "/work/fixture.der",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/install_desktop_boot.sh"],
-                capture_output=True, text=True, timeout=15,
+                check=False, capture_output=True, text=True, timeout=15,
             )
             contents = {r: (installed / Path(r).name).read_text() for r in DESKTOP_MODULES}
             signed_paths = signed.read_text().splitlines() if signed.exists() else None
@@ -80,6 +89,18 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertIn("no initramfs for test-kernel", result.stderr)
         self.assertEqual(contents, {r: "previous " + r for r in DESKTOP_MODULES})
         self.assertIsNone(signed)
+
+    def test_bridge_of_another_form_publishes_stage2_alone(self):
+        # A bridge built for a driver profile (615.71.09) shares the output path; the 580 Stage 1 entry would refuse
+        # it at boot, but Stage 2 does not load it: the 580 install signs and installs the rest without it (the
+        # earlier bridge goes only after the menu no longer offers Stage 1, past the depmod stub here).
+        bridge = "modeset_bridge/nvidia_rs_modeset_bridge.ko"
+        result, contents, signed = self.exercise(bridge_release="615.71.09")
+        self.assertEqual(result.returncode, 85, result.stderr)  # stopped at the depmod stub
+        self.assertIn("built for 615.71.09, not a 580 release", result.stderr)
+        self.assertIn("only the Stage 2 entry is published", result.stderr)
+        self.assertEqual(contents, {r: ("previous " if r == bridge else "updated ") + r for r in DESKTOP_MODULES})
+        self.assertCountEqual([Path(p).name for p in signed], [Path(r).name for r in DESKTOP_MODULES if r != bridge])
 
     def test_complete_build_signs_and_installs_the_same_modules(self):
         result, contents, signed = self.exercise()

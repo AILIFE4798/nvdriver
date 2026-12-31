@@ -275,6 +275,16 @@ pub const fn channel_resource_pte(id: u32, phys: u64, is_video: bool) -> u64 {
     make_pte_4k_kind(phys, is_video, prot, true, PTE_KIND_PITCH) | PTE_PRIVILEGE_TRUE
 }
 
+/// Returns `PTE_PRIVILEGE_TRUE` when `privileged` is true, or `0` otherwise.
+#[inline]
+pub const fn pte_privilege_flag(privileged: bool) -> u64 {
+    if privileged {
+        PTE_PRIVILEGE_TRUE
+    } else {
+        0
+    }
+}
+
 /// Exact `make_pte_pascal` (`uvm_pascal_mmu.c:244`) with `NV_MMU_PTE_KIND_PITCH`.
 #[inline]
 pub const fn make_pte_4k(phys: u64, is_video: bool, prot: Protection, cached: bool) -> u64 {
@@ -918,8 +928,13 @@ mod tests {
         let set: std::string::String = body(node, "    fn set_page_directory(&mut self")
             .split_whitespace()
             .collect();
-        assert!(set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid(),)")
-            || set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid())"));
+        assert!(
+            set.contains(
+                "set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),tree.root_entries(),!tree.root_vid(),)"
+            ) || set.contains(
+                "set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),tree.root_entries(),!tree.root_vid())"
+            )
+        );
         assert!(body(node, "    fn write64(").contains("if page.vid"));
         let ioctl = body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_ioctl(");
         let faults = body(
@@ -953,12 +968,29 @@ mod tests {
         for f in ["    fn write_pte_2m(", "    fn write_pte_4k("] {
             let write = body(node, f);
             assert!(
-                write.contains("self.vid_lost") && write.contains("ga10x_kind(pte, self.v3)"),
+                write.contains("self.vid_lost") && write.contains("self.convert_leaf_pte(pte)"),
                 "{f}"
             );
             assert!(!write.contains("self.gpu_id"), "{f}");
         }
-        assert!(body(node, "    fn write64(").contains("area.generation == page.vid_gen"));
+        let convert = body(node, "    fn convert_leaf_pte(");
+        assert!(convert.contains("ga10x_kind(raw, self.v3)") && !convert.contains("self.gpu_id"));
+        let vid_area = body(node, "    fn vid_write_area(");
+        assert!(
+            vid_area.contains("area.generation == page.vid_gen")
+                && vid_area.contains(
+                    "!rmapi_lock_held() || vid_generation(self.gpu_id) == Some(page.vid_gen)"
+                )
+        );
+        let with_vid = body(node, "    fn with_vid_write(");
+        assert!(with_vid.contains(".vid_write_area("), "with_vid_write");
+        for f in [
+            "    fn write64(",
+            "    fn write64_batch(",
+            "    fn zero64_batch(",
+        ] {
+            assert!(body(node, f).contains(".with_vid_write("), "{f}");
+        }
 
         // the trees drop their video memory tables before GA10x tears the allocator down
         let ga10x = include_str!("../../kernel/ga10x.rs");
@@ -970,12 +1002,24 @@ mod tests {
             ),
         ] {
             let end = body(ga10x, f);
-            let lost = end.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+            let lost = end.find("    vid_area_ending(gpu_id)").unwrap();
             assert!(
                 lost < end.find("s.gpu.swap(").unwrap() && lost < end.find(teardown).unwrap(),
                 "{f}"
             );
+            // HMM reaches the ending GPU from before its slot leaves ACTIVE (ga10x::get_hmm); a slot that was not
+            // ACTIVE clears the mark after the ending branch
+            let begins = end.find("hmm_end_begins(gpu_id);").unwrap();
+            let cas = end.find(".compare_exchange(ACTIVE, ENDING,").unwrap();
+            let abandoned = end.find("hmm_end_abandoned();").unwrap();
+            assert!(begins < cas && cas < lost && lost < abandoned, "{f}");
         }
+        // the wrapper both teardowns call: HMM keeps the ending GPU until its mappings are retired
+        let begins = body(ga10x, "fn hmm_end_begins(");
+        assert!(begins.contains("HMM_AREA_ENDING.store((1 << 32)"));
+        let ending = body(ga10x, "fn vid_area_ending(");
+        let hook = ending.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        assert!(hook < ending.find("HMM_AREA_ENDING.store(0,").unwrap());
 
         let route = include_str!("../../kernel/gsp_route.rs");
         for f in [
@@ -984,7 +1028,7 @@ mod tests {
         ] {
             let flush = body(route, f);
             let drain = flush.find("fb_flush()").unwrap();
-            assert!(drain < flush.find("tlb_invalidate(0)").unwrap(), "{f}");
+            assert!(drain < flush.find("tlb_invalidate").unwrap(), "{f}");
         }
         // a timed out flush keeps managed backing pending (uvm_node::managed_tlb_flushed)
         let rmapi = include_str!("../../kernel/rmapi_node.rs");
@@ -998,6 +1042,12 @@ mod tests {
         let ending = body(adapter, "void nv_rs_uvm_vid_area_ending(u32 gpu_id)");
         let locked = ending.find("mutex_lock(&nv_rs_uvm_lock);").unwrap();
         assert!(locked < ending.find("nv_rs_uvm_vid_area_lost(gpu_id);").unwrap());
+        let stopped = body(adapter, "void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)");
+        let told = stopped
+            .find("nv_rs_uvm_lost_trees_stopped(gpu_id);")
+            .unwrap();
+        assert!(stopped.find("mutex_lock(&nv_rs_uvm_lock);").unwrap() < told);
+        assert!(told < stopped.find("mutex_unlock(&nv_rs_uvm_lock);").unwrap());
     }
 
     #[test]

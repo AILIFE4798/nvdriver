@@ -9,6 +9,9 @@
 static pthread_mutex_t nv_rs_version_mtx = PTHREAD_MUTEX_INITIALIZER;
 void nv_rs_version_lock(void) { pthread_mutex_lock(&nv_rs_version_mtx); }
 void nv_rs_version_unlock(void) { pthread_mutex_unlock(&nv_rs_version_mtx); }
+static pthread_mutex_t nv_rs_vbios_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
+void nv_rs_vbios_pool_lock(void) { pthread_mutex_lock(&nv_rs_vbios_pool_mtx); }
+void nv_rs_vbios_pool_unlock(void) { pthread_mutex_unlock(&nv_rs_vbios_pool_mtx); }
 extern size_t nv_rs_device_size(void), nv_rs_file_size(void);
 extern int nv_rs_device_init(void *),nv_rs_file_open(void *,void *),nv_rs_file_close(void *,void *);
 extern int nv_rs_nested_copy_error(uint32_t,uint8_t*,size_t,bool);

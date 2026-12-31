@@ -1,0 +1,61 @@
+name: reopen
+
+# Reopens a PR that the stale job closed (label closed-stale) when its AUTHOR
+# comments exactly `/reopen` and the head branch still exists. Runs from the
+# default branch with a write token, so it never checks out or runs PR code and
+# uses no secrets. The comment text is only compared, never executed: it is
+# passed through the environment, not interpolated into the script.
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  reopen:
+    name: reopen
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'closed' &&
+      github.event.comment.user.login == github.event.issue.user.login &&
+      contains(github.event.issue.labels.*.name, 'closed-stale')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Reopen on /reopen from the author
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          if [ "$BODY" != "/reopen" ]; then
+            echo "not exactly /reopen: ignored"
+            exit 0
+          fi
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr")
+          head_ref=$(jq -r '.head.ref | @uri' <<<"$pr")
+          missing=false
+          if [ -z "$head_repo" ]; then
+            missing=true
+          elif ! response=$(gh api -i "repos/$head_repo/git/ref/heads/$head_ref" 2>&1); then
+            if grep -qE '^HTTP/[^ ]+ 404 ' <<<"$response"; then
+              missing=true
+            else
+              echo "::error::Could not verify the head branch"
+              exit 1
+            fi
+          fi
+          if [ "$missing" = true ]; then
+            gh pr comment "$PR" -R "$REPO" --body "The head branch no longer exists, so this PR cannot be reopened. Please push your work to a new branch and open a new PR. Thank you for the contribution."
+            exit 0
+          fi
+          gh pr reopen "$PR" -R "$REPO"
+          gh api -X DELETE "repos/$REPO/issues/$PR/labels/closed-stale" >/dev/null
+          gh api -X DELETE "repos/$REPO/issues/$PR/labels/stale" >/dev/null 2>&1 || true

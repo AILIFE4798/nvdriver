@@ -18,14 +18,14 @@ def syms(path, kind):
     if not path.is_file():
         raise SystemExit(f"module not found: {path}")
     out = set()
-    for line in subprocess.check_output(["nm", str(path)], text=True).splitlines():
+    for line in subprocess.check_output(["nm", str(path)], text=True, timeout=60).splitlines():
         p = line.split()
         if not p:
             continue
         name = p[-1]
         if kind == "T":
-            # an export is a __ksymtab_ entry, not just a defined function
-            if name.startswith("__ksymtab_nvUvmInterface"):
+            # A defined export entry has an address in nm's default output.
+            if len(p) == 3 and name.startswith("__ksymtab_nvUvmInterface"):
                 out.add(name[len("__ksymtab_"):])
         elif len(p) >= 2 and name.startswith("nvUvmInterface") and p[-2] == "U":
             out.add(name)

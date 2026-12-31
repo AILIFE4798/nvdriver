@@ -34,8 +34,21 @@ pub struct GspBootUcode {
     pub version: u32,
 }
 
-/// The GSP-FMC of GB202..GB207, as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
+/// The GSP-FMC of GB202..GB207 (R580), as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
 pub const FMC_GB202_FIRMWARE: &str = "nvidia/gb202/gsp/fmc-580.bin";
+/// The RSA-3K GSP-FMC of GB20B/GB20C (DGX Spark GB10).
+pub const FMC_GB20B_FIRMWARE: &str = "nvidia/gb20b/gsp/fmc-580.bin";
+/// Optional GB20B-specific RISC-V bootloader path (falls back to `bootloader_firmware_name`).
+pub const BOOTLOADER_GB20B_FIRMWARE: &str = "nvidia/gb20b/gsp/bootloader-580.bin";
+
+/// Returns the external `fmc-580.bin` path for families that boot GSP-FMC via `COTv2`.
+pub const fn fmc_firmware_name(family: GspFirmwareChipFamily) -> Option<&'static str> {
+    match family {
+        GspFirmwareChipFamily::Gb20x => Some(FMC_GB202_FIRMWARE),
+        GspFirmwareChipFamily::Gb20y => Some(FMC_GB20B_FIRMWARE),
+        _ => None,
+    }
+}
 
 const TU10X: GspBootUcode = GspBootUcode {
     image: include_bytes!("ucode/gsp_rm_boot_tu10x.bin"),
@@ -161,9 +174,8 @@ pub const fn bootloader_firmware_name(family: GspFirmwareChipFamily) -> &'static
         GspFirmwareChipFamily::Gb10x | GspFirmwareChipFamily::Gb10y => {
             "nvidia/gb100/gsp/bootloader-580.bin"
         }
-        GspFirmwareChipFamily::Gb20x | GspFirmwareChipFamily::Gb20y => {
-            "nvidia/gb202/gsp/bootloader-580.bin"
-        }
+        GspFirmwareChipFamily::Gb20x => "nvidia/gb202/gsp/bootloader-580.bin",
+        GspFirmwareChipFamily::Gb20y => BOOTLOADER_GB20B_FIRMWARE,
         GspFirmwareChipFamily::Null => "",
     }
 }
@@ -308,5 +320,18 @@ mod tests {
         ] {
             assert!(bootloader_for(f).is_none());
         }
+    }
+
+    #[test]
+    fn fmc_firmware_name_maps_gb20x_and_gb20y() {
+        assert_eq!(
+            fmc_firmware_name(GspFirmwareChipFamily::Gb20x),
+            Some(FMC_GB202_FIRMWARE)
+        );
+        assert_eq!(
+            fmc_firmware_name(GspFirmwareChipFamily::Gb20y),
+            Some(FMC_GB20B_FIRMWARE)
+        );
+        assert_eq!(fmc_firmware_name(GspFirmwareChipFamily::Ad10x), None);
     }
 }

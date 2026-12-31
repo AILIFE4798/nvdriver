@@ -1,0 +1,36 @@
+// Native sm_61 acceptance workload for P106/GP106 (CUDA compute capability 6.1).
+// Same kernel as tests/hardware/native_hello.cu, targeted at Pascal instead of
+// Volta: output[i] = seed ^ (i * 0x9e3779b9). cuModuleLoad accepts PTX text and
+// JITs it on the card, so this file is usable without nvcc / ptxas on the test
+// host. Pass it where cuda-parity-suite expects the native cubin argument.
+.version 6.0
+.target sm_61
+.address_size 64
+
+.visible .entry native_hello(
+    .param .u64 output,
+    .param .u32 seed,
+    .param .u32 count
+)
+{
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<5>;
+    .reg .pred %p<2>;
+
+    ld.param.u64 %rd1, [output];
+    ld.param.u32 %r1, [seed];
+    ld.param.u32 %r2, [count];
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r6, %r3, %r4, %r5;
+    setp.ge.u32 %p1, %r6, %r2;
+    @%p1 bra DONE;
+    mul.lo.u32 %r7, %r6, 0x9e3779b9;
+    xor.b32 %r8, %r7, %r1;
+    mul.wide.u32 %rd2, %r6, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r8;
+DONE:
+    ret;
+}

@@ -59,6 +59,7 @@ from unicorn import UC_HOOK_CODE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RSI  # noqa: E402
 from rmapi_binary_emulator import ARGS  # noqa: E402
 
+R.initialize_emulator()
 E = R.E
 ROOT = R.ROOT
 OUT = ROOT / "target/gpu-stage"

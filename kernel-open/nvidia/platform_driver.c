@@ -1038,8 +1038,19 @@ struct nv_rs_hwmon_sample {
     u32 gpu_util_pct;
     u32 mem_util_pct;
     u32 pstate;
+    s32 temp_hotspot_mc;
+    s32 temp_mem_mc;
+    u8 pin_valid_mask;
+    u8 pin_source;
+    u8 pin_guard_flags;
+    u8 _pin_pad;
+    u32 curr_pin_ma[6];
+    u32 in_pin_mv[6];
+    u32 _tail_pad;
+    u32 source_time_ms;
+    u32 source_deadline_ms;
 };
-_Static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
+_Static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
                "nv_rs_hwmon_sample ABI mismatch");
 typedef int (*nv_rs_hwmon_poll_fn)(void *cookie, struct nv_rs_hwmon_sample *out);
 static int nv_rs_mock_hwmon_registered;
@@ -1186,6 +1197,7 @@ static const char *nv_rs_gv11b_fw_path(unsigned int idx)
 #define NV_RS_GV11B_SIG_BYTES  108U
 #define NV_RS_GV11B_PMU_BL_MAX (64U * 1024U)
 #define NV_RS_PBUS_BIND_POLL_LIMIT 1000U
+#include "nv_rs_trace_emit.h"
 #define NV_RS_GV11B_BRINGUP_MAX    5U
 #define NV_RS_GV11B_HWMON_POWER_CAP_MW 15000U
 #define NV_RS_GV11B_HWMON_TEMP_MAX_C   95U
@@ -1445,7 +1457,8 @@ static int nv_rs_platform_wait_bar2_bind_raw(struct nv_rs_platform_gpu *g)
             return 0;
         usleep_range(10U, 20U);
     }
-    return -ETIMEDOUT;
+    return NV_RS_FAIL("nvidia_rs", -ETIMEDOUT, "BAR2 bind still pending after %u polls",
+                      NV_RS_PBUS_BIND_POLL_LIMIT);
 }
 
 static int nv_rs_platform_unbind_bar2(struct nv_rs_platform_gpu *g)

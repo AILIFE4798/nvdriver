@@ -444,8 +444,8 @@ impl<I: Io> Run<'_, '_, I> {
     fn non_ctx_load(&mut self) -> Step<(), I> {
         let list = self.inputs.non_ctx_load;
         for entry in list.as_chunks::<8>().0 {
-            let address = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-            let data = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+            let address = crate::le::idx::u32(entry, 0);
+            let data = crate::le::idx::u32(entry, 4);
             self.write(address, data)?;
         }
         Ok(())
@@ -546,10 +546,10 @@ impl<I: Io> Run<'_, '_, I> {
             return Ok(());
         }
         // Graphics+fb8 _nv033291rm.
-        let word = self.read(0x100800)?;
-        self.write(GPC_BROADCAST + 0x8ac, word)?;
-        let word = self.read(0x100804)?;
-        self.write(GPC_BROADCAST + 0x33c, word)?;
+        for (source, target) in super::nvlink_gv100::GPC_MMU_LTCS_MIRRORS {
+            let word = self.read(source)?;
+            self.write(target, word)?;
+        }
         if inputs.three_d {
             // Graphics+fc0 _nv033281rm.
             let count = self.ltc_count()? & 0xf;

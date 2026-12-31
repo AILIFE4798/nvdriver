@@ -2,18 +2,18 @@
 /* Linux allocation/ordered deferred execution only. RM thread/GPU lock policy
  * and event eligibility/list/callback semantics belong to the Rust owner. */
 #include <linux/slab.h>
+#include <linux/sched.h>
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
-#include <linux/interrupt.h>
 #include <linux/atomic.h>
 #include <linux/wait.h>
+#include "clock_store_adapter.h"
 #include "event_work_adapter.h"
 struct nv_rs_event_work {spinlock_t lock;bool stopping;atomic_t pending;void (*callback)(void *);void *payload;};
 struct message {struct work_struct work;struct nv_rs_event_work *owner;};
 static struct workqueue_struct *event_queue;
 static atomic_t controls=ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(control_wait);
-static bool process_context(void){return !in_interrupt()&&!irqs_disabled()&&!in_atomic();}
 static void execute(struct work_struct *work)
 {
  struct message *message=container_of(work,struct message,work);
@@ -41,7 +41,7 @@ int nv_rs_event_work_create(void (*callback)(void *),void *payload,struct nv_rs_
  struct nv_rs_event_work *owner;
  if(!out)return -EINVAL;
  *out=NULL;
- if(!process_context())return -EWOULDBLOCK;
+ if(!nv_rs_clock_store_process_context())return -EWOULDBLOCK;
  if(!event_queue||!callback||!payload)return -EINVAL;
  owner=kzalloc(sizeof(*owner),GFP_KERNEL);if(!owner)return -ENOMEM;
  spin_lock_init(&owner->lock);atomic_set(&owner->pending,0);
@@ -67,7 +67,7 @@ int nv_rs_event_work_close(struct nv_rs_event_work *owner)
 {
  unsigned long flags;
  if(!owner||!event_queue)return -EINVAL;
- if(!process_context())return -EWOULDBLOCK;
+ if(!nv_rs_clock_store_process_context())return -EWOULDBLOCK;
  /* Joining this ordered domain from one of its own callbacks deadlocks, even
   * when closing a different event whose message is queued behind that callback. */
  if(current_work()&&current_work()->func==execute)return -EDEADLK;

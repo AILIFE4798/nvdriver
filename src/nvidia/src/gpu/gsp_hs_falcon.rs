@@ -11,7 +11,7 @@
 //! - `kvbiosRomImgFindPciHeader_TU102` & FWSEC patching (`kern_vbios_tu102.c`)
 //! - `ksec2GetGenericBlUcode_TU102` (`kernel_sec2_tu102.c`)
 
-use crate::gpu::registers::RegisterIo;
+use crate::gpu::{falcon_cpu, registers::RegisterIo};
 use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
@@ -168,12 +168,8 @@ impl<'a> GspBootPack<'a> {
         if bytes.len() < BOOT_PACK_HEADER_BYTES {
             return Err(NvStatus(0x25));
         }
-        let mut i = 0;
-        while i < 8 {
-            if core::hint::black_box(bytes[i]) != BOOT_PACK_MAGIC[i] {
-                return Err(NvStatus(0x25));
-            }
-            i += 1;
+        if !crate::le::idx::eq(&bytes[..8], &BOOT_PACK_MAGIC) {
+            return Err(NvStatus(0x25));
         }
         let version = idx::u32(bytes, 0x08);
         let chip_id = idx::u32(bytes, 0x0c);
@@ -523,15 +519,18 @@ impl GspLoadExecGenericBootloaderParams {
         if ctx_dma >= 8 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let mut dmem_desc = [0u8; 84];
-        idx::copy(&mut dmem_desc, &bytes[..84]);
-        Ok(Self {
-            dmem_desc,
+        let mut parsed = Ok(Self {
+            dmem_desc: [0u8; 84],
             ctx_dma,
             dmem_desc_size,
             addr_space: idx::u32(bytes, 88),
             cpu_cache_attrib: idx::u32(bytes, 92),
-        })
+        });
+        // Into the result itself: moving 84 bytes there from a local array is a memcpy.
+        if let Ok(params) = &mut parsed {
+            idx::copy(&mut params.dmem_desc, &bytes[..84]);
+        }
+        parsed
     }
 }
 
@@ -720,17 +719,6 @@ fn dma_transfer_ga102(
         };
     }
     wait_dmatrf(io, regs, true, max_polls, delay_us)
-}
-
-/// Starts a Falcon CPU matching `kflcnStartCpu_TU102` (`CPUCTL_ALIAS` when `ALIAS_EN` set).
-pub fn start_falcon_cpu_tu102(io: &mut impl RegisterIo, regs: FalconRegs) -> Result<(), NvStatus> {
-    let cpuctl = io.read32(regs.reg_base + flcn_off::CPUCTL)?;
-    let reg = if (cpuctl & flcn_off::CPUCTL_ALIAS_EN) != 0 {
-        regs.reg_base + flcn_off::CPUCTL_ALIAS
-    } else {
-        regs.reg_base + flcn_off::CPUCTL
-    };
-    io.write32(reg, flcn_off::CPUCTL_STARTCPU)
 }
 
 /// Polls `CPUCTL` bit 4 (`HALTED`) until set (`kflcnWaitForHalt`).
@@ -1063,7 +1051,7 @@ pub fn execute_hs_falcon_ga102(
         io.write32(regs.reg_base + flcn_off::BOOTVEC, params.imem_va)?;
         io.write32(regs.reg_base + flcn_off::MAILBOX0, params.mailbox0_in)?;
         io.write32(regs.reg_base + flcn_off::MAILBOX1, params.mailbox1_in)?;
-        start_falcon_cpu_tu102(io, regs)?;
+        falcon_cpu::start(io, regs.reg_base)?;
         wait_falcon_halt(io, regs, params.max_poll_iters, &mut delay_us)
     })();
     if let Err(err) = exec_res {
@@ -1143,7 +1131,7 @@ fn execute_core_resume_ga102_inner<I: RegisterIo>(
     }
     let resume_res: Result<(), NvStatus> = (|| {
         program_boot_args(io)?;
-        start_falcon_cpu_tu102(io, sec2)?;
+        falcon_cpu::start(io, sec2.reg_base)?;
         let mut reloaded = false;
         for _ in 0..400_000u32 {
             let s14 = io.read32(NV_PGC6_BSI_SECURE_SCRATCH_14)?;
@@ -1405,7 +1393,7 @@ pub fn handle_exec_hs_binary_ga102(
             flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
         )?;
         io.write32(gsp.reg_base + flcn_off::BOOTVEC, params.ucode_imem_va)?;
-        start_falcon_cpu_tu102(io, gsp)?;
+        falcon_cpu::start(io, gsp.reg_base)?;
         wait_falcon_halt(io, gsp, 200_000, &mut delay_us)
     })();
     if let Err(err) = exec_res {
@@ -1587,7 +1575,7 @@ pub fn handle_exec_generic_bootloader_ga102(
             flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
         )?;
         cpu_started = true;
-        start_falcon_cpu_tu102(io, gsp)?;
+        falcon_cpu::start(io, gsp.reg_base)?;
         wait_falcon_halt(io, gsp, 200_000, &mut delay_us)?;
         Ok(())
     })();
@@ -2242,12 +2230,13 @@ mod tests {
             FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
             0x8000_0000,
         );
-        let mut bl_buf = [0u8; 112];
+        let mut bl_buf: [u8; 112] = core::array::from_fn(|i| i as u8 + 1);
         idx::put_u32(&mut bl_buf, 32, 4); // ctxDma = 4
         idx::put_u32(&mut bl_buf, 84, 84); // dmemDescSize
         idx::put_u32(&mut bl_buf, 88, 2); // ADDR_FBMEM
         idx::put_u32(&mut bl_buf, 92, 1); // UNCACHED
         let bl_params = GspLoadExecGenericBootloaderParams::parse(&bl_buf).unwrap();
+        assert_eq!(bl_params.dmem_desc[..], bl_buf[..84]);
         let bl_desc = GenericBlDesc {
             bl_start_tag: 0xfd,
             bl_dmem_desc_load_off: 0,

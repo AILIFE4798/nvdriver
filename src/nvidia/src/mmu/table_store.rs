@@ -121,11 +121,11 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
         }
         self.state = State::Closing;
         self.dma.release_all()?;
-        self.nodes.fill(None);
+        super::fill_slice(&mut self.nodes, None);
         self.root = None;
-        self.edits.fill(None);
+        super::fill_slice(&mut self.edits, None);
         self.attempted = 0;
-        self.new_nodes.fill(false);
+        super::fill_slice(&mut self.new_nodes, false);
         self.state = State::Uninitialized;
         Ok(())
     }
@@ -200,7 +200,7 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
         match self.allocate_node(0, 0) {
             Ok(i) => {
                 self.root = Some(i);
-                self.new_nodes.fill(false);
+                super::fill_slice(&mut self.new_nodes, false);
                 self.state = State::Editable;
                 Ok(())
             }
@@ -232,14 +232,12 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
     fn read_word(&mut self, h: Handle, offset: u64) -> Result<u64, Error> {
         let mut b = [0u8; 8];
         self.dma.read_cpu(h, offset, &mut b)?;
-        Ok(u64::from_le_bytes(b))
+        Ok(crate::le::idx::u64(&b, 0))
     }
     fn store_word(&mut self, e: Edit, restore: bool) -> Result<(), Error> {
-        self.dma.write_cpu(
-            e.handle,
-            e.offset,
-            &if restore { e.old } else { e.new }.to_le_bytes(),
-        )?;
+        let mut buf = [0u8; 8];
+        crate::le::idx::put_u64(&mut buf, 0, if restore { e.old } else { e.new });
+        self.dma.write_cpu(e.handle, e.offset, &buf)?;
         Ok(())
     }
     #[inline(never)]
@@ -373,9 +371,9 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
             LeafChange::Unmap => 0,
             LeafChange::Sparse => 8,
         };
-        self.edits.fill(None);
+        super::fill_slice(&mut self.edits, None);
         self.attempted = 0;
-        self.new_nodes.fill(false);
+        super::fill_slice(&mut self.new_nodes, false);
         let operation = (|| {
             let mut path = [0; 5];
             // Written in place: an array returned by value would be moved
@@ -418,9 +416,9 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
         })();
         match operation {
             Ok(()) => {
-                self.edits.fill(None);
+                super::fill_slice(&mut self.edits, None);
                 self.attempted = 0;
-                self.new_nodes.fill(false);
+                super::fill_slice(&mut self.new_nodes, false);
                 Ok(())
             }
             Err(e) => {
@@ -454,7 +452,7 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
                 self.new_nodes[i] = false;
             }
         }
-        self.edits.fill(None);
+        super::fill_slice(&mut self.edits, None);
         self.state = if self.root.is_some_and(|i| self.nodes[i].is_some()) {
             State::Editable
         } else {
@@ -963,6 +961,7 @@ mod tests {
 
         tree.nodes[leaf].as_mut().unwrap().handle = original;
         tree.drain().unwrap();
+        other.drain().unwrap();
     }
 
     #[test]
@@ -1001,6 +1000,36 @@ mod tests {
         other_pins.pins[foreign_idx] = Some(foreign);
         failure.pins.pins[last] = Some(original);
         assert!(other.thaw(other_pins).is_ok());
+        assert!(table.thaw(failure.pins).is_ok());
+        assert_eq!(table.state(), State::Editable);
+        table.drain().unwrap();
+        other.drain().unwrap();
+    }
+
+    #[test]
+    fn freeze_partial_pin_failure_retains_the_taken_pins_for_thaw() {
+        let (mut table, _) = new::<5>();
+        table.initialize().unwrap();
+        table.map_4k(0, pte()).unwrap();
+        let leaf = table.nodes.iter().rposition(|n| n.is_some()).unwrap();
+        let original = table.nodes[leaf].as_ref().unwrap().handle;
+
+        let (mut other, _) = new::<5>();
+        other.initialize().unwrap();
+        let foreign = other.nodes.iter().find_map(|n| n.as_ref()).unwrap().handle;
+        table.nodes[leaf].as_mut().unwrap().handle = foreign;
+
+        // Pin the leaf foreign so freeze fails after the upper pins were taken.
+        let failure = match table.freeze() {
+            Ok(_) => panic!("freeze must fail"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(failure.error, Error::Dma(_)));
+        assert_eq!(table.state(), State::Frozen);
+
+        // Restore the leaf handle and thaw the partial set: the taken pins are
+        // released and the table is editable again.
+        table.nodes[leaf].as_mut().unwrap().handle = original;
         assert!(table.thaw(failure.pins).is_ok());
         assert_eq!(table.state(), State::Editable);
         table.drain().unwrap();

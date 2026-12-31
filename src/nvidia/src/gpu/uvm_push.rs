@@ -1,5 +1,5 @@
-//! The methods stock nvidia-uvm pushes on a copy-engine channel of an Ada GPU (managed plan S2 step A2), as pure
-//! encoders for the UVM kernel channel of step B: nothing in the driver calls them yet.
+//! The methods stock nvidia-uvm pushes on a copy-engine channel of an Ada GPU (managed plan S2 step A2), and the CE
+//! ones also as it pushes them on a Turing GPU, as pure encoders for the UVM kernel channel of step B (`uvm_kchan`).
 //!
 //! Stock (open-gpu-kernel-modules 620.73.04, kernel-open/nvidia-uvm; file:line citations are to that tree). An AD10x
 //! GPU reports CE class AMPERE_DMA_COPY_B (0xC7B5) and host class AMPERE_CHANNEL_GPFIFO_A (0xC56F); uvm_hal.c's
@@ -8,6 +8,9 @@
 //! - CE: `init`, `semaphore_release`, `offset_out`, `offset_in_out`, `memcopy`, `memset_1/4/8` from TURING_DMA_COPY_A
 //!   (uvm_turing_ce.c), `phys_mode` from AMPERE_DMA_COPY_A (`uvm_hal_ampere_ce_phys_mode`, uvm_ampere_ce.c:85-111),
 //!   `plc_mode` from AMPERE_DMA_COPY_B (`uvm_hal_ampere_ce_plc_mode_c7b5`, uvm_ampere_ce.c:113-116: DISABLE_PLC);
+//!   a TU10x GPU reports TURING_DMA_COPY_A (0xC5B5), whose own `phys_mode` pushes the same methods and whose
+//!   `plc_mode` is 0 (`uvm_hal_turing_ce_plc_mode`, uvm_turing_ce.c:199-203; in 580.178.04 the Maxwell row's,
+//!   uvm_maxwell_ce.c:207-211): [`Push::new`] takes the CE class for that one difference;
 //! - host: `wait_for_idle`, `membar_sys/gpu`, `noop`, `semaphore_release/acquire`, `set_gpfifo_entry/noop`,
 //!   `replay_faults`, `cancel_faults_global`, `cancel_faults_va` from TURING_CHANNEL_GPFIFO_A (uvm_turing_host.c),
 //!   `tlb_invalidate_all/va` from AMPERE_CHANNEL_GPFIFO_A (uvm_ampere_host.c:209-372).
@@ -164,6 +167,18 @@ pub mod ce {
     pub const LAUNCH_DMA_DST_TYPE_PHYSICAL: u32 = 1 << 13;
     pub const LAUNCH_DMA_FLUSH_TYPE_GL: u32 = 1 << 25;
     pub const LAUNCH_DMA_DISABLE_PLC: u32 = 1 << 26;
+    pub const TURING_DMA_COPY_A: u32 = 0xc5b5;
+    pub const AMPERE_DMA_COPY_B: u32 = 0xc7b5;
+
+    /// `ce_hal->plc_mode()` of a GPU with CE class `class`: 0 up to AMPERE_DMA_COPY_A, DISABLE_PLC from
+    /// AMPERE_DMA_COPY_B on (the rows of `ce_table`, uvm_hal.c, inherit it from their parent class).
+    pub const fn plc_mode(class: u32) -> u32 {
+        if class >= AMPERE_DMA_COPY_B {
+            LAUNCH_DMA_DISABLE_PLC
+        } else {
+            0
+        }
+    }
     /// SET_REMAP_COMPONENTS (clc5b5.h:159-206): DST_X 2:0 and DST_Y 6:4 (CONST_A 4, CONST_B 5), COMPONENT_SIZE 17:16
     /// (ONE 0, FOUR 3), NUM_DST_COMPONENTS 25:24 (ONE 0, TWO 1).
     pub const REMAP_DST_X_CONST_A: u32 = 4;
@@ -317,16 +332,20 @@ pub struct Push<S: Sink> {
     next: u32,
     limit: u32,
     flags: u8,
+    /// `ce_hal->plc_mode()` of the channel's GPU, a LAUNCH_DMA field.
+    plc_mode: u32,
 }
 
 impl<S: Sink> Push<S> {
-    /// An empty push of at most `limit` dwords, no flag set (`uvm_push_begin` starts with a zeroed push).
-    pub const fn new(sink: S, limit: u32) -> Self {
+    /// An empty push of at most `limit` dwords, no flag set (`uvm_push_begin` starts with a zeroed push), on a channel
+    /// of a GPU with CE class `ce_class` (`rm_info.ceClass`).
+    pub const fn new(sink: S, limit: u32, ce_class: u32) -> Self {
         Self {
             sink,
             next: 0,
             limit,
             flags: 0,
+            plc_mode: ce::plc_mode(ce_class),
         }
     }
 
@@ -434,7 +453,7 @@ impl<S: Sink> Push<S> {
     }
 
     /// `uvm_hal_turing_ce_semaphore_release` (uvm_turing_ce.c:61-81): the semaphore's address and payload, then a
-    /// LAUNCH_DMA without data releasing a one-word semaphore, flushed as the push membar says, DISABLE_PLC.
+    /// LAUNCH_DMA without data releasing a one-word semaphore, flushed as the push membar says, and the PLC mode.
     pub fn ce_semaphore_release(&mut self, gpu_va: u64, payload: u32) -> Result<()> {
         if (gpu_va >> 32) > u64::from(ce::UPPER_MAX) {
             return Err(PushError::Invalid);
@@ -448,7 +467,7 @@ impl<S: Sink> Push<S> {
             let launch = p.flush_value()
                 | ce::LAUNCH_DMA_DATA_TRANSFER_TYPE_NONE
                 | ce::LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD
-                | ce::LAUNCH_DMA_DISABLE_PLC;
+                | p.plc_mode;
             p.methods(SUBCHANNEL_CE, ce::LAUNCH_DMA, &[launch])
         })
     }
@@ -537,7 +556,7 @@ impl<S: Sink> Push<S> {
     }
 
     /// `uvm_hal_turing_ce_memcopy` (uvm_turing_ce.c:230-291) with Ada's ops: no copy type, no source patch
-    /// (`uvm_hal_ce_memcopy_patch_src_stub`), Ampere's physical modes, DISABLE_PLC; pipelined if the push says so;
+    /// (`uvm_hal_ce_memcopy_patch_src_stub`), Ampere's physical modes, the PLC mode; pipelined if the push says so;
     /// copies of at most 0xFFFFFFFF bytes each, the later ones pipelined, the last one flushed as the push membar
     /// says. A size 0 still pushes one copy of 0 bytes, as stock's do-while does.
     pub fn memcopy(&mut self, dst: Address, src: Address, size: u64) -> Result<()> {
@@ -564,7 +583,7 @@ impl<S: Sink> Push<S> {
                         | ce::LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH
                         | flush
                         | launch_type
-                        | ce::LAUNCH_DMA_DISABLE_PLC
+                        | p.plc_mode
                         | pipelined],
                 )?;
                 pipelined = ce::LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED;
@@ -580,7 +599,7 @@ impl<S: Sink> Push<S> {
 
     /// `memset_common` (uvm_turing_ce.c:323-373) for `elements` elements of `element_size` bytes:
     /// `turing_memset_push_phys_mode` (:314-321) for a physical destination, then memsets of at most 0xFFFFFFFF
-    /// elements, REMAP_ENABLE, DISABLE_PLC, the first one pipelined if the push says so and the later ones not, the
+    /// elements, REMAP_ENABLE, the PLC mode, the first one pipelined if the push says so and the later ones not, the
     /// last one flushed as the push membar says.
     fn memset_common(&mut self, dst: Address, elements: u64, element_size: u64) -> Result<()> {
         let dst_type = match dst {
@@ -613,7 +632,7 @@ impl<S: Sink> Push<S> {
                     | ce::LAUNCH_DMA_REMAP_ENABLE
                     | flush
                     | dst_type
-                    | ce::LAUNCH_DMA_DISABLE_PLC
+                    | self.plc_mode
                     | pipelined],
             )?;
             d = d.wrapping_add(this.wrapping_mul(element_size));
@@ -714,12 +733,14 @@ impl<S: Sink> Push<S> {
 
     /// `uvm_hal_wfi_membar` (uvm_hal.h:825-830) through `uvm_hal_membar` (:811-823).
     fn wfi_membar(&mut self, membar: Membar) -> Result<()> {
-        self.methods(SUBCHANNEL_HOST, host::WFI, &[0])?;
-        match membar {
-            Membar::Sys => self.membar(0),
-            Membar::Gpu => self.membar(host::MEM_OP_C_MEMBAR_TYPE_MEMBAR),
-            Membar::None => Ok(()),
-        }
+        self.atomic(|p| {
+            p.methods(SUBCHANNEL_HOST, host::WFI, &[0])?;
+            match membar {
+                Membar::Sys => p.membar(0),
+                Membar::Gpu => p.membar(host::MEM_OP_C_MEMBAR_TYPE_MEMBAR),
+                Membar::None => Ok(()),
+            }
+        })
     }
 
     /// `uvm_hal_turing_host_noop` (uvm_turing_host.c:58-78): `size` bytes (a multiple of 4) of NOPs, each a
@@ -985,6 +1006,99 @@ impl<S: Sink> Push<S> {
                     host::MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE_TARGETED | pdb_hi,
                 ],
             )
+        })
+    }
+}
+
+// ---- TLB invalidation helpers and 2 MiB PDE0 merge encoder ----
+
+/// Page-table invalidation depth for [`Map2M`]: `0`, `TLB_INVALIDATE_PAGE_TABLE_LEVEL` UP_TO_PDE3 (every level of
+/// the 4-level Turing/Ampere/Ada tree, `uvm_ampere_host.c:234-237`), the depth stock's page-tree teardown passes
+/// (`uvm_mmu.c:1225`).
+///
+/// stock divergence SD-4855: stock's per-VA merge invalidation (`tlb_batch_flush_invalidate_per_va`,
+/// `uvm_tlb_batch.c:47-78`) passes `page_table_depth(max_page_size)` (`page_table_depth_ampere`,
+/// `uvm_ampere_mmu.c:39-48`: depth `3`, UP_TO_PDE0, for 2 MiB). Because PDE caches covering the specified VA range
+/// are invalidated from `depth` down (`uvm_hal.h:118-144`), depth `0` also flushes any stale upper directory entry
+/// above the 2 MiB window; if an upper directory was linked without yet being invalidated (for instance after an
+/// earlier OOM below it), depth `3` could leave the GPU faulting on the window without end.
+pub const INVALIDATE_DEPTH: u32 = 0;
+
+/// Size and alignment of a 2 MiB UVM VA window (PDE0 slot).
+pub const WINDOW_2M: u64 = 2 << 20;
+
+/// The PDB a targeted TLB invalidate names: the page tree's root page and its true aperture ([`Aperture::Vid`] when
+/// in video memory, [`Aperture::Sys`] when in coherent system memory, matching `SET_PAGE_DIRECTORY` and stock
+/// `uvm_page_tree_pdb_address`, `uvm_mmu.h:474-480`). `None`: no root (`0`), or one the MEM_OP cannot name (not 4 KiB
+/// aligned or past its 59 address bits, [`Push::tlb_invalidate_all`]).
+pub const fn invalidate_pdb(root: u64, aperture: Aperture) -> Option<Phys> {
+    if root == 0 || !pdb_ok(root) {
+        return None;
+    }
+    Some(Phys {
+        address: root,
+        aperture,
+    })
+}
+
+/// GPU-side merge of one PDE0 slot from a 4 KiB/64 KiB table into a 2 MiB leaf PTE, modeled on 580.178.04
+/// `block_gpu_map_to_2m` + `block_gpu_pte_merge_2m` (`uvm_va_block.c:6681-6807`):
+/// optional `wfi_membar(Gpu)` after a preceding copy, `memset_8(slot, 0, 16)`, `wfi_membar(slot_membar)`,
+/// targeted 2 MiB TLB invalidate (`MEMBAR_NONE`), `memset_8(slot, pte, 8)`, `wfi_membar(slot_membar)`,
+/// targeted 2 MiB TLB invalidate (`MEMBAR_NONE`).
+///
+/// Limits:
+/// - **MAP only:** the second TLB invalidate always uses [`Membar::None`] (matching `block_pte_op_membar` for MAP;
+///   REVOKE requires a non-empty membar and must not use `Map2M`).
+/// - **Video-memory copy barrier (`after_copy`):** when `after_copy` is `true`, the preceding copy must target video
+///   memory because `wfi_membar(Membar::Gpu)` orders GPU-local writes only (a copy into sysmem would require
+///   [`Membar::Sys`]). Combining the copy barrier and PDE0 merge in one push is recorded under
+///   stock divergence SD-4855.
+/// - **Valid leaf PTE required:** `pte` must have VALID (bit 0) set (matching stock's `new_prot != UVM_PROT_NONE`
+///   assertion); otherwise [`Map2M::encode`] returns [`PushError::Invalid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Map2M {
+    pub pdb: Phys,
+    pub window: u64,
+    pub slot: Phys,
+    pub pte: u64,
+}
+
+impl Map2M {
+    pub fn encode<S: Sink>(&self, p: &mut Push<S>, after_copy: bool) -> Result<()> {
+        let pdb = invalidate_pdb(self.pdb.address, self.pdb.aperture).ok_or(PushError::Invalid)?;
+        if !is_aligned(self.window, WINDOW_2M)
+            || self.slot.address == 0
+            || !is_aligned(self.slot.address, 16)
+            || !ce_range_ok(self.slot.address, 16)
+            || self.pte & 1 == 0
+        {
+            return Err(PushError::Invalid);
+        }
+        let slot_membar = match self.slot.aperture {
+            Aperture::Vid => Membar::Gpu,
+            Aperture::Sys => Membar::Sys,
+        };
+        let slot_addr = Address::Physical(self.slot.aperture, self.slot.address);
+        p.atomic(|p| {
+            if after_copy {
+                p.wfi_membar(Membar::Gpu)?;
+            }
+            for (value, bytes) in [(0, 16), (self.pte, 8)] {
+                p.set_flag(flag::CE_NEXT_PIPELINED);
+                p.set_membar(Membar::None);
+                p.memset_8(slot_addr, value, bytes)?;
+                p.wfi_membar(slot_membar)?;
+                p.tlb_invalidate_va(
+                    pdb,
+                    INVALIDATE_DEPTH,
+                    self.window,
+                    WINDOW_2M,
+                    WINDOW_2M,
+                    Membar::None,
+                )?;
+            }
+            Ok(())
         })
     }
 }

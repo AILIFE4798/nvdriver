@@ -15,7 +15,7 @@ Trust model: the checkout and its owner are trusted, as for any `sudo python3` r
 The guest and other local users are not: the checkout is exported read-only, every run writes only
 into its own fresh 0700 directory, and the generated init loads only the module copies this tool staged and hashed
 (a guest script may still name the live kernel-open/nvidia_rs.ko, which is digested before and after the run; the
-stock arm's drm.ko is read from the host /usr export and the helper modules are not hashed).
+stock arm's helper modules—including drm.ko when built as a module—are staged from the host and not hashed).
 Anything only a hostile owner of the checkout can do is out of scope.
 """
 from __future__ import annotations
@@ -31,6 +31,7 @@ import json
 import lzma
 import math
 import os
+import posixpath
 import re
 import secrets
 import select
@@ -45,9 +46,15 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+try:
+    from evidence_json import loads as load_evidence
+finally:
+    sys.path.pop(0)
+
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
 INITRAMFS = OUT / "initramfs.cpio.gz"
@@ -68,13 +75,15 @@ KMODS_ORDER = [
     ("9p", "kernel/fs/9p/9p.ko", True),
 ]
 
-# Stock `nvidia.ko` (580.x) links against the kernel's ECDH helpers for its SPDM/confidential
-# computing code (`crypto_ecdh_shared_secret`, `ecc_*`). Distribution kernels such as Ubuntu's
-# build them as modules, so the stock arm stages them (when not built in) ahead of nvidia.ko.
+# Stock `nvidia.ko` (580.x+) links against the kernel's ECDH helpers for its SPDM/confidential
+# computing code (`crypto_ecdh_shared_secret`, `ecc_*`), and against `drm` (`drm_gem_object_free`).
+# Distribution kernels build them as (often compressed: `.ko.xz`/`.ko.zst`/`.ko.gz`) modules, so the
+# stock arm stages and decompresses them (when not built in) ahead of nvidia.ko.
 STOCK_KMODS = [
     ("ecc", "kernel/crypto/ecc.ko"),
     ("ecdh_generic", "kernel/crypto/ecdh_generic.ko"),
 ]
+STOCK_DRM_KMOD = ("drm", "kernel/drivers/gpu/drm/drm.ko")
 
 def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
     """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
@@ -87,6 +96,49 @@ def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
 
 # The guest command used when --cmd is not given: the default parity suite, which loads UVM.
 DEFAULT_GUEST_CMD = '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
+DEFAULT_GUEST_ARTIFACTS = (
+    "target/hardware-hello/cuda-parity-suite",
+    "target/hardware-hello/native_hello.sm70.cubin",
+)
+
+
+def guest_cmd_runs_nothing(cmd: str) -> bool:
+    """Whether `cmd` holds only blank lines, line continuations and shell comments, as the shell reads them. The
+    guest script reads `$?` right after the command, so such a command leaves the status of the marker before it
+    (0) and the run would pass untested."""
+    pos = 0
+    while pos < len(cmd):
+        if cmd[pos] in " \t\n":
+            pos += 1
+        elif cmd.startswith("\\\n", pos) or cmd[pos:] == "\\":
+            # A continuation outside a comment joins the lines and adds nothing; a backslash that ends the
+            # command joins it to the blank line the script keeps after it, so alone it is no command either.
+            pos += 2
+        elif cmd[pos] == "#":  # a comment ends at "\n" only: a backslash or a carriage return in it changes nothing
+            end = cmd.find("\n", pos)
+            pos = len(cmd) if end < 0 else end
+        else:
+            return False
+    return True
+
+
+# Where the guest's initramfs holds the modules it loads: the drivers under test and the helpers staged for them.
+GUEST_KMODS_DIR = "/kmods"
+
+
+def extra_blk_mounts(specs: Sequence[str]) -> List[Tuple[str, str]]:
+    """(source, guest mountpoint) of each --extra-blk DEV[:MOUNTPOINT], in attach order. The default mountpoints
+    are distinct: two disks both at /mnt/extra would hide each other."""
+    return [(dev, mp or f"/mnt/extra{i}") for i, (dev, _, mp) in enumerate(s.partition(":") for s in specs)]
+
+
+def guest_mount_hides_kmods(dest: str) -> bool:
+    """Whether a guest mount at `dest` covers `GUEST_KMODS_DIR`: `dest` is that directory, above it or below it.
+    The guest mounts before it loads the driver, so such a mount ends the run at `insmod`, after the GPU was
+    detached on the host. Judged by name (the guest's init runs in `/`), which is what the runner can know before
+    the guest exists; a ".." after one of the guest's symlinks is therefore refused when in doubt."""
+    path = "/" + posixpath.normpath(posixpath.join("/", dest)).lstrip("/")  # normpath keeps a leading "//"
+    return path == "/" or path == GUEST_KMODS_DIR or path.startswith(GUEST_KMODS_DIR + "/")
 
 
 def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = None, trusted_owner: bool = False) -> Path:
@@ -122,21 +174,54 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = 
                 subprocess.run(tools[src.suffix], stdin=in_f, stdout=out_f, check=True, timeout=30)
     return dst
 
-def stage_rom(src: str, dst: Path) -> str:
-    """Copy the ROM file named by --romfile into the private run directory (one open, checked on the fd, bytes
-    read from the fd) and return the SHA-256 of the copy. QEMU is given the copy, never the original path."""
+def rom_size_problem(size: int, *, max_size: Optional[int] = None, reject_empty: bool = False) -> Optional[str]:
+    """The one size policy a ROM image has to satisfy: not empty, where empty is refused, and no larger than
+    `max_size`. Returns the phrase to drop into the caller's own message, or None when the size is usable.
+    Only these two conditions are refused, so an image swapped inside both bounds is accepted: that is why
+    both callers report the digest of the bytes they actually got rather than a promise about the file."""
+
+    if reject_empty and size == 0:
+        return "is empty, there is no ROM image to serve"
+    if max_size is not None and size > max_size:
+        return (f"{size} bytes exceeds the {max_size}-byte guest _ROM cache; the image is refused "
+                "rather than truncated")
+    return None
+
+
+def stage_rom(src: str, dst: Path, label: str = "--romfile", *, max_size: Optional[int] = None,
+              reject_empty: bool = False) -> str:
+    """Copy the ROM file named by --romfile/--acpi-rom into the private run directory (one open, checked on the fd,
+    bytes read from the fd) and return the SHA-256 of the copy. QEMU is given the copy, never the original path.
+
+    `max_size` bounds the read itself to `max_size + 1` bytes taken off the opened fd and `reject_empty` refuses
+    0 bytes, so what the file is *while it is copied* decides, not the size `acpi_rom_refusal()` measured a moment
+    earlier: an image that grew past the cap or turned empty after preflight is refused before any digest is
+    published, and the refused copy is removed instead of being left for a later run. A swap that stays inside
+    both bounds is not refused - there is no preflight digest here to compare against - so what the function
+    guarantees is that the returned digest describes the bytes that were actually staged. Both limits are unset
+    for --romfile, which has no size limit and keeps streaming the whole file."""
     try:
         fd = os.open(src, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as exc:
-        raise ValueError(f"--romfile {src}: cannot open ({exc.strerror})") from exc
+        raise ValueError(f"{label} {src}: cannot open ({exc.strerror})") from exc
     with os.fdopen(fd, "rb") as in_f:
         if not stat.S_ISREG(os.fstat(in_f.fileno()).st_mode):
-            raise ValueError(f"--romfile {src}: must be a regular file")
+            raise ValueError(f"{label} {src}: must be a regular file")
         digest = hashlib.sha256()
+        size = 0
+        cap = None if max_size is None else max_size + 1
         with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as out_f:
-            for chunk in iter(lambda: in_f.read(1 << 20), b""):
+            while cap is None or size < cap:
+                chunk = in_f.read(1 << 20 if cap is None else min(1 << 20, cap - size))
+                if not chunk:
+                    break
                 digest.update(chunk)
                 out_f.write(chunk)
+                size += len(chunk)
+        problem = rom_size_problem(size, max_size=max_size, reject_empty=reject_empty)
+        if problem:  # nothing published: no digest, and no half copy a later run could mistake for the image
+            dst.unlink(missing_ok=True)
+            raise ValueError(f"{label} {src}: {problem}")
     return digest.hexdigest()
 
 def _present(dir_fd: int, name: str) -> bool:
@@ -195,7 +280,8 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
     The source directory (the override, else dkms then target/stock-580-kmods) is opened once and every
     module is opened relative to that fd with O_NOFOLLOW. nvidia.ko is required. nvidia-uvm.ko is required
     for an automatically selected source and whenever `require_uvm`; an explicitly chosen directory may lack
-    it otherwise, and the record then says `uvm_loaded: false`. A missing directory moves on to the next
+    it otherwise, and the record then says `uvm_staged: false, uvm_loaded: false` (when staged, `uvm_loaded`
+    stays None until the guest emits `NV_RS_VFIO_UVM_LOADED`). A missing directory moves on to the next
     default source; any other error opening it is reported, not skipped.
     Returns the report record: source kind, directory, per-module SHA-256 of the staged bytes, version."""
     default = [Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"]
@@ -224,17 +310,25 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
             for name, fname in found.items():
                 if fname is not None:
                     ko = stage_kmod(Path(fname), dst_dir, name, dir_fd=dfd, trusted_owner=bool(override))
-                    mods[ko.name] = file_sha256(str(ko))
+                    digest = file_sha256(str(ko))
+                    if digest is None:
+                        raise ValueError(f"{ko}: cannot hash staged stock module")
+                    mods[ko.name] = digest
         finally:
             os.close(dfd)
+        uvm_staged = "nvidia-uvm.ko" in mods
         return {"source": "override" if override else "default", "dir": str(d), "modules": mods,
-                "uvm_loaded": "nvidia-uvm.ko" in mods,
+                "uvm_staged": uvm_staged,
+                "uvm_loaded": False if not uvm_staged else None,
                 "version": module_version(dst_dir / "nvidia.ko")}
     raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
 
+# nvidia_rs imports from this module, and insmod resolves no dependencies: the guest loads it first.
+RUST_HELPER_KO = "nvidia_rs_dma_retention.ko"
+
 def stage_rust_module(dst_dir: Path, src_dir: Optional[Path] = None) -> Dict[str, str]:
-    """Copy kernel-open/nvidia_rs.ko (opened O_NOFOLLOW, regular file) into `dst_dir`; the generated init
-    loads only that copy (a guest script may name the live file: it is digested in `ignored_inputs`). A missing module is refused here, before the lock and any unbind. Returns {path, sha256}."""
+    """Copy kernel-open/nvidia_rs.ko and its helper module (opened O_NOFOLLOW, regular files) into `dst_dir`; the generated init
+    loads only those copies (a guest script may name the live files: they are digested in `ignored_inputs`). A missing module is refused here, before the lock and any unbind. Returns {path, sha256, helper_sha256}."""
     src_dir = src_dir or ROOT / "kernel-open"
     try:
         dfd = os.open(src_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -243,9 +337,11 @@ def stage_rust_module(dst_dir: Path, src_dir: Optional[Path] = None) -> Dict[str
     try:
         dst_dir.mkdir(parents=True, exist_ok=True)
         ko = stage_kmod(Path("nvidia_rs.ko"), dst_dir, "nvidia_rs", dir_fd=dfd)
+        helper = stage_kmod(Path(RUST_HELPER_KO), dst_dir, Path(RUST_HELPER_KO).stem, dir_fd=dfd)
     finally:
         os.close(dfd)
-    return {"path": str(src_dir / "nvidia_rs.ko"), "sha256": file_sha256(str(ko))}
+    return {"path": str(src_dir / "nvidia_rs.ko"), "sha256": file_sha256(str(ko)),
+            "helper_sha256": file_sha256(str(helper))}
 
 def check_clean_unload(out: str, driver: str) -> bool:
     """Verify clean driver teardown for pre-GSP (GV100/Maxwell/Pascal) and GSP-RM GPUs."""
@@ -256,6 +352,20 @@ def check_clean_unload(out: str, driver: str) -> bool:
 # writes) inherits them, so the lock lasts as long as a step stuck in the kernel does.
 HOST_STEP_FDS: List[int] = []
 HOST_STEP_KILL_WAIT_S = 5.0
+HOST_STEP_STDERR_MAX = 500
+
+
+class HostStepError(subprocess.CalledProcessError):
+    """CalledProcessError whose string form keeps a bounded stderr excerpt so reports do not lose it."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        err = _as_text(self.stderr).strip()
+        if not err:
+            return base
+        if len(err) > HOST_STEP_STDERR_MAX:
+            err = err[:HOST_STEP_STDERR_MAX] + "..."
+        return f"{base} (stderr: {err})"
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) -> subprocess.CompletedProcess:
@@ -276,9 +386,13 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
         except subprocess.TimeoutExpired:
             raise HostStepStuck(proc.pid, cmd, group_members(proc.pid)) from exc
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-    if check:
-        res.check_returncode()
+    if check and res.returncode:
+        raise HostStepError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
     return res
 
 
@@ -310,6 +424,107 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 
 
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+DEFAULT_VFIO_DRIVER = "vfio-pci"
+ALLOWED_VFIO_DRIVERS = (DEFAULT_VFIO_DRIVER, "nvidia_rs_vfio_pci")
+PCI_ID_PROPERTIES = ("device-id", "sub-vendor-id", "sub-device-id")
+
+
+def validate_vfio_driver(driver: str) -> str:
+    """Validate a Linux PCI VFIO driver name against the explicit VFIO allowlist."""
+    if not isinstance(driver, str) or driver not in ALLOWED_VFIO_DRIVERS:
+        allowed = ", ".join(ALLOWED_VFIO_DRIVERS)
+        raise ValueError(f"invalid VFIO driver name {driver!r}: must be one of {allowed}")
+    return driver
+
+
+def validate_machine_uuid(value: str) -> str:
+    """Validate and normalize a QEMU `-uuid` value to canonical lowercase hyphenated form."""
+    if not isinstance(value, str) or value.strip() != value:
+        raise ValueError(f"invalid machine UUID {value!r}")
+    try:
+        return str(uuid.UUID(value))
+    except ValueError as exc:
+        raise ValueError(f"invalid machine UUID {value!r}: {exc}") from exc
+
+
+def privileged_exists(path: Path) -> bool:
+    """Whether `path` exists and is non-empty."""
+    return subprocess.run(["test", "-s", str(path)], check=False).returncode == 0
+
+
+def host_kernel_image_candidates(kver: str, root: Path = Path("/")) -> Tuple[Path, ...]:
+    """Candidate host kernel images for `kver`, in preference order."""
+    return (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+
+
+def host_kernel_image(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
+    """The running kernel's image, in its module directory or in /boot; `root` and `exists` are injectable for tests."""
+    images = host_kernel_image_candidates(kver, root=root)
+    image = next((image for image in images if exists(image)), None)
+    if image is None:
+        raise FileNotFoundError(f"No kernel image for {kver}: none of {', '.join(map(str, images))}")
+    return image
+
+
+def _same_file_content(staged: Path, image: Path) -> bool:
+    """Return True iff `staged` and `image` have identical bytes."""
+    try:
+        if staged.stat().st_size != image.stat().st_size:
+            return False
+        with staged.open("rb") as left, image.open("rb") as right:
+            while True:
+                lb = left.read(65536)
+                rb = right.read(65536)
+                if lb != rb:
+                    return False
+                if not lb:
+                    return True
+    except OSError:
+        return False
+
+
+def guest_vmlinuz(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
+    """The host kernel's image staged for the guest, one per release, refreshed if the host image changes."""
+    staged = ROOT / f"target/vm/vmlinuz-{kver}"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    primary = (
+        host_kernel_image(kver)
+        if root == Path("/") and exists is privileged_exists
+        else host_kernel_image(kver, root=root, exists=exists)
+    )
+    staged_ok = staged.is_file() and staged.stat().st_size > 0
+    if staged_ok and _same_file_content(staged, primary):
+        return staged
+
+    with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
+        partial = Path(tmp) / staged.name
+
+        def _try_stage(image: Path) -> Exception | None:
+            partial.unlink(missing_ok=True)
+            try:
+                sh(f"cat {shlex.quote(str(image))} > {shlex.quote(str(partial))}")
+            except HostStepStuck:
+                raise
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError) as exc:
+                return exc
+            if partial.is_file() and partial.stat().st_size > 0:
+                partial.replace(staged)
+                return None
+            return RuntimeError(f"Staged kernel image for {kver} from {image} is empty")
+
+        last_err = _try_stage(primary)
+        if last_err is not None:
+            for alt in host_kernel_image_candidates(kver, root=root):
+                if alt == primary or not exists(alt):
+                    continue
+                if staged_ok and _same_file_content(staged, alt):
+                    return staged
+                last_err = _try_stage(alt)
+                if last_err is None:
+                    break
+        if last_err is not None:
+            raise last_err
+    return staged
 
 
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
@@ -394,8 +609,19 @@ def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = P
     return ordered
 
 
-def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
-    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
+def char_device(path: str | Path) -> Optional[int]:
+    """Device number of the character device at `path`, None when it is something else."""
+    info = os.stat(path)
+    return info.st_rdev if stat.S_ISCHR(info.st_mode) else None
+
+
+def find_nvidia_dev_holders(
+    proc_root: Path = Path("/proc"), node: Optional[str] = None
+) -> List[Tuple[int, str, str]]:
+    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open,
+    or only those holding the device of `node` open, for one GPU's own `/dev/nvidia<minor>`.
+    `node` is compared by device number: a node that was removed and made again leaves the name
+    `/dev/nvidia0 (deleted)` in the file table of a process that still has the first one open.
 
     Scans both `/proc/<pid>/fd` and live worker threads under `/proc/<pid>/task/<tid>/fd`
     so an exited thread-group leader (e.g. `pthread_exit()`) or unshared worker FD table
@@ -409,6 +635,14 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
         raise RuntimeError(
             f"Cannot scan {proc_root} for active /dev/nvidia* holders (not a directory)"
         )
+    device: Optional[int] = None
+    if node is not None:
+        try:
+            device = char_device(node)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot look at {node} ({exc})") from exc
+        if device is None:
+            raise RuntimeError(f"{node} is not a character device")
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -450,7 +684,20 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
                         f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
                         "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
                     ) from exc
-                if target.startswith("/dev/nvidia"):
+                if device is None:
+                    held = target.startswith("/dev/nvidia")
+                elif "/dev/" not in target:
+                    held = False  # not looked at: a file of a dead network or FUSE mount can hang or refuse
+                else:
+                    try:
+                        held = char_device(fd) == device
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Incomplete /dev/nvidia* holder scan: cannot look at {fd} ({exc})"
+                        ) from exc
+                if held:
                     if not comm:
                         try:
                             comm = (entry / "comm").read_text(errors="replace").strip()  # any byte may be in a name
@@ -476,7 +723,8 @@ def target_gpu_dev_nodes(
     and its DRM nodes from `/sys/bus/pci/devices/<bdf>/drm` and `/dev/dri/by-path/pci-<bdf>-*`,
     avoiding false rejections when another GPU on a multi-GPU host is busy. Shared control nodes
     (`/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm*`) are included only when `bdf` is
-    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop).
+    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop). When the minor
+    cannot be resolved, every `/dev/nvidia*` node is included instead.
     """
     nodes: list[str] = []
     seen: set[str] = set()
@@ -517,15 +765,16 @@ def target_gpu_dev_nodes(
         for p in sorted(by_path.glob(f"pci-{bdf}-*")):
             add_node(p)
 
-    # Include shared NVIDIA control/modeset nodes only when this is the sole NVIDIA GPU
-    # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
-    if len(gpu_dirs) == 1 and target_info is not None:
-        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
-            add_node(dev_root / shared)
-    elif not minor_found and not gpu_dirs and dev_root.exists():
-        # Procfs unavailable: fall back conservatively to all nvidia* nodes if no minor was resolved.
+    if not minor_found:
+        # Which /dev/nvidia<minor> is the target's is unknown (no procfs, no `information` or no minor in it):
+        # check every nvidia* node, so a client of the target is never missed. Another GPU's client refuses too.
         for p in sorted(dev_root.glob("nvidia*")):
             add_node(p)
+    elif len(gpu_dirs) == 1:
+        # Shared control/modeset nodes only when this is the sole NVIDIA GPU
+        # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
+        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
+            add_node(dev_root / shared)
 
     return nodes
 
@@ -659,6 +908,7 @@ def validate_vfio_targets(
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
     audio_bdfs: dict[str, str] | None = None,
+    vfio_driver: str = DEFAULT_VFIO_DRIVER,
 ) -> list[list[str]]:
     """Validate every requested GPU and its IOMMU group before mutating any driver binding.
 
@@ -667,6 +917,7 @@ def validate_vfio_targets(
     device/class, IOMMU group, sibling-vendor, and active-client checks, so a later invalid
     target never leaves an earlier GPU detached from its host driver.
     """
+    vfio_driver = validate_vfio_driver(vfio_driver)
     plans: list[list[str]] = []
     for bdf in bdfs:
         # Hard safety guard: verify target is an NVIDIA GPU before inspecting or touching sysfs.
@@ -709,11 +960,11 @@ def validate_vfio_targets(
                 )
             validate_nvidia_gpu_device(bdf, aud_bindable, sys_root=sys_root)
             aud_drv = bound_driver(aud, sys_root=sys_root)
-            if aud_drv not in (None, "vfio-pci"):
+            if aud_drv not in (None, vfio_driver):
                 raise RuntimeError(
                     f"refusing to unbind separately grouped audio {aud} from host driver "
                     f"'{aud_drv}' (active ALSA clients could hang unbind); bind {aud} to "
-                    "vfio-pci manually first or omit --pass-audio"
+                    f"{vfio_driver} manually first or omit --pass-audio"
                 )
             bindable.append(aud)
 
@@ -731,17 +982,21 @@ def validate_vfio_targets(
     return plans
 
 
+class HostOopsTaintError(RuntimeError):
+    """Raised when the host kernel reports the oops taint bit (128) or its taint file cannot be read."""
+
+
 def check_oops_taint(taint_file: Path, before: str, record: Optional[List[Dict[str, Any]]] = None) -> None:
     """Refuse further GPU work once the host kernel has oopsed (taint bit 128) or the taint cannot be read.
     `record` (the bindings already attempted) is named in the message; the report keeps it as well."""
     try:
         taint = int(taint_file.read_text().strip())
     except (OSError, ValueError) as exc:
-        raise RuntimeError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
+        raise HostOopsTaintError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
     if taint & 128:
         done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
-        raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
-                           f"devices already switched: {', '.join(done) or 'none'}")
+        raise HostOopsTaintError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
+                                 f"devices already switched: {', '.join(done) or 'none'}")
 
 
 def ensure_all_vfio_bound(
@@ -754,24 +1009,37 @@ def ensure_all_vfio_bound(
     expect_plans: Optional[List[List[str]]] = None,
     taint_file: Optional[Path] = None,
     audio_bdfs: dict[str, str] | None = None,
+    vfio_driver: str = DEFAULT_VFIO_DRIVER,
 ) -> None:
-    """Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
+    """Bind every validated same-slot member to `vfio_driver` so VFIO group ownership succeeds.
 
     The plans are rebuilt here, under the caller's locks; if they differ from `expect_plans` (the
     ones the lock set was derived from) nothing is touched. `flag` is read before every device: a
-    signal finishes the device being switched, then raises Interrupted, so no further GPU is unbound
-    or bound. `record` receives {bdf, before, after} per device (appended before the switch, `after`
-    filled when it ends), which the report publishes. Nothing is ever rebound to the old driver."""
-    plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs)
+    signal before PCI writes stops the switch at the next check, including after module loading.
+    Once PCI writes start, the current device is finished before the next device's signal check. A device
+    still bound to stock `nvidia` is rechecked for active clients immediately before its unbind, which
+    narrows but does not close the race: a client that opens `/dev/nvidia*` after that `fuser` recheck
+    and before the unbind write is still missed (`force_unbind` skips the recheck, as it skips the
+    validation scan); the signal flag and the host taint are read again after that
+    scan, so a cancel or an oops during it also blocks the write. `record` receives {bdf, before,
+    after} per device (appended before the switch, `after` filled when it ends), which the report
+    publishes. Nothing is ever rebound to the old driver."""
+    vfio_driver = validate_vfio_driver(vfio_driver)
+    q_driver = shlex.quote(vfio_driver)
+    plans = validate_vfio_targets(
+        bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs, vfio_driver=vfio_driver
+    )
     separate_audio = {aud for bdf, aud in (audio_bdfs or {}).items()
                       if not (sys_root / "bus/pci/devices" / bdf / "iommu_group/devices" / aud).exists()}
     if expect_plans is not None and plans != expect_plans:
         raise RuntimeError("the binding plan changed after the PCI locks were taken; nothing was unbound")
-    if not (sys_root / "bus/pci/drivers/vfio-pci").exists() and any(
-            bound_driver(d, sys_root=sys_root) != "vfio-pci" for plan in plans for d in plan):
+    if not (sys_root / "bus/pci/drivers" / vfio_driver).exists() and any(
+            bound_driver(d, sys_root=sys_root) != vfio_driver for plan in plans for d in plan):
         if taint_file is not None:  # validation ran since the caller's check: no module load after an oops
-            check_oops_taint(taint_file, "loading vfio-pci", record)
-        sh("modprobe vfio-pci")  # a failure here must leave every card on its host driver, so it comes before the first unbind
+            check_oops_taint(taint_file, f"loading {vfio_driver}", record)
+        if flag is not None:
+            flag.check()
+        sh(f"modprobe {q_driver}")  # a failure here must leave every card on its host driver, so it comes before the first unbind
     for bindable in plans:
         for dev in bindable:
             if flag is not None:
@@ -782,41 +1050,55 @@ def ensure_all_vfio_bound(
             entry = {"bdf": dev, "before": drv, "after": drv}
             if record is not None:
                 record.append(entry)
-            if drv == "vfio-pci":
+            if drv == vfio_driver:
                 continue
             try:
-                bind_entry = sys_root / "bus/pci/drivers/vfio-pci/bind"
+                bind_entry = sys_root / "bus/pci/drivers" / vfio_driver / "bind"
                 if not bind_entry.exists():
                     # A host that has never used passthrough does not have the module loaded; a module policy can also
                     # report success without registering it. Nothing is unbound until the bind entry is really there.
-                    sh("modprobe vfio-pci")
+                    sh(f"modprobe {q_driver}")
                     if taint_file is not None:
                         check_oops_taint(taint_file, f"unbinding {dev}", record)
+                    if flag is not None:
+                        flag.check()
                     if not bind_entry.exists():
-                        raise RuntimeError(f"vfio-pci has no bind entry ({bind_entry}) after modprobe; {dev} was not unbound")
+                        raise RuntimeError(f"{vfio_driver} has no bind entry ({bind_entry}) after modprobe; {dev} was not unbound")
                 if drv is not None:
-                    if dev in separate_audio:  # validated as unbound or vfio-pci; a host driver now means it attached after
+                    if dev in separate_audio:  # validated as unbound or vfio_driver; a host driver now means it attached after
                         raise RuntimeError(
                             f"refusing to unbind separately grouped audio {dev} from host driver '{drv}' "
-                            f"(acquired after preflight); bind {dev} to vfio-pci manually first or omit --pass-audio")
+                            f"(acquired after preflight); bind {dev} to {vfio_driver} manually first or omit --pass-audio")
+                    if drv == "nvidia" and not force_unbind:
+                        # The validation scan is not enough: a client can open the target GPU nodes
+                        # after it and before this write, and stock nv_pci_remove() then waits
+                        # forever on the host. Recheck immediately before the unbind (#1691).
+                        check_no_active_gpu_clients(dev, sys_root=sys_root)
+                        # The recheck walks /proc and can take a while, so a cancel or an oops that
+                        # happens during it must still stop the switch before the first device write;
+                        # the checks above it are already stale by then (#1691 review).
+                        if flag is not None:
+                            flag.check()
+                        if taint_file is not None:
+                            check_oops_taint(taint_file, f"unbinding {dev}", record)
                     sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
                     if taint_file is not None:  # the unbind itself may have oopsed: no further write to this device
                         check_oops_taint(taint_file, f"writing driver_override of {dev}", record)
-                sh(f"echo vfio-pci > /sys/bus/pci/devices/{dev}/driver_override")
+                sh(f"echo {q_driver} > /sys/bus/pci/devices/{dev}/driver_override")
                 if taint_file is not None:
                     check_oops_taint(taint_file, f"binding {dev}", record)
                 try:
-                    sh(f"echo {dev} > /sys/bus/pci/drivers/vfio-pci/bind")
+                    sh(f"echo {dev} > /sys/bus/pci/drivers/{vfio_driver}/bind")
                 except subprocess.CalledProcessError as exc:
                     # Writing driver_override can make the driver core bind the device on its own, in
                     # which case the explicit bind returns EBUSY even though the device is where we
-                    # want it. Only re-raise if it really did not end up on vfio-pci.
-                    if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
+                    # want it. Only re-raise if it really did not end up on vfio_driver.
+                    if bound_driver(dev, sys_root=sys_root) != vfio_driver:
                         # Do not write to sysfs if the failed bind itself oopsed the kernel.
                         if taint_file is not None:
                             check_oops_taint(taint_file, f"clearing driver_override of {dev}", record)
                         # Best-effort clear of the dangling driver_override so a later probe does not
-                        # unexpectedly bind vfio-pci; never swallow HostStepStuck so stuck PIDs stay reported.
+                        # unexpectedly bind vfio_driver; never swallow HostStepStuck so stuck PIDs stay reported.
                         clear_cmd = f'echo "" > /sys/bus/pci/devices/{dev}/driver_override'
                         try:
                             sh(clear_cmd)
@@ -825,7 +1107,7 @@ def ensure_all_vfio_bound(
                         except Exception:
                             pass
                         raise RuntimeError(
-                            f"failed to bind {dev} to vfio-pci (attempted to clear driver_override; "
+                            f"failed to bind {dev} to {vfio_driver} (attempted to clear driver_override; "
                             f"if still set, run: {clear_cmd}): {exc}"
                         ) from exc
             finally:
@@ -835,6 +1117,27 @@ def ensure_all_vfio_bound(
                     entry["after"] = bound_driver(dev, sys_root=sys_root)
                 except (OSError, RuntimeError):
                     entry["after"] = "unknown"
+    check_vfio_reset_methods(bdfs, sys_root=sys_root)
+
+
+def check_vfio_reset_methods(bdfs: Sequence[str], sys_root: Path = Path("/sys")) -> None:
+    """Fail closed if any GPU target bound to `nvidia_rs_vfio_pci` advertises a hardware reset_method."""
+    for bdf in bdfs:
+        if bound_driver(bdf, sys_root=sys_root) != "nvidia_rs_vfio_pci":
+            continue
+        reset_method_path = sys_root / "bus/pci/devices" / bdf / "reset_method"
+        if reset_method_path.is_file():
+            try:
+                methods = reset_method_path.read_text().strip()
+            except OSError as exc:
+                raise RuntimeError(
+                    f"{bdf} bound to nvidia_rs_vfio_pci has unreadable reset_method: {exc}"
+                ) from exc
+            if methods:
+                raise RuntimeError(
+                    f"{bdf} bound to nvidia_rs_vfio_pci still advertises hardware reset_method={methods!r}; "
+                    "refusing to start QEMU to prevent GA10x VF FLR hang."
+                )
 
 
 def ensure_vfio_bound(
@@ -842,8 +1145,9 @@ def ensure_vfio_bound(
     *,
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
+    vfio_driver: str = DEFAULT_VFIO_DRIVER,
 ) -> None:
-    ensure_all_vfio_bound([bdf], force_unbind=force_unbind, sys_root=sys_root)
+    ensure_all_vfio_bound([bdf], force_unbind=force_unbind, sys_root=sys_root, vfio_driver=vfio_driver)
 
 
 def stage_busybox(fs: Path, src: Path | None = None) -> None:
@@ -907,12 +1211,16 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
             shutil.copy2(Path(os.path.realpath(real)), target)
 
 
-def stock_drm_preload_line(kver: str) -> str:
+def stock_drm_preload_line(kver: str, staged: bool = False) -> str:
     """The `insmod drm.ko` that must precede stock `nvidia.ko`.
 
     Best-effort on purpose: CONFIG_DRM is built in on PVE and several distro kernels, so
     `drm.ko` does not exist there, and a hard `insmod ... && \\` chain aborts the whole stock
-    arm before `nvidia.ko` is ever tried."""
+    arm before `nvidia.ko` is ever tried. When `drm.ko` (including compressed `.ko.xz`/`.ko.zst`/
+    `.ko.gz`) was staged into `/kmods/drm.ko`, load that decompressed copy instead of the raw
+    `/usr/lib/modules/.../drm.ko` path."""
+    if staged:
+        return "insmod /kmods/drm.ko 2>/dev/null || true"
     return f"insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true"
 
 
@@ -961,6 +1269,14 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
     path = sys_root / "bus/pci/devices" / bdf
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        # A closed standard stream may have been reused by open(). Child
+        # stdio redirection must never replace the descriptor holding our lock.
+        if fd < 3:
+            try:
+                preserved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            finally:
+                os.close(fd)
+            fd = preserved
     except OSError as exc:
         raise ValueError(f"cannot open {path} to lock it: {exc.strerror}") from exc
     try:
@@ -1031,7 +1347,8 @@ class SignalFlag:
 
     `check()` is the one place the flag is read; callers invoke it at fixed points (between host
     phases, right before Popen, once per poll-loop pass, right before the final publish). The stop
-    path never calls it, so a signal can never abort a reap."""
+    path never calls it, so a signal can never abort a reap. A SIGHUP that was already ignored (nohup)
+    stays ignored, here and in QEMU."""
     SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def __init__(self) -> None:
@@ -1044,6 +1361,8 @@ class SignalFlag:
 
     def install(self) -> "SignalFlag":
         for sig in self.SIGNALS:
+            if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                continue
             self._old[sig] = signal.signal(sig, self._on)
         return self
 
@@ -1184,6 +1503,16 @@ def _stat_kind(p: Any) -> Optional[int]:
         raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
 
 
+def _is_link(p: Any) -> bool:
+    """os.path.islink answers False for a path it cannot read; here that is a ValueError, as in `_stat_kind`."""
+    try:
+        return stat.S_ISLNK(os.lstat(p).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
+
+
 def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
     """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
     by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
@@ -1196,7 +1525,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
         d.update(os.fsencode(name) + b"\0")
         if not _lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
             d.update(b"absent")
-        elif p.is_symlink():
+        elif _is_link(p):
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
             mode = _stat_kind(real)
@@ -1231,7 +1560,7 @@ def _walk_names(top: Path) -> List[str]:
         raise ValueError(f"{exc.filename}: cannot list directory ({exc.strerror})")
     for dp, dns, fs in os.walk(top, onerror=fail):
         out += [os.path.relpath(os.path.join(dp, n), top) for n in fs]
-        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if os.path.islink(os.path.join(dp, n))]
+        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if _is_link(os.path.join(dp, n))]
     return out
 
 # `git rev-parse --local-env-vars`: an inherited GIT_DIR (e.g. from a git hook) would make git read another repository.
@@ -1246,7 +1575,7 @@ def git_cmd(repo: Path, *a: str, extra: Sequence[str] = ()) -> str:
     return shlex.join(["env", *unset, "git", "--no-optional-locks", "-c", f"safe.directory={repo}", *extra, "-C", str(repo), *a])
 
 def tree_identity(repo: Optional[Path] = None) -> Any:
-    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff --binary
+    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff-index -p --binary
     HEAD`; one over the content and exec bit of every tracked file as it is on disk (so skip-worktree or
     filemode settings cannot hide an edit); one over the sorted untracked, non-ignored files. Git never takes
     optional locks (no index rewrite as root). Any failure, or an unreadable untracked file, gives "unknown",
@@ -1259,7 +1588,9 @@ def tree_identity(repo: Optional[Path] = None) -> Any:
         return [os.fsdecode(n) for n in git(*a).split(b"\0") if n]
     try:
         head = git("rev-parse", "HEAD").decode().strip()
-        diff = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
+        # diff-index, not diff: `git diff` refreshes and rewrites the index when it holds a racily-clean timestamp,
+        # even with --no-optional-locks; the plumbing never writes it and prints the same patch.
+        diff = hashlib.sha256(git("diff-index", "-p", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
         tracked = names("ls-files", "-z")
         untracked = names("ls-files", "-z", "--others", "--exclude-standard")
         bad = next((n for n in untracked if not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None), None)
@@ -1294,6 +1625,9 @@ def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
         return None
 
 LIVE_RUST_MODULE = "kernel-open/nvidia_rs.ko"  # git-ignored; a guest script (gb202_reload.sh) may insmod it from /repo
+LIVE_RUST_HELPER = f"kernel-open/{RUST_HELPER_KO}"
+# Each live module and the field of the report's `rust_module` that holds the digest of its staged copy.
+RUST_MODULE_DIGESTS = {LIVE_RUST_MODULE: "sha256", LIVE_RUST_HELPER: "helper_sha256"}
 
 def _lexists(p: Path) -> bool:
     """False only for a path that is not there; any other lookup error (EACCES, EIO) propagates as unknown,
@@ -1307,17 +1641,19 @@ def _lexists(p: Path) -> bool:
 
 def ignored_inputs(repo: Optional[Path] = None) -> Dict[str, Optional[str]]:
     r = repo or ROOT
-    mod = r / LIVE_RUST_MODULE
-    try:
-        mod_digest = file_sha256(str(mod)) if _lexists(mod) else "absent"
-    except OSError:
-        mod_digest = None  # unknown, like an unreadable directory
-    return {**{rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}, LIVE_RUST_MODULE: mod_digest}
+    digests = {rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}
+    for rel in RUST_MODULE_DIGESTS:
+        mod = r / rel
+        try:
+            digests[rel] = file_sha256(str(mod)) if _lexists(mod) else "absent"
+        except OSError:
+            digests[rel] = None  # unknown, like an unreadable directory
+    return digests
 
 # Accepted limits (named in the report as `provenance_note`): an edit made and reverted between the two digests
 # is not seen; other git-ignored files a custom --cmd uses are not fingerprinted, so a pass is not proof that
 # two runs executed identical workloads unless the command only uses the digested directories.
-PROVENANCE_NOTE = ("tree, the two ignored workload directories, the live kernel-open/nvidia_rs.ko, the host nvidia userspace and the host GPU firmware "
+PROVENANCE_NOTE = ("tree, the two ignored workload directories, the live kernel-open/nvidia_rs.ko and its helper module, the host nvidia userspace and the host GPU firmware "
                    "are digested before the guest starts and after it exits; a change reverted in between is not seen, "
                    "and other git-ignored files and other host /usr files (python, libc, /usr/local/cuda) used by a "
                    "custom --cmd are not fingerprinted")
@@ -1344,8 +1680,11 @@ HOST_FIRMWARE_DIRS = ("usr/lib/firmware/nvidia", "usr/lib/firmware/nvidia-rs")
 def host_firmware_digests() -> Dict[str, Optional[str]]:
     return {"/" + rel: dir_digest(rel, Path("/")) for rel in HOST_FIRMWARE_DIRS}
 
-HOST_USERSPACE_GLOBS = ("/usr/bin/nvidia-smi", "/usr/lib/x86_64-linux-gnu/libnvidia-*.so*",
-                        "/usr/lib/x86_64-linux-gnu/libcuda*.so*")
+# Debian's multiarch directory, then /usr/lib64 (Fedora, RHEL, openSUSE; Arch links it to /usr/lib): the dynamic
+# loader searches both by default, so a guest's nvidia-smi and CUDA load their libraries from whichever the host has.
+HOST_USERSPACE_LIB_DIRS = ("/usr/lib/x86_64-linux-gnu", "/usr/lib64")
+HOST_USERSPACE_GLOBS = ("/usr/bin/nvidia-smi",) + tuple(
+    f"{d}/{pat}" for d in HOST_USERSPACE_LIB_DIRS for pat in ("libnvidia-*.so*", "libcuda*.so*"))
 
 def _scan_glob(g: str) -> List[str]:
     """Matches of `g` (a literal path, or a pattern in the last component only), read to completion. A missing
@@ -1396,13 +1735,29 @@ def path_stat(path: Optional[str]) -> Optional[Dict[str, int]]:
     except OSError:
         return None
 
-def root_refusal() -> Optional[str]:
+def root_refusal(tool: str = "tools/vm/run_vfio_guest.py", rootless: str = "--self-check") -> Optional[str]:
+    """Why a live run may not start, or None for root. `tool` is the script the user started and `rootless`
+    its option that needs no root, so the message names a command that exists."""
     if os.geteuid() == 0:
         return None
-    return ("the live run must be root: sudo python3 tools/vm/run_vfio_guest.py ... "
-            "(--self-check works without root)")
+    return f"the live run must be root: sudo python3 {tool} ... ({rootless} works without root)"
 
 _RETAINED_DIRS: Dict[Path, int] = {}  # run directory -> fd opened when it was created; closed at exit
+
+
+def strict_json_loads(raw: str | bytes, *, outer_depth: int = 0) -> Any:
+    """Keep enough stack for recursive comparisons and publication, even with an iterative JSON decoder."""
+    def check_depth(value: Any, depth: int) -> None:
+        if not isinstance(value, (dict, list)):
+            return
+        if depth >= 128:
+            raise ValueError("JSON nesting exceeds 128 containers")
+        for child in value.values() if isinstance(value, dict) else value:
+            check_depth(child, depth + 1)
+
+    obj = load_evidence(raw)
+    check_depth(obj, outer_depth)
+    return obj
 
 
 def publish_json(path: Path, obj: Dict[str, Any]) -> None:
@@ -1414,14 +1769,22 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
         dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     tmp = f".{path.name}.{secrets.token_hex(6)}"
     try:
+        payload = json.dumps(obj, indent=2, allow_nan=False) + "\n"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
         with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(obj, indent=2) + "\n")
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = ""
-        os.fsync(dfd)
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise OSError(
+                exc.errno,
+                f"{path} was already renamed into place (published on disk), but directory fsync failed: {detail}",
+            ) from exc
     finally:
         if tmp:
             try:
@@ -1481,11 +1844,14 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = (), acpit
             os.close(pfd)
     else:
         base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
-        if "," in os.path.realpath(base):
+        base_real = Path(os.path.realpath(base))
+        if "," in str(base_real):
             raise ValueError(f"run directory parent {base} contains a comma; QEMU options cannot carry it, pass --out-dir")
-        if acpitable and ":" in os.path.realpath(base):
+        if acpitable and ":" in str(base_real):
             raise ValueError(f"run directory parent {base} contains a colon; QEMU's -acpitable would split it, pass --out-dir")
-        hit = overlap(Path(os.path.realpath(base)) / "run")
+        # A freshly created mkdtemp child under base_real can only lie inside an export if base_real itself
+        # is equal to or inside that export; sibling directories under base_real (e.g. /var/tmp/run) do not overlap.
+        hit = next((x for x in exports if base_real == x or x in base_real.parents), None)
         if hit is not None:
             raise ValueError(f"run directory parent {base} is inside or around {hit}, which the guest can read; "
                              "pass --out-dir outside every shared directory")
@@ -1551,8 +1917,18 @@ def run_lifecycle(
         out["passed"] = False
     if unconfirmed:
         out["teardown_unconfirmed"] = True  # no PID is known; a reader must not treat the empty live_children as confirmed
+    if isinstance(exc_to_raise, HostOopsTaintError):
+        out["host_oops_or_unknown_taint"] = True
+        out["host_oops_error"] = str(exc_to_raise)
     if signum is not None and state == "interrupted":
-        out["error"] = f"signal {signum}" + (f"; {note}" if note else "")
+        parts = [f"signal {signum}"]
+        if note:
+            parts.append(note)
+        if error:
+            parts.append(error)
+        elif out.get("host_oops_error"):
+            parts.append(str(out["host_oops_error"]))
+        out["error"] = "; ".join(parts)
     elif error:
         out["error"] = error
     elif state == "errored":
@@ -1605,6 +1981,8 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     checks: List[Optional[str]] = []
     if args.romfile:
         checks.append(readable("--romfile", args.romfile, ("file",)))
+    if getattr(args, "acpi_rom", None):  # exists, readable, non-empty, and it fits the guest cache
+        checks.append(acpi_rom_refusal(args.acpi_rom))
     for spec in args.extra_blk:
         checks.append(readable("--extra-blk", spec.partition(":")[0], ("file", "block")))
     if args.home_mount:
@@ -1627,22 +2005,104 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     for bdf in args.bdf or []:
         if not (sys_root / "bus/pci/devices" / bdf).is_dir():
             checks.append(f"--bdf {bdf}: no such PCI device")
+    if getattr(args, "cmd", None) == DEFAULT_GUEST_CMD:
+        for rel in DEFAULT_GUEST_ARTIFACTS:
+            checks.append(readable("default workload artifact", str(ROOT / rel), ("file",)))
     return next((c for c in checks if c), None)
 
 
-def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
-    """Every `{...}` line of `text` that parses as a JSON object with a `passed` key, in order."""
+def _looks_like_suite_summary_line(line: str) -> bool:
+    """Recognize a top-level `"passed"` member, including `\\uXXXX` escapes.
+
+    Uses a single-pass linear scan over quoted string tokens (tracking backslash escapes) so
+    truncated strings containing many escaped quotes never cause quadratic regex backtracking.
+    """
+    depth = i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != '"':
+            if line[i] in "{[":
+                depth += 1
+            elif line[i] in "}]":
+                depth -= 1
+            i += 1
+            continue
+        start = i
+        j = start + 1
+        has_escape = False
+        while j < n:
+            ch = line[j]
+            if ch == "\\":
+                has_escape = True
+                j += 2
+                continue
+            if ch == '"':
+                break
+            j += 1
+        if j >= n:
+            break
+        k = j + 1
+        while k < n and line[k] in " \t\r\n":
+            k += 1
+        if depth == 1 and k < n and line[k] == ":":
+            if not has_escape:
+                if line[start + 1 : j] == "passed":
+                    return True
+            else:
+                try:
+                    if json.loads(line[start : j + 1]) == "passed":
+                        return True
+                except (json.JSONDecodeError, ValueError):
+                    pass
+        i = j + 1
+    return False
+
+
+def serial_lines(text: str) -> List[str]:
+    # str.splitlines() also splits on characters that are legal inside JSON strings.
+    return re.split(r"[\r\n]+", text)
+
+
+def guest_loaded_uvm(text: str) -> bool:
+    """True when the guest init marked UVM as loaded: the marker on its own line (printk timestamp allowed)
+    before the NV_RS_VFIO_RUN_START line, so nothing the workload prints can count."""
+    for line in serial_lines(text):
+        mark = re.fullmatch(r"(?:\[[^\]]*\]\s*)*(NV_RS_VFIO_UVM_LOADED|NV_RS_VFIO_RUN_START)", line.strip())
+        if mark:
+            return mark[1] == "NV_RS_VFIO_UVM_LOADED"
+    return False
+
+
+def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+    """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
+
+    Lines that look like suite JSON summaries (starting with `{` and containing a `"passed"` key,
+    even when escaped such as `"pa\\u0073sed"`) but fail strict JSON decoding (e.g. truncated JSON,
+    `NaN`/`Infinity`, non-finite float, or excessive nesting) are recorded as explicit failure
+    entries (`passed: False`) so malformed summaries always fail closed rather than being silently
+    dropped. Record their indices separately: valid guest objects can also contain `parse_error`.
+    """
     found: List[Dict[str, Any]] = []
-    for line in text.splitlines():
+    for line in serial_lines(text):
         t = line.strip()
-        if not (t.startswith("{") and t.endswith("}")):
+        if not t.startswith("{"):
             continue
-        try:
-            obj = json.loads(t)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and "passed" in obj:
-            found.append(obj)
+        if t.endswith("}"):
+            try:
+                # The runner embeds the summary under the report's suite_result key.
+                obj = strict_json_loads(t, outer_depth=1)
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+            else:
+                if isinstance(obj, dict) and "passed" in obj:
+                    found.append(obj)
+                continue
+        else:
+            reason = "truncated suite JSON summary"
+        if _looks_like_suite_summary_line(t):
+            if rejected is not None:
+                rejected.append(len(found))
+            found.append({"passed": False, "parse_error": reason, "raw_line": t[:200]})
     return found
 
 
@@ -1677,6 +2137,7 @@ def build_vfio_device_arg(
     romfile: Optional[str] = None,
     addr: Optional[str] = None,
     multifunction: bool = False,
+    pci_ids: Optional[Dict[str, int]] = None,
 ) -> str:
     """Constructs the QEMU `-device vfio-pci,...` argument."""
     parts = ["vfio-pci", f"host={bdf}", f"bus={bus}"]
@@ -1688,6 +2149,13 @@ def build_vfio_device_arg(
         parts.append("rombar=0")
     if romfile:
         parts.append(f"romfile={romfile.replace(',', ',,')}")
+    if pci_ids:
+        for name, value in pci_ids.items():
+            if name not in PCI_ID_PROPERTIES:
+                raise ValueError(f"unsupported PCI ID override {name!r}; expected one of {PCI_ID_PROPERTIES}")
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFF:
+                raise ValueError(f"PCI ID override {name!r} must be a 16-bit integer, got {value!r}")
+            parts.append(f"x-pci-{name}={value:#06x}")
     return ",".join(parts)
 
 
@@ -1698,14 +2166,25 @@ def vfio_slot_device_args(
     *,
     rombar_off: bool = False,
     romfile: Optional[str] = None,
+    pin_addr: bool = False,
+    pci_ids: Optional[Dict[str, int]] = None,
 ) -> List[str]:
     """`-device vfio-pci` args for the target plus its same-slot companions on one guest slot.
 
     Each device keeps its host function number as guest function; function 0 carries
     `multifunction=on`. A group without a function-0 device cannot be exposed as multifunction.
+
+    `pin_addr` states the guest devfn even when there are no companions, which is what --acpi-rom
+    needs: the generated `_ROM` table names a guest node, and a node is only nameable if the plan put the
+    device there instead of leaving QEMU to take the first free devfn (which is 0x00 whatever the host slot
+    or function was). A standalone endpoint is pinned to `0x00.0`, not to its host function: a slot whose
+    function 0 is absent is skipped by standard PCI enumeration, so `0x00.1` alone would name a node the
+    guest never gets, and an unpinned device lands at devfn 0 of its bus anyway.
     """
     if not comps:
-        return ["-device", build_vfio_device_arg(bdf, bus, rombar_off=rombar_off, romfile=romfile)]
+        addr = "0x00.0" if pin_addr else None
+        return ["-device", build_vfio_device_arg(bdf, bus, rombar_off=rombar_off, romfile=romfile, addr=addr,
+                                                 pci_ids=pci_ids)]
     devs = [(bdf, True)] + [(c, False) for c in comps]
     fns = [int(b.rsplit(".", 1)[1], 16) for b, _ in devs]
     if len(set(fns)) != len(fns) or 0 not in fns:
@@ -1718,6 +2197,7 @@ def vfio_slot_device_args(
             romfile=romfile if is_target else None,
             addr=f"0x00.{fn}",
             multifunction=(fn == 0),
+            pci_ids=pci_ids if is_target else None,
         )]
     return out
 
@@ -1742,9 +2222,148 @@ def _aml_nameseg(seg: str) -> bytes:
     return seg.upper().ljust(4, "_").encode("ascii")
 
 
-def _aml_method(name: str, arg_count: int, body: bytes) -> bytes:
-    inner = _aml_nameseg(name) + bytes([arg_count & 0x07]) + body
+def _aml_method(name: str, arg_count: int, body: bytes, *, serialized: bool = False) -> bytes:
+    # the flags byte is the argument count with bit 3 set for a Serialized method, as iasl emits it
+    inner = _aml_nameseg(name) + bytes([(arg_count & 0x07) | (0x08 if serialized else 0x00)]) + body
     return b"\x14" + _aml_pkg_length(len(inner)) + inner
+
+
+def _aml_const(value: int) -> bytes:
+    """The shortest integer-constant encoding (Zero, One, then Byte/Word/DWord/QWord Const)."""
+    if not 0 <= value <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"not an AML integer constant: {value!r}")
+    if value <= 1:
+        return bytes([value])
+    if value <= 0xFF:
+        return b"\x0a" + bytes([value])
+    if value <= 0xFFFF:
+        return b"\x0b" + struct.pack("<H", value)
+    if value <= 0xFFFFFFFF:
+        return b"\x0c" + struct.pack("<I", value)
+    return b"\x0e" + struct.pack("<Q", value)
+
+
+def _aml_pkg_term(opcode: bytes, payload: bytes) -> bytes:
+    """A term whose body is preceded by a PkgLength (Scope, Method, If, While, Buffer, Field)."""
+    return opcode + _aml_pkg_length(len(payload)) + payload
+
+
+def _aml_local(index: int) -> bytes:
+    return bytes([0x60 + index])
+
+
+def _aml_arg(index: int) -> bytes:
+    return bytes([0x68 + index])
+
+
+def _aml_name(name: str, value: bytes) -> bytes:
+    return b"\x08" + _aml_nameseg(name) + value
+
+
+def _aml_buffer_obj(size: int, init: bytes = b"\x00") -> bytes:
+    """Buffer (size) { init }: ACPICA zero-fills whatever `init` does not cover."""
+    return _aml_pkg_term(b"\x11", _aml_const(size) + init)
+
+
+def _aml_store(source: bytes, target: bytes) -> bytes:
+    """Store(source, target): AML puts the source operand before the destination."""
+    return b"\x70" + source + target
+
+
+def _aml_invoke(name: str, *args: bytes) -> bytes:
+    """A method call; in statement position a bare NameString already is one."""
+    return _aml_nameseg(name) + b"".join(args)
+
+
+def _aml_return(operand: bytes) -> bytes:
+    return b"\xa4" + operand
+
+
+def _aml_add(first: bytes, second: bytes, dest: bytes) -> bytes:
+    return b"\x72" + first + second + dest
+
+
+def _aml_shl(value: bytes, bits: int, dest: bytes) -> bytes:
+    return b"\x79" + value + _aml_const(bits) + dest
+
+
+def _aml_inc(target: bytes) -> bytes:
+    return b"\x75" + target
+
+
+def _aml_mid(source: bytes, index: bytes, length: bytes) -> bytes:
+    """Mid(source, index, length); the fourth operand is the bit offset, always zero here."""
+    return b"\x9e" + source + index + length + b"\x00"
+
+
+def _aml_index(object_: bytes, index: bytes) -> bytes:
+    """Index(object, index) as a store destination; the third operand is the bit index."""
+    return b"\x88" + object_ + index + b"\x00"
+
+
+def _aml_sizeof(object_: bytes) -> bytes:
+    return b"\x87" + object_
+
+
+def _aml_if(predicate: bytes, then: bytes) -> bytes:
+    return _aml_pkg_term(b"\xa0", predicate + then)
+
+
+def _aml_while(predicate: bytes, body: bytes) -> bytes:
+    return _aml_pkg_term(b"\xa2", predicate + body)
+
+
+# iasl has no single opcode for LNotEqual and emits LNot(LEqual), so that is what the table below
+# contains as well; every comparison takes its operands in source order.
+def _aml_lequal(first: bytes, second: bytes) -> bytes:
+    return b"\x93" + first + second
+
+
+def _aml_lless(first: bytes, second: bytes) -> bytes:
+    return b"\x95" + first + second
+
+
+def _aml_lgreater(first: bytes, second: bytes) -> bytes:
+    return b"\x94" + first + second
+
+
+def _aml_lnot(operand: bytes) -> bytes:
+    return b"\x92" + operand
+
+
+def _aml_land(first: bytes, second: bytes) -> bytes:
+    return b"\x90" + first + second
+
+
+_AML_ACCESS_TYPES = {"AnyAcc": 0, "ByteAcc": 1, "WordAcc": 2, "DWordAcc": 3, "QWordAcc": 4}
+
+
+def _aml_op_region(name: str, space: int, address: int, length: int) -> bytes:
+    """OperationRegion(name, <region space>, address, length) - a term with no PkgLength."""
+    return (b"\x5b\x80" + _aml_nameseg(name) + bytes([space])
+            + _aml_const(address) + _aml_const(length))
+
+
+def _aml_field(region: str, access: str, entries: Sequence[Tuple[str, int]]) -> bytes:
+    """Field(region, access, NoLock, Preserve) { name, bits ... }; one byte records the bit count."""
+    payload = _aml_nameseg(region) + bytes([_AML_ACCESS_TYPES[access]])
+    for entry_name, bits in entries:
+        if not 0 < bits <= 0xFF:
+            raise ValueError(f"unsupported field width: {bits}")
+        payload += _aml_nameseg(entry_name) + bytes([bits])
+    return _aml_pkg_term(b"\x5b\x81", payload)
+
+
+def _aml_path(path: str) -> bytes:
+    """An absolute AML NameString: `\\_SB_.PCI0.S08_.S00_` -> root char, segment count, NameSegs."""
+    if not path.startswith("\\"):
+        raise ValueError(f"not an absolute ACPI path: {path!r}")
+    segs = [s for s in path[1:].split(".") if s]
+    if not segs:
+        raise ValueError(f"ACPI path has no name segment: {path!r}")
+    if len(segs) > 0xFF:
+        raise ValueError(f"ACPI path has too many segments: {path!r}")
+    return b"\x5c\x2f" + bytes([len(segs)]) + b"".join(_aml_nameseg(s) for s in segs)
 
 
 def build_pr3_ssdt_aml(root_port_dev: int = 0x1C, root_port_fn: int = 0) -> bytes:
@@ -1800,6 +2419,295 @@ def build_pr3_ssdt_aml(root_port_dev: int = 0x1C, root_port_fn: int = 0) -> byte
     return bytes(hdr) + aml_body
 
 
+# ---- --acpi-rom: an ACPI _ROM served from a QEMU fw_cfg entry ----------------------------
+#
+# `--romfile` hands the image to SeaBIOS, which executes it. On an Optimus notebook that image is
+# the laptop's own dGPU VBIOS and the firmware hangs long before the guest kernel starts (lab
+# attempt #8, on GP107M). A vendor host never asks SeaBIOS to run that ROM either: it publishes the
+# image through the ACPI `_ROM` method of the device, which the driver reads (kernel-open/nvidia/
+# rom_acpi_adapter.c -> acpi_evaluate_object(handle, "_ROM", offset, length)). So `--acpi-rom`
+# passes the same bytes as inert fw_cfg data and attaches a generated `_ROM` to the node QEMU's own
+# DSDT already created for the passed-through function: no option-ROM execution, no synthetic
+# Device()/_ADR, no second PCI slot probed.
+ACPI_ROM_FW_CFG_NAME = "opt/nvdriver/vbios"   # the entry the guest walk looks for
+ACPI_ROM_DIR_SELECTOR = 0x19                  # FW_CFG_FILE_DIR: the only fixed selector
+ACPI_ROM_DIR_ENTRIES_MAX = 0x100               # bound on a directory that failed to parse
+ACPI_ROM_MAX_SIZE = 0x40000                   # image cache: a larger file is refused, never truncated
+ACPI_ROM_MAX_CHUNK = 0x1000                   # the capture loop never asks for more than 4096 bytes
+# struct fw_cfg_file, uapi/linux/qemu_fw_cfg.h: big-endian, name NUL-padded, 64 bytes per record.
+FW_CFG_FILE_FIELDS = (("size", 4), ("select", 2), ("reserved", 2), ("name", 56))
+FW_CFG_FILE_SIZE = sum(width for _, width in FW_CFG_FILE_FIELDS)
+_AML_BE_READERS = {1: "NVGB", 2: "NVR2", 4: "NVR4"}   # bytes read -> the helper that reads them
+
+
+def _qemu_opts(value: str) -> Dict[str, str]:
+    """Split a QEMU `-device` value into its options. A doubled comma is an escaped comma inside a
+    value (what build_vfio_device_arg writes for a path), not a separator."""
+    items, cur, i = [], "", 0
+    while i < len(value):
+        if value[i] == ",":
+            if value[i:i + 2] == ",,":
+                cur += ","
+                i += 2
+                continue
+            items.append(cur)
+            cur = ""
+            i += 1
+            continue
+        cur += value[i]
+        i += 1
+    items.append(cur)
+    out = {}
+    for item in items:
+        key, sep, val = item.partition("=")
+        if sep:
+            out[key] = val
+    return out
+
+
+def _qemu_devfn(opts: Dict[str, str]) -> Optional[int]:
+    """Where QEMU places a `-device`: an explicit `addr=`, else None.
+
+    None means the plan does not fix the address, and there is no safe guess for it: QEMU puts an
+    unplaced device at the first free devfn of its bus, which is not the host devfn. `slot=` is
+    deliberately not a fallback - on a PCIe root port it is the physical slot number the hotplug and
+    ACPI machinery report, not the device's address on its parent bus, so a bridge given `slot=4`
+    and no `addr=` can well sit at device 1, and a devfn read off the slot would name the wrong
+    ACPI node."""
+    addr = opts.get("addr")
+    if addr is not None:
+        dev, _, fn = addr.partition(".")
+        try:
+            devfn = (int(dev, 16) << 3) | (int(fn, 16) if fn else 0)
+        except ValueError:
+            raise ValueError(f"addr={addr!r} is not a PCI device/function pair") from None
+        if devfn > 0xFF:
+            raise ValueError(f"addr={addr!r} falls outside one PCI bus")
+        return devfn
+    return None
+
+
+def guest_acpi_path(qemu_cmd: Sequence[str], bdf: str) -> str:
+    """The guest ACPI namespace path of `bdf`, derived from the runner's own QEMU device plan.
+
+    q35 names every PCI node `S%.02X` of its devfn (the convention build_pr3_ssdt_aml() documents
+    and a guest confirmed through /sys/bus/pci/devices/<bdf>/firmware_node/path), so the path is one
+    segment per hop: the host bridge, every bridge between it and the device, then the device. Only
+    what the plan itself fixes counts, and that means an explicit `addr=` on every hop - a bridge's
+    `slot=` is a physical slot number, not an address: a hop whose address the
+    plan leaves to QEMU is refused rather than guessed, because the host BDF says nothing about where
+    the guest places the function. So no laptop's topology is baked in, and the same code names a
+    card on a different root port, a different function, or a different slot.
+    """
+    bridges: Dict[str, Dict[str, str]] = {}
+    target: Optional[Dict[str, str]] = None
+    for flag, value in zip(qemu_cmd, qemu_cmd[1:], strict=False):
+        if flag != "-device":
+            continue
+        opts = _qemu_opts(value)
+        if opts.get("host") == bdf:
+            target = opts
+        elif opts.get("id"):
+            bridges[opts["id"]] = opts
+    if target is None:
+        raise ValueError(f"{bdf}: this QEMU command has no -device with host={bdf}")
+    chain = [target]
+    while True:
+        bus = chain[-1].get("bus") or "pcie.0"
+        if bus.partition(".")[0] in ("pcie", "pci"):  # the q35 root bus: every hop is named
+            break
+        bridge = bridges.get(bus)
+        if bridge is None:
+            raise ValueError(f"guest bus {bus!r} is not the id of any -device in this QEMU command")
+        if any(bridge is seen for seen in chain):
+            raise ValueError(f"guest bus {bus!r} sits behind itself")
+        chain.append(bridge)
+
+    segs = ["_SB_", "PCI0"]
+    for bridge in reversed(chain[1:]):  # chain[0] is the device; the bridges run from its port outward
+        devfn = _qemu_devfn(bridge)
+        if devfn is None:
+            raise ValueError(f"the guest bridge {bridge.get('id')!r} has no addr=, so its ACPI name "
+                             "is not knowable before QEMU runs (its `slot=`, if any, is a physical "
+                             "slot number, not an address on the parent bus)")
+        segs.append(("S%02X" % devfn).ljust(4, "_"))
+    devfn = _qemu_devfn(target)
+    if devfn is None:  # the host BDF is not the guest devfn: 0000:05:02.0 lands at 0x00, not at 0x10
+        raise ValueError(f"{bdf}: the device plan gives it no addr=, so QEMU picks its devfn and the "
+                         "guest ACPI name is not knowable before QEMU runs")
+    segs.append(("S%02X" % devfn).ljust(4, "_"))
+    return "\\" + ".".join(segs)
+
+
+def acpi_rom_refusal(path: str, *, label: str = "--acpi-rom",
+                     max_size: int = ACPI_ROM_MAX_SIZE) -> Optional[str]:
+    """What must be known about the image before QEMU starts: it exists, is a readable regular
+    file, is not empty, and fits the guest cache. Truncating is never an option - a half image is a
+    corrupt VBIOS the driver would parse, while a missing `_ROM` is the state a board without one
+    is already in."""
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        return f"{label} {path}: {exc.strerror}"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{label} {path}: must be a regular file"
+    if not os.access(path, os.R_OK):
+        return f"{label} {path}: not readable"
+    problem = rom_size_problem(st.st_size, max_size=max_size, reject_empty=True)
+    if problem:
+        return f"{label} {path}: {problem}"
+    return None
+
+
+def build_acpi_rom_ssdt_aml(acpi_path: str, *, fw_cfg_name: str = ACPI_ROM_FW_CFG_NAME,
+                           max_size: int = ACPI_ROM_MAX_SIZE) -> bytes:
+    """Build a valid ACPI SSDT attaching `_ROM(Offset, Length)` to the guest node `acpi_path`,
+    serving the bytes of the fw_cfg entry `fw_cfg_name` through QEMU's legacy IO interface
+    (selector 0x510 - a 16-bit write also rewinds that entry's stream - and data 0x511).
+
+    The entry is located by walking FW_CFG_FILE_DIR, because QEMU allocates every other selector at
+    runtime and a guest kernel without CONFIG_FW_CFG_SYSFS has no way to ask for it. The whole
+    record layout comes from FW_CFG_FILE_FIELDS, so the walk cannot drift out of step with the
+    struct it reads (a 2-byte stride error is exactly what made the first version of this table
+    find nothing). The image is loaded once, lazily, into an AML buffer on the first call, so every
+    later read is one Mid() slice and no read depends on the stream position at all.
+
+    The consumer requires an ACPI_TYPE_BUFFER of at least the requested length, and this table answers
+    anything it cannot serve - a length above the 4096-byte chunk bound, an offset or an end beyond the
+    loaded image, a slice shorter than asked for - with a zero-length buffer, which is how a vendor
+    `_ROM` reports a short read. Any failure
+    (no such entry, empty entry, larger than the cache) leaves every read answering that way: the
+    driver then behaves exactly as if `_ROM` did not exist, so this table cannot hang a guest or
+    feed it a truncated image. The ports themselves are a single global pair shared with every other
+    fw_cfg consumer in the guest, so the table assumes nothing else touches 0x510/0x511 while `NVLD`
+    is streaming: `_ROM` is Serialized, which orders the driver's own calls but not a concurrent
+    fw_cfg sysfs reader or another AML user of those ports, and that is what the one-pass load into
+    an AML buffer is for - after it a read is a Mid() slice with no stream position left to lose.
+    Nothing here re-checks the bytes it serves; the driver's own ROM parser validates the image
+    header and checksums downstream. That check is per image, not all-or-nothing: once a graphics
+    image has been accepted, a later failure keeps the prefix - finalize marks it last, pads to
+    the declared length with 0xff and returns success (src/nvidia/src/gpu/rom_acpi.rs:158-165,
+    :231-257) - so a wrong image can yield a short ROM just as easily as no ROM at all.
+    Generated in AML like build_pr3_ssdt_aml(), so `iasl` stays optional.
+    """
+    name_bytes = fw_cfg_name.encode("ascii", "strict")
+    name_field = dict(FW_CFG_FILE_FIELDS)["name"]
+    if not 0 < len(name_bytes) + 1 <= name_field:  # the NUL has to fit in char name[56]
+        raise ValueError(f"fw_cfg name {fw_cfg_name!r} does not fit the {name_field}-byte field")
+    if not 0 < max_size <= ACPI_ROM_MAX_SIZE:
+        raise ValueError(f"unsupported _ROM cache size: {max_size}")
+    path = _aml_path(acpi_path)
+    nvse, nvby = _aml_nameseg("NVSE"), _aml_nameseg("NVBY")
+    nvfn, nvnb = _aml_nameseg("NVFN"), _aml_nameseg("NVNB")
+    nvsx, nvsz, nvst = _aml_nameseg("NVSX"), _aml_nameseg("NVSZ"), _aml_nameseg("NVST")
+    nvrb, nvci, nvix = _aml_nameseg("NVRB"), _aml_nameseg("NVCI"), _aml_nameseg("NVIX")
+    widths = dict(FW_CFG_FILE_FIELDS)
+
+    body = bytearray()
+    body += _aml_op_region("NVCS", 0x01, 0x0510, 2)          # the selector port
+    body += _aml_field("NVCS", "WordAcc", (("NVSE", 16),))
+    body += _aml_op_region("NVCD", 0x01, 0x0511, 1)          # the data port
+    body += _aml_field("NVCD", "ByteAcc", (("NVBY", 8),))
+    body += _aml_name("NVFN", _aml_buffer_obj(len(name_bytes) + 1, name_bytes + b"\x00"))
+    body += _aml_name("NVNB", _aml_buffer_obj(name_field, b"\x00"))
+    body += _aml_name("NVSX", _aml_const(0xFFFF))            # 0xFFFF = not found
+    body += _aml_name("NVSZ", _aml_const(0))
+    body += _aml_name("NVST", _aml_const(0))                 # 0 = not tried, 1 = ready, 2 = no ROM
+    body += _aml_name("NVRB", _aml_buffer_obj(max_size, b"\x00"))
+    body += _aml_name("NVCI", _aml_const(0xFFFF))            # directory entry count
+    body += _aml_name("NVIX", _aml_const(0xFFFF))            # index of the matched record
+
+    # The two port accesses are one line each. Keeping them behind methods is what lets the
+    # offline test replay the real walk against a synthetic FW_CFG_FILE_DIR instead of trusting it.
+    body += _aml_method("NVGB", 0, _aml_return(nvby))
+    body += _aml_method("NVSS", 1, _aml_store(_aml_arg(0), nvse), serialized=True)
+    body += _aml_method("NVR2", 0,
+                        _aml_store(_aml_invoke("NVGB"), _aml_local(0))
+                        + _aml_store(_aml_invoke("NVGB"), _aml_local(1))
+                        + _aml_shl(_aml_local(0), 8, _aml_local(0))
+                        + _aml_add(_aml_local(0), _aml_local(1), _aml_local(0))
+                        + _aml_return(_aml_local(0)))
+    body += _aml_method("NVR4", 0,
+                        _aml_store(_aml_invoke("NVGB"), _aml_local(0))
+                        + _aml_store(_aml_invoke("NVGB"), _aml_local(1))
+                        + _aml_store(_aml_invoke("NVGB"), _aml_local(2))
+                        + _aml_store(_aml_invoke("NVGB"), _aml_local(3))
+                        + _aml_shl(_aml_local(0), 24, _aml_local(0))
+                        + _aml_shl(_aml_local(1), 16, _aml_local(1))
+                        + _aml_shl(_aml_local(2), 8, _aml_local(2))
+                        + _aml_add(_aml_local(0), _aml_local(1), _aml_local(0))
+                        + _aml_add(_aml_local(0), _aml_local(2), _aml_local(0))
+                        + _aml_add(_aml_local(0), _aml_local(3), _aml_local(0))
+                        + _aml_return(_aml_local(0)))
+
+    # one struct fw_cfg_file, consumed in field order so the next record starts aligned
+    record = (_aml_store(_aml_invoke(_AML_BE_READERS[widths["size"]]), _aml_local(2))
+              + _aml_store(_aml_invoke(_AML_BE_READERS[widths["select"]]), _aml_local(3))
+              + _aml_invoke(_AML_BE_READERS[widths["reserved"]])
+              + _aml_store(_aml_const(0), _aml_local(5))
+              + _aml_while(_aml_lless(_aml_local(5), _aml_const(widths["name"])),
+                           _aml_store(_aml_invoke("NVGB"), _aml_index(nvnb, _aml_local(5)))
+                           + _aml_inc(_aml_local(5))))
+    matched = (_aml_store(_aml_local(3), nvsx)
+               + _aml_store(_aml_local(2), nvsz)
+               + _aml_store(_aml_local(1), nvix))
+    walk = _aml_while(_aml_land(_aml_lless(_aml_local(1), _aml_local(0)),
+                               _aml_lequal(nvsx, _aml_const(0xFFFF))),
+                      record
+                      + _aml_if(_aml_lequal(_aml_mid(nvnb, _aml_const(0),
+                                                     _aml_const(len(name_bytes) + 1)), nvfn),
+                                matched)
+                      + _aml_inc(_aml_local(1)))
+    load = _aml_while(_aml_lless(_aml_local(1), nvsz),
+                      _aml_store(_aml_invoke("NVGB"), _aml_index(nvrb, _aml_local(1)))
+                      + _aml_inc(_aml_local(1)))
+    # NonSerialized on purpose: the calling _ROM already holds a method mutex.
+    nvld = (_aml_store(_aml_const(2), nvst)
+            + _aml_store(_aml_const(0xFFFF), nvsx)
+            + _aml_store(_aml_const(0), nvsz)
+            + _aml_store(_aml_const(0xFFFF), nvci)
+            + _aml_store(_aml_const(0xFFFF), nvix)
+            + _aml_invoke("NVSS", _aml_const(ACPI_ROM_DIR_SELECTOR))
+            + _aml_store(_aml_invoke("NVR4"), _aml_local(0))
+            + _aml_store(_aml_local(0), nvci)
+            + _aml_if(_aml_lgreater(_aml_local(0), _aml_const(ACPI_ROM_DIR_ENTRIES_MAX)),
+                      _aml_store(_aml_const(ACPI_ROM_DIR_ENTRIES_MAX), _aml_local(0)))
+            + _aml_store(_aml_const(0), _aml_local(1))
+            + walk
+            + _aml_if(_aml_lequal(nvsx, _aml_const(0xFFFF)), _aml_return(_aml_const(2)))
+            + _aml_if(_aml_lequal(nvsz, _aml_const(0)), _aml_return(_aml_const(2)))
+            + _aml_if(_aml_lgreater(nvsz, _aml_const(max_size)),
+                      _aml_store(_aml_const(0), nvsz) + _aml_return(_aml_const(2)))
+            + _aml_invoke("NVSS", nvsx)
+            + _aml_store(_aml_const(0), _aml_local(1))
+            + load
+            + _aml_store(_aml_const(1), nvst)
+            + _aml_return(_aml_const(1)))
+    body += _aml_method("NVLD", 0, nvld)
+
+    empty = _aml_buffer_obj(0, b"")
+    rom = (_aml_if(_aml_lequal(nvst, _aml_const(0)), _aml_invoke("NVLD"))
+           + _aml_if(_aml_lnot(_aml_lequal(nvst, _aml_const(1))), _aml_return(empty))
+           + _aml_if(_aml_lgreater(_aml_arg(1), _aml_const(ACPI_ROM_MAX_CHUNK)), _aml_return(empty))
+           # Arg0 first, before it is added: AML integers wrap at 64 bits, so an offset near 2**64 would
+           # turn Arg0 + Arg1 into a small number and the NVSZ bound below would accept a read past the image.
+           + _aml_if(_aml_lgreater(_aml_arg(0), nvsz), _aml_return(empty))
+           + _aml_add(_aml_arg(0), _aml_arg(1), _aml_local(1))
+           + _aml_if(_aml_lgreater(_aml_local(1), nvsz), _aml_return(empty))
+           + _aml_store(_aml_mid(nvrb, _aml_arg(0), _aml_arg(1)), _aml_local(0))
+           + _aml_if(_aml_lless(_aml_sizeof(_aml_local(0)), _aml_arg(1)), _aml_return(empty))
+           + _aml_return(_aml_local(0)))
+    body += _aml_method("_ROM", 2, rom, serialized=True)
+
+    aml_body = _aml_pkg_term(b"\x10", path + bytes(body))   # Scope (<acpi_path>) { ... }
+    total_len = 36 + len(aml_body)
+    hdr = bytearray(struct.pack(
+        "<4sIBB6s8sI4sI", b"SSDT", total_len, 2, 0, b"NVRS  ", b"NVRSPROM", 1, b"NVRS", 1))
+    table = bytes(hdr) + aml_body
+    hdr[9] = (-sum(table)) & 0xFF
+    return bytes(hdr) + aml_body
+
+
 def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
     """Return non-GPU sibling functions in the same IOMMU group/slot (e.g. .1 HDA audio)."""
     iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
@@ -1809,26 +2717,118 @@ def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
     return [m for m in bindable_members(bdf, members) if m != bdf]
 
 
+# Keep teardown evidence even when a later kernel dump pushes it out of the
+# guest's 120-line tail. A successful rmmod cannot clear a DMA quarantine.
+RUST_UNLOAD_ERRORS = (
+    "unload: falcon reset failed",
+    "unload: GSP mailbox0",
+    "unload: BAR0 reads all-ones",
+    "GSP-RM not confirmed stopped",
+    "GSP-RM slot quarantined",
+    "quarantined DMA context",
+    "booter-unload: failed",
+    "booter-unload: transport failed",
+    "booter-unload: WPR2 still up",
+)
+
+
 def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     """Checks whether the guest driver unloaded cleanly across GV100, Maxwell/Pascal, and GSP-RM."""
     if any(tok in serial_log for tok in ("BUG:", "Oops:", "Kernel panic")):
         return False
     if driver != "rust":
         return True
-    for bad in (
-        "unload: falcon reset failed",
-        "unload: GSP mailbox0",
-        "unload: BAR0 reads all-ones",
-        "GSP-RM not confirmed stopped",
-    ):
-        if bad in serial_log:
-            return False
+    if any(bad in serial_log for bad in RUST_UNLOAD_ERRORS):
+        return False
     if "NV_RS_VFIO_RMMOD_OK" not in serial_log:
         return False
     # Only enforce GV100 GR teardown sentinel `4752001a 00000000` when GV100 GR bring-up ran.
     if "bringup note 475200" in serial_log:
         return "4752001a 00000000" in serial_log
     return True
+
+
+def _vmlinuz_release_from_header(hdr: bytes) -> Optional[str]:
+    """Extract the kernel release token from an x86 bzImage setup header (`HdrS` + `kernel_version`)."""
+    if len(hdr) < 0x210 or hdr[0x202:0x206] != b"HdrS":
+        return None
+    ver_ptr = int.from_bytes(hdr[0x20E:0x210], "little")
+    if ver_ptr == 0:
+        return None
+    off = 0x200 + ver_ptr
+    if off >= len(hdr):
+        return None
+    end = hdr.find(b"\x00", off)
+    if end == -1:
+        return None
+    text = hdr[off:end].decode("ascii", errors="ignore").strip()
+    return text.split()[0] if text else None
+
+
+def _host_guest_kernel(kver: str, *, boot_dir: Path, usr_modules: Path, lib_modules: Path) -> Optional[Path]:
+    """The distribution's kernel image for `kver` under `/boot` or a modules tree, or None."""
+    for candidate in (
+        boot_dir / f"vmlinuz-{kver}",
+        usr_modules / kver / "vmlinuz",
+        lib_modules / kver / "vmlinuz",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _open_staged_kernel(path: Path, kver: str) -> Optional[Tuple[BinaryIO, bytes]]:
+    """Open `path` if it is a regular bzImage of release `kver`: (file, the bytes already read), else None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # a FIFO must not block before it is rejected
+    except OSError:
+        return None
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            src = os.fdopen(fd, "rb")
+            fd = -1
+            hdr = src.read(65536)
+            if _vmlinuz_release_from_header(hdr) == kver:
+                return src, hdr
+            src.close()
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return None
+
+
+def stage_guest_kernel(
+    kver: str,
+    dst: Path,
+    *,
+    staged: Optional[Path] = None,
+    boot_dir: Path = Path("/boot"),
+    usr_modules: Path = Path("/usr/lib/modules"),
+    lib_modules: Path = Path("/lib/modules"),
+) -> Path:
+    """Copy the host kernel image for `kver` into `dst` and return the source path.
+
+    The guest owns the physical GPU, so the distribution's own image wins: `/boot/vmlinuz-<kver>`, then
+    `/usr/lib/modules/<kver>/vmlinuz` and `/lib/modules/<kver>/vmlinuz`. The git-ignored
+    `target/vm/vmlinuz` is used only when none of those exists and its bzImage release is `kver`; it is
+    checked and copied through one open file, so replacing it in between changes nothing.
+    """
+    host = _host_guest_kernel(kver, boot_dir=boot_dir, usr_modules=usr_modules, lib_modules=lib_modules)
+    if host is None:
+        staged_path = staged if staged is not None else ROOT / "target/vm/vmlinuz"
+        found = _open_staged_kernel(staged_path, kver)
+        if found is not None:
+            src, hdr = found
+            print(f"no host kernel image for {kver}; using {staged_path}", flush=True)
+            with src, open(dst, "wb") as out:
+                out.write(hdr)
+                shutil.copyfileobj(src, out)
+            return staged_path
+        host = boot_dir / f"vmlinuz-{kver}"  # the copy reports the expected path
+    shutil.copyfile(host, dst)
+    return host
 
 
 def build_initramfs(
@@ -1875,6 +2875,7 @@ def build_initramfs(
         ko_name = f"{mod_name}.ko"
         stage_host_kmod(kind, src, fs / "kmods" / ko_name)
         staged_kmods.append(ko_name)
+    staged_drm = False
     if driver == "stock":
         for mod_name, rel in STOCK_KMODS:
             kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
@@ -1882,6 +2883,11 @@ def build_initramfs(
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
+        drm_name, drm_rel = STOCK_DRM_KMOD
+        kind, src = resolve_host_kmod_kind(kbase, drm_rel, builtin_lines)
+        if kind not in ("builtin", "missing") and src is not None:
+            stage_host_kmod(kind, src, fs / "kmods" / f"{drm_name}.ko")
+            staged_drm = True
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -1890,7 +2896,7 @@ def build_initramfs(
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    shutil.copyfile(f"/boot/vmlinuz-{kver}", vmlinuz_path)
+    stage_guest_kernel(kver, vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
     stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm) if driver == "stock" else None
@@ -1898,13 +2904,18 @@ def build_initramfs(
         if rust_ko is None:
             raise ValueError("the Rust driver needs its staged nvidia_rs.ko (stage_rust_module)")
         shutil.copyfile(rust_ko, fs / "kmods/nvidia_rs.ko")
+        shutil.copyfile(rust_ko.with_name(RUST_HELPER_KO), fs / "kmods" / RUST_HELPER_KO)
 
     if driver == "stock":
         stock_dir_init = 'STOCK_DIR="/kmods/stock"'
-        uvm_load = '( [ ! -f "$STOCK_DIR/nvidia-uvm.ko" ] || insmod "$STOCK_DIR/nvidia-uvm.ko" )'
+        uvm_load = (
+            '( if [ -f "$STOCK_DIR/nvidia-uvm.ko" ]; then '
+            'insmod "$STOCK_DIR/nvidia-uvm.ko" && mark "NV_RS_VFIO_UVM_LOADED"; '
+            'else mark "NV_RS_VFIO_UVM_ABSENT"; fi )'
+        )
         load_block = f"""
 {stock_dir_init}
-{stock_drm_preload_line(kver)}
+{stock_drm_preload_line(kver, staged=staged_drm)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 {uvm_load} && \\
 mark "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
@@ -1923,12 +2934,13 @@ if rmmod nvidia; then mark "NV_RS_VFIO_RMMOD_OK"; else mark "NV_RS_VFIO_RMMOD_FA
 """
     else:
         load_block = f"""
-if insmod /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+if insmod /kmods/{RUST_HELPER_KO} && insmod /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
     mark "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
     mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
     dmesg | tail -n 40
     poweroff -f
+    exit 1  # should poweroff return: without init the guest panics (panic=-1) and QEMU ends, no workload runs
 fi
 
 # Expose standalone /dev/nvidia* character device nodes + /proc/driver/nvidia/params + /sys/module/nvidia*/initstate
@@ -1963,11 +2975,12 @@ echo live > /tmp/sys_module/nvidia/initstate
 echo live > /tmp/sys_module/nvidia_uvm/initstate
 mount --bind /tmp/sys_module /sys/module
 """
-        unload_block = """
+        unload_block = f"""
 for bdf in $GPU_BDF_LIST; do
     echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>/dev/null || true
 done
-if rmmod nvidia_rs; then
+# The helper refuses to go while it holds a retained PCI claim: that is no clean unload.
+if rmmod nvidia_rs && rmmod {Path(RUST_HELPER_KO).stem}; then
     mark "NV_RS_VFIO_RMMOD_OK"
 else
     mark "NV_RS_VFIO_RMMOD_FAIL"
@@ -2032,10 +3045,11 @@ fi
 {load_block}
 mark "NV_RS_VFIO_RUN_START"
 {guest_cmd}
+
 RC=$?
 mark "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
-dmesg | grep -E 'unload: (falcon reset failed|GSP mailbox0|BAR0 reads all-ones)|GSP-RM not confirmed stopped|4752001a|BUG:|Oops:|Kernel panic' || true
+dmesg | grep -F {" ".join("-e " + shlex.quote(token) for token in RUST_UNLOAD_ERRORS)} -e 4752001a -e BUG: -e Oops: -e 'Kernel panic' || true
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
 if dmesg | grep -q 'Waking up from system sleep state S3'; then
@@ -2183,11 +3197,23 @@ def build_qemu_cmd(
     companions: Optional[Dict[str, List[str]]] = None,
     qemu: str = "qemu-system-x86_64",
     pidfile: Optional[Path] = None,
+    acpi_rom: bool = False,
+    machine_uuid: Optional[str] = None,
+    pci_ids: Optional[Dict[str, int]] = None,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable.
 
     QEMU is launched directly (the runner is root): it is our child, inherits the lock fds and
-    receives our signals."""
+    receives our signals.
+
+    `acpi_rom` pins the addresses the injected `_ROM` table names: every root port gets an explicit
+    `addr=` (its `slot=` is a physical slot number and says nothing about where it sits on pcie.0),
+    and each endpoint gets an explicit `addr=` too, so `guest_acpi_path()` reads back exactly this
+    plan and never has to guess. A target with companions mirrors its host function on a
+    multifunction slot; a standalone endpoint is named at function 0, which is where QEMU would
+    have placed it anyway. Only the one-port-per-target branch below needs that: the CLI refuses
+    `--acpi-rom` with more than one `--bdf`, so the virtual-switch plan is never built with
+    `acpi_rom` set."""
     qemu_cmd = [
         qemu,
         "-machine", "q35,accel=kvm",
@@ -2200,6 +3226,7 @@ def build_qemu_cmd(
         "-monitor", "none",
         "-no-reboot",
         *(["-pidfile", str(pidfile)] if pidfile else []),
+        *(["-uuid", validate_machine_uuid(machine_uuid)] if machine_uuid is not None else []),
         "-nic", "none",
         "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
     ]
@@ -2223,7 +3250,8 @@ def build_qemu_cmd(
             qemu_cmd += [
                 "-device", f"xio3130-downstream,id={bus_id},bus=sw_up,slot={slot},chassis={slot + 1}",
             ]
-            qemu_cmd += vfio_slot_device_args(bdf, comps, bus_id, rombar_off=rombar_off, romfile=romfile)
+            qemu_cmd += vfio_slot_device_args(bdf, comps, bus_id, rombar_off=rombar_off, romfile=romfile,
+                                              pci_ids=pci_ids)
     else:
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
@@ -2231,11 +3259,14 @@ def build_qemu_cmd(
             rp_arg = f"pcie-root-port,id={rp_id},slot={slot},chassis={slot}"
             if acpi_ssdt is not None and idx == 0:
                 rp_arg += ",bus=pcie.0,addr=1c.0"
+            elif acpi_rom:  # every hop _ROM names needs a stated addr=; slot= is not one
+                rp_arg += f",bus=pcie.0,addr={slot:02x}.0"
             comps = comp_map.get(bdf, [])
             qemu_cmd += [
                 "-device", rp_arg,
             ]
-            qemu_cmd += vfio_slot_device_args(bdf, comps, rp_id, rombar_off=rombar_off, romfile=romfile)
+            qemu_cmd += vfio_slot_device_args(bdf, comps, rp_id, rombar_off=rombar_off, romfile=romfile,
+                                              pin_addr=acpi_rom, pci_ids=pci_ids)
     qemu_cmd += [
         # Read-only on the QEMU side AND in the guest mount: the guest alone could remount rw.
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none,readonly=on",
@@ -2294,8 +3325,10 @@ def run_qemu_streaming(
                 written = log_f.write(view)
                 if not written:
                     raise OSError("short write (0 bytes) persisting QEMU serial log")
+                chunk = bytes(view[:written])
+                chunks.append(chunk)  # only bytes that reached the log
                 if digest is not None:
-                    digest.update(view[:written])  # only bytes that reached the log
+                    digest.update(chunk)  # only bytes that reached the log
                 view = view[written:]
             os.fsync(log_f.fileno())
 
@@ -2313,7 +3346,6 @@ def run_qemu_streaming(
                 data = os.read(fd, 4096)
                 if not data:
                     return False
-                chunks.append(data)
                 _write_all(data)
                 wait_s = 0.0
 
@@ -2338,12 +3370,15 @@ def run_qemu_streaming(
                 late += data[:max(0, STOP_LOG_BUFFER_MAX - len(late))]
                 wait_s = 0.0
 
+        pending_late = bytearray()
+        pending_drain = [False]
+
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
             """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only. Output printed
-            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped (or KILLed
-            and waited for): the TERM and KILL deadlines never wait for log storage."""
-            late = bytearray()
+            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped: the TERM
+            and KILL deadlines never wait for log storage, and a surviving QEMU is reported without blocking on it."""
             stop_tried[0] = True
+            pending_drain[0] = drain_output
             if p.stdout is None:
                 raise RuntimeError("QEMU was started without a serial pipe")
             if p.poll() is None:
@@ -2355,11 +3390,14 @@ def run_qemu_streaming(
                 while p.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
                         try:
-                            if not _read_late(p.stdout.fileno(), late, min(0.1, max(0.0, term_deadline - time.monotonic())),
+                            if not _read_late(p.stdout.fileno(), pending_late,
+                                              min(0.1, max(0.0, term_deadline - time.monotonic())),
                                               term_deadline):
                                 drain_output = False  # serial closed: keep the TERM grace, wait on the process
+                                pending_drain[0] = False
                         except OSError:
                             drain_output = False  # unreadable pipe: keep stopping, stop reading
+                            pending_drain[0] = False
                     else:
                         try:
                             p.wait(timeout=max(0.0, term_deadline - time.monotonic()))
@@ -2375,23 +3413,13 @@ def run_qemu_streaming(
                     p.wait(timeout=QEMU_KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
                     pass
-            if drain_output:
-                try:
-                    _read_late(p.stdout.fileno(), late, 0.0, None)
-                except OSError:
-                    pass
-            if late:  # QEMU is reaped or abandoned: only now may the log write block
-                try:
-                    chunks.append(bytes(late))
-                    _write_all(bytes(late))
-                except OSError:
-                    pass
 
         try:
             if flag is not None:
                 flag.check()
             proc = subprocess.Popen(
                 list(cmd),
+                stdin=subprocess.DEVNULL,  # unattended guest; do not forward host input
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 pass_fds=tuple(pass_fds),  # e.g. the PCI lock fds: held as long as QEMU lives
@@ -2405,6 +3433,9 @@ def run_qemu_streaming(
                     flag.check()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if proc.poll() is not None:  # it finished; only this check came after the deadline
+                        _drain_available(fd, 0.0)
+                        break
                     timed_out = True
                     _stop(proc, drain_output=True)
                     break
@@ -2413,7 +3444,6 @@ def run_qemu_streaming(
                     data = os.read(fd, 4096)
                     if not data:
                         break
-                    chunks.append(data)
                     _write_all(data)
                 elif proc.poll() is not None:
                     _drain_available(fd, 0.0)
@@ -2424,6 +3454,9 @@ def run_qemu_streaming(
                 while rc is None:
                     if flag is not None:
                         flag.check()
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
@@ -2437,9 +3470,23 @@ def run_qemu_streaming(
             if proc is not None:
                 if proc.poll() is None and not stop_tried[0]:
                     _stop(proc, drain_output=False)
+                exited = proc.poll() is not None
+                if exited and (pending_drain[0] or pending_late):  # QEMU is reaped: only now may the log write block
+                    if pending_drain[0] and proc.stdout is not None:
+                        try:
+                            _read_late(proc.stdout.fileno(), pending_late, 0.0, None)
+                        except OSError:
+                            pass
+                    if pending_late:
+                        try:
+                            _write_all(bytes(pending_late))
+                        except OSError:
+                            pass
+                    pending_late.clear()
+                    pending_drain[0] = False
                 if proc.stdout is not None:
                     proc.stdout.close()
-                if proc.poll() is None:  # KILL did not take: report it, never claim QEMU is gone
+                if not exited:  # KILL did not take: report it, never claim QEMU is gone
                     raise QemuStillRunning(proc.pid)
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
@@ -2528,6 +3575,47 @@ def run_self_check() -> int:
             raise AssertionError("expected non-bridge unrelated device to still fail")
         except RuntimeError:
             pass
+
+    # 2a. --acpi-rom: the guest ACPI path is read back from the device plan, never hardcoded or guessed.
+    _rp_cmd = ["qemu", "-device", "pcie-root-port,id=rp0,bus=pcie.0,slot=1,chassis=1,addr=01.0",
+               "-device", "vfio-pci,host=0000:01:00.0,bus=rp0,addr=0x00.0,rombar=0"]
+    _check(guest_acpi_path(_rp_cmd, "0000:01:00.0") == "\\_SB_.PCI0.S08_.S00_",
+           "_ROM path behind a slot-1 root port")
+    # a host slot other than 0 is the case the old host-devfn fallback got wrong: QEMU is told 0x00 here
+    _plan5 = build_qemu_cmd(["0000:05:02.0"], ram_mb=4096, hole64_gb=32, root=Path("/r"), extra_args=[],
+                            vmlinuz=Path("/v"), initramfs=Path("/i"), rombar_off=True, acpi_rom=True)
+    _check(guest_acpi_path(_plan5, "0000:05:02.0") == "\\_SB_.PCI0.S08_.S00_",
+           "the pinned plan names the node QEMU builds, not the host slot")
+    _check("vfio-pci,host=0000:05:02.0,bus=rp0,addr=0x00.0,rombar=0" in _plan5, "the endpoint address is explicit")
+    try:  # an address the plan leaves to QEMU is not knowable: refusing beats naming the wrong node
+        guest_acpi_path(["qemu", "-device", "pcie-root-port,id=rp0,bus=pcie.0,slot=1,chassis=1,addr=01.0",
+                         "-device", "vfio-pci,host=0000:05:02.0,bus=rp0,rombar=0"], "0000:05:02.0")
+        raise AssertionError("expected an unplanned guest address to be refused")
+    except ValueError:
+        pass
+    # a bridge given only slot= is refused too: slot= is the physical slot, not the address on pcie.0
+    try:
+        guest_acpi_path(["qemu", "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
+                         "-device", "vfio-pci,host=0000:05:02.0,bus=rp0,addr=0x00.0"], "0000:05:02.0")
+        raise AssertionError("expected a bridge with no stated addr= to be refused")
+    except ValueError:
+        pass
+    # a standalone endpoint whose host function is not 0 is still named at guest function 0
+    _plan5b = build_qemu_cmd(["0000:05:02.1"], ram_mb=4096, hole64_gb=32, root=Path("/r"), extra_args=[],
+                             vmlinuz=Path("/v"), initramfs=Path("/i"), rombar_off=True, acpi_rom=True)
+    _check("vfio-pci,host=0000:05:02.1,bus=rp0,addr=0x00.0,rombar=0" in _plan5b,
+           "a standalone endpoint is pinned to guest function 0, not to its host function")
+    _check(guest_acpi_path(_plan5b, "0000:05:02.1") == "\\_SB_.PCI0.S08_.S00_",
+           "the standalone endpoint is nameable where it was placed")
+    _check(guest_acpi_path(
+        ["qemu", "-device", "pcie-root-port,id=rp7,bus=pcie.0,addr=1c.0",
+         "-device", "vfio-pci,host=0000:01:00.1,bus=rp7,addr=0x00.1"], "0000:01:00.1")
+        == "\\_SB_.PCI0.SE0_.S01_", "_ROM path for a pinned port and function 1")
+    _check(FW_CFG_FILE_SIZE == 64, "struct fw_cfg_file is 64 bytes")
+    _rom_aml = build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_")
+    _check(_rom_aml[:4] == b"SSDT" and (-sum(_rom_aml)) & 0xFF == 0, "_ROM SSDT header checksum")
+    _check(b"opt/nvdriver/vbios" in _rom_aml and "romfile=" not in " ".join(_rp_cmd),
+           "_ROM table carries the fw_cfg name only")
 
     # 2. QEMU vfio-pci device argument generation with --rombar-off and --romfile.
     _check(build_vfio_device_arg("0000:01:00.0", "rp0") == "vfio-pci,host=0000:01:00.0,bus=rp0", "basic vfio arg")
@@ -2710,7 +3798,7 @@ def run_self_check() -> int:
     return 0
 
 
-# The pending "prepare" report (set by _main right after its first publish, cleared right before the
+# The pending "prepare" report (registered by _main before its first publish, cleared right before the
 # hardware phase): any exit in between is published as its final state, so a stale "started" never remains.
 _PREPARE: Dict[str, Any] = {}
 
@@ -2788,6 +3876,19 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument(
+        "--vfio-driver",
+        default=DEFAULT_VFIO_DRIVER,
+        help="Host VFIO PCI driver to bind target devices to (default: vfio-pci; e.g. nvidia_rs_vfio_pci)",
+    )
+    ap.add_argument(
+        "--machine-uuid",
+        default=None,
+        metavar="UUID",
+        help="Optional QEMU guest SMBIOS/machine UUID passed via -uuid <UUID>",
+    )
+    ap.add_argument("--require-stock-version", action="store_true",
+                    help="require a readable staged stock module version before any lock or unbind")
     ap.add_argument("--expect-stock-version", default=None, metavar="VER",
                     help="refuse (before the lock and any unbind) unless the stock nvidia.ko the guest loads has this version")
     ap.add_argument("--out-dir", default=None, metavar="DIR",
@@ -2811,13 +3912,21 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
+    ap.add_argument(
+        "--acpi-rom",
+        default=None,
+        metavar="PATH",
+        help="serve a dumped VBIOS as ACPI _ROM on the GPU's own guest node instead of exporting it to SeaBIOS: "
+        "the image goes in as -fw_cfg data and a generated SSDT attaches _ROM (implies rombar=0, never romfile=)",
+    )
     ap.add_argument("--pass-audio", action="store_true", help="Also pass through each GPU's validated NVIDIA HD Audio (.1) PCI sibling as multifunction")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
         "--require-uvm",
         action="store_true",
         help="--driver stock: refuse a stock module source without nvidia-uvm.ko (always required for an "
-        "automatically selected source; set by the parity tool for its default UVM suite)",
+        "automatically selected source and for the default workload; set by the parity tool for its default "
+        "UVM suite)",
     )
     ap.add_argument(
         "--stock-kmods-dir",
@@ -2842,13 +3951,29 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     args = ap.parse_args()
     if args.timeout <= 0:
         ap.error("--timeout must be a positive number of seconds")
-    for opt in ("cmd", "expect_stock_version", "romfile", "home_mount", "stock_kmods_dir", "out_dir"):
+    for opt in ("cmd", "expect_stock_version", "romfile", "acpi_rom", "home_mount", "stock_kmods_dir", "out_dir",
+                "vfio_driver", "machine_uuid"):
         if getattr(args, opt, None) == "":  # an unset shell variable must not read as "option not given"
             ap.error(f"--{opt.replace('_', '-')} must not be empty")
+    try:
+        args.vfio_driver = validate_vfio_driver(args.vfio_driver)
+        if args.machine_uuid is not None:
+            args.machine_uuid = validate_machine_uuid(args.machine_uuid)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if guest_cmd_runs_nothing(args.cmd):
+        ap.error("--cmd must contain a command (it is blank or only shell comments, so the guest would run nothing)")
     if any(not e.partition(":")[0] for e in args.extra_blk):
         ap.error("--extra-blk must name a source")
     if args.stock_kmods_dir and args.driver != "stock":
         ap.error("--stock-kmods-dir requires --driver stock")
+    guest_mounts = [("--extra-blk", mp) for _, mp in extra_blk_mounts(args.extra_blk)]
+    if args.home_mount:
+        guest_mounts.append(("--home-mount", os.path.abspath(args.home_mount)))
+    for opt, dest in guest_mounts:
+        if guest_mount_hides_kmods(dest):
+            ap.error(f"{opt} would be mounted at {dest!r} in the guest, which hides the staged drivers in "
+                     f"{GUEST_KMODS_DIR}; choose a mountpoint outside it")
     if args.self_check:
         return run_self_check()
     why = root_refusal()
@@ -2859,10 +3984,19 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     args.bdf = bdfs
     if args.acpi_pr3 and len(bdfs) > 1:
         ap.error("--acpi-pr3 supports a single --bdf (the SSDT powers only the first root port)")
-    taint = int(taint_file.read_text().strip())
-    if taint & 128:
-        print(f"ABORT: host kernel has oops taint bit set ({taint})")
-        return 1
+    if args.acpi_rom:
+        if args.romfile:
+            ap.error("--acpi-rom and --romfile are mutually exclusive: --romfile makes SeaBIOS execute the image, "
+                     "--acpi-rom serves it to the driver through ACPI _ROM with rombar=0 and no romfile=")
+        if args.acpi_pr3:
+            ap.error("--acpi-rom and --acpi-pr3 are mutually exclusive (each injects its own synthetic SSDT, and only "
+                     "the _ROM table has been verified inside a guest)")
+        if len(bdfs) > 1:
+            ap.error("--acpi-rom supports a single --bdf (one _ROM is attached to one device node)")
+    try:  # the same check, and the same wording, as before each later step
+        check_oops_taint(taint_file, "the run directory is created")
+    except RuntimeError as exc:
+        ap.error(str(exc))
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
     # Phase A: every input is validated here, before any lock, build or unbind.
@@ -2889,7 +4023,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         if "," in home_real:
             ap.error(f"--home-mount resolves to {home_real!r}, which contains a comma (a QEMU option separator)")
     try:
-        run_dir = make_out_dir(args.out_dir, tag, [home_real] if home_real else [], acpitable=bool(args.acpi_pr3))
+        run_dir = make_out_dir(args.out_dir, tag, [home_real] if home_real else [],
+                               acpitable=bool(args.acpi_pr3 or args.acpi_rom))
     except ValueError as exc:
         ap.error(str(exc))
     print(f"run directory: {run_dir}", flush=True)
@@ -2900,8 +4035,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     # may rely on that for as long as phase is "prepare".
     ident0 = {"run_id": run_id, "driver": args.driver, "bdfs": bdfs, "log": str(log_out), "phase": "prepare",
               "live_children": []}
-    publish_json(report_out, {**ident0, "state": "started", "passed": False})
+    # Register first: the rename may succeed even if the directory fsync fails.
     _PREPARE.update(report=report_out, ident=ident0)
+    publish_json(report_out, {**ident0, "state": "started", "passed": False})
     flag.check()
     # Scratch space (initramfs, kernel copy, staged stock modules, PR3 table) inside the 0700 run
     # directory; removed when the run ends, kept while QEMU may still be using it.
@@ -2922,10 +4058,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         qhome = shlex.quote(home)
         mount_lines += [f"mkdir -p {qhome}",
                         f"mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hosthome {qhome}"]
-    for spec in args.extra_blk:
-        dev, _, mp = spec.partition(":")
-        # Distinct default mountpoints: two disks both at /mnt/extra would hide each other.
-        mp = mp or f"/mnt/extra{block_index}"
+    for dev, mp in extra_blk_mounts(args.extra_blk):
         qmp = shlex.quote(mp)
         extra_args += ["-drive", f"file={dev},format=raw,if=virtio,readonly=on,cache=writeback"]
         # virtio-blk enumerates in attach order as vda, vdb, ...; the guest needs the driver
@@ -2954,10 +4087,15 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         rust_ko=out_dir / "rust/nvidia_rs.ko" if rust_module else None,
         require_uvm=args.require_uvm or args.cmd == DEFAULT_GUEST_CMD,  # only a custom --cmd may go without UVM
     )
+    kernel_sha256 = file_sha256(str(vmlinuz_path))
+    if kernel_sha256 is None:
+        ap.error(f"{vmlinuz_path}: cannot hash staged guest kernel (nothing was locked or unbound)")
     stock_version = stock["version"] if stock else None
-    if stock and not stock["uvm_loaded"]:
+    if stock and not stock["uvm_staged"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
-              "(recorded as stock.uvm_loaded=false in the report)", flush=True)
+              "(recorded as stock.uvm_staged=false, stock.uvm_loaded=false in the report)", flush=True)
+    if args.require_stock_version and not stock_version:
+        ap.error("cannot determine stock nvidia.ko version (host phase: nothing was locked or unbound)")
     if args.expect_stock_version and stock_version != args.expect_stock_version:
         ap.error(f"stock nvidia.ko is {stock_version}, expected {args.expect_stock_version} (host phase: nothing was locked or unbound)")
     flag.check()
@@ -2966,13 +4104,33 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if args.acpi_pr3:
         acpi_ssdt = out_dir / "pr3-ssdt.aml"
         acpi_ssdt.write_bytes(build_pr3_ssdt_aml())  # private 0700 dir: nobody else can pre-place a link
+    acpi_rom_copy: Optional[Path] = None
+    acpi_rom_sha256: Optional[str] = None
+    acpi_rom_ssdt: Optional[Path] = None
+    if args.acpi_rom:
+        # QEMU gets a private copy of the image, and the SSDT is written after the device plan exists
+        # because the ACPI path it names is derived from that plan (guest_acpi_path()).
+        acpi_rom_copy = out_dir / "acpi-rom.bin"
+        # the cache bound is enforced on the bytes read here, not on the preflight stat: an image that grew
+        # past ACPI_ROM_MAX_SIZE or turned empty since validate_inputs() is refused before a digest exists and
+        # before any lock. A swap that stays inside both bounds is not refused - stage_rom has no preflight
+        # digest to compare against - so the sha256 recorded below is always the digest of these staged bytes,
+        # which is the image QEMU is handed.
+        acpi_rom_sha256 = stage_rom(args.acpi_rom, acpi_rom_copy, label="--acpi-rom",
+                                    max_size=ACPI_ROM_MAX_SIZE, reject_empty=True)
+        acpi_rom_ssdt = out_dir / "acpi-rom-ssdt.aml"
 
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
     # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
-    audio_bdfs: Dict[str, str] = {}
-    if args.pass_audio:  # a separately grouped .1 joins the plan (locked, bound, recorded); an in-group one is already in it
-        audio_bdfs = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
-    plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None)
+    audio_siblings: Dict[str, str] = {}
+    if args.pass_audio or args.with_companions:
+        audio_siblings = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    # A separately grouped .1 joins the plan only when --pass-audio is given; an in-group one is already in it.
+    audio_bdfs: Dict[str, str] = audio_siblings if args.pass_audio else {}
+    plans = validate_vfio_targets(
+        bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None,
+        vfio_driver=args.vfio_driver,
+    )
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
     if args.with_companions:
@@ -2983,6 +4141,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                      "--with-companions; request one function per slot (host phase: nothing was locked or unbound)")
     elif audio_bdfs:  # --pass-audio alone attaches only the HDA function, not the other same-slot functions
         companions = {b: [a] for b, a in audio_bdfs.items()}
+    pass_audio_effective = any(audio_siblings.get(b) in cs for b, cs in companions.items())
     pidfile = run_dir / "qemu.pid"
     rom_copy: Optional[Path] = None
     rom_sha256: Optional[str] = None
@@ -2990,6 +4149,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         rom_copy = out_dir / "vbios.rom"
         rom_sha256 = stage_rom(args.romfile, rom_copy)
     cpu_effective = cpu_override or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb)
+    pcie_switch = use_pcie_switch(bdfs)
+    if acpi_rom_copy:  # SeaBIOS must not execute the image, and the guest reads it through _ROM
+        extra_args += ["-acpitable", f"file={acpi_rom_ssdt}"]
+        extra_args += ["-fw_cfg", f"name={ACPI_ROM_FW_CFG_NAME},file={acpi_rom_copy}"]
     qemu_cmd = build_qemu_cmd(
         bdfs,
         cpu=cpu_effective,
@@ -2999,13 +4162,21 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         extra_args=extra_args,
         vmlinuz=vmlinuz_path,
         initramfs=initramfs_path,
-        rombar_off=args.rombar_off,
+        rombar_off=args.rombar_off or bool(acpi_rom_copy),
         romfile=str(rom_copy) if rom_copy else None,
-        pcie_switch=use_pcie_switch(bdfs),
+        pcie_switch=pcie_switch,
         acpi_ssdt=acpi_ssdt,
         companions=companions,
         pidfile=pidfile,
+        acpi_rom=bool(acpi_rom_copy),
+        machine_uuid=args.machine_uuid,
     )
+    if acpi_rom_ssdt is not None:  # the path is only knowable from the finished device plan
+        try:
+            path = guest_acpi_path(qemu_cmd, bdfs[0])
+        except ValueError as exc:
+            ap.error(f"--acpi-rom: {exc} (host phase: nothing was locked or unbound)")
+        acpi_rom_ssdt.write_bytes(build_acpi_rom_ssdt_aml(path))  # private 0700 dir, like the PR3 table
     flag.check()
 
     base = {
@@ -3024,10 +4195,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
-            "pass_audio": bool(args.pass_audio),
-            "rombar_off": bool(args.rombar_off),
+            "pass_audio": pass_audio_effective,  # what QEMU was actually given
+            "rombar_off": bool(args.rombar_off or acpi_rom_copy),  # what QEMU was actually given
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given
+            "acpi_rom": bool(args.acpi_rom),  # as --romfile: the option is recorded, the image is hashed
+            "acpi_rom_sha256": acpi_rom_sha256,
             "home_mount": args.home_mount,
             "extra_blk": list(args.extra_blk),
             "ram_mb": ram_mb,
@@ -3035,9 +4208,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             # Host-derived inputs of the effective experiment (the checkout the guest sees, read-only, is identified by `tree`).
             "cpu_effective": cpu_effective,
             "hole64_gb": hole64_gb,
-            "pcie_switch": bool(use_pcie_switch(bdfs)),
+            "pcie_switch": pcie_switch,
             "guest_devices": guest_devices(qemu_cmd, str(rom_copy) if rom_copy else None),
-            "kernel_sha256": file_sha256(str(vmlinuz_path)),
+            "kernel_sha256": kernel_sha256,
             "tree": tree_identity(),
             "ignored_inputs": ignored_inputs(),
             "host_userspace": host_userspace_digests(),
@@ -3046,6 +4219,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "extra_blk_stat": [path_stat(e.partition(":")[0]) for e in args.extra_blk],
         },
     }
+    if args.vfio_driver != DEFAULT_VFIO_DRIVER:
+        base["config"]["vfio_driver"] = args.vfio_driver
+    if args.machine_uuid is not None:
+        base["config"]["machine_uuid"] = args.machine_uuid
 
     unknown = [k for k, v in (("tree", base["config"]["tree"]), ("ignored_inputs", base["config"]["ignored_inputs"]),
                               ("host_userspace", base["config"]["host_userspace"]),
@@ -3057,10 +4234,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                  f"{'; unreadable: ' + ', '.join(names) if names else ''}); "
                  "such a run could not pass, so nothing was locked or unbound")
 
-    live_ko = base["config"]["ignored_inputs"].get(LIVE_RUST_MODULE)
-    if rust_module and live_ko != rust_module["sha256"]:  # rebuilt between staging and the digest: the guest would load another module
-        ap.error(f"the staged nvidia_rs.ko ({rust_module['sha256']}) is not the live {LIVE_RUST_MODULE} ({live_ko}); "
-                 "it was rebuilt while the run was prepared, nothing was locked or unbound")
+    for rel, key in RUST_MODULE_DIGESTS.items() if rust_module else ():
+        live_ko = base["config"]["ignored_inputs"].get(rel)
+        if live_ko != rust_module[key]:  # rebuilt between staging and the digest: the guest would load another module
+            ap.error(f"the staged {Path(rel).name} ({rust_module[key]}) is not the live {rel} ({live_ko}); "
+                     "it was rebuilt while the run was prepared, nothing was locked or unbound")
 
     # Last step of "prepare": from the next line on, the lock, the unbinds and QEMU may be touched.
     publish_json(report_out, {"run_id": run_id, **base, "phase": "hardware", "state": "started", "passed": False,
@@ -3085,7 +4263,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         check_oops_taint(taint_file, "the first unbind")
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
                               record=phase["bindings"], expect_plans=plans, taint_file=taint_file,
-                         audio_bdfs=audio_bdfs or None)
+                              audio_bdfs=audio_bdfs or None, vfio_driver=args.vfio_driver)
         check_oops_taint(taint_file, "launching QEMU", phase["bindings"])  # the last switch may have oopsed
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
@@ -3094,7 +4272,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             flag=flag, on_start=_guest_started)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         run_rc = None
-        for line in out.splitlines():
+        for line in serial_lines(out):
             s_ = line.strip()
             if "NV_RS_VFIO_RUN_END rc=" in s_:
                 tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()  # empty when the stream was cut at "rc="
@@ -3102,9 +4280,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                     run_rc = int(tail[0]) if tail else None
                 except ValueError:
                     pass
-        summaries = parse_suite_summaries(out)
+        rejected_suites: List[int] = []
+        summaries = parse_suite_summaries(out, rejected=rejected_suites)
         clean_unload = check_clean_unload(out, args.driver)
         rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
+        insmod_failed = "NV_RS_VFIO_INSMOD_FAIL" in out
         booted = "NV_RS_VFIO_BOOT_OK" in out
         # The checkout is a live read-only export: an edit while the guest ran is not the experiment recorded.
         tree_after = tree_identity()
@@ -3116,24 +4296,28 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         why_not = [n for n, ok in (("tree", tree_unchanged), ("ignored_inputs", ignored_unchanged),
                                    ("host_inputs", host_unchanged)) if not ok]
         inputs_ok = tree_unchanged and ignored_unchanged and host_unchanged  # tree_unchanged stays about the checkout
+        host_oops_error: Optional[str] = None
         try:  # a host oops while the guest ran (an unreadable taint counts) is no pass
             check_oops_taint(taint_file, "publishing the verdict", phase["bindings"])
             host_oops = False
-        except RuntimeError:
+        except RuntimeError as exc:
             host_oops = True
-        passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
+            host_oops_error = str(exc)
+        passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and not insmod_failed and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and inputs_ok and not host_oops
-        return {
+        result: Dict[str, Any] = {
             "passed": passed,
             "booted": booted,
             "elapsed_ms": elapsed_ms,
             "timed_out": timed_out,
             "qemu_rc": rc,
             "guest_run_rc": run_rc,
+            "insmod_failed": insmod_failed,
             "rmmod_ok": rmmod_ok,
             "clean_unload": clean_unload,
             "suite_result": summaries[-1] if summaries else None,
+            "rejected_suites": rejected_suites,
             "log_sha256": log_digest.hexdigest(),
             "tree_unchanged": tree_unchanged,
             "tree_after": tree_after,
@@ -3142,8 +4326,13 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "host_inputs_after": host_after,
             "host_inputs_unchanged": host_unchanged,
             "host_oops_or_unknown_taint": host_oops,
+            "host_oops_error": host_oops_error,
             "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
+        if stock is not None:
+            uvm_loaded = bool(stock.get("uvm_staged")) and guest_loaded_uvm(out)
+            result["stock"] = {**stock, "uvm_loaded": uvm_loaded}
+        return result
 
     try:
         report = run_lifecycle(report_out, run_id, base, do_run, flag=flag, phase=phase, workspace=workspace)
@@ -3151,7 +4340,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         HOST_STEP_FDS.clear()
         for fd in lock_fds:
             os.close(fd)
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["passed"] else 1
 
 

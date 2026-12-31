@@ -10,14 +10,17 @@ under commit_lock + nv_rs_kms_lock, so:
 """
 
 from pathlib import Path
-import os
-import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 
-MODESET_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
 def extract_function(source: str, signature_prefix: str) -> str:
@@ -44,10 +47,6 @@ def extract_function(source: str, signature_prefix: str) -> str:
             end = source.index("\n}\n", close_paren) + 3
             return source[start:end]
         pos = close_paren + 1
-
-
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
 
 
 HARNESS_PREFIX = r"""
@@ -81,7 +80,7 @@ struct nv_rs_kms_ioctl_params {
     u32 size;
 };
 
-struct nv_rs_modeset_file { int dummy; };
+struct nv_rs_modeset_file { struct mutex lock; };
 
 struct nv_rs_kms_head_commit {
     u32 head;
@@ -106,6 +105,7 @@ struct nv_rs_kms_head_state {
 
 struct nv_rs_kms_device {
     struct mutex commit_lock;
+    bool removing;
     u8 *disp_bar0;
     bool hw_channels_ready;
     bool cursor_ready[4];
@@ -122,8 +122,12 @@ static struct nv_rs_kms_device g_dev;
 static int g_cursor_push_calls = 0;
 static u32 g_last_hbase = 0;
 static int g_core_kickoffs = 0;
-static int g_close_calls = 0;
 static int g_cursor_moves = 0;
+
+static bool kms_dev_removing_locked(const struct nv_rs_kms_device *dev) {
+    assert(nv_rs_kms_lock.held > 0);
+    return dev->removing;
+}
 
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
     return dev->caps.core_channel_class >= 0xc97dU;
@@ -141,24 +145,20 @@ static int nv_rs_nvkms_validate_set_cursor_image(u64 addr, u32 size, u32 dev, u3
     (void)addr; (void)size; (void)dev; (void)disp; (void)head;
     return 0;
 }
-static bool nv_rs_modeset_has_disp_head(struct nv_rs_modeset_file *f, u32 dev, u32 disp, u32 head) {
-    (void)f; (void)dev; (void)disp;
-    return head < g_dev.num_heads;
+static int nv_rs_modeset_authorize_disp_head_locked(struct nv_rs_modeset_file *f, u32 dev_h,
+                                                    u32 disp_h, u32 head, bool allow_layer_perms,
+                                                    struct nv_rs_kms_device **out_dev) {
+    (void)dev_h; (void)disp_h; (void)allow_layer_perms;
+    assert(nv_rs_modeset_owner_lock.held == 1);
+    assert(f->lock.held == 1);
+    if (head >= g_dev.num_heads)
+        return -EINVAL;
+    *out_dev = &g_dev;
+    return 0;
 }
 static bool nv_rs_nvkms_surface_exists(u64 owner, u32 dev, u32 surf) {
     (void)owner; (void)dev; (void)surf;
     return false;
-}
-static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 dev_h,
-                                          void *a, void *b, void *c,
-                                          struct nv_rs_kms_device **out_dev) {
-    (void)f; (void)dev_h; (void)a; (void)b; (void)c;
-    *out_dev = &g_dev;
-    return true;
-}
-static void kms_close_device(struct nv_rs_kms_device *dev) {
-    assert(dev == &g_dev);
-    g_close_calls++;
 }
 static bool nvdisp_pb_make_room(void *ctrl, struct nv_rs_kms_pb *pb, u32 *put, u32 words) {
     (void)ctrl; (void)pb; (void)put; (void)words;
@@ -223,7 +223,8 @@ int main(void) {
     assert(payload[12] == 0U);
     assert(g_cursor_push_calls == 1);
     assert(g_core_kickoffs == 1);
-    assert(g_close_calls == 1);
+    assert(nv_rs_modeset_owner_lock.held == 0);
+    assert(f.lock.held == 0);
     assert(g_dev.commit_lock.held == 0);
     assert(nv_rs_kms_lock.held == 0);
 
@@ -251,6 +252,16 @@ int main(void) {
     g_dev.caps.core_channel_class = 0xc97dU;
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
     assert(g_last_hbase == 0x2800U);
+
+    /* Step 6: GPU-removal early admission cutoff under commit_lock. */
+    g_dev.removing = true;
+    int kicks_before = g_core_kickoffs;
+    assert(nv_rs_modeset_set_cursor_image(&f, &p) == -ENODEV);
+    assert(g_core_kickoffs == kicks_before);
+    assert(nv_rs_modeset_owner_lock.held == 0);
+    assert(f.lock.held == 0);
+    assert(g_dev.commit_lock.held == 0);
+    assert(nv_rs_kms_lock.held == 0);
     return 0;
 }
 """
@@ -274,7 +285,7 @@ class TestModesetCursorOff(unittest.TestCase):
             )
             compile_res = subprocess.run(
                 [*cc_cmd(), "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(bin_path)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(
@@ -282,12 +293,12 @@ class TestModesetCursorOff(unittest.TestCase):
                 0,
                 f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
             )
-            run_res = subprocess.run([str(bin_path)], capture_output=True, text=True)
-            self.assertEqual(
-                run_res.returncode,
-                0,
-                f"test binary failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}",
-            )
+            try:
+                run_probe(bin_path, "modeset_cursor_off", cwd=tmpdir, capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                self.fail(
+                    f"test binary failed (rc={exc.returncode}):\nSTDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
+                )
 
 
 if __name__ == "__main__":

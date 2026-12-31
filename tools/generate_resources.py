@@ -4,11 +4,15 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
+_paths = runpy.run_path(str(Path(__file__).resolve().with_name('_generator_paths.py')))
+analysis_root = _paths['analysis_root']
+cargo_rustfmt = _paths['cargo_rustfmt']
+
 REPORT_REL = 'reports/proprietary-all-resource-descriptors.json'
 
 
@@ -17,8 +21,7 @@ def find_input(explicit: Path | None = None) -> Path:
         if not explicit.is_file():
             raise SystemExit(f'input file not found: {explicit}')
         return explicit
-    analysis = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', str(DEFAULT_ANALYSIS_ROOT)))
-    candidate = analysis / REPORT_REL
+    candidate = analysis_root() / REPORT_REL
     if candidate.is_file():
         return candidate
     raise SystemExit(f'input file not found at {candidate}; pass --input or set NV_RS_ANALYSIS_ROOT')
@@ -30,14 +33,7 @@ def find_rustfmt() -> str:
     which = shutil.which('rustfmt')
     if which:
         return which
-    candidates = []
-    if os.environ.get('CARGO_HOME'):
-        candidates.append(Path(os.environ['CARGO_HOME']) / 'bin/rustfmt')
-    candidates.append(Path.home() / '.cargo/bin/rustfmt')
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    raise SystemExit('rustfmt not found; set RUSTFMT or add rustfmt to PATH')
+    return cargo_rustfmt()
 
 
 def main(argv=None) -> None:
@@ -75,7 +71,7 @@ def main(argv=None) -> None:
         )
     out += [
         '];',
-        "pub fn lookup(class: u32) -> Option<&'static ResourceDescriptor> { RESOURCES.iter().find(|r|r.class==class) }",
+        "pub fn lookup(class: u32) -> Option<&'static ResourceDescriptor> { crate::rmapi::resource_lookup::first_by_class(class) }",
         '/// Implicit allocation size, including the recovered optional-pointer policy.',
         'pub fn parameter_size(class: u32, pointer_nonnull: bool) -> Result<u32,NvStatus> { let desc=lookup(class).ok_or(NvStatus::INVALID_CLASS)?; if desc.required && !pointer_nonnull {return Err(NvStatus::INVALID_ARGUMENT);} Ok(if desc.required || pointer_nonnull {desc.parameter_size} else {0}) }',
         '#[cfg(test)] mod tests {use super::*;',
@@ -87,7 +83,7 @@ def main(argv=None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     formatted = subprocess.check_output(
         [find_rustfmt(), '--edition', '2024', '--emit', 'stdout', '--config-path', str(ROOT / 'rustfmt.toml')],
-        input='\n'.join(out) + '\n', text=True,
+        input='\n'.join(out) + '\n', text=True, timeout=60,
     )
     target.write_text(formatted, encoding='utf-8')
     report = ROOT / 'reports/resource-metadata-provenance.json'

@@ -23,6 +23,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import vbios_corpus_check as vcc
 
+# The tool refuses to run the parsers on an older Python, and only they use the staging directories.
+needs_python311 = unittest.skipIf(sys.version_info < (3, 11), "running the parsers needs Python 3.11 or later")
+
 CCB40 = (0x05000080, 0x06000d01)          # I2C port 0 (speed nibble 8); DP AUX port 1
 
 # Holds an exclusive flock on argv[1] until stdin closes.
@@ -35,6 +38,19 @@ HOLD = ("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR); fcntl.floc
 # whether or not a marker file was written. A process leaves a session only by setsid(), which nothing
 # here calls. A test body does not reap its child (exited() waits without reaping), so the child's pid,
 # which is the session id, cannot be given to another process before the session is killed.
+def _session_member_live(pid, state):
+    """A process counts while any of its threads runs. A zombie leader (state Z) whose
+    other threads still run keeps its thread group alive; signalling the leader's pidfd
+    kills that group."""
+    if state not in "ZX":
+        return True
+    if state == "Z":
+        # Gone, or unreadable under hidepid: it cannot be shown alive. Other errors (EMFILE...) raise.
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError):
+            return len(os.listdir(f"/proc/{pid}/task")) > 1
+    return False
+
+
 def kill_session(sid):
     """SIGKILLs every live process of session `sid`; True when none was left."""
     found = False
@@ -45,13 +61,23 @@ def kill_session(sid):
             fd = os.pidfd_open(int(e))       # the signal goes to this process, never to a later one with its pid
         except (ProcessLookupError, PermissionError):
             continue
+        except OSError as err:
+            # EINVAL: the pid has no task left. The whole thread group died and was released
+            # after /proc was read, and the pid survives only because another process's session
+            # or process group still names it. Nothing remains to signal, as with ESRCH.
+            if err.errno == errno.EINVAL:
+                continue
+            raise
         try:
             with open(f"/proc/{e}/stat") as f:
                 st = f.read().rsplit(")", 1)[1].split()
-            if int(st[3]) == sid and st[0] not in "ZX":
+            if int(st[3]) == sid and _session_member_live(e, st[0]):
                 found = True
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # Gone or unreadable: skipped. A member that cannot be signalled was already counted
+            # in `found`, so the caller keeps sweeping and fails loudly if it never ends. Any
+            # other error (for example EMFILE) raises: it says nothing about the session.
             pass
         finally:
             os.close(fd)
@@ -62,9 +88,10 @@ def session_alive(sid):
     """Pids of the live (not zombie) processes of session `sid`."""
     out = []
     for e in (e for e in os.listdir("/proc") if e.isdigit()):
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError), open(f"/proc/{e}/stat") as f:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError), \
+                open(f"/proc/{e}/stat") as f:
             st = f.read().rsplit(")", 1)[1].split()
-            if int(st[3]) == sid and st[0] not in "ZX":
+            if int(st[3]) == sid and _session_member_live(e, st[0]):
                 out.append(int(e))
     return out
 
@@ -239,7 +266,7 @@ def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
             "ctype": 0x30, "cloc": 0, "chp": 1, "pmgr": 0, "aux": -1},
            {"type": 0, "i2c": 0, "heads": 3, "conn": 0, "bus": 0, "loc": 0, "or": 2, "links": links_crt,
             "ctype": 0x30, "cloc": 0, "chp": 1, "pmgr": 0, "aux": -1}]
-    dcb = {"ok": ok, "count": 2, "conns": 1, "ccb_present": True, "supported_mask": 3, "ddc_mask": 3,
+    dcb = {"ok": ok, "count": 2, "conns": 1, "ccb_present": True, "supported_mask": 0x101, "ddc_mask": 0x101,
            "boot_mask": 0, "outputs": out,
            "ccb": [{"idx": 0, "raw": CCB40[0], "pmgr": pmgr0, "aux": -1, "khz": 300},
                    {"idx": 1, "raw": CCB40[1], "pmgr": -1, "aux": 1, "khz": 100}]}
@@ -247,6 +274,65 @@ def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
             "power_sensors": 0x450, "power_capping": 0x460}
     return {"dcb": dcb if ok else {"ok": False}, "enum": {"count": 2, "same": True},
             "bit": {"offset": base + 0x100, "tokens": [[80, 2, 0x68, 0x200]], "perf": perf}}
+
+
+class KillSessionTests(unittest.TestCase):
+    def test_einval_from_pidfd_open_counts_as_gone(self):
+        # EINVAL means the pid has no task left; the sweep must skip it, not stop.
+        einval = OSError(errno.EINVAL, "Invalid argument")
+        with mock.patch.object(os, "pidfd_open", side_effect=einval):
+            self.assertTrue(kill_session(os.getpid()))
+
+    def test_zombie_leader_with_a_live_thread_is_killed(self):
+        # The leader thread exits (pthread_exit) while a worker thread keeps running: the
+        # leader shows state Z but its thread group is alive, so the session is not empty.
+        child = ("import ctypes, threading, time\n"
+                 "threading.Thread(target=lambda: time.sleep(600)).start()\n"
+                 "print('ready', flush=True)\n"
+                 "ctypes.CDLL(None).pthread_exit(None)\n")
+        p = subprocess.Popen([sys.executable, "-c", child], start_new_session=True,
+                             stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(p.stdout.readline().strip(), "ready")
+            deadline = time.monotonic() + 10
+            while True:
+                with open(f"/proc/{p.pid}/stat") as f:
+                    state = f.read().rsplit(")", 1)[1].split()[0]
+                if state == "Z" or time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(state, "Z")
+            self.assertGreater(len(os.listdir(f"/proc/{p.pid}/task")), 1)
+            self.assertEqual(session_alive(p.pid), [p.pid])
+            for _ in range(600):
+                if kill_session(p.pid):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(session_alive(p.pid), [])
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+            p.wait(timeout=60)
+            p.stdout.close()
+
+    def test_resource_errors_reading_proc_still_raise(self):
+        # EMFILE while reading /proc says nothing about the session; it must not read as empty.
+        sid = os.getpid()
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if str(path).startswith("/proc/") and str(path).endswith("/stat"):
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=fake_open):
+            with self.assertRaises(OSError):
+                kill_session(sid)
+
+    def test_other_pidfd_open_errors_still_raise(self):
+        with mock.patch.object(os, "pidfd_open", side_effect=OSError(errno.EMFILE, "Too many open files")):
+            with self.assertRaises(OSError):
+                kill_session(os.getpid())
 
 
 class CorpusCheckTests(unittest.TestCase):
@@ -283,9 +369,28 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(len(ra["paths"]), 2)
         self.assertEqual((ra["prefix"], ra["file_kind"], ra["family_inferred"]), (0, "image-at-0", "GM107"))
         self.assertEqual((rb["prefix"], rb["file_kind"], rb["family_inferred"]), (0x600, "raw-ifr", "GM206"))
+        self.assertEqual((vcc.family(0x134d), vcc.family(0x174d), vcc.family(0x174e)), ("GM108", "GM108", "GM108"))
         self.assertEqual(vcc.manifest_hash(imgs), vcc.manifest_hash(again))
         lines = "".join(f"{s} {len(x)}\n" for s, x in sorted((hashlib.sha256(x).hexdigest(), x) for x in (a, b)))
         self.assertEqual(vcc.manifest_hash(imgs), hashlib.sha256(lines.encode()).hexdigest())
+
+    def test_inventory_keeps_same_named_images_distinct_across_directories(self):
+        a, b = image(), nvflash(image(device=0x1401))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second, copy = (root / name / "gpu.rom" for name in ("a", "b", "c"))
+            for path, data in ((second, b), (copy, a), (first, a)):
+                path.parent.mkdir()
+                path.write_bytes(data)
+            scanned, skipped = vcc.inventory([str(root)])
+            explicit, explicit_skips = vcc.inventory([str(p) for p in (copy, second, first)])
+            self.assertFalse(skipped)
+            self.assertFalse(explicit_skips)
+            expected = {hashlib.sha256(a).hexdigest(): [str(first), str(copy)],
+                        hashlib.sha256(b).hexdigest(): [str(second)]}
+            self.assertEqual({key: record["paths"] for key, record in scanned.items()}, expected)
+            self.assertEqual({key: sorted(record["paths"]) for key, record in explicit.items()}, expected)
+            self.assertEqual(vcc.manifest_hash(scanned), vcc.manifest_hash(explicit))
 
     def test_representations(self):
         img = image()
@@ -455,9 +560,10 @@ class CorpusCheckTests(unittest.TestCase):
             roms, envy = self.corpus(tmp, files)
             (envy / (hashlib.sha256(files["flash.rom"]).hexdigest() + ".txt")).unlink()
             lines = []
+            chain = {"valid": True, "images": 1, "pmu_groups": 0}
             for data in files.values():
                 sha = hashlib.sha256(data).hexdigest()
-                lines.append({"key": sha + ".image", **parsed()})
+                lines.append({"key": sha + ".image", **parsed(), "chain": chain})
                 lines.append({"key": sha + ".prom-rotated", **parsed()})
                 lines.append({"key": sha + ".raw-file", **parsed(base=0x600, ok=False)})
             jl = Path(tmp) / "parser.jsonl"
@@ -480,6 +586,9 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(s["ccb"]["prom-rotated/synthetic (one GM107 board's layout) CCB 0x40"]["agree"], 1)
         self.assertEqual(s["isbn"], {"ISBN BV": 1, "no 0x70 image": 1})
         self.assertNotIn("paths", r["images"][0])
+        for rec in r["images"]:
+            self.assertEqual([v.get("chain") for v in rec["views"]],
+                             [chain if v["view"] == "image" else None for v in rec["views"]])
         self.assertEqual(s["bit"]["image/as stored"]["agree"], 1)
         self.assertEqual(s["perf"]["image/as stored"]["agree"], 1)
         self.assertEqual(r["images"][0]["envytools_frame"] if "envytools_frame" in r["images"][0]
@@ -812,6 +921,7 @@ class CorpusCheckTests(unittest.TestCase):
                 self.assertEqual(exited(live).si_status, 0)
             self.assertFalse(theirs.exists())
 
+    @needs_python311
     def test_lock_lives_as_long_as_the_processes_cargo_starts(self):
         # (e) The tool is killed (SIGKILL: no cleanup) while "cargo" and a process it started still run.
         # The lock passes to them, so the directory stays until the last of them exits.
@@ -854,6 +964,7 @@ class CorpusCheckTests(unittest.TestCase):
                 left = session_alive(tool.pid)
             return d, marker, status, err.read_text(), left
 
+    @needs_python311
     def test_harness_group_is_stopped_before_staging_is_deleted(self):
         # C1. SIGTERM to the tool alone while cargo and the test process it started run: the tool kills
         # cargo's process group, and removes the run directory only after that; nothing of it is left.
@@ -871,6 +982,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertFalse(d.exists())
             self.assertEqual(os.listdir(vcc.staging_root()), [])
 
+    @needs_python311
     def test_later_signals_cannot_interrupt_the_shutdown_of_the_first(self):
         # C4. SIGTERM starts the shutdown; SIGHUP and SIGINT arrive while the group is being killed. The
         # group is still killed and reaped, staging is removed, and the run ends with the first signal.
@@ -883,6 +995,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertFalse(d.exists())
             self.assertEqual(os.listdir(vcc.staging_root()), [])
 
+    @needs_python311
     def test_an_inherited_ignored_sigchld_does_not_reap_cargo_for_us(self):
         # C1. Started with SIGCHLD ignored: cargo exits 0 and leaves a process in its group. The tool still
         # waits on cargo, kills the group and removes staging, and exits 0.
@@ -895,6 +1008,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertEqual((left, err), ([], ""))
             self.assertFalse(d.exists())
 
+    @needs_python311
     def test_a_cancellation_as_cargo_ends_still_kills_its_group(self):
         # C4. cargo exits 0 and leaves a process in its group; SIGTERM arrives right after the wait
         # returns, before the group kill. The group is still killed and staging removed; exit 143.
@@ -905,6 +1019,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertEqual((left, err), ([], ""))
             self.assertFalse(d.exists())
 
+    @needs_python311
     def test_a_staging_root_with_a_line_break_is_refused_before_staging(self):
         # C5. The harness reads "key path" lines; a line break in the path would split a record.
         with TemporaryDirectory() as tmp:
@@ -926,6 +1041,7 @@ class CorpusCheckTests(unittest.TestCase):
                         harness.assert_not_called()
                     self.assertEqual(os.listdir(xdg), [])               # nothing created or staged
 
+    @needs_python311
     def test_staging_is_left_while_a_process_outside_the_group_holds_the_lock(self):
         # C1. A process that left cargo's group keeps the lock: the tool cannot confirm it is gone, so the
         # directory is left for lock-based reclamation and named on stderr; a later run removes it.
@@ -943,6 +1059,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertFalse(d.exists())
 
     @unittest.skipIf(os.geteuid() == 0, "root removes a directory of mode 0500")
+    @needs_python311
     def test_removed_only_when_gone(self):
         # C2. A run directory that cannot be removed (mode 0500) is not counted as removed; it is kept and
         # named with the reason, by the reclaim of a later run and by the run that owns it.

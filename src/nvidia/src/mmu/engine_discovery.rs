@@ -167,12 +167,67 @@ impl Topology {
         Engines {
             topology: self,
             profile,
-            index: 0,
-            chain: Chain::EMPTY,
-            ended: false,
+            chains: Chains::new(&self.device_words),
             trailing: None,
         }
     }
+}
+/// The partner copy engines that stock names for GR0 (`kfifoGetEnginePartnerList_GM107`): for
+/// each of its two runqueues, the copy engine on GR's runlist that has the PBDMA of that runqueue,
+/// after each copy engine took one PBDMA ([`normalize_copy_pbdmas`]). NV2080 engine types.
+/// `None`: a failed read, or a table without exactly this shape.
+#[inline(never)]
+pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Option<[u32; 2]> {
+    use crate::gpu::{clock_gating::GRAPHICS_DESCRIPTOR, gp104_framebuffer::CheckedRegisterIo};
+    let mut io = CheckedRegisterIo(io);
+    table
+        .read_into(&mut io, RuntimeVariant::PfMonolithic)
+        .ok()?;
+    let mut graphics = None;
+    for engine in table.engines() {
+        let engine = engine.ok()?;
+        // A second row for GR0 would leave open which of them has GR0's PBDMAs.
+        if engine.descriptor == GRAPHICS_DESCRIPTOR
+            && graphics.replace((engine.runlist, engine.pbdmas)).is_some()
+        {
+            return None;
+        }
+    }
+    let (runlist, lanes) = graphics.filter(|(_, lanes)| lanes.count == 2)?;
+    let mut taken = [0u64; 8];
+    let mut partners = [0u32; 2];
+    let mut seen = 0u64;
+    for engine in table.engines() {
+        let engine = engine.ok()?;
+        if engine.descriptor >> 8 != 0x793ceb {
+            // Stock would list any engine here. Only copy engines are known to share GR's runlist.
+            if engine.runlist == runlist && engine.descriptor != GRAPHICS_DESCRIPTOR {
+                return None;
+            }
+            continue;
+        }
+        // Two rows for one copy engine, on any runlist: which of them is right stays open.
+        let bit = 1u64.checked_shl(engine.rm_type)?;
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
+        let own = engine.pbdmas.ids.get(..usize::from(engine.pbdmas.count))?;
+        let free = take_free_pbdma(&mut taken, own);
+        if engine.runlist != runlist {
+            continue;
+        }
+        for (partner, lane) in partners.iter_mut().zip(lanes.ids) {
+            if free.map_or_else(|| own.contains(&lane), |id| id == lane) {
+                if *partner != 0 {
+                    return None;
+                }
+                *partner = engine.rm_type;
+            }
+        }
+    }
+    // One copy engine for both runqueues is not the shape of a GV100 table either.
+    (!partners.contains(&0) && partners[0] != partners[1]).then_some(partners)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pbdmas {
@@ -197,27 +252,75 @@ pub struct HardwareEngine {
     pub pbdmas: Pbdmas,
 }
 #[derive(Clone, Copy)]
-struct Chain {
-    enumeration: Option<u32>,
-    device_type: Option<u32>,
-    data: Option<u32>,
+pub(crate) struct Chain {
+    pub(crate) enumeration: Option<u32>,
+    pub(crate) device_type: Option<u32>,
+    pub(crate) data: Option<u32>,
+}
+/// Splits the 64 device-info words into chains. A chain ends at the first valid
+/// word with bit 31 clear; table end inside a chain is one `IncompleteChain`.
+pub(crate) struct Chains<'a> {
+    words: &'a [u32; 64],
+    index: usize,
+    chain: Chain,
+}
+impl<'a> Chains<'a> {
+    pub(crate) fn new(words: &'a [u32; 64]) -> Self {
+        Self {
+            words,
+            index: 0,
+            chain: Chain::EMPTY,
+        }
+    }
 }
 impl Chain {
-    const EMPTY: Self = Self {
+    pub(crate) fn push(&mut self, raw: u32) -> Option<Self> {
+        match raw & 3 {
+            0 => return None,
+            1 => self.data = Some(raw),
+            2 => self.enumeration = Some(raw),
+            3 => self.device_type = Some((raw >> 2) & 0x1fffffff),
+            _ => unreachable!(),
+        }
+        if raw & 0x80000000 == 0 {
+            Some(core::mem::replace(self, Self::EMPTY))
+        } else {
+            None
+        }
+    }
+}
+impl Iterator for Chains<'_> {
+    type Item = Result<Chain, Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.index < 64 {
+            let raw = self.words[self.index];
+            self.index += 1;
+            if let Some(chain) = self.chain.push(raw) {
+                return Some(Ok(chain));
+            }
+        }
+        if self.chain.empty() {
+            None
+        } else {
+            self.chain = Chain::EMPTY;
+            Some(Err(Error::IncompleteChain))
+        }
+    }
+}
+impl Chain {
+    pub(crate) const EMPTY: Self = Self {
         enumeration: None,
         device_type: None,
         data: None,
     };
-    fn empty(&self) -> bool {
+    pub(crate) fn empty(&self) -> bool {
         self.enumeration.is_none() && self.device_type.is_none() && self.data.is_none()
     }
 }
 pub struct Engines<'a> {
     topology: &'a Topology,
     profile: Profile,
-    index: usize,
-    chain: Chain,
-    ended: bool,
+    chains: Chains<'a>,
     trailing: Option<SkippedDevice>,
 }
 /// Fields a skipped device leaves in the constructor's staging row. The row
@@ -314,40 +417,19 @@ impl Chain {
 impl Iterator for Engines<'_> {
     type Item = Result<HardwareEngine, Error>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.ended {
-            return None;
-        }
-        while self.index < 64 {
-            let raw = self.topology.device_words[self.index];
-            self.index += 1;
-            match raw & 3 {
-                0 => continue,
-                1 => self.chain.data = Some(raw),
-                2 => self.chain.enumeration = Some(raw),
-                3 => self.chain.device_type = Some((raw >> 2) & 0x1fffffff),
-                _ => unreachable!(),
-            }
-            if raw & 0x80000000 == 0 {
-                let chain = self.chain;
-                self.chain = Chain::EMPTY;
-                match chain.decode(self.topology, self.profile) {
-                    Ok(Some(engine)) => {
-                        self.trailing = None;
-                        return Some(Ok(engine));
-                    }
-                    Ok(None) => {
-                        self.trailing = chain.skipped(self.topology);
-                        continue;
-                    }
-                    Err(error) => return Some(Err(error)),
+        loop {
+            let chain = match self.chains.next()? {
+                Ok(chain) => chain,
+                Err(error) => return Some(Err(error)),
+            };
+            match chain.decode(self.topology, self.profile) {
+                Ok(Some(engine)) => {
+                    self.trailing = None;
+                    return Some(Ok(engine));
                 }
+                Ok(None) => self.trailing = chain.skipped(self.topology),
+                Err(error) => return Some(Err(error)),
             }
-        }
-        self.ended = true;
-        if self.chain.empty() {
-            None
-        } else {
-            Some(Err(Error::IncompleteChain))
         }
     }
 }
@@ -366,22 +448,22 @@ impl EngineRecord {
     };
     pub(super) fn from_hardware(engine: HardwareEngine) -> Self {
         let mut row = Self::EMPTY;
-        row.words[..11].copy_from_slice(&[
-            engine.descriptor,
-            u32::from(engine.fifo_tag),
-            engine.rm_type,
-            u32::from(engine.runlist),
-            u32::from(engine.mmu_fault_id),
-            engine.rc_mask,
-            u32::from(engine.reset_bit),
-            u32::from(engine.interrupt_bit),
-            engine.mc_index,
-            engine.device_type,
-            u32::from(engine.instance),
-        ]);
+        row.words[0] = engine.descriptor;
+        row.words[1] = u32::from(engine.fifo_tag);
+        row.words[2] = engine.rm_type;
+        row.words[3] = u32::from(engine.runlist);
+        row.words[4] = u32::from(engine.mmu_fault_id);
+        row.words[5] = engine.rc_mask;
+        row.words[6] = u32::from(engine.reset_bit);
+        row.words[7] = u32::from(engine.interrupt_bit);
+        row.words[8] = engine.mc_index;
+        row.words[9] = engine.device_type;
+        row.words[10] = u32::from(engine.instance);
         row.words[12] = 1;
-        row.words[16..18].copy_from_slice(&engine.pbdmas.ids);
-        row.words[18..20].copy_from_slice(&engine.pbdmas.fault_ids);
+        row.words[16] = engine.pbdmas.ids[0];
+        row.words[17] = engine.pbdmas.ids[1];
+        row.words[18] = engine.pbdmas.fault_ids[0];
+        row.words[19] = engine.pbdmas.fault_ids[1];
         row.words[20] = u32::from(engine.pbdmas.count);
         row.name = engine.name;
         row
@@ -393,14 +475,16 @@ impl EngineRecord {
             row.words[7] = staged.interrupt_bit;
             row.words[9] = staged.device_type;
             row.words[10] = staged.instance;
-            row.words[18..20].copy_from_slice(&staged.pbdma_fault_ids);
+            row.words[18] = staged.pbdma_fault_ids[0];
+            row.words[19] = staged.pbdma_fault_ids[1];
         }
         row.words[0] = 0x95a6f500;
         row.words[1] = u32::MAX;
         row.words[2] = 0x2d;
         row.words[3] = source.words[3];
         row.words[4] = u32::MAX;
-        row.words[16..18].copy_from_slice(&source.words[16..18]);
+        row.words[16] = source.words[16];
+        row.words[17] = source.words[17];
         row.words[20] = source.words[20];
         row.name = *b"SOFTWARE\0\0\0\0\0\0\0\0";
         row
@@ -411,22 +495,22 @@ impl EngineRecord {
             return Err(Error::Length);
         }
         let mut words = [0; 21];
-        for (word, bytes) in words.iter_mut().zip(bytes[..84].as_chunks::<4>().0) {
-            *word = u32::from_le_bytes(*bytes);
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = crate::le::idx::u32(bytes, i * 4);
         }
         if words[20] > 2 {
             return Err(Error::PbdmaCount);
         }
         let mut name = [0; 16];
-        name.copy_from_slice(&bytes[84..]);
+        crate::le::idx::copy(&mut name, &bytes[84..]);
         Ok(Self { words, name })
     }
     pub fn to_bytes(&self) -> [u8; 100] {
         let mut bytes = [0; 100];
-        for (word, out) in self.words.iter().zip(bytes[..84].as_chunks_mut::<4>().0) {
-            *out = word.to_le_bytes();
+        for (i, &word) in self.words.iter().enumerate() {
+            crate::le::idx::put_u32(&mut bytes, i * 4, word);
         }
-        bytes[84..].copy_from_slice(&self.name);
+        crate::le::idx::copy(&mut bytes[84..], &self.name);
         bytes
     }
     pub fn descriptor(&self) -> u32 {
@@ -447,6 +531,15 @@ impl EngineRecord {
         &self.name
     }
 }
+/// The first PBDMA of a copy engine that no engine before it took; it is taken now. IDs are below 512.
+fn take_free_pbdma(used: &mut [u64; 8], ids: &[u32]) -> Option<u32> {
+    let id = ids
+        .iter()
+        .copied()
+        .find(|&id| used[id as usize / 64] & (1u64 << (id % 64)) == 0)?;
+    used[id as usize / 64] |= 1u64 << (id % 64);
+    Some(id)
+}
 /// Original _nv027765rm selects the first not-yet-used PBDMA for each copy
 /// engine in table order. It changes ID0/count only, retaining fault-ID words
 /// exactly as the original; no host scheduler state or HW mapping is modified.
@@ -461,15 +554,9 @@ pub fn normalize_copy_pbdmas(records: &mut [EngineRecord]) -> Result<(), Error> 
         .iter_mut()
         .filter(|r| r.descriptor() >> 8 == 0x793ceb)
     {
-        if let Some(id) = row
-            .pbdmas()
-            .iter()
-            .copied()
-            .find(|&id| used[id as usize / 64] & (1u64 << (id % 64)) == 0)
-        {
+        if let Some(id) = take_free_pbdma(&mut used, row.pbdmas()) {
             row.words[16] = id;
             row.words[20] = 1;
-            used[id as usize / 64] |= 1u64 << (id % 64);
         }
     }
     Ok(())
@@ -799,6 +886,41 @@ mod tests {
                 count: 2
             }
         );
+    }
+    /// Each read of the table in turn fails, or gives an error word with a low byte that is a valid count.
+    #[test]
+    fn no_read_of_the_partner_table_can_fail_or_be_an_error_word() {
+        struct Bad(usize, Option<(usize, Result<u32, NvStatus>)>);
+        impl RegisterIo for Bad {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0 += 1;
+                if let Some((_, answer)) = self.1.filter(|&(bad, _)| bad == self.0) {
+                    return answer;
+                }
+                // GR, CE0 and CE1 of a GV100 in stock's offline run; PBDMA 0 and 1 serve runlist 0.
+                const TABLE: [u32; 9] = [
+                    0x8006183e, 0x80000003, 0x400205, 0xb4028c3e, 0x8000004f, 0x10407d, 0xb8030e3e,
+                    0x8000004f, 0x4104085,
+                ];
+                Ok(match offset {
+                    0x2004 => 0x20000e,
+                    0x2390..0x23d0 => 1 << ((offset - 0x2390) / 4).saturating_sub(1),
+                    _ => *TABLE.get((offset - 0x22700) as usize / 4).unwrap_or(&0),
+                })
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("a write")
+            }
+        }
+        let mut table = Topology::EMPTY;
+        let mut good = Bad(0, None);
+        assert_eq!(gr_copy_partners(&mut table, &mut good), Some([9, 10]));
+        for bad in 1..=good.0 {
+            for answer in [Ok(0xbadf_000e), Err(NvStatus(0x51))] {
+                let partners = gr_copy_partners(&mut table, &mut Bad(0, Some((bad, answer))));
+                assert_eq!(partners, None, "read {bad} of {}: {answer:?}", good.0);
+            }
+        }
     }
     struct Io {
         topology: Topology,

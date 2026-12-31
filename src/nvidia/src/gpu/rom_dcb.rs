@@ -1,8 +1,60 @@
 //! Original DCB header decoder `_nv000066rm` and signature gate `_nv000071rm`.
-use super::rom_validate::SafetyError;
+use super::{dcb_gpio::dcb_gpio_func_to_logical, rom_validate::SafetyError};
 use nv_rs_abi::NvStatus;
+
+pub(super) const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
+const DCB40_42_MIN_LAYOUT_LEN: usize = 23;
+
+/// Fixed layout selected by the declared length in DCB 4.0 through 4.2.
+pub(crate) const fn dcb40_42_layout_len(declared_len: usize) -> Option<usize> {
+    match declared_len {
+        35.. => Some(35),
+        27..=34 => Some(27),
+        25..=26 => Some(25),
+        DCB40_42_MIN_LAYOUT_LEN..=24 => Some(DCB40_42_MIN_LAYOUT_LEN),
+        _ => None,
+    }
+}
+
+/// Stock `_nv000059rm` enters the InfoROM SPI setup path for header versions >= 0x40.
+pub const INFOROM_MIN_VERSION: u8 = 0x40;
+
+/// Whether stock's DCB version gate admits the InfoROM SPI setup path.
+pub const fn admits_inforom(version: u8) -> bool {
+    version >= INFOROM_MIN_VERSION
+}
+
+/// Reads the legacy DCB pointer and version through the caller's bounded image reader.
+///
+/// A pointer below `0x40` (including zero) is refused as nvdriver's fail-closed choice;
+/// stock behavior for that malformed or absent pointer is not established. A PRI-fault
+/// pointer or version word is refused too (stock divergence SD-97). Reader errors
+/// (including truncated images) propagate to the caller, which must fail closed.
+pub fn inforom_version<E>(
+    read: &mut impl FnMut(u32, u32) -> Result<u32, E>,
+) -> Result<Option<u8>, E> {
+    let pointer_word = read(0x34, 4)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(pointer_word) {
+        return Ok(None);
+    }
+    let dcb_offset = (pointer_word >> 16) as u16 as u32;
+    if dcb_offset < 0x40 {
+        return Ok(None);
+    }
+    // Read the containing MMIO word before extracting the byte: PROM reads can
+    // return successful PRI/bus-loss fault words that resemble a valid version
+    // after byte narrowing.
+    let word_offset = dcb_offset & !3;
+    let word = read(word_offset, 4)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+        return Ok(None);
+    }
+    let version = (word >> ((dcb_offset & 3) * 8)) as u8;
+    Ok(admits_inforom(version).then_some(version))
+}
+
 fn put(output: &mut [u8; 60], index: usize, value: u32) {
-    output[index..index + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(output, index, value);
 }
 /// CPU-image subset. The original initial raw version-byte read is unchecked;
 /// an out-of-backing pointer is an explicit safety error here.
@@ -16,25 +68,23 @@ pub fn parse_header(
     if !(0x40..=0x43).contains(&version) {
         return Ok(NvStatus(0x40));
     }
-    output.fill(0);
-    let base_bytes = if version == 0x43 { 53 } else { 23 };
+    crate::le::idx::zero(output);
+    let base_bytes = if version == 0x43 {
+        53
+    } else {
+        DCB40_42_MIN_LAYOUT_LEN
+    };
     let Some(base) = data.get(offset..offset.saturating_add(base_bytes)) else {
         return Ok(NvStatus(0x37));
     };
     let length = base[1] as usize;
-    if (version == 0x43 && length < 53) || (version != 0x43 && length < 23) {
-        return Ok(NvStatus(0x40));
-    }
-    let needed = if version == 0x43 {
-        53
-    } else if length >= 35 {
-        35
-    } else if length >= 27 {
-        27
-    } else if length >= 25 {
-        25
+    let layout = if version == 0x43 {
+        (length >= base_bytes).then_some(base_bytes)
     } else {
-        23
+        dcb40_42_layout_len(length)
+    };
+    let Some(needed) = layout else {
+        return Ok(NvStatus(0x40));
     };
     let Some(input) = data.get(offset..offset.saturating_add(needed)) else {
         return Ok(NvStatus(0x37));
@@ -77,13 +127,13 @@ pub fn parse_header(
     }
     output[40] = ((values[12] >> 6) & 1) as u8;
     output[41] = (values[12] >> 7) as u8;
-    if version == 0x43 || length >= 25 {
+    if needed >= 25 {
         put(output, 44, values[13]);
     }
-    if version == 0x43 || length >= 27 {
+    if needed >= 27 {
         put(output, 48, values[14]);
     }
-    if version == 0x43 || length >= 35 {
+    if needed >= 35 {
         put(output, 52, values[15]);
         put(output, 56, values[16]);
     }
@@ -105,13 +155,11 @@ pub fn check_signature(
         *dcb_17c = 0;
         return Ok(NvStatus(0xffff));
     }
-    Ok(
-        if u32::from_le_bytes(header[12..16].try_into().unwrap()) == 0x4edcbdcb {
-            NvStatus::OK
-        } else {
-            NvStatus(0xffff)
-        },
-    )
+    Ok(if crate::le::idx::u32(&header, 12) == DCB_SIGNATURE {
+        NvStatus::OK
+    } else {
+        NvStatus(0xffff)
+    })
 }
 
 /// DCB 4.x display device type (`word0 & 0xf`) matching `_nv021849rm` / `_nv060138rm`.
@@ -382,6 +430,14 @@ impl DcbI2cEntry {
     }
 }
 
+/// Translate a primary-domain DCB GPIO function through stock `_nv059995rm`.
+pub(in crate::gpu) const fn primary_gpio_function(raw: u8) -> u8 {
+    match dcb_gpio_func_to_logical(raw) {
+        Some(logical) => logical,
+        None => 0,
+    }
+}
+
 /// Unpacked DCB 4.0 (`"1d"`) and DCB 4.1 (`"1d1w"`) GPIO table entry
 /// matching `_nv059910rm` (`0x64262c0`) bit-for-bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,15 +487,21 @@ impl DcbGpioEntry {
     /// Decodes a DCB 4.1 48-bit (`u32`, `u16`) GPIO entry (`_nv059910rm` `version == 0x41`).
     /// Returns `None` if the entry is marked unused (`function == 0xff`).
     pub const fn decode_v41(word0: u32, word1: u16) -> Option<Self> {
-        let function = ((word0 >> 8) & 0xff) as u8;
-        if function == 0xff {
+        let (mut entry, skip) = Self::unpack_v41(word0, word1);
+        if entry.function == 0xff {
             return None;
         }
-        let disabled = (word0 & 0x40) != 0;
-        let pin = if disabled { 0xff } else { (word0 & 0x3f) as u8 };
-        Some(Self {
-            pin,
-            function,
+        if skip {
+            entry.pin = 0xff;
+        }
+        Some(entry)
+    }
+
+    /// Shared field extraction preserves the raw pin and skip bit for table lookup.
+    pub(super) const fn unpack_v41(word0: u32, word1: u16) -> (Self, bool) {
+        let entry = Self {
+            pin: (word0 & 0x3f) as u8,
+            function: ((word0 >> 8) & 0xff) as u8,
             off_data: ((word1 >> 4) & 1) as u8,
             off_enable: ((word1 >> 5) & 1) as u8,
             on_data: ((word1 >> 6) & 1) as u8,
@@ -449,7 +511,8 @@ impl DcbGpioEntry {
             input_hw_enum: (word1 & 0xf) as u8,
             output_hw_enum: ((word0 >> 29) & 1) as u8,
             init_state: ((word0 >> 7) & 1) as u8,
-        })
+        };
+        (entry, (word0 & 0x40) != 0)
     }
 }
 #[cfg(test)]

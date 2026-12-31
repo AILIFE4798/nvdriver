@@ -1,6 +1,9 @@
 extern crate std;
 
 use super::*;
+use crate::gpu::hwmon_telemetry::{self as ht, HwmonSample, RusdFreshness};
+use crate::le;
+use crate::rmapi::rusd;
 use std::vec;
 use std::vec::Vec;
 
@@ -498,8 +501,31 @@ fn shadow_blocks_follow_the_580_and_620_headers() {
     assert_eq!(dst(2424), Some(2472)); // avgPowerUsage
     assert_eq!(dst(2448), Some(2496)); // instPowerUsage
     assert_eq!(dst(2472), Some(2520)); // powerPolicyStatus
-                                       // clkPublicDomainInfos (580 +72, 620 +72) changed type: never copied
-    assert!(SHADOW_BLOCKS.iter().all(|b| b.0 != 72 && b.1 != 72));
+                                       // clkPublicDomainInfos changed type: not a word-for-word block, it sits between grInfo (56, 16 bytes) and
+                                       // clkThrottleInfo in both layouts
+    assert!(SHADOW_BLOCKS
+        .iter()
+        .all(|b| b.0 != CLK_PUBLIC_DOMAIN_INFOS_580 && b.1 != CLK_PUBLIC_DOMAIN_INFOS_620));
+    assert_eq!(
+        (CLK_PUBLIC_DOMAIN_INFOS_580, CLK_PUBLIC_DOMAIN_INFOS_620),
+        (56 + 16, 56 + 16)
+    );
+    assert_eq!(
+        dst(CLK_PUBLIC_DOMAIN_INFOS_580 + CLK_PUBLIC_DOMAIN_INFOS_BYTES_580),
+        Some(112)
+    );
+    assert_eq!(
+        CLK_PUBLIC_DOMAIN_INFOS_620 + CLK_PUBLIC_DOMAIN_INFOS_BYTES_620,
+        112
+    );
+    assert_eq!(
+        8 + 4 * CLK_PUBLIC_DOMAINS,
+        CLK_PUBLIC_DOMAIN_INFOS_BYTES_580
+    );
+    assert_eq!(
+        8 + 8 * CLK_PUBLIC_DOMAINS,
+        CLK_PUBLIC_DOMAIN_INFOS_BYTES_620
+    );
     assert_eq!((buffer_pages(true), object_bytes(true)), (2, 3184));
 }
 
@@ -515,11 +541,9 @@ fn refresh_shadow_translates_published_blocks_only() {
     p.gsp(2456, 0x0001_d4c0_0002_bf20);
     p.gsp(2296, 1234); // a plain (pre-seq) timestamp is valid too
     p.gsp(2304, 0x2e00);
-    // a write in progress (odd) and the clock block are not published
+    // a write in progress (odd) is not published
     p.gsp(2472, seq + 1);
     p.gsp(2480, 0x99);
-    p.gsp(72, seq);
-    p.gsp(80, 0x7777);
     assert_eq!(refresh_shadow(&mut p), 3);
     assert_eq!(
         (p.shadow(2472), p.shadow(2480), p.shadow(2488)),
@@ -531,7 +555,7 @@ fn refresh_shadow_translates_published_blocks_only() {
     );
     assert_eq!((p.shadow(2312), p.shadow(2320)), (1234, 0x2e00));
     assert_eq!((p.shadow(2520), p.shadow(2528)), (0, 0)); // powerPolicyStatus stays invalid
-    assert_eq!((p.shadow(72), p.shadow(80)), (0, 0)); // clkPublicDomainInfos stays invalid
+    assert_eq!((p.shadow(72), p.shadow(80)), (0, 0)); // clkPublicDomainInfos: GSP-RM wrote none
                                                       // nothing new: nothing copied; a new sequence number is copied again
     assert_eq!(refresh_shadow(&mut p), 0);
     p.gsp(2472, seq + 2);
@@ -582,6 +606,236 @@ fn refresh_shadow_does_not_publish_a_torn_copy() {
     assert_eq!(r.pages.shadow(2496), r.pages.load(0x1000 + 2448));
 }
 
+/// What `libnvidia-ml.so.620.85.02` reports as a clock's current MHz from a 620 RUSD buffer (`0xf8130`): it reads the
+/// `0x28` bytes of `clkPublicDomainInfos` at `0x48` (`0xf81c3`-`0xf81d7`), picks `actualClkKHz` of GRAPHICS (domain
+/// bit 1), SM (2), MEMORY (4) or VIDEO (8) (`0xf81e7`-`0xf8353`) and answers it divided by 1000, or `None` (its
+/// caller then asks `CLK_GET_INFO_V2`) for an unpublished section or `0xffffffff` (`0xf8210`, `0xf8360`).
+fn nvml_620_rusd_clock_mhz(p: &Pages, domain: u32) -> Option<u32> {
+    if !seq_valid(p.shadow(0x48)) {
+        return None;
+    }
+    let field = match domain {
+        1 => 0x0c,
+        2 => 0x24,
+        4 => 0x14,
+        8 => 0x1c,
+        _ => return None,
+    };
+    let word = p.shadow(0x48 + field / 8 * 8);
+    let khz = (word >> (8 * (field % 8))) as u32;
+    (khz != u32::MAX).then_some(khz / 1000)
+}
+
+/// GSP-RM 580 publishes `clkPublicDomainInfos` with targets only (an RTX 3090 at P8: 210 MHz graphics and SM,
+/// 405 MHz memory, 555 MHz video); the shadow serves them in the 620 type, actual = target, so 620 userspace reads
+/// 210 MHz where `CLK_GET_INFO_V2`'s measured GPCCLK reads 0 (stock divergence SD-286).
+#[test]
+fn refresh_shadow_widens_clk_public_domain_infos() {
+    let mut p = Pages::new();
+    let seq = SEQ_START + 2;
+    // 580: info[GRAPHICS], info[MEMORY] at +8, info[VIDEO], info[SM] at +16
+    p.gsp(72, seq);
+    p.gsp(80, 210 | (405 << 32));
+    p.gsp(88, 555 | (210 << 32));
+    // the 580 block's neighbour, clkThrottleInfo at 96, is a word-for-word block of its own
+    assert_eq!(refresh_shadow(&mut p), 1);
+    assert_eq!(p.shadow(72), seq);
+    assert_eq!(
+        [p.shadow(80), p.shadow(88), p.shadow(96), p.shadow(104)],
+        [
+            210 | (210_000 << 32),
+            405 | (405_000 << 32),
+            555 | (555_000 << 32),
+            210 | (210_000 << 32)
+        ]
+    );
+    // clkThrottleInfo (620 at 112) untouched
+    assert_eq!(p.shadow(112), 0);
+    assert_eq!(nvml_620_rusd_clock_mhz(&p, 1), Some(210));
+    assert_eq!(nvml_620_rusd_clock_mhz(&p, 2), Some(210));
+    assert_eq!(nvml_620_rusd_clock_mhz(&p, 4), Some(405));
+    assert_eq!(nvml_620_rusd_clock_mhz(&p, 8), Some(555));
+    // unchanged: not copied again; a new sequence number with load clocks is
+    assert_eq!(refresh_shadow(&mut p), 0);
+    p.gsp(80, 1860 | (9501 << 32));
+    p.gsp(88, 1500 | (1860 << 32));
+    p.gsp(72, seq + 2);
+    assert_eq!(refresh_shadow(&mut p), 1);
+    assert_eq!(p.shadow(72), seq + 2);
+    assert_eq!(nvml_620_rusd_clock_mhz(&p, 1), Some(1860));
+    assert_eq!(nvml_620_rusd_clock_mhz(&p, 4), Some(9501));
+}
+
+/// A domain whose 580 target is no clock (0, or `0xffffffff`) gets the 620 "unavailable" actual: 620 userspace then
+/// asks the control for it, as it did for every domain before the section was served.
+#[test]
+fn clk_public_domain_without_a_target_sends_the_reader_to_the_control() {
+    assert_eq!(clk_public_domain_620(210), 210 | (210_000 << 32));
+    assert_eq!(
+        clk_public_domain_620(0),
+        u64::from(CLK_ACTUAL_UNAVAILABLE) << 32
+    );
+    assert_eq!(clk_public_domain_620(u32::MAX), u64::MAX);
+    // a target too large for kHz in 32 bits is no clock either
+    assert_eq!(
+        clk_public_domain_620(u32::MAX / 1000 + 1) >> 32,
+        u64::from(CLK_ACTUAL_UNAVAILABLE)
+    );
+    let mut p = Pages::new();
+    p.gsp(72, SEQ_START + 2);
+    p.gsp(80, 210 | (405 << 32));
+    p.gsp(88, 555); // SM: no target
+    assert_eq!(refresh_shadow(&mut p), 1);
+    assert_eq!(nvml_620_rusd_clock_mhz(&p, 1), Some(210));
+    assert_eq!(nvml_620_rusd_clock_mhz(&p, 2), None);
+}
+
+/// The clock block keeps the seqlock rules of the copied blocks: a copy GSP-RM raced is not published.
+#[test]
+fn refresh_shadow_does_not_publish_a_torn_clock_block() {
+    let mut r = Racing {
+        pages: Pages::new(),
+        seq_at: 72,
+        trigger: 104, // the shadow's info[SM], the last word the widening writes
+    };
+    r.pages.gsp(72, SEQ_START);
+    r.pages.gsp(80, 210 | (405 << 32));
+    assert_eq!(refresh_shadow(&mut r), 0);
+    assert_eq!(r.pages.shadow(72), TIMESTAMP_WRITE_IN_PROGRESS);
+    r.trigger = usize::MAX;
+    assert_eq!(refresh_shadow(&mut r), 1);
+    assert_eq!(r.pages.shadow(72), r.pages.load(0x1000 + 72));
+    assert_eq!(nvml_620_rusd_clock_mhz(&r.pages, 1), Some(210));
+}
+
+/// `bar1MemoryInfo` and `pmaMemoryInfo` are the kernel side's: a GSP-RM page that holds published values there (it
+/// never does) is not copied over them.
+#[test]
+fn refresh_shadow_leaves_the_cpu_rm_sections_alone() {
+    let mut p = Pages::new();
+    p.gsp(0, SEQ_START + 2);
+    p.gsp(8, 0x1111);
+    p.gsp(16, SEQ_START + 2);
+    p.gsp(24, 0x2222);
+    p.gsp(32, 0x3333);
+    assert_eq!(refresh_shadow(&mut p), 0);
+    assert!((0..40).step_by(8).all(|o| p.shadow(o) == 0));
+    assert!(SHADOW_BLOCKS
+        .iter()
+        .all(|&(s, d, _)| s >= PMA_MEMORY_INFO + 24 && d >= PMA_MEMORY_INFO + 24));
+}
+
+/// Every store a section write makes, with the section's timestamp at the time of each data store.
+struct Recorder {
+    pages: Pages,
+    ts_at: usize,
+    stores: Vec<(usize, u64)>,
+    ts_during_data: Vec<u64>,
+}
+
+impl ShadowIo for Recorder {
+    fn load(&self, offset: usize) -> u64 {
+        self.pages.load(offset)
+    }
+    fn store(&mut self, offset: usize, value: u64) {
+        if offset != self.ts_at {
+            self.ts_during_data.push(self.pages.load(self.ts_at));
+        }
+        self.stores.push((offset, value));
+        self.pages.store(offset, value);
+    }
+}
+
+fn recorder(ts_at: usize) -> Recorder {
+    Recorder {
+        pages: Pages::new(),
+        ts_at,
+        stores: Vec::new(),
+        ts_during_data: Vec::new(),
+    }
+}
+
+/// What 620.85.02's Vulkan budget query (`libnvidia-glcore`) accepts from a section before it falls back to
+/// `FB_GET_INFO`: a sequence number above `0xfeff_ffff_ffff_ffff` that is even and unchanged across the copy.
+fn userspace_accepts(ts: u64) -> bool {
+    ts > 0xfeff_ffff_ffff_ffff && ts & 1 == 0
+}
+
+#[test]
+fn bar1_memory_info_is_written_with_the_stock_sequence_protocol() {
+    let mut r = recorder(BAR1_MEMORY_INFO);
+    let info = Bar1MemoryInfo {
+        size_kib: 262_144,
+        avail_kib: 259_456,
+    };
+    assert!(write_bar1_memory_info(&mut r, info));
+    // first write: RUSD_SEQ_START + 1 while the data goes in, RUSD_SEQ_START + 2 after
+    assert_eq!(
+        r.stores,
+        [
+            (0, SEQ_START + 1),
+            (8, 262_144 | (259_456u64 << 32)),
+            (0, SEQ_START + 2)
+        ]
+    );
+    assert_eq!(r.ts_during_data, [SEQ_START + 1]);
+    assert!(userspace_accepts(r.pages.shadow(0)) && seq_valid(r.pages.shadow(0)));
+    // bar1Size at +8 and bar1AvailSize at +12, little endian u32s; nothing else is touched
+    let word = r.pages.shadow(8).to_le_bytes();
+    assert_eq!(u32::from_le_bytes(word[0..4].try_into().unwrap()), 262_144);
+    assert_eq!(u32::from_le_bytes(word[4..8].try_into().unwrap()), 259_456);
+    assert!((16..0x2000).step_by(8).all(|o| r.pages.shadow(o) == 0));
+    // the same values again: nothing written
+    r.stores.clear();
+    assert!(!write_bar1_memory_info(&mut r, info));
+    assert!(r.stores.is_empty());
+    // a change: the next odd number while writing, the next even one after
+    let less = Bar1MemoryInfo {
+        avail_kib: 255_360,
+        ..info
+    };
+    assert!(write_bar1_memory_info(&mut r, less));
+    assert_eq!(
+        r.stores,
+        [
+            (0, SEQ_START + 3),
+            (8, 262_144 | (255_360u64 << 32)),
+            (0, SEQ_START + 4)
+        ]
+    );
+}
+
+#[test]
+fn pma_memory_info_is_written_with_the_stock_sequence_protocol() {
+    let mut r = recorder(PMA_MEMORY_INFO);
+    let info = PmaMemoryInfo {
+        total: 24_000u64 << 20,
+        free: 23_000u64 << 20,
+    };
+    assert!(write_pma_memory_info(&mut r, info));
+    assert_eq!(
+        r.stores,
+        [
+            (16, SEQ_START + 1),
+            (24, 24_000u64 << 20),
+            (32, 23_000u64 << 20),
+            (16, SEQ_START + 2)
+        ]
+    );
+    assert_eq!(r.ts_during_data, [SEQ_START + 1, SEQ_START + 1]);
+    assert!(userspace_accepts(r.pages.shadow(16)));
+    assert!((0..16).step_by(8).all(|o| r.pages.shadow(o) == 0));
+    assert!((40..0x2000).step_by(8).all(|o| r.pages.shadow(o) == 0));
+    r.stores.clear();
+    assert!(!write_pma_memory_info(&mut r, info));
+    assert!(r.stores.is_empty());
+    // a section left in progress (odd) is never mistaken for published: it is written again
+    r.pages.store(16, SEQ_START + 5);
+    assert!(write_pma_memory_info(&mut r, info));
+    assert_eq!(r.pages.shadow(16), SEQ_START + 8);
+    assert_eq!(r.ts_during_data.last(), Some(&(SEQ_START + 7)));
+}
+
 /// GSP-RM writes the 580 layout where `rusd_link` points it and `refresh_shadow` reads it from there, whatever the
 /// kernel's page size: the buffer is `SHADOW_PAGES` native pages of one DMA range, and the kernel resolves page `i`
 /// to `base + (i << PAGE_SHIFT)` (`nv_rs_rmapi_os_page_dma`).
@@ -600,4 +854,604 @@ fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
         assert_eq!(refresh_shadow(&mut p), 1, "page shift {page_shift}");
         assert_eq!((p.shadow(2312), p.shadow(2320)), (SEQ_START + 2, 0x2e00));
     }
+}
+
+#[test]
+fn the_kernel_poll_mask_joins_every_request() {
+    let mut t = table();
+    let mut gsp = Gsp::new();
+    t.add_kernel_mask(GPU, 0x1b);
+    assert_eq!(t.link(GPU, gsp.send()), status::OK);
+    // bits already recorded add nothing
+    t.add_kernel_mask(GPU, 0x0b);
+    // an object's mask is united with the kernel's, as stock unites the permanent mask
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, gsp.send()), status::OK);
+    // without objects the link sends one request, with the kernel bits
+    assert_eq!(gsp.sent, [(GPU, req(0x1b, 500)), (GPU, req(0x1f, 500))]);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0x1b);
+    // a GPU without a buffer
+    t.add_kernel_mask(OTHER, 0x1b);
+    assert!(t.buffer(OTHER).is_none());
+    assert_eq!(t.link(OTHER, gsp.send()), status::NOT_SUPPORTED);
+}
+
+#[test]
+fn an_object_request_carries_only_kernel_bits_gsp_rm_confirmed() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // this GSP-RM refuses any request with the kernel side's bits
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask & 0x18 != 0 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    // recorded, never confirmed
+    t.add_kernel_mask(GPU, 0x18);
+    // the object's request does not ask for the unconfirmed kernel bits, so it is not refused because of them
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x4) && !t.kernel_subscribed(GPU, 0x18));
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0x18);
+    assert!(!t.needs_reconcile());
+    assert_eq!(sent, [(GPU, req(0x4, 500))]);
+}
+
+#[test]
+fn a_link_falls_back_to_the_objects_union_when_the_kernel_mask_is_refused() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // a restarted GSP-RM that refuses the kernel side's bits
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask & 0x18 != 0 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    t.add_kernel_mask(GPU, 0x18);
+    assert_eq!(t.link(GPU, &mut send), status::OK);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert!(t.kernel_subscribed(GPU, 0x4));
+    assert!(!t.needs_reconcile());
+    assert_eq!(
+        sent,
+        [
+            (GPU, req(0x4, 500)),
+            (GPU, req(0, 500)),
+            (GPU, req(0x1c, 500)),
+            (GPU, req(0x4, 500))
+        ]
+    );
+}
+
+#[test]
+fn freeing_the_last_object_falls_back_to_the_empty_mask_when_the_kernel_mask_is_refused() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // this GSP-RM takes the kernel side's bits with an object's but refuses them alone
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask == 0x18 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    t.add_kernel_mask(GPU, 0x18);
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    // the link subscribes the kernel side: confirmed, so the objects' updates carry it from now on
+    assert_eq!(t.link(GPU, &mut send), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x18));
+    t.remove_object(1, 0x10);
+    t.reconcile(&mut send);
+    // GSP-RM no longer polls the freed object's bit; the kernel side asks again later
+    assert!(!t.needs_reconcile());
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert_eq!(
+        sent,
+        [
+            (GPU, req(0x4, 500)),
+            (GPU, req(0, 500)),
+            (GPU, req(0x1c, 500)),
+            (GPU, req(0x18, 500)),
+            (GPU, req(0, 500))
+        ]
+    );
+}
+
+#[test]
+fn freeing_the_last_object_falls_back_to_the_empty_mask_when_the_kernel_mask_goes_unanswered() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // this GSP-RM takes the kernel side's bits with an object's but never answers them alone
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask == 0x18 {
+            UNCONFIRMED
+        } else {
+            status::OK
+        }
+    };
+    t.add_kernel_mask(GPU, 0x18);
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    assert_eq!(t.link(GPU, &mut send), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x18));
+    t.remove_object(1, 0x10);
+    t.reconcile(&mut send);
+    // the empty request is taken right after the unanswered one: nothing left to retry
+    assert!(!t.needs_reconcile());
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0);
+    assert!(!t.buffer(GPU).unwrap().unconfirmed);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert_eq!(
+        sent,
+        [
+            (GPU, req(0x4, 500)),
+            (GPU, req(0, 500)),
+            (GPU, req(0x1c, 500)),
+            (GPU, req(0x18, 500)),
+            (GPU, req(0, 500))
+        ]
+    );
+}
+
+#[test]
+fn an_unconfirmed_link_subscription_leaves_the_objects_agreement_alone() {
+    let mut t = table();
+    let mut gsp = Gsp::new();
+    t.add_kernel_mask(GPU, 0x18);
+    // the kernel side's subscription is not answered
+    gsp.reply = UNCONFIRMED;
+    assert_eq!(t.link(GPU, gsp.send()), UNCONFIRMED);
+    // no reconcile retry: only the next link asks for the kernel bits again
+    assert!(!t.needs_reconcile());
+    assert!(!t.kernel_subscribed(GPU, 0x18));
+    // the objects' requests carry only what GSP-RM confirmed, and an unchanged one is a local success
+    gsp.reply = status::OK;
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, gsp.send()), status::OK);
+    assert_eq!(t.request_data_poll(1, 0x10, 0x4, gsp.send()), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x4) && !t.kernel_subscribed(GPU, 0x18));
+    // GSP-RM started again: its link asks for the whole kernel mask with the objects'
+    assert_eq!(t.link(GPU, gsp.send()), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x1c));
+    assert!(!t.needs_reconcile());
+    // the first link, without objects, sent one request; the second, under an object, the empty one and the union
+    assert_eq!(
+        gsp.sent,
+        [
+            (GPU, req(0x18, 500)),
+            (GPU, req(0x4, 500)),
+            (GPU, req(0, 500)),
+            (GPU, req(0x1c, 500))
+        ]
+    );
+}
+
+#[test]
+fn a_kernel_mask_recorded_before_the_link_is_part_of_its_request() {
+    let mut t = table();
+    let mut gsp = Gsp::new();
+    t.add_kernel_mask(GPU, 0x1b);
+    assert!(!t.kernel_subscribed(GPU, 0x1b));
+    assert_eq!(t.link(GPU, gsp.send()), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x1b));
+    // one request, as a link without the kernel bits: nothing else runs under the node's lock at bring-up
+    assert_eq!(gsp.sent, [(GPU, req(0x1b, 500))]);
+}
+
+#[test]
+fn a_refused_first_request_is_followed_by_the_empty_one() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask != 0 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    t.add_kernel_mask(GPU, 0x1b);
+    assert_eq!(t.link(GPU, &mut send), status::OK);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert!(!t.kernel_subscribed(GPU, 0x1b));
+    assert!(!t.needs_reconcile());
+    assert_eq!(sent, [(GPU, req(0x1b, 500)), (GPU, req(0, 500))]);
+}
+
+/// A RUSD buffer: `timestamps` answers the timestamp loads in turn (then the buffer's own value).
+struct View {
+    mem: Vec<u8>,
+    timestamps: Vec<u64>,
+    copies: u32,
+}
+
+impl View {
+    fn zeroed(bytes: usize) -> Self {
+        Self {
+            mem: vec![0; bytes],
+            timestamps: Vec::new(),
+            copies: 0,
+        }
+    }
+
+    fn new(ts: u64) -> Self {
+        let mut view = Self::zeroed(64);
+        view.store(0, ts);
+        view.store(8, 0x1122_3344_5566_7788);
+        view
+    }
+}
+
+impl SectionAccess for View {
+    fn timestamp(&mut self, offset: u64) -> Result<u64, NvStatus> {
+        if !self.timestamps.is_empty() {
+            return Ok(self.timestamps.remove(0));
+        }
+        le::get::u64(&self.mem, offset as usize).ok_or(status::INVALID_STATE)
+    }
+    fn copy(&mut self, offset: u64, out: &mut [u8]) -> NvStatus {
+        self.copies += 1;
+        let o = offset as usize;
+        let Some(bytes) = self.mem.get(o..o + out.len()) else {
+            return status::INVALID_STATE;
+        };
+        out.copy_from_slice(bytes);
+        status::OK
+    }
+}
+
+// Synthetic firmware offsets are independent of the implementation.
+// See tests/firmware_rusd.md for the layout sources.
+const CLIENT: u32 = 1;
+const OBJECT: u32 = 0x10;
+const R580_BYTES: usize = 2_608;
+const R620_BYTES: usize = 3_184;
+const R580_SOURCE: usize = 0x1000;
+const R580_TEMP: usize = 0x8f8;
+const R620_TEMP: usize = 0x908;
+const GMC615_TEMP: usize = 0x908;
+const TEMP_BYTES: usize = 16;
+const CLOCKS: usize = 0x48;
+const SEQUENCE: u64 = 0xff00_0000_0000_0002;
+const NS_PER_MS: u64 = 1_000_000;
+
+impl ShadowIo for View {
+    fn load(&self, offset: usize) -> u64 {
+        le::idx::u64(&self.mem, offset)
+    }
+
+    fn store(&mut self, offset: usize, value: u64) {
+        le::idx::put_u64(&mut self.mem, offset, value);
+    }
+}
+
+fn read_temperature_words(view: &mut View, offset: usize) -> Option<(u64, u32)> {
+    let mut out = [0; TEMP_BYTES];
+    rusd::read_section(view, offset as u64, &mut out)
+        .then(|| (le::idx::u64(&out, 0), le::idx::u32(&out, 8)))
+}
+
+#[test]
+fn native_r580_firmware_section_has_its_own_offsets_and_sequence() {
+    assert_eq!(rusd::SHARED_DATA_BYTES_580, R580_BYTES);
+    let mut firmware = View::zeroed(R580_BYTES);
+    // Payload bytes alone confer no validity, including after an incomplete write.
+    firmware.store(R580_TEMP + 8, 42 << 8);
+    assert_eq!(read_temperature_words(&mut firmware, R580_TEMP), None);
+    firmware.store(R580_TEMP, SEQUENCE + 1);
+    assert_eq!(read_temperature_words(&mut firmware, R580_TEMP), None);
+    firmware.store(R580_TEMP, SEQUENCE + 2);
+    assert_eq!(
+        read_temperature_words(&mut firmware, R580_TEMP),
+        Some((SEQUENCE + 2, 42 << 8))
+    );
+    assert_eq!(read_temperature_words(&mut firmware, R620_TEMP), None);
+}
+
+#[test]
+fn native_r580_hwmon_needs_a_valid_rpc_reply() {
+    // THERMAL_CHANNEL_GET_STATUS: mask at +4, channel zero's NvTemp at +0x2c.
+    let mut reply = [0; ht::LEN_THERMAL_CHANNEL_GET_STATUS];
+    le::idx::put_u32(&mut reply, 0x2c, 42 << 8);
+    let map = ht::ThermalChannelMap {
+        gpu_edge: Some(0),
+        ..Default::default()
+    };
+    let mut sample = HwmonSample::default();
+    assert!(!ht::decode_thermal_channels_status(
+        &reply,
+        map,
+        &mut sample
+    ));
+    assert_eq!(sample.valid_mask, 0);
+    reply[4] = 1;
+    assert!(ht::decode_thermal_channels_status(&reply, map, &mut sample));
+    assert_eq!(
+        (sample.valid_mask, sample.temp_mc),
+        (ht::VALID_TEMP, 42_000)
+    );
+}
+
+#[test]
+fn gmcapi_615_reports_actual_clock_from_its_own_layout() {
+    assert_eq!(crate::profile::current().version, "615.71.09");
+    let mut pages = View::zeroed(3_184);
+    let mut fresh = RusdFreshness::new();
+    // 615.71.09: graphics target MHz at +0x50 and actual kHz at +0x54.
+    pages.store(CLOCKS + 8, (1_470_000u64 << 32) | 1_500);
+    pages.store(CLOCKS, 0x100);
+    let first = ht::sample_from_rusd(&mut pages, &mut fresh, 10 * NS_PER_MS, 100 * NS_PER_MS);
+    assert_eq!(first.valid_mask, ht::VALID_LIMITS_LIVE);
+    pages.store(CLOCKS, 0x200);
+    let sampled = ht::sample_from_rusd(&mut pages, &mut fresh, 20 * NS_PER_MS, 100 * NS_PER_MS);
+    assert_eq!(
+        sampled.valid_mask,
+        ht::VALID_GPC_CLK | ht::VALID_LIMITS_LIVE | ht::VALID_SOURCE_AGE
+    );
+    assert_eq!(sampled.gpc_mhz, 1_470);
+}
+
+#[test]
+fn translated_r580_preserves_source_epochs_across_stale_mapping_and_remap() {
+    assert_eq!(rusd::shadow_gsp_dma(0), R580_SOURCE as u64);
+    assert_eq!(
+        (rusd::buffer_pages(true), rusd::object_bytes(true)),
+        (2, R620_BYTES as u64)
+    );
+    let mut table: Table = Table::new();
+    table.add_buffer(GPU, 1, false, true).unwrap();
+    assert_eq!(
+        table.link(GPU, |_, req| {
+            assert_eq!(req.mask, 0);
+            status::OK
+        }),
+        status::OK
+    );
+    assert!(table.mapped_shadows().next().is_none());
+
+    let mut pages = View::zeroed(2 * R580_SOURCE);
+    let src_temp = R580_SOURCE + R580_TEMP;
+    let src_clk = R580_SOURCE + CLOCKS;
+    let read_shadow_temp = |pages: &mut View| read_temperature_words(pages, R620_TEMP);
+    assert_eq!(table.add_object(GPU, CLIENT, OBJECT), status::OK);
+    assert_eq!(table.mapped_shadows().next().unwrap().gpu, GPU);
+    assert_eq!(rusd::refresh_shadow(&mut pages), 0);
+    assert_eq!(read_shadow_temp(&mut pages), None);
+
+    pages.store(src_temp, 0x100); // a producer timestamp, below the sequence range
+    pages.store(src_temp + 8, 43 << 8);
+    pages.store(src_clk, SEQUENCE);
+    pages.store(src_clk + 8, 1_500); // graphics target MHz, memory target absent
+    assert_eq!(rusd::refresh_shadow(&mut pages), 2);
+    assert_eq!(pages.load(CLOCKS), SEQUENCE);
+    assert_eq!(pages.load(CLOCKS + 8), (1_500_000u64 << 32) | 1_500);
+    assert_eq!(pages.load(CLOCKS + 16), u64::from(u32::MAX) << 32);
+    let old = Some((0x100, 43 << 8));
+    assert_eq!(read_shadow_temp(&mut pages), old);
+
+    // A stopped, busy, or unchanged producer leaves the old mapping's epoch intact.
+    pages.store(src_temp + 8, 99 << 8);
+    for timestamp in [0, SEQUENCE + 1, u64::MAX, 0x100] {
+        pages.store(src_temp, timestamp);
+        assert_eq!(rusd::refresh_shadow(&mut pages), 0);
+        assert_eq!(read_shadow_temp(&mut pages), old);
+    }
+    table.remove_object(CLIENT, OBJECT);
+    assert!(table.mapped_shadows().next().is_none());
+    assert_eq!(table.add_object(GPU, CLIENT, OBJECT + 1), status::OK);
+    assert_eq!(rusd::refresh_shadow(&mut pages), 0);
+    assert_eq!(read_shadow_temp(&mut pages), old);
+
+    // The same temperature with a new producer timestamp does advance the mapping.
+    pages.store(src_temp + 8, 43 << 8);
+    pages.store(src_temp, 0x200);
+    assert_eq!(rusd::refresh_shadow(&mut pages), 1);
+    assert_eq!(read_shadow_temp(&mut pages), Some((0x200, 43 << 8)));
+}
+
+#[test]
+fn gmcapi_615_no_client_sampling_expires_and_recovers_after_link_loss() {
+    assert_eq!(rusd::object_bytes(false), 3_184);
+    let mut table: Table = Table::new();
+    table.add_buffer(GPU, 1, false, false).unwrap();
+    let mask = rusd::hwmon_poll_mask();
+    table.add_kernel_mask(GPU, mask);
+    let mut requests = Vec::new();
+    assert_eq!(
+        table.link(GPU, |gpu, req| {
+            requests.push((gpu, req));
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(
+        requests,
+        [(
+            GPU,
+            PollRequest {
+                mask: 0x1b,
+                interval_ms: 500
+            }
+        )]
+    );
+    assert!(table.kernel_subscribed(GPU, mask));
+
+    // No user object is created. The transport has confirmed polling, and the DMA
+    // contents and host observation clock are scripted independently of that reply.
+    let max_age = 2_000 * NS_PER_MS;
+    let mut pages = View::zeroed(3_184);
+    pages.store(GMC615_TEMP + 8, 44 << 8);
+    let mut fresh = RusdFreshness::new();
+    let sample = |view: &mut View, fresh: &mut RusdFreshness, ms| {
+        ht::sample_from_rusd(view, fresh, ms * NS_PER_MS, max_age)
+    };
+    let no_fields = ht::VALID_LIMITS_LIVE;
+    let temp_dated = no_fields | ht::VALID_TEMP | ht::VALID_SOURCE_AGE;
+    assert_eq!(sample(&mut pages, &mut fresh, 10).valid_mask, no_fields);
+    pages.store(GMC615_TEMP, SEQUENCE);
+    assert_eq!(sample(&mut pages, &mut fresh, 100).valid_mask, no_fields);
+    pages.store(GMC615_TEMP, SEQUENCE + 2);
+    let first = sample(&mut pages, &mut fresh, 200);
+    assert_eq!((first.valid_mask, first.temp_mc), (temp_dated, 44_000));
+    assert_eq!(
+        (first.source_time_ms, first.source_deadline_ms),
+        (100, 2_100)
+    );
+    let before_expiry = sample(&mut pages, &mut fresh, 2_099);
+    assert_eq!(
+        (before_expiry.valid_mask, before_expiry.source_deadline_ms),
+        (temp_dated, 2_100)
+    );
+    assert_eq!(sample(&mut pages, &mut fresh, 2_101).valid_mask, no_fields);
+
+    // Resume updates, then lose access *within* the new sample's allowed age.
+    pages.store(GMC615_TEMP, SEQUENCE + 4);
+    assert_eq!(sample(&mut pages, &mut fresh, 2_200).valid_mask, temp_dated);
+    let mut lost = View::zeroed(0);
+    assert_eq!(sample(&mut lost, &mut fresh, 2_201).valid_mask, no_fields);
+
+    // A relink resets observation state but can expose the same retained bytes.
+    assert_eq!(
+        table.link(GPU, |_, req| {
+            assert_eq!(req.mask, 0x1b);
+            status::OK
+        }),
+        status::OK
+    );
+    let mut fresh = RusdFreshness::new();
+    assert_eq!(sample(&mut pages, &mut fresh, 2_300).valid_mask, no_fields);
+    pages.store(GMC615_TEMP, SEQUENCE + 6);
+    let recovered = sample(&mut pages, &mut fresh, 2_400);
+    assert_eq!(
+        (recovered.valid_mask, recovered.temp_mc),
+        (temp_dated, 44_000)
+    );
+    assert_eq!(
+        (recovered.source_time_ms, recovered.source_deadline_ms),
+        (2_300, 4_300)
+    );
+}
+
+#[test]
+fn read_section_takes_a_copy_between_equal_timestamps() {
+    let mut out = [0u8; 16];
+    // a polled timestamp that holds across the copy
+    let mut v = View::new(0x1234);
+    assert!(read_section(&mut v, 0, &mut out));
+    assert_eq!(&out[8..16], &0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(v.copies, 1);
+    // no data yet: nothing copied
+    let mut v = View::new(TIMESTAMP_INVALID);
+    assert!(!read_section(&mut v, 0, &mut out));
+    assert_eq!(v.copies, 0);
+    // a sequence number while a write is in progress, then a settled one
+    let mut v = View::new(SEQ_START + 2);
+    v.timestamps = std::vec![SEQ_START + 1, SEQ_START + 2];
+    assert!(read_section(&mut v, 0, &mut out));
+    assert_eq!(v.copies, 1);
+    // RUSD_TIMESTAMP_WRITE_IN_PROGRESS is an odd sequence number
+    let mut v = View::new(0x10);
+    v.timestamps = std::vec![u64::MAX];
+    assert!(read_section(&mut v, 0, &mut out));
+    // a timestamp that moves on every read: the attempts run out
+    let mut v = View::new(0x10);
+    v.timestamps = (1..=2 * u64::from(READ_ATTEMPTS) + 2).collect();
+    assert!(!read_section(&mut v, 0, &mut out));
+    assert_eq!(v.copies, READ_ATTEMPTS);
+}
+
+#[test]
+fn reconcile_except_skips_matching_gpu_and_keeps_buffer_dirty() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    t.add_buffer(OTHER, 0x2000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.add_object(OTHER, 2, 0x20), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert_eq!(t.alloc_poll(2, 0x20, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile());
+
+    let mut sent = std::vec::Vec::new();
+    t.reconcile_except(&[GPU], |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(OTHER, 0)]);
+    assert!(
+        t.needs_reconcile(),
+        "skipped GPU buffer must remain dirty for a later close"
+    );
+
+    sent.clear();
+    t.reconcile_except(&[], |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile());
+}
+
+#[test]
+fn reconcile_gpu_polls_only_requested_gpu_and_preserves_other_dirty_buffers() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    t.add_buffer(OTHER, 0x2000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.add_object(OTHER, 2, 0x20), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert_eq!(t.alloc_poll(2, 0x20, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+    assert!(t.needs_reconcile_gpu(OTHER));
+
+    let mut sent = std::vec::Vec::new();
+    t.reconcile_gpu(GPU, |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile_gpu(GPU));
+    assert!(t.needs_reconcile_gpu(OTHER));
+}
+
+#[test]
+fn reconcile_gpu_deferred_preserves_foreground_budget_and_clears_on_ok() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+
+    // Repeated deferred failures must not consume the foreground retry budget.
+    for _ in 0..(RECONCILE_RETRIES + 2) {
+        t.reconcile_gpu_deferred(GPU, |_, _| UNCONFIRMED);
+        assert!(t.needs_reconcile_gpu(GPU));
+    }
+
+    // Foreground reconcile still has its full retry budget and succeeds once the GPU responds.
+    let mut sent = std::vec::Vec::new();
+    t.reconcile(|gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile_gpu(GPU));
+
+    // A confirmed deferred poll also clears the outstanding update.
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+    t.reconcile_gpu_deferred(GPU, |_, _| status::OK);
+    assert!(!t.needs_reconcile_gpu(GPU));
 }

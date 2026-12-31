@@ -1253,3 +1253,375 @@ fn compare_original_wpr_blob() {
     );
     assert!(composed_rows > 100);
 }
+
+/// A made-up GP100 record: descriptor address and stored bytes, none of them NVIDIA's.
+type Gp100Row = (u32, Vec<u8>);
+
+/// The PMU configuration word of a Tesla P100: 48 KiB of IMEM, 40 KiB of DMEM.
+const GP100_HWCFG: u32 = 0x400d_40c0;
+/// `Loader` words at 0x58, 0x5c, 0x64, 0x68, 0x70, 0x78, 0x7c, 0x80 and 0x84 of a layout.
+const GP100_PMU_WORDS: [u32; 9] = [0x180, 0xb000, 0x200, 0x600, 0x10, 0, 0x400, 0x400, 0x200];
+
+fn gp100_pmu_layout(words: [u32; 9]) -> Vec<u8> {
+    let mut layout = vec![0u8; 0x88];
+    layout[8..12].copy_from_slice(&4u32.to_le_bytes());
+    for (offset, word) in [0x58, 0x5c, 0x64, 0x68, 0x70, 0x78, 0x7c, 0x80, 0x84]
+        .into_iter()
+        .zip(words)
+    {
+        layout[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    layout
+}
+
+fn gp100_rows() -> Vec<Gp100Row> {
+    // Region ids 0..=3: FECS data and code, GPCCS data and code.
+    let regions: [&[u8]; 4] = [
+        &[0xf0; 0x120],
+        &[0xf1; 0x1f0],
+        &[0xc0; 0x80],
+        &[0xc1; 0x100],
+    ];
+    let mut netlist = Vec::from([0u8; 4]);
+    netlist.extend_from_slice(&4u32.to_le_bytes());
+    let mut offset = 8 + 12 * regions.len();
+    for (id, region) in regions.iter().enumerate() {
+        for value in [id, region.len(), offset] {
+            netlist.extend_from_slice(&(value as u32).to_le_bytes());
+        }
+        offset += region.len();
+    }
+    netlist.extend(regions.concat());
+    let metadata = |start: u32| {
+        let mut bytes = vec![0u8; 24];
+        bytes[..4].copy_from_slice(&start.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0x1c0u32.to_le_bytes());
+        bytes
+    };
+    let signature = |falcon_id| synthetic_signature(falcon_id, Some(2)).to_vec();
+    let Records {
+        netlist: graphics,
+        fecs,
+        gpccs,
+        pmu,
+        ..
+    } = &GP100_RECORDS;
+    vec![
+        (pmu.layout, gp100_pmu_layout(GP100_PMU_WORDS)),
+        (pmu.image, (0..0x800u32).map(|n| n as u8 | 1).collect()),
+        (pmu.signature, signature(FALCON_PMU)),
+        (*graphics, netlist),
+        (fecs.image, vec![0xfb; 0x200]),
+        (fecs.layout, metadata(0x5e)),
+        (fecs.signature, signature(FALCON_FECS)),
+        (gpccs.image, vec![0xcb; 0x200]),
+        (gpccs.layout, metadata(0x34)),
+        (gpccs.signature, signature(FALCON_GPCCS)),
+    ]
+}
+
+fn gp100_pack(rows: &[Gp100Row]) -> Vec<u8> {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(descriptor, bytes)| (*descriptor, 0, 0, bytes.len() as u32, 2, &bytes[..]))
+        .collect();
+    crate::gpu::firmware_pack::tests::build(&rows)
+}
+
+/// The rows with one record replaced.
+fn gp100_with(descriptor: u32, bytes: Vec<u8>) -> Vec<Gp100Row> {
+    let mut rows = gp100_rows();
+    rows.iter_mut().find(|row| row.0 == descriptor).unwrap().1 = bytes;
+    rows
+}
+
+const GP100_INPUTS: Gp100Inputs = Gp100Inputs {
+    region_base: 0x3_fff0_0000,
+    pmu_debug_word: 0,
+    pmu_hwcfg: GP100_HWCFG,
+};
+
+fn gp100_compose(pack: &[u8], inputs: &Gp100Inputs, output: &mut [u8]) -> Result<Composed, Error> {
+    let pack = Pack::parse(pack).unwrap();
+    let mut scratch = vec![0xa5; gp100_scratch_bytes(&pack)?];
+    let mut composed = Composed::EMPTY;
+    let mut workspace = Box::new(Workspace::new());
+    compose_gp100_into(
+        &pack,
+        inputs,
+        &mut workspace,
+        &mut scratch,
+        output,
+        &mut composed,
+    )?;
+    Ok(composed)
+}
+
+#[test]
+fn gp100_image_holds_lazy_graphics_and_the_pmu_that_owns_them() {
+    let rows = gp100_rows();
+    let mut output = vec![0xa5u8; 0x8000];
+    let composed = gp100_compose(&gp100_pack(&rows), &GP100_INPUTS, &mut output).unwrap();
+    assert_eq!(composed.count, 3);
+    assert_eq!(composed.total_bytes, 0x4000);
+    assert!(output[0x4000..].iter().all(|byte| *byte == 0xa5));
+
+    // Falcon id, LSB header offset, bootstrap owner (0 is the PMU), lazy, version, status.
+    let headers = [
+        [FALCON_GPCCS, 0x300, 0, 1, 2, 1],
+        [FALCON_FECS, 0x1500, 0, 1, 2, 1],
+        [FALCON_PMU, 0x2700, 0, 0, 2, 1],
+    ];
+    for (index, header) in headers.iter().enumerate() {
+        for (field, expected) in header.iter().enumerate() {
+            assert_eq!(word(&output, index * 24 + field * 4), *expected);
+        }
+        assert_eq!(composed.clients[index].unwrap().falcon_id, header[0]);
+    }
+    assert_eq!(word(&output, 72), u32::MAX);
+
+    // GPCCS: boot loader, code and data, each on a 256-byte boundary.
+    assert_eq!(output[0x1000..0x1200], [0xcb; 0x200]);
+    assert_eq!(output[0x1200..0x1300], [0xc1; 0x100]);
+    assert_eq!(output[0x1300..0x1380], [0xc0; 0x80]);
+    assert_eq!(output[0x1380..0x1400], [0; 0x80]);
+    // FECS.
+    assert_eq!(output[0x2000..0x2200], [0xfb; 0x200]);
+    assert_eq!(output[0x2200..0x23f0], [0xf1; 0x1f0]);
+    assert_eq!(output[0x2400..0x2520], [0xf0; 0x120]);
+    // The PMU image and the IMEM offset a loader reads its boot vector from.
+    assert_eq!(output[0x3000..0x3800], rows[1].1);
+    assert_eq!(word(&output, 0x2700 + 192 + 16), 0xb000);
+    // Its boot descriptor: the address of the code, and one argument block at the end of DMEM.
+    let pmu = composed.clients[2].unwrap().placement;
+    let descriptor = pmu.bootloader_data_offset as usize;
+    assert_eq!(descriptor, 0x3800);
+    assert_eq!(word(&output, descriptor + 9 * 4), 0xfff0_3200);
+    assert_eq!(word(&output, descriptor + 10 * 4), 3);
+    assert_eq!(word(&output, descriptor + 19 * 4), 1);
+    assert_eq!(word(&output, descriptor + 20 * 4), 0xa000 - 0x30);
+}
+
+#[test]
+fn gp100_pack_of_an_older_extractor_is_named() {
+    let old = Err(Error::Unsupported(Unsupported::Gp100GraphicsRecords));
+    let compose = |rows: &[Gp100Row]| {
+        let mut output = vec![0; 0x4000];
+        gp100_compose(&gp100_pack(rows), &GP100_INPUTS, &mut output)
+    };
+    let rows = gp100_rows();
+    compose(&rows).unwrap();
+    // The older file has the PMU layout and image and none of the others.
+    assert_eq!(compose(&rows[..2]), old);
+    for missing in 0..rows.len() {
+        let mut rows = rows.clone();
+        rows.remove(missing);
+        assert_eq!(compose(&rows), old, "without record {missing}");
+    }
+    let text = std::str::from_utf8(GP100_OLD_PACK_LOG).unwrap();
+    assert_eq!(text.find('\0'), Some(text.len() - 1));
+    for part in ["gp100.fw", "--family gp100", "docs/INSTALL.md"] {
+        assert!(text.contains(part), "{part}");
+    }
+}
+
+#[test]
+fn gp100_stored_records_can_be_checked_without_making_the_image() {
+    let check = |rows: &[Gp100Row]| {
+        let bytes = gp100_pack(rows);
+        check_gp100_stored_records(&Pack::parse(&bytes).unwrap())
+    };
+    assert_eq!(check(&gp100_rows()), Ok(()));
+    let Records {
+        fecs, gpccs, pmu, ..
+    } = &GP100_RECORDS;
+    for descriptor in [
+        fecs.layout,
+        gpccs.layout,
+        fecs.signature,
+        gpccs.signature,
+        pmu.signature,
+    ] {
+        let refused = Err(Error::RecordSize(descriptor));
+        assert_eq!(check(&gp100_with(descriptor, vec![0; 28])), refused);
+    }
+    // Every record has the right size here, but two Falcons have each other's signature.
+    let swapped = synthetic_signature(FALCON_GPCCS, Some(2)).to_vec();
+    let refused = Err(Error::RecordSize(fecs.signature));
+    assert_eq!(check(&gp100_with(fecs.signature, swapped)), refused);
+}
+
+#[test]
+fn gp100_pmu_layout_must_fit_the_image_and_the_falcon() {
+    const IMAGE: u32 = 0x800;
+    let imem = imem_bytes(GP100_HWCFG);
+    assert_eq!(imem, 0xc000);
+    let parse = |words, image| gp100_pmu_loader(&gp100_pmu_layout(words), image, GP100_HWCFG);
+    assert!(parse(GP100_PMU_WORDS, IMAGE).is_ok());
+    let refused = Err(Error::Layout(GP100_RECORDS.pmu.layout));
+    for (index, value) in [
+        // Boot loader: none, longer than the image, a size that does not round up.
+        (0, 0),
+        (0, IMAGE + 1),
+        (0, u32::MAX),
+        // Its IMEM offset past the IMEM, or so high that its last block ends past it.
+        (1, imem),
+        (1, imem - 0x1ff),
+        (1, u32::MAX),
+        // Application: past the image at either end, none, an overflowing range.
+        (2, 0x201),
+        (2, u32::MAX),
+        (3, 0x601),
+        (3, 0),
+        // Code and data past the application.
+        (5, 0x201),
+        (6, 0x601),
+        (7, 0x401),
+        (8, 0x201),
+        (8, u32::MAX),
+    ] {
+        let mut words = GP100_PMU_WORDS;
+        words[index] = value;
+        assert_eq!(parse(words, IMAGE), refused, "word {index} = {value:#x}");
+    }
+    // A boot loader whose last block ends with the IMEM.
+    let mut words = GP100_PMU_WORDS;
+    words[1] = imem - 0x200;
+    assert!(parse(words, IMAGE).is_ok());
+    // A boot loader that fits its image but not the IMEM once its size is rounded up.
+    let mut words = GP100_PMU_WORDS;
+    (words[0], words[1]) = (imem, 0);
+    assert!(parse(words, 0x1_0000).is_ok());
+    words[0] = imem + 1;
+    assert_eq!(parse(words, 0x1_0000), refused);
+    // Data that ends at the argument block, and data that reaches into it. The application and the
+    // image have room for both.
+    let room = dmem_bytes(GP100_HWCFG) - gv100::PMU_ARGUMENT_BYTES;
+    assert_eq!(room, 0xa000 - 0x30);
+    let mut words = GP100_PMU_WORDS;
+    (words[3], words[8]) = (0xf000, room);
+    assert!(parse(words, 0x1_0000).is_ok());
+    words[8] = room + 1;
+    assert_eq!(parse(words, 0x1_0000), refused);
+
+    // The composer applies the check, and wants room for the argument block in DMEM.
+    let mut output = vec![0; 0x4000];
+    let mut words = GP100_PMU_WORDS;
+    words[3] = 0x601;
+    let rows = gp100_with(GP100_RECORDS.pmu.layout, gp100_pmu_layout(words));
+    let composed = gp100_compose(&gp100_pack(&rows), &GP100_INPUTS, &mut output);
+    assert_eq!(composed.map(|_| ()), refused.map(|_: Loader| ()));
+    for pmu_hwcfg in [0, GP100_HWCFG & 0x1ff] {
+        let inputs = Gp100Inputs {
+            pmu_hwcfg,
+            ..GP100_INPUTS
+        };
+        let composed = gp100_compose(&gp100_pack(&gp100_rows()), &inputs, &mut output);
+        assert_eq!(composed.map(|_| ()), refused.map(|_: Loader| ()));
+    }
+}
+
+#[test]
+fn gp100_refuses_swapped_unsigned_and_oversized_clients() {
+    let mut output = vec![0; 0x4000];
+    let mut compose = |rows: &[Gp100Row], inputs: &Gp100Inputs| {
+        gp100_compose(&gp100_pack(rows), inputs, &mut output).map(|composed| composed.count)
+    };
+    let pmu = &GP100_RECORDS.pmu;
+    let fecs = &GP100_RECORDS.fecs;
+    let swapped = synthetic_signature(FALCON_GPCCS, Some(2)).to_vec();
+    assert_eq!(
+        compose(&gp100_with(pmu.signature, swapped.clone()), &GP100_INPUTS),
+        Err(Error::RecordSize(pmu.signature))
+    );
+    assert_eq!(
+        compose(&gp100_with(fecs.signature, swapped), &GP100_INPUTS),
+        Err(Error::Image(lsf_image::Error::Signature))
+    );
+    // Production keys only: fine on a production board, refused on a debug board.
+    for (falcon_id, client) in [
+        (FALCON_PMU, pmu),
+        (FALCON_FECS, fecs),
+        (FALCON_GPCCS, &GP100_RECORDS.gpccs),
+    ] {
+        let mut signature = synthetic_signature(falcon_id, Some(2)).to_vec();
+        signature[32..64].fill(0);
+        let rows = gp100_with(client.signature, signature);
+        assert_eq!(compose(&rows, &GP100_INPUTS), Ok(3));
+        let debug = Gp100Inputs {
+            pmu_debug_word: 0x10_0000,
+            ..GP100_INPUTS
+        };
+        assert_eq!(compose(&rows, &debug), Err(Error::Unsigned(falcon_id)));
+    }
+
+    let bytes = gp100_pack(&gp100_rows());
+    let short = gp100_compose(&bytes, &GP100_INPUTS, &mut vec![0; 0x3fff]);
+    assert_eq!(short, Err(Error::Output));
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut scratch = vec![0; gp100_scratch_bytes(&pack).unwrap() - 1];
+    let mut composed = Composed::EMPTY;
+    assert_eq!(
+        compose_gp100_into(
+            &pack,
+            &GP100_INPUTS,
+            &mut Box::new(Workspace::new()),
+            &mut scratch,
+            &mut vec![0; 0x4000],
+            &mut composed,
+        ),
+        Err(Error::Scratch)
+    );
+}
+
+/// The image from the real container. It prints the digest and compares nothing with stock.
+#[test]
+#[ignore = "set NV_RS_GP100_FIRMWARE to gp100.fw from extract_gv100_firmware.py --family gp100"]
+fn gp100_image_from_the_extracted_records() {
+    let bytes = std::fs::read(std::env::var_os("NV_RS_GP100_FIRMWARE").unwrap()).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    assert_eq!(pack.len(), 24);
+    let mut output = vec![0xa5; 0x10_0000];
+    let composed = gp100_compose(&bytes, &GP100_INPUTS, &mut output).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let pmu = decoded(&pack, GP100_RECORDS.pmu.image, &mut workspace);
+    let placed: Vec<Placed> = composed.clients.into_iter().flatten().collect();
+    let ids: Vec<u32> = placed.iter().map(|client| client.falcon_id).collect();
+    assert_eq!(ids, [FALCON_GPCCS, FALCON_FECS, FALCON_PMU]);
+    let start = placed[2].placement.image_offset as usize;
+    assert_eq!(sha256(&output[start..start + pmu.len()]), sha256(&pmu));
+    for client in &placed {
+        std::println!("{client:x?}");
+    }
+    let used = &output[..composed.total_bytes as usize];
+    std::println!("{:#x} bytes, sha256 {}", used.len(), sha256(used));
+}
+
+#[test]
+fn gp104_gr_record_predicates_distinguish_none_partial_and_complete() {
+    let check = |descs: &[u32], any: bool, all: bool| {
+        let rows: Vec<_> = descs
+            .iter()
+            .map(|&d| (d, 0, 0, 4u32, 0u32, &[0u8; 4][..]))
+            .collect();
+        let bytes = crate::gpu::firmware_pack::tests::build(&rows);
+        let p = Pack::parse(&bytes).unwrap();
+        assert_eq!(
+            (has_any_gp104_gr_record(&p), has_all_gp104_gr_records(&p)),
+            (any, all)
+        );
+    };
+    check(&[crate::gpu::gp106_wpr::PMU_IMAGE], false, false);
+    for &desc in &GP104_GR_RECORDS {
+        check(&[desc], true, false);
+    }
+    for skip in 0..GP104_GR_RECORDS.len() {
+        let sub: Vec<u32> = GP104_GR_RECORDS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (i != skip).then_some(d))
+            .collect();
+        check(&sub, true, false);
+    }
+    check(&GP104_GR_RECORDS, true, true);
+}

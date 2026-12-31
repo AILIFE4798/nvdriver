@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-AREAS="memory legacy layout regions heap-inputs acr wpr sec2 hs-wpr upload launch run unmap control inputs tlb pf-cpu pte-policy bar2"
+AREAS="memory legacy layout regions heap-inputs acr wpr sec2 hs-wpr upload launch run unmap control inputs tlb pf-cpu pte-policy bar2 mclk"
 
 case "${1:-}" in
     all)
@@ -22,13 +22,28 @@ case "${1:-}" in
             echo "SKIP: reference 580.178.04 object not found at ${binary:-<unresolved>} (set NV_RS_580_BINARY to run)" >&2
             exit 2
         fi
+        missing=""
         for area in $AREAS; do
             echo "== gp106 $area"
-            if ! bash tools/gp106/check.sh "$area"; then
+            status=0
+            bash tools/gp106/check.sh "$area" || status=$?
+            if [ "$status" -eq 2 ]; then
+                # Child exit 2 means an oracle prerequisite is absent (SKIP in validate_all).
+                echo "SKIP: gp106 $area prerequisites missing" >&2
+                # mclk alone runs another release's object (580.196.07): without it the areas of the
+                # 580.178.04 object still pass, instead of hiding behind a SKIP of the whole step.
+                [ "$area" = mclk ] || missing="$missing $area"
+                continue
+            fi
+            if [ "$status" -ne 0 ]; then
                 echo "FAIL: gp106 $area" >&2
                 exit 1
             fi
         done
+        if [ -n "$missing" ]; then
+            echo "SKIP: gp106 prerequisites missing for:$missing" >&2
+            exit 2
+        fi
         ;;
     memory)
         cargo test -p nv-rs-core --lib mmu::vram::
@@ -70,6 +85,7 @@ case "${1:-}" in
         ;;
     acr)
         "${REA_PYTHON:-python3}" tools/gp106/acr_firmware.py
+        "${REA_PYTHON:-python3}" tools/gp106/pmu_i2c_bundles.py
         NV_RS_GP106_ACR_ORACLE=target/gp106-acr \
             cargo test -p nv-rs-core --lib gpu::gp106_acr:: -- --include-ignored --skip gp106_hs_wpr
         ;;
@@ -146,6 +162,9 @@ case "${1:-}" in
     pte-policy)
         "${REA_PYTHON:-python3}" tools/gp106/pte_policy.py
         cargo test -p nv-rs-core --lib original_gp106_pte_policy -- --include-ignored
+        ;;
+    mclk)
+        "${REA_PYTHON:-python3}" tools/gp106/mclk.py
         ;;
     *)
         echo "Usage: bash tools/gp106/check.sh {all|${AREAS// /|}}" >&2

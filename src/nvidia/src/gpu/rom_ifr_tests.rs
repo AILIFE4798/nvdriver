@@ -9,7 +9,7 @@ extern crate std;
 use crate::gpu::{
     registers::RegisterIo,
     rom::{PromSelection, PROM_BASE},
-    rom_descriptors::{normalize_prefix, parse_owned_gv100},
+    rom_descriptors::{normalize_prefix, parse_owned_gv100, Descriptors},
     rom_prom::Reader,
     RuntimeVariant,
 };
@@ -164,6 +164,16 @@ fn observe(data: &[u8], out: &mut String) {
         let copy = Reader::new(selection, &mut io).copy_base();
         let copy_reads = core::mem::take(&mut io.reads);
         let list = Reader::new(selection, &mut io).descriptors::<4>();
+        let mut into_io = Window {
+            data,
+            fault,
+            reads: Vec::new(),
+        };
+        let mut into = Descriptors::<4>::EMPTY;
+        let into_result = Reader::new(selection, &mut into_io)
+            .descriptors_into(&mut into)
+            .map(|()| into);
+        assert_eq!(list, into_result);
         out.push_str(&format!(
             "p {fault:?} {lookup:?} {lookup_reads:x?} {copy:?} {copy_reads:x?} {list:?} {:x?};",
             io.reads

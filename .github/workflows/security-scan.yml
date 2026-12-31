@@ -1,0 +1,199 @@
+name: security-scan
+
+# Advisory dependency checks. Not a required check (no path filter is used, so it
+# could become one later through the always-running aggregate pattern).
+#  - dependency-review-action: new vulnerable dependencies in the PR diff
+#    (pull_request only; GitHub does not expose its diff API on fork targets).
+#  - OSV-Scanner: blocking base vs. PR merge dependency diff on fork targets or API 403.
+#  - cargo audit --file Cargo.lock: known advisories in the lock file, from a
+#    pinned prebuilt binary (no `cargo install`). Advisory only (see below).
+# Runs on pull_request, so fork PRs get no secrets. It needs none.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "41 4 * * 1"          # weekly full audit of master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # Synthetic PR merge commit and its pinned parents.
+      - name: Install cargo-audit (prebuilt, pinned)
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit@0.23.0
+      - name: cargo audit (advisory)
+        run: cargo audit --file Cargo.lock
+        # Advisory period. Remove `continue-on-error` only on purpose, after the
+        # advisories found on master were reviewed (ignores go into
+        # .cargo/audit.toml, one dated comment each).
+        continue-on-error: true
+      - name: Select dependency review backend
+        if: github.event_name == 'pull_request'
+        id: backend
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORK_TARGET: ${{ github.event.repository.fork }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$FORK_TARGET" == true ]]; then
+            echo 'scanner=osv' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/dependency-graph/compare/$BASE_SHA...$HEAD_SHA"
+          status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}'             -H "Authorization: Bearer $GH_TOKEN" "$url?per_page=1")
+          case "$status" in
+            200) echo 'scanner=github' >> "$GITHUB_OUTPUT" ;;
+            403)
+              echo "::warning::Dependency review API returned 403. Comparing Cargo.lock and requirements-ci.txt with OSV."
+              echo 'scanner=osv' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Dependency review probe returned HTTP $status"; exit 1 ;;
+          esac
+      - name: Dependency review (new vulnerable dependencies in the diff)
+        if: steps.backend.outputs.scanner == 'github'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+      - name: OSV dependency review (new vulnerable dependencies)
+        if: steps.backend.outputs.scanner == 'osv'
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Scan the base and the actual integration tree, not a moving named ref.
+          # The event's base.sha can be older than the base GitHub merged onto; take that one from the merge.
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]
+          BASE_SHA=$(git rev-parse HEAD^1)
+
+          scan_dir=$(mktemp -d)
+          trap 'rm -rf -- "$scan_dir"' EXIT
+          mkdir "$scan_dir/base" "$scan_dir/merge"
+          snapshot() {
+            local ref=$1 dest=$2 path entry
+            for path in Cargo.lock requirements-ci.txt; do
+              entry=$(git ls-tree "$ref" -- "$path")
+              [[ "$entry" == '100644 blob '* || "$entry" == '100755 blob '* ]]
+            done
+            git show "$ref:Cargo.lock" > "$dest/Cargo.lock"
+            git show "$ref:requirements-ci.txt" > "$dest/requirements.txt"
+          }
+          snapshot "$BASE_SHA" "$scan_dir/base"
+          snapshot "$GITHUB_SHA" "$scan_dir/merge"
+          cd "$scan_dir"
+
+          # Pin and verify the upstream Linux x86-64 binary before execution.
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --max-time 120 \
+            https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_linux_amd64 \
+            --output osv-scanner
+          printf '%s  %s\n' 8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494 osv-scanner \
+            | sha256sum --check --strict
+          chmod +x osv-scanner
+          : > osv-config.toml # Never read advisory suppressions from PR content.
+
+          scan() {
+            local tree=$1 status=0
+            ./osv-scanner scan source --config osv-config.toml --format json --verbosity error \
+              --all-packages --all-vulns --no-resolve --no-call-analysis=rust \
+              --lockfile "$tree/Cargo.lock" --lockfile "$tree/requirements.txt" \
+              > "$tree.json" 2> "$tree.stderr" || status=$?
+            # v2.8.0 can report findings (exit 1) before checking logged errors,
+            # including incomplete OSV queries. Error-only logging is on stderr.
+            if [[ -s "$tree.stderr" ]]; then
+              cat "$tree.stderr"
+              echo "::error::OSV-Scanner reported errors for $tree"
+              return 1
+            fi
+            # OSV returns 1 for findings; other nonzero exits are scanner failures.
+            if (( status != 0 && status != 1 )); then
+              echo "::error::OSV-Scanner failed for $tree (status $status)"
+              return "$status"
+            fi
+            python3 - "$tree" "$status" <<'PYREPORT'
+          import json
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          tree, status = sys.argv[1:]
+          results = json.loads(pathlib.Path(f"{tree}.json").read_text())["results"]
+          cargo = pathlib.Path(tree, "Cargo.lock").resolve()
+          python = pathlib.Path(tree, "requirements.txt").resolve()
+
+          def canonical_name(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          # Cargo can contain only in-tree crates, which OSV correctly omits.
+          # Prove that case from the parsed lockfile, not from a missing report.
+          dependencies = tomllib.loads(cargo.read_text())["package"]
+          expected = {python: set()}
+          rust_packages = {(item["name"], item["version"]) for item in dependencies if "source" in item}
+          if rust_packages:
+              expected[cargo] = rust_packages
+          for line in python.read_text().splitlines():
+              line = line.partition("#")[0].strip()
+              if line:
+                  match = re.fullmatch(r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+!-]+)", line)
+                  if not match:
+                      raise SystemExit("Expected exact Python dependency pins")
+                  expected[python].add((canonical_name(match[1]), match[2]))
+          if not expected[python]:
+              raise SystemExit("Empty CI requirements file")
+
+          seen = set()
+          findings = set()
+          for result in results:
+              path = pathlib.Path(result["source"]["path"]).resolve()
+              packages = result["packages"]
+              if result["source"]["type"] != "lockfile" or path not in expected or path in seen or not packages:
+                  raise SystemExit(f"Incomplete OSV report for {tree}")
+              seen.add(path)
+              actual = set()
+              for item in packages:
+                  package = item["package"]
+                  identity = tuple(package[key] for key in ("ecosystem", "name", "version"))
+                  name = canonical_name(identity[1]) if path == python else identity[1]
+                  actual.add((name, identity[2]))
+                  for vulnerability in item.get("vulnerabilities", []):
+                      findings.add((path.name, *identity, vulnerability["id"]))
+              if actual != expected[path]:
+                  raise SystemExit(f"OSV package coverage mismatch for {path.name} in {tree}")
+          if seen != expected.keys() or bool(findings) != (status == "1"):
+              raise SystemExit(f"Inconsistent OSV report for {tree}")
+          pathlib.Path(f"{tree}.findings").write_text(
+              "".join(f"{json.dumps(finding)}\n" for finding in sorted(findings))
+          )
+          PYREPORT
+          }
+          scan base
+          scan merge
+          LC_ALL=C sort -u base.findings > base.sorted
+          LC_ALL=C sort -u merge.findings > merge.sorted
+          LC_ALL=C comm -13 base.sorted merge.sorted > new.findings
+          if [[ -s new.findings ]]; then
+            echo "::error::New known vulnerabilities in the PR dependency diff"
+            cat new.findings
+            exit 1
+          fi
+          echo "No new OSV findings in Cargo.lock or requirements-ci.txt."

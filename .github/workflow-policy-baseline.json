@@ -1,0 +1,3 @@
+[
+  ".github/workflows/gsp-firmware.yml: job firmware-store: missing timeout-minutes"
+]

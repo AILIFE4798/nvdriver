@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Requires QEMU/KVM, ACPICA iasl, a static BusyBox and matching x86-64 kernel headers/image.
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-${SYSSRC:-/lib/modules/$(uname -r)/build}}}
 VMLINUX=${NV_RS_VMLINUZ:-/usr/lib/modules/$(uname -r)/vmlinuz}
 BUSYBOX=${BUSYBOX:-$(command -v busybox.static || command -v busybox)}
@@ -15,7 +15,7 @@ trap 'rm -rf -- "$OUT"' 0
 mkdir -p "$OUT/module" "$OUT/root/bin" "$OUT/root/dev" "$OUT/root/proc"
 cp "$FIXTURE/probe.c" "$ROOT/kernel-open/nvidia/acpi_power_adapter.c" \
    "$ROOT/kernel-open/nvidia/acpi_power_adapter.h" "$ROOT/kernel-open/nvidia/pci_adapter.h" \
-   "$ROOT/kernel-open/nvidia/nv_rs_wq.h" "$OUT/module/"
+   "$ROOT/kernel-open/nvidia/nv_rs_pci_id.h" "$ROOT/kernel-open/nvidia/nv_rs_wq.h" "$OUT/module/"
 cat > "$OUT/module/Makefile" <<'EOF'
 obj-m := nvrs_psr_test.o
 nvrs_psr_test-y := probe.o acpi_power_adapter.o

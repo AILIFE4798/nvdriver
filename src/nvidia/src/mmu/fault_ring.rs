@@ -23,7 +23,7 @@ pub trait Backing {
     fn entries(&self) -> u32;
     fn clear_nonreplayable_interrupt(&mut self) -> Result<(), NvStatus>;
     fn header(&mut self, index: u32) -> Result<u32, NvStatus>;
-    fn acquire_payload(&mut self) -> Result<(), NvStatus>;
+    fn acquire_payload(&mut self, index: u32) -> Result<(), NvStatus>;
     fn packet(&mut self, index: u32) -> Result<Packet, NvStatus>;
     fn clear_packet(&mut self, index: u32) -> Result<(), NvStatus>;
     fn release_writes(&mut self) -> Result<(), NvStatus>;
@@ -223,7 +223,9 @@ impl<B: Backing, const N: usize> Ring<B, N> {
             if header & 0x8000_0000 == 0 {
                 break;
             }
-            self.backing.acquire_payload().map_err(Error::Backend)?;
+            self.backing
+                .acquire_payload(index)
+                .map_err(Error::Backend)?;
             if self.count == N {
                 return Err(Error::ShadowFull);
             }

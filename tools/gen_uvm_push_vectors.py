@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Generate (or with --check, verify) src/nvidia/src/gpu/uvm_push_vectors.rs: the methods stock nvidia-uvm 620.73.04
-pushes on an Ada copy-engine channel (CE class AMPERE_DMA_COPY_B, host class AMPERE_CHANNEL_GPFIFO_A), its GPFIFO
-entries, its tracking-semaphore extension and its free-GPFIFO-entry count, as NVIDIA's own code computes them, for
+pushes on an Ada copy-engine channel (CE class AMPERE_DMA_COPY_B, host class AMPERE_CHANNEL_GPFIFO_A), the copies,
+memsets and semaphore releases it pushes on a Turing one (TURING_DMA_COPY_A), its GPFIFO entries, its tracking-semaphore extension and its free-GPFIFO-entry count, as NVIDIA's own code computes them, for
 `nv_rs_core::gpu::uvm_push` (managed plan S2 step A2).
 
 The stock code is not transcribed. This script
 - resolves the Ada HAL from kernel-open/nvidia-uvm/uvm_hal.c: the ce_table row AMPERE_DMA_COPY_B and the host_table
   row AMPERE_CHANNEL_GPFIFO_A, each op taken from the row or, when the row leaves it NULL, from its parent rows, as
-  ops_init_from_parent / ops_init_from_table fill them; the result goes into uvm_ada_hal.h (ADA_CE_<op>, ADA_HOST_<op>)
-  and, as comments, into the generated file;
+  ops_init_from_parent / ops_init_from_table fill them; the result goes into uvm_oracle_hal.h (ORACLE_CE_<op>,
+  ADA_HOST_<op>) and, as comments, into the generated file; a second oracle has the ce_table row TURING_DMA_COPY_A;
 - extracts, verbatim, every function those ops name, plus the static helpers they call, from uvm_turing_ce.c,
   uvm_ampere_ce.c, uvm_turing_host.c, uvm_ampere_host.c and uvm_hal.c (one translation unit per stock file, so their
   static helpers of the same name stay apart), update_completed_value_locked (uvm_gpu_semaphore.c) and
@@ -98,6 +98,8 @@ EXPECTED_SHA256 = {
 # The Ada classes (AD10x: RM reports ceClass AMPERE_DMA_COPY_B and hostClass AMPERE_CHANNEL_GPFIFO_A) and the HAL
 # ops the oracle uses.
 CE_CLASS = "AMPERE_DMA_COPY_B"
+# TU10x: only the CE ops whose LAUNCH_DMA has the HAL's plc_mode are recorded (UVM_ORACLE_TURING_CE).
+TURING_CE_CLASS = "TURING_DMA_COPY_A"
 HOST_CLASS = "AMPERE_CHANNEL_GPFIFO_A"
 CE_OPS = ["init", "semaphore_release", "semaphore_target_is_valid", "offset_out", "offset_in_out", "phys_mode",
           "plc_mode", "memcopy_copy_type", "memcopy_is_valid", "memcopy_patch_src", "memcopy", "memset_is_valid",
@@ -238,16 +240,17 @@ def load_verified_sources(tree, used):
     return raw_bytes, hashes
 
 
-def extract(raw_bytes):
+def extract(raw_bytes, ce_class):
     def read(rel):
         return raw_bytes[rel].decode("utf-8")
 
     hal_c = read(HAL_C)
-    ce = resolve(hal_table(hal_c, "ce_table"), CE_CLASS, CE_OPS, "ce_table")
+    ce = resolve(hal_table(hal_c, "ce_table"), ce_class, CE_OPS, "ce_table")
     host = resolve(hal_table(hal_c, "host_table"), HOST_CLASS, HOST_OPS, "host_table")
-    ada = ["/* The Ada HAL as uvm_hal.c's tables resolve it (gen_uvm_push_vectors.py). */\n"]
-    ada += [f"#define ADA_CE_{op} {fn}\n" for op, fn in ce.items()]
-    ada += [f"#define ADA_HOST_{op} {fn}\n" for op, fn in host.items()]
+    hal = ["/* The HAL as uvm_hal.c's tables resolve it (gen_uvm_push_vectors.py). */\n"]
+    hal.append(f"#define ORACLE_CE_CLASS {ce_class}\n")
+    hal += [f"#define ORACLE_CE_{op} {fn}\n" for op, fn in ce.items()]
+    hal += [f"#define ADA_HOST_{op} {fn}\n" for op, fn in host.items()]
 
     # every HAL function, from the one file that defines it
     texts = {rel: read(rel) for rel in HAL_FILES}
@@ -310,7 +313,7 @@ def extract(raw_bytes):
 
     files = {
         "uvm_stock_asserts.h": "".join(asserts),
-        "uvm_ada_hal.h": "".join(ada),
+        "uvm_oracle_hal.h": "".join(hal),
         "uvm_stock_types.h": "".join(types),
         "uvm_stock_inline.h": "".join(inline),
         "uvm_stock_protos.h": "".join(protos),
@@ -319,11 +322,8 @@ def extract(raw_bytes):
     return files, units, (ce, host)
 
 
-def generate(tree):
-    used = ([HAL_C, HAL_H, HAL_TYPES_H, PUSH_H, PUSH_MACROS_H, PUSHBUFFER_H, COMMON_H, CHANNEL_H, CHANNEL_C,
-             SEMAPHORE_C] + [rel for rel in HAL_FILES if rel != HAL_C] + CLASS_HEADERS + COMMON_HEADERS)
-    raw_bytes, hashes = load_verified_sources(tree, used)
-    files, units, (ce, host) = extract(raw_bytes)
+def run_oracle(raw_bytes, files, units, defines):
+    """Build the oracle over the extracted units twice (debug assertions, then release) and return its vectors."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         snapshot = tmp / "stock"
@@ -341,15 +341,31 @@ def generate(tree):
         cc = ["cc", "-std=gnu11", "-O0", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
               "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-missing-field-initializers",
               "-I" + str(tmp), "-I" + str(ORACLE.parent), "-I" + str(snapshot / COMMON_INC),
-              "-I" + str(snapshot / UVM)]
+              "-I" + str(snapshot / UVM)] + defines
         # every stock assertion evaluated: the cases' inputs must pass all of them (the output is discarded)
         debug = tmp / "oracle-debug"
-        subprocess.run(cc + ["-DUVM_ORACLE_DEBUG_ASSERTS"] + sources + ["-o", str(debug)], check=True)
-        subprocess.run([str(debug)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            cc + ["-DUVM_ORACLE_DEBUG_ASSERTS"] + sources + ["-o", str(debug)],
+            check=True,
+            timeout=120,
+        )
+        subprocess.run([str(debug)], check=True, stdout=subprocess.DEVNULL, timeout=60)
         # the release build's assertions, as nvidia-uvm.ko ships: the vectors
         exe = tmp / "oracle"
-        subprocess.run(cc + sources + ["-o", str(exe)], check=True)
-        body = subprocess.run([str(exe)], check=True, stdout=subprocess.PIPE, text=True).stdout
+        subprocess.run(cc + sources + ["-o", str(exe)], check=True, timeout=120)
+        return subprocess.run(
+            [str(exe)], check=True, stdout=subprocess.PIPE, text=True, timeout=60
+        ).stdout
+
+
+def generate(tree):
+    used = ([HAL_C, HAL_H, HAL_TYPES_H, PUSH_H, PUSH_MACROS_H, PUSHBUFFER_H, COMMON_H, CHANNEL_H, CHANNEL_C,
+             SEMAPHORE_C] + [rel for rel in HAL_FILES if rel != HAL_C] + CLASS_HEADERS + COMMON_HEADERS)
+    raw_bytes, hashes = load_verified_sources(tree, used)
+    files, units, (ce, host) = extract(raw_bytes, CE_CLASS)
+    body = run_oracle(raw_bytes, files, units, [])
+    files, units, (turing_ce, _) = extract(raw_bytes, TURING_CE_CLASS)
+    body += "\n" + run_oracle(raw_bytes, files, units, ["-DUVM_ORACLE_TURING_CE"]).rstrip("\n") + "\n"
     header = ["// Generated by tools/gen_uvm_push_vectors.py (tools/gen_uvm_push_vectors.c over the stock",
               "// open-gpu-kernel-modules 620.73.04 nvidia-uvm functions it extracts); do not edit.",
               "// Stock files (sha256):"]
@@ -358,6 +374,8 @@ def generate(tree):
     header.append(f"// The Ada HAL from uvm_hal.c's ce_table ({CE_CLASS}) and host_table ({HOST_CLASS}):")
     header += [f"//   ce_hal->{op} = {fn}" for op, fn in ce.items()]
     header += [f"//   host_hal->{op} = {fn}" for op, fn in host.items()]
+    header.append(f"// The Turing CE HAL ({TURING_CE_CLASS}) where it differs, for the TURING_* vectors:")
+    header += [f"//   ce_hal->{op} = {fn}" for op, fn in turing_ce.items() if fn != ce[op]]
     return "\n".join(header) + "\n\n" + body
 
 

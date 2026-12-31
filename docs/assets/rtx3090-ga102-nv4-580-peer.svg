@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="700" viewBox="0 0 1200 700" role="img" aria-label="2x RTX 3090 GA102 NV4 peer path: stock 620.85.02 vs nvidia_rs 580.178.04">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #f0f6fc; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 600; fill: #f59e0b; }
+      .meta { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #8b949e; }
+      .legend-txt { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 500; fill: #c9d1d9; }
+      .axis-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .label-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #c9d1d9; }
+      .val-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #f0f6fc; }
+      .note-h { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 700; fill: #f0f6fc; }
+      .note-txt { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #c9d1d9; }
+      .grid { stroke: #21262d; stroke-width: 1; }
+      .ceiling { stroke: #8b949e; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .row-alt { fill: #11161d; }
+    </style>
+  </defs>
+  <rect class="bg" x="0" y="0" width="1200" height="700" rx="10" />
+
+  <rect class="panel" x="16" y="14" width="1168" height="118" rx="8" />
+  <text class="title" x="32" y="42">2× GeForce RTX 3090 (GA102, NV4) · Stock 620.85.02 vs. nvidia_rs 580.178.04 (master 2cef8910)</text>
+  <text class="subtitle" x="32" y="64">P2P capability OFF: can_access_peer 0 both ways · peer copies 6.27–6.34 GB/s (host-staged) · stock NV4 52.8 / 44–48 GB/s</text>
+  <text class="meta" x="32" y="84">Bare metal, both GA102s on nvidia_rs from boot (stock nvidia blacklisted), explicit pci_target override (module default *), other params default, NV4 bridge attached, kernel 7.3.8-1-cachyos; 1 GiB values in GB/s</text>
+  <rect x="32" y="98" width="11" height="11" rx="2" fill="#10b981" />
+  <text class="legend-txt" x="49" y="108">Stock 620.85.02 peer (1 GiB, run 1)</text>
+  <rect x="330" y="98" width="11" height="11" rx="2" fill="#f59e0b" />
+  <text class="legend-txt" x="347" y="108">nvidia_rs peer (1 GiB)</text>
+  <rect x="528" y="98" width="11" height="11" rx="2" fill="#60a5fa" />
+  <text class="legend-txt" x="545" y="108">nvidia_rs host controls (1 GiB)</text>
+  <text class="legend-txt" x="790" y="108">Every peer row VERIFY_OK</text>
+
+  <rect class="panel" x="16" y="146" width="1168" height="324" rx="8" />
+  <line class="grid" x1="320" y1="170" x2="320" y2="438" />
+  <line class="grid" x1="453.3" y1="170" x2="453.3" y2="438" />
+  <line class="grid" x1="586.7" y1="170" x2="586.7" y2="438" />
+  <line class="grid" x1="720" y1="170" x2="720" y2="438" />
+  <line class="grid" x1="853.3" y1="170" x2="853.3" y2="438" />
+  <line class="grid" x1="986.7" y1="170" x2="986.7" y2="438" />
+  <line class="grid" x1="1120" y1="170" x2="1120" y2="438" />
+  <text class="axis-txt" x="320" y="160" text-anchor="middle">0</text>
+  <text class="axis-txt" x="453.3" y="160" text-anchor="middle">10</text>
+  <text class="axis-txt" x="586.7" y="160" text-anchor="middle">20</text>
+  <text class="axis-txt" x="720" y="160" text-anchor="middle">30</text>
+  <text class="axis-txt" x="853.3" y="160" text-anchor="middle">40</text>
+  <text class="axis-txt" x="986.7" y="160" text-anchor="middle">50</text>
+  <text class="axis-txt" x="1120" y="160" text-anchor="middle">60 GB/s</text>
+
+  <text class="axis-txt" x="306" y="206" text-anchor="end">Stock NV4 peer 0→1</text>
+  <rect x="320" y="188" width="703.6" height="24" rx="2" fill="#10b981" />
+  <text class="val-txt" x="1032" y="205">52.8</text>
+
+  <text class="axis-txt" x="306" y="250" text-anchor="end">Stock NV4 peer 1→0</text>
+  <rect x="320" y="232" width="642.1" height="24" rx="2" fill="#10b981" />
+  <text class="val-txt" x="970" y="249">48.2</text>
+
+  <text class="axis-txt" x="306" y="294" text-anchor="end">nvidia_rs peer 0→1</text>
+  <rect x="320" y="276" width="84.4" height="24" rx="2" fill="#f59e0b" />
+  <text class="val-txt" x="412" y="293">6.33</text>
+
+  <text class="axis-txt" x="306" y="338" text-anchor="end">nvidia_rs peer 1→0</text>
+  <rect x="320" y="320" width="84.5" height="24" rx="2" fill="#f59e0b" />
+  <text class="val-txt" x="412" y="337">6.33</text>
+
+  <text class="axis-txt" x="306" y="382" text-anchor="end">nvidia_rs H2D (control)</text>
+  <rect x="320" y="364" width="179.6" height="24" rx="2" fill="#60a5fa" />
+  <text class="val-txt" x="507" y="381">13.47</text>
+
+  <text class="axis-txt" x="306" y="426" text-anchor="end">nvidia_rs D2H (control)</text>
+  <rect x="320" y="408" width="180.7" height="24" rx="2" fill="#60a5fa" />
+  <text class="val-txt" x="508" y="425">13.56</text>
+
+  <line class="ceiling" x1="1069.97" y1="174" x2="1069.97" y2="438" />
+  <text class="axis-txt" x="1064" y="194" text-anchor="end">NV4 ceiling 56.25</text>
+  <text class="axis-txt" x="320" y="458">Stock 1 GiB run 2: 52.765 / 44.266 (crossing 0→1 / 1→0); re-measured 2026-12-13: 50.5–52.8 / 42.0–44.4</text>
+
+  <rect class="panel" x="16" y="484" width="1168" height="188" rx="8" />
+  <text class="note-h" x="32" y="510">Reading — capability off, not a slower NVLink</text>
+  <text class="note-txt" x="32" y="532">• can_access_peer 0→1 = 0, 1→0 = 0; p2p_attr perfrank / access / atomics = 0 both ways. Peer copies ~6.3 GB/s ≈ half the 13.47 / 13.56 GB/s H2D/D2H controls → host-staged.</text>
+  <text class="note-txt" x="32" y="552">• Stock baseline on the same pair and bridge: peer copies 52.8 / 44–48 GB/s (near the 4 × 14.062 = 56.248 GB/s NV4 ceiling), with a reproducible 0b→0c direction asymmetry.</text>
+  <text class="note-txt" x="32" y="572">• D2D control: nvidia_rs 418.8 GB/s (256 MiB 396.7); stock 368.5 / 349.4 GB/s. Device memory and H2D/D2H are healthy; only the peer path is off.</text>
+  <text class="note-txt" x="32" y="592">• Cause split open: translating IOMMU (boot logged "Default domain type: Translated") vs GA102 NVLink training/reporting (explicit bring-up is GV100-keyed). Candidate next test: same boot with iommu=pt.</text>
+  <text class="note-txt" x="32" y="612">• Source [A]: p2p_get_caps_v2 (rmapi/client.rs) reports zero caps unless reciprocal active NVLink or pcie_p2p_allowed; pcie_p2p_allowed_pair (rmapi/system.rs) needs force_p2p (default 0x11) and no translating IOMMU.</text>
+  <text class="meta" x="32" y="638">Tested 2026-12-22 · master 2cef8910 (bare master) · 580.178.04 firmware/userspace · nvidia_rs.ko sha256 9ab23e0a…46cf1c · single run, pci_target override, other params default · no display modules, no suspend, no PyTorch/NCCL</text>
+  <text class="meta" x="32" y="656">Raw logs: run.log, dmesg, nvidia-smi, cuda-smoke, peer-bench. Host identifiers redacted (hostname, user, local paths, disk and GPU UUIDs).</text>
+</svg>

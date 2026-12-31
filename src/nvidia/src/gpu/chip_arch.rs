@@ -54,6 +54,13 @@ impl BootId {
         Self::decode(pmc_boot_0, pmc_boot_42)
     }
 
+    /// True for GP10x Pascal (GP102–GP108): legacy `PMC_BOOT_0` architecture
+    /// `0x130` with a nonzero implementation. GP100 is also `0x130` but has
+    /// implementation `0`.
+    pub const fn is_gp10x(&self) -> bool {
+        self.boot0_arch == 0x130 && self.boot0_impl != 0
+    }
+
     /// 6-bit `PMC_BOOT_42` architecture number (`(boot42 >> 24) & 0x3f`, e.g. `0x14` for Volta).
     pub const fn boot42_arch(&self) -> u32 {
         self.architecture >> 4
@@ -78,6 +85,46 @@ impl BootId {
             (self.arch_family(), self.implementation),
             (Some(ArchFamily::Blackwell2), 0xb | 0xc)
         )
+    }
+
+    /// Whether 620.85.02 GSP-RM answers `0x2080_9029` (client clock-domain info) with the byte at `+0x08` set: the
+    /// byte 620 NVML's GPC/memory VF-offset getters test before they take the `0x2080_9030` client control path
+    /// (`libnvidia-ml.so.620.85.02` `0x119c1d`; with it zero they return NOT_SUPPORTED to a caller that falls back to
+    /// `0x2080_9019` / `0x2080_901b`). 620 GSP-RM's getter (RM task image VA `0x10b31a0`) writes it from two flags of a
+    /// per-chip property object (`+0x4ca` or `+0x515`); the chip HAL fills that object with one of six property
+    /// initialisers (`0x1a62edc`, slot `+0x348`), and emulating it for each chip index gives `+0x4ca` set on GA102-GA107,
+    /// AD102-AD107 and GB202-GB207/GB20B/GB20C and `+0x515` set on none (`+0x515` is also set at run time, VA
+    /// `0x15631f4`, after a query this driver does not make). TU10x, GA100, GH100, GB100-GB112 and GB10B/GB10C answer
+    /// `0`; chips outside that image's HAL are `false`. The 3090's stock 620.85.02 answer has it set. 580 has no such
+    /// byte; 580 NVML always takes the `0x2080_9030` path.
+    pub const fn clk_client_vf_offsets(&self) -> bool {
+        match self.arch_family() {
+            Some(ArchFamily::Ampere) => self.implementation != 0,
+            Some(ArchFamily::Ada | ArchFamily::Blackwell2) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the chip can have MIG at all: the chips for which stock starts with `PDB_PROP_GPU_MIG_SUPPORTED` true
+    /// (`g_gpu_nvoc.c` of 580.178.04: GA100, GH100, GB100, GB102, GB10B, GB110, GB112, GB202, GB203; 620.73.04 adds
+    /// GR100 and GR102). On every other chip the property is false from the start and nothing sets it, so MIG does not
+    /// exist there. On these GSP-RM has the last word (`ga10x_gsp::StaticInfo::mig_supported`). `true` for a chip of an
+    /// unknown family.
+    pub const fn may_have_mig(&self) -> bool {
+        match self.arch_family() {
+            Some(ArchFamily::Ampere) => self.implementation == 0,
+            Some(ArchFamily::Blackwell2) => matches!(self.implementation, 0x2 | 0x3),
+            Some(ArchFamily::Hopper | ArchFamily::Blackwell1 | ArchFamily::Rubin) | None => true,
+            Some(
+                ArchFamily::Kepler
+                | ArchFamily::Maxwell1
+                | ArchFamily::Maxwell2
+                | ArchFamily::Pascal
+                | ArchFamily::Volta
+                | ArchFamily::Turing
+                | ArchFamily::Ada,
+            ) => false,
+        }
     }
 }
 
@@ -183,6 +230,14 @@ impl ArchFamily {
         matches!(
             self,
             Self::Kepler | Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
+        )
+    }
+
+    /// Returns `true` for GH100 and every later family. Ada came before it.
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self,
+            Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin
         )
     }
 
@@ -655,6 +710,31 @@ pub struct ChipProfile {
     pub gsp_default: bool,
 }
 
+impl ChipProfile {
+    /// GA100 (`boot42_impl == 0`): LibOS2 / TU falcons, no VBIOS FRTS.
+    pub const fn is_ga100(self) -> bool {
+        matches!(self.family, ArchFamily::Ampere) && self.boot42_impl == 0
+    }
+
+    /// Blackwell Tegra: Blackwell1 `boot42_impl == 0xb`, or Blackwell2 `0xb`/`0xc`
+    /// (GB20B/GB20C). Zero non-WPR / PMU reserved.
+    pub const fn is_gb_tegra(self) -> bool {
+        (matches!(self.family, ArchFamily::Blackwell1) && self.boot42_impl == 0xb)
+            || (matches!(self.family, ArchFamily::Blackwell2)
+                && matches!(self.boot42_impl, 0xb | 0xc))
+    }
+
+    /// LibOS2 OS carveout + min (Turing and GA100).
+    pub const fn libos2(self) -> bool {
+        matches!(self.family, ArchFamily::Turing) || self.is_ga100()
+    }
+
+    /// GH100+ base RM size (`fwHeapParamBaseSize` Hopper+ arm).
+    pub const fn hopper_plus(self) -> bool {
+        self.family.hopper_plus()
+    }
+}
+
 /// Exact `_nv000100rm` GPFIFO channel class recognition for NVIDIA 580.178.04.
 ///
 /// `0xa06f` and `0xa16f` are the Kepler-era channel classes (`GPFIFO A` and
@@ -1022,6 +1102,15 @@ mod tests {
         assert_eq!(id.boot0_major, 0xa);
         assert_eq!(id.boot0_minor, 0x1);
         assert_eq!(id.boot42_arch(), 0x14);
+    }
+
+    #[test]
+    fn gp10x_identity_excludes_gp100_and_volta() {
+        for boot0 in [0x1320_00a1, 0x1360_00a1, 0x1370_00a1] {
+            assert!(BootId::decode(boot0, 0).is_gp10x());
+        }
+        assert!(!BootId::decode(0x1300_00a1, 0).is_gp10x());
+        assert!(!BootId::decode(0x1400_00a1, 0).is_gp10x());
     }
 
     #[test]
@@ -1854,6 +1943,43 @@ mod tests {
                 (0x1720_00a1, 0x1720_00a1),       // GA102
             ] {
                 assert!(BootId::decode(boot0, boot42).allows_pcie_flr());
+            }
+        }
+
+        /// The ChipHal list of `PDB_PROP_GPU_MIG_SUPPORTED` (`g_gpu_nvoc.c`) against the chip ids of `nv_arch.h`.
+        #[test]
+        fn mig_chips_are_the_ones_of_the_stock_hal_list() {
+            let chip = |id: u32| BootId::decode(0, id << 20).may_have_mig();
+            for id in [
+                0x170, 0x180, 0x1a0, 0x1a2, 0x1a3, 0x1a4, 0x1ab, 0x1b2, 0x1b3, 0x1c0, 0x1c2,
+            ] {
+                assert!(chip(id), "{id:#x}");
+            }
+            for id in [
+                0x140, 0x162, 0x164, 0x166, 0x167, 0x168, 0x172, 0x173, 0x174, 0x176, 0x177, 0x192,
+                0x193, 0x194, 0x196, 0x197, 0x1b5, 0x1b6, 0x1b7, 0x1bb, 0x1bc,
+            ] {
+                assert!(!chip(id), "{id:#x}");
+            }
+        }
+
+        /// The chips whose 620.85.02 property initialiser sets the client clock-domain VF-offset flag, from
+        /// emulating the GSP-RM chip HAL for each chip index (see `clk_client_vf_offsets`), against the chip ids of
+        /// `nv_arch.h`.
+        #[test]
+        fn clk_client_vf_offset_chips_are_the_ones_of_the_620_hal() {
+            let chip = |id: u32| BootId::decode(0, id << 20).clk_client_vf_offsets();
+            for id in [
+                0x172, 0x173, 0x174, 0x176, 0x177, 0x192, 0x193, 0x194, 0x196, 0x197, 0x1b2, 0x1b3,
+                0x1b5, 0x1b6, 0x1b7, 0x1bb, 0x1bc,
+            ] {
+                assert!(chip(id), "{id:#x}");
+            }
+            for id in [
+                0x140, 0x162, 0x164, 0x166, 0x167, 0x168, 0x170, 0x180, 0x1a0, 0x1a2, 0x1a3, 0x1a4,
+                0x1ab,
+            ] {
+                assert!(!chip(id), "{id:#x}");
             }
         }
     }

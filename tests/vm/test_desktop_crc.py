@@ -5,6 +5,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
+
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,14 +76,55 @@ int main(int argc, char **argv)
 """
 
 
+COMPILE_TIMEOUT = 60
+
+
+def _compile(args: list[str], *, input: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [*cc_cmd(), *args],
+        cwd=ROOT,
+        input=input,
+        text=input is not None,
+        check=True,
+        timeout=COMPILE_TIMEOUT,
+    )
+
+
+def _run_probe_unchecked(
+    probe: Path,
+    args: tuple[str, ...],
+    case_name: str,
+    *,
+    cwd: str,
+    timeout: float = 15,
+    capture_output: bool = False,
+    text: bool = False,
+) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            [str(probe), *args],
+            cwd=cwd,
+            check=False,
+            timeout=timeout,
+            capture_output=capture_output,
+            text=text,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"{case_name} probe timed out after {timeout}s") from exc
+
+
 class DesktopCrcTests(unittest.TestCase):
+    def test_unchecked_probe_timeout_names_case_and_budget(self):
+        with mock.patch.object(
+            subprocess, "run", side_effect=subprocess.TimeoutExpired(["probe"], 15)
+        ):
+            with self.assertRaisesRegex(AssertionError, r"desktop_crc\[demo\] probe timed out after 15s"):
+                _run_probe_unchecked(Path("probe"), ("1",), "desktop_crc[demo]", cwd=".")
+
     def test_crc_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "crc-test"
-            subprocess.run(
-                ["cc", "-x", "c", "-", "-o", str(binary)],
-                cwd=ROOT, input=FIXTURE, text=True, check=True,
-            )
+            _compile(["-x", "c", "-", "-o", str(binary)], input=FIXTURE)
             unavailable = (errno.ENODEV, errno.ENODEV)
             missing = (errno.ENOENT, errno.ENOENT)
             cases = [
@@ -91,8 +138,8 @@ class DesktopCrcTests(unittest.TestCase):
             ]
             for name, gpu, valid_errors, missing_errors, expected in cases:
                 with self.subTest(name=name):
-                    args = (gpu, *valid_errors, *missing_errors)
-                    result = subprocess.run([binary, *map(str, args)])
+                    args = tuple(map(str, (gpu, *valid_errors, *missing_errors)))
+                    result = _run_probe_unchecked(binary, args, f"desktop_crc[{name}]", cwd=tmp)
                     self.assertEqual(result.returncode, expected)
 
     def test_c_contract_fixtures(self):
@@ -101,23 +148,24 @@ class DesktopCrcTests(unittest.TestCase):
             for rel in ("tests/desktop_drm_crc_contract.c", "tests/vm/desktop_drm_flip_event.c"):
                 with self.subTest(fixture=rel):
                     exe = Path(tmp) / Path(rel).stem
-                    subprocess.run(
-                        ["cc", "-Wall", "-Wextra", "-Werror", str(ROOT / rel), "-o", str(exe)],
-                        cwd=ROOT, check=True,
-                    )
-                    subprocess.run([str(exe)], check=True)
+                    _compile(["-Wall", "-Wextra", "-Werror", str(ROOT / rel), "-o", str(exe)])
+                    run_probe(exe, Path(rel).stem, cwd=tmp)
 
     def test_non_drm_device_refused_and_smoke_evaluate(self):
         """Non-DRM char/regular files are refused before open() with JSON output, and smoke_evaluate() handles all outcomes."""
         with tempfile.TemporaryDirectory() as tmp:
             smoke_exe = Path(tmp) / "desktop-drm-smoke"
-            subprocess.run(
-                ["cc", "-O0", "-Wall", "-Wextra", "-Werror",
-                 str(ROOT / "tools/desktop_drm_smoke.c"), "-o", str(smoke_exe)],
-                cwd=ROOT, check=True,
-            )
+            _compile(["-O0", "-Wall", "-Wextra", "-Werror",
+                      str(ROOT / "tools/desktop_drm_smoke.c"), "-o", str(smoke_exe)])
             # /dev/null is char major 1, not DRM major 226 -> refused before open() with JSON
-            cp = subprocess.run([str(smoke_exe), "--card", "/dev/null"], capture_output=True, text=True)
+            cp = _run_probe_unchecked(
+                smoke_exe,
+                ("--card", "/dev/null"),
+                "desktop_drm_smoke[/dev/null]",
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(cp.returncode, 1)
             self.assertIn("not a DRM character device", cp.stderr)
             self.assertIn('"nvkms_skipped": false', cp.stdout)
@@ -156,8 +204,8 @@ int main(void) {
 }
 """
             eval_exe = Path(tmp) / "eval-test"
-            subprocess.run(["cc", "-x", "c", "-", "-o", str(eval_exe)], cwd=ROOT, input=eval_src, text=True, check=True)
-            subprocess.run([str(eval_exe)], check=True)
+            _compile(["-x", "c", "-", "-o", str(eval_exe)], input=eval_src)
+            run_probe(eval_exe, "smoke_evaluate", cwd=tmp)
 
 
 if __name__ == "__main__":

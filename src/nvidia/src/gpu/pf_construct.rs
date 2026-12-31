@@ -40,6 +40,19 @@ pub struct PciSelection {
     pub virtualization_8f020: Option<u32>,
     pub linux_is_virtfn: bool,
 }
+/// Whether the GPU is virtual, as `_nv031364rm` (`0x3cb40..0x3cb59`, `0x3cca8..0x3ccca`) decides it for `GPU+0xe00`
+/// from `PMC_BOOT_1` (register 4) bits 17:16: 2 is an SR-IOV virtual function, 1 depends on `0x8f020` bits 13:12,
+/// which only that case reads.
+pub fn is_virtual_device<E>(
+    boot1: u32,
+    read_8f020: impl FnOnce() -> Result<u32, E>,
+) -> Result<bool, E> {
+    Ok(match (boot1 >> 16) & 3 {
+        2 => true,
+        1 => ((read_8f020()? >> 12) & 3).wrapping_sub(1) > 2,
+        _ => false,
+    })
+}
 impl Profile {
     /// Original031364 normal-PCI legacy selection +031399 factor decoding.
     /// Conservative Linux VF rejection is additional; it never selects another
@@ -54,15 +67,9 @@ impl Profile {
         {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        let virtual_device = match (input.boot4 >> 16) & 3 {
-            2 => true,
-            1 => {
-                let value = (input.virtualization_8f020.ok_or(NvStatus(0x40))? >> 12) & 3;
-                value.wrapping_sub(1) > 2
-            }
-            _ => false,
-        };
-        if virtual_device {
+        if is_virtual_device(input.boot4, || {
+            input.virtualization_8f020.ok_or(NvStatus(0x40))
+        })? {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Ok(Self {

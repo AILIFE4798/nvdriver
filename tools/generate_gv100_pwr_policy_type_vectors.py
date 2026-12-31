@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Run the stock 580.178.04 Power Policy 3.x parser and policy exporter on synthetic rows."""
+
+from __future__ import annotations
+
+import argparse
+import struct
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+from _acr_elf_harness import (  # noqa: E402
+    AcrUnicornHarness,
+    GPU,
+    TEXT,
+    load_relocated_rm_object,
+)
+from _binary_path import resolve_580_binary, verify_580_binary  # noqa: E402
+from _fifo_oracle_elf import require, require_unicorn  # noqa: E402
+
+OUT = ROOT / "src/nvidia/src/gpu/gv100_pwr_policy_type_vectors.rs"
+DATA = 0x26000000
+IMAGE = DATA + 0x20000
+OUTPUT = DATA + 0x21000
+CALLBACK_GROUP = DATA + 0x23000
+EXPORT_OBJECT = DATA + 0x24000
+VTABLE = DATA + 0x25000
+PAYLOAD = DATA + 0x26000
+
+
+def skip(message: str) -> int:
+    print(f"SKIP: {message}", file=sys.stderr)
+    return 2
+
+
+class PolicyRunner(AcrUnicornHarness):
+    """Synthetic policy fixture using the shared ELF loader and Unicorn harness."""
+
+    def __init__(self, loaded: dict):
+        super().__init__(loaded, heap_size=0x80000, hook_free_and_ctx=True)
+        self.GPU = GPU
+        self.PMGR = DATA + 0x8000
+        self.VB = DATA + 0xB000
+        self.VOLT = DATA + 0xD000
+        self.FAKE = DATA + 0x10000
+        self.captured: list[bytes] = []
+        self.uc.mem_map(DATA, 0x100000)
+        for name, action in (
+            ("_nv049086rm", "policy_parent"),
+            ("_nv005245rm", "policy_cast"),
+            ("_nv051516rm", "policy_factory"),
+            ("_nv053532rm", "policy_base_export"),
+            ("_nv046747rm", "diagnostic_leaf"),
+            ("_nv046744rm", "diagnostic_leaf"),
+            ("_nv060947rm", "diagnostic_leaf"),
+            ("_nv018051rm", "diagnostic_leaf"),
+            ("_nv018059rm", "diagnostic_leaf"),
+        ):
+            require(name in self.defined, f"stock symbol missing: {name}")
+            self.hooks[TEXT + self.defined[name]] = action
+
+    def write(self, address: int, data: bytes) -> None:
+        self.uc.mem_write(address, data)
+
+    def qword(self, address: int, value: int) -> None:
+        self.write(address, struct.pack("<Q", value))
+
+    def _on_code(self, emu, address, size, user):
+        action = self.hooks.get(address)
+        if action == "policy_parent":
+            self._ret(self.GPU)
+        elif action == "policy_cast":
+            self._ret(emu.reg_read(self.x86.UC_X86_REG_RDI))
+        elif action == "policy_factory":
+            self.captured.append(
+                bytes(emu.mem_read(emu.reg_read(self.x86.UC_X86_REG_RDX), 0x380))
+            )
+            self._ret(self.FAKE)
+        elif action == "policy_base_export":
+            self._ret()
+        else:
+            super()._on_code(emu, address, size, user)
+
+
+def run_case(parsed: dict, raw_type: int) -> tuple[int, int, int, int]:
+    runner = PolicyRunner(parsed)
+    for offset, address in (
+        (0x20C8, runner.VB),
+        (0x20E0, runner.VOLT),
+        (0x22E8, runner.PMGR),
+    ):
+        runner.qword(runner.GPU + offset, address)
+
+    # v3.x, 0x20-byte header, one 0x60-byte entry; only bit 5 differs between the rows.
+    table = 0x100
+    row = table + 0x20
+    image = bytearray(0x1000)
+    image[table : table + 4] = bytes((0x30, 0x20, 0x60, 1))
+    image[row] = raw_type
+    image[row + 0x58] = 0
+    runner.write(IMAGE, bytes(image))
+    runner.qword(runner.VB + 0x2E8, IMAGE)
+    runner.write(runner.VB + 0x2F0, struct.pack("<I", len(image)))
+
+    callback = CALLBACK_GROUP + 0x80
+    runner.write(callback, b"\x31\xc0\xc3")
+    runner.qword(CALLBACK_GROUP + 0x30, callback)
+    status = runner.call(
+        "_nv013040rm", [runner.GPU, runner.PMGR, table, OUTPUT, CALLBACK_GROUP]
+    )
+    require(bool(runner.captured), f"parser skipped factory for type {raw_type:#04x}; status={status:#x}")
+    decoded = runner.captured[0]
+    require(status == 0, f"parser returned {status:#x} for type {raw_type:#04x}")
+    require(decoded[0] == 0x0B, f"unexpected decoded object type {decoded[0]:#x}")
+
+    # The zeroed vtable header gives a zero container adjustment. Stub the base export hook
+    # to isolate the class-specific object-to-payload copy at +0xc8.
+    vtable = VTABLE
+    runner.write(vtable, bytes(0x20))
+    runner.qword(EXPORT_OBJECT, vtable)
+    runner.write(EXPORT_OBJECT + 0x348, bytes((decoded[0x348],)))
+    export_status = runner.call("_nv053528rm", [runner.GPU, EXPORT_OBJECT, PAYLOAD])
+    require(export_status == 0, f"policy export returned {export_status:#x}")
+    serialized_flag = bytes(runner.uc.mem_read(PAYLOAD + 0xC8, 1))[0]
+    return raw_type, decoded[0], decoded[0x348], serialized_flag
+
+
+def render(cases: list[tuple[int, int, int, int]]) -> str:
+    rows = ", ".join(
+        f"(0x{raw:02x}, 0x{class_id:02x}, 0x{flag:02x}, 0x{serialized:02x})"
+        for raw, class_id, flag, serialized in cases
+    )
+    return (
+        "// Generated by tools/generate_gv100_pwr_policy_type_vectors.py; do not edit.\n"
+        "// Rows are (raw type, decoded object type, object +0x348, export payload +0xc8).\n"
+        f"pub const CASES: [(u8, u8, u8, u8); 2] = [{rows}];\n"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Check the recorded vectors without writing.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    original = resolve_580_binary()
+    if not original.is_file():
+        return skip(f"stock 580.178.04 object not found: {original}")
+
+    try:
+        from elftools.elf.elffile import ELFFile
+    except ImportError as exc:
+        return skip(f"pyelftools is required for this oracle: {exc}")
+    try:
+        require_unicorn()
+    except SystemExit as exc:
+        return skip(str(exc))
+
+    verify_580_binary(original)
+    with original.open("rb") as stream:
+        elf = ELFFile(stream)
+        require(elf.elfclass == 64 and elf["e_machine"] == "EM_X86_64", "stock RM object must be ELF64 x86-64")
+    parsed = load_relocated_rm_object(original)
+    generated = render([run_case(parsed, raw) for raw in (0x0A, 0x2A)])
+    if args.check:
+        if not OUT.is_file() or OUT.read_text() != generated:
+            raise SystemExit(f"{OUT.relative_to(ROOT)} differs; rerun without --check to regenerate")
+    else:
+        OUT.write_text(generated)
+    print(f"stock parser/export vectors {'match' if args.check else 'written'}: {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

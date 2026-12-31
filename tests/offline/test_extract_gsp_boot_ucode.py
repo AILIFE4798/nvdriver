@@ -154,24 +154,25 @@ def _make_full_chip_entries(chips: list[str]) -> dict[str, bytes]:
         if "fmc" in spec:
             fmc = f"{spec['fmc']}_BINDATA_LABEL"
             entries[f"{fmc}_UCODE_HASH_data"] = b"f" * 48
-            entries[f"{fmc}_UCODE_SIG_data"] = b"w" * 96
-            entries[f"{fmc}_UCODE_PKEY_data"] = b"\x88" * 97
+            entries[f"{fmc}_UCODE_SIG_data"] = b"w" * spec.get("fmc_sig_size", 96)
+            entries[f"{fmc}_UCODE_PKEY_data"] = b"\x88" * spec.get("fmc_pkey_size", 97)
             entries[f"{fmc}_UCODE_IMAGE_data"] = b"\x99" * 1024
     return entries
 
 
 class ExtractGspBootUcodeTests(unittest.TestCase):
-    def test_extract_ad102_and_ga102_all(self) -> None:
+    def test_extract_all_chip_families(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             obj = root / "nv-kernel.o_binary"
-            obj.write_bytes(_make_elf64(_make_full_chip_entries(["ga102", "ad102", "gb202"])))
+            obj.write_bytes(_make_elf64(_make_full_chip_entries(list(extractor.CHIPS))))
             out_dir = root / "fw"
 
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = extractor.main(["--rm-object", str(obj), "--chip", "all", "--out-dir", str(out_dir)])
             self.assertEqual(rc, 0)
+            self.assertEqual({p.name for p in out_dir.iterdir()}, set(extractor.CHIPS))
 
             ad_dir = out_dir / "ad102" / "gsp"
             ga_dir = out_dir / "ga102" / "gsp"
@@ -193,13 +194,19 @@ class ExtractGspBootUcodeTests(unittest.TestCase):
             self.assertEqual(hs[8], 36)
 
     def test_gb202_writes_bootloader_and_fmc_container(self) -> None:
+        self._check_fmc_container("gb202", 96, 97)
+
+    def test_gb20b_writes_bootloader_and_rsa3k_fmc_container(self) -> None:
+        self._check_fmc_container("gb20b", 384, 384)
+
+    def _check_fmc_container(self, chip: str, signature_size: int, publickey_size: int) -> None:
         with tempfile.TemporaryDirectory() as td:
             obj = Path(td) / "nv-kernel.o_binary"
-            obj.write_bytes(_make_elf64(_make_full_chip_entries(["gb202"])))
+            obj.write_bytes(_make_elf64(_make_full_chip_entries([chip])))
             with redirect_stdout(io.StringIO()):
-                rc = extractor.main(["--rm-object", str(obj), "--chip", "gb202", "--out-dir", td])
+                rc = extractor.main(["--rm-object", str(obj), "--chip", chip, "--out-dir", td])
             self.assertEqual(rc, 0)
-            gsp = Path(td) / "gb202" / "gsp"
+            gsp = Path(td) / chip / "gsp"
             self.assertEqual(sorted(f.name for f in gsp.iterdir()), ["bootloader-580.bin", "fmc-580.bin"])
 
             elf = (gsp / "fmc-580.bin").read_bytes()
@@ -213,8 +220,8 @@ class ExtractGspBootUcodeTests(unittest.TestCase):
                 got,
                 {
                     "hash": b"f" * 48,
-                    "signature": b"w" * 96,
-                    "publickey": b"\x88" * 97,
+                    "signature": b"w" * signature_size,
+                    "publickey": b"\x88" * publickey_size,
                     "image": b"\x99" * 1024,
                 },
             )

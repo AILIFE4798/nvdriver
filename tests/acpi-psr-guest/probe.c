@@ -16,6 +16,22 @@ void nv_rs_rmapi_node_lock(void);
 void nv_rs_rmapi_node_unlock(void);
 int nv_rs_ga10x_set_power_source(u32 gpu_id, u32 on_battery, u32 *aux, bool *has_aux);
 int nv_rs_ga10x_set_aux_power_state(u32 gpu_id, u32 state, u32 *aux, bool *has_aux);
+void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
+                                          bool force_rollback);
+
+void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
+                                          bool force_rollback)
+{
+    (void)reset_budget;
+    (void)queue_immediate;
+    (void)force_rollback;
+}
+
+void nv_rs_ga10x_nvpcf_event(void);
+
+void nv_rs_ga10x_nvpcf_event(void)
+{
+}
 
 void nv_rs_rmapi_node_lock(void)
 {

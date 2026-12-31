@@ -14,5 +14,9 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-rs-rmapi-probe"
+version = "0.1.0"
+
+[[package]]
 name = "nvdriver-tune"
 version = "0.1.0"

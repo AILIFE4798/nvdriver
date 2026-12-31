@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +31,41 @@ def _load(name: str, rel: str):
 
 
 class TestNativeFifoAndMethodSizeOracles(unittest.TestCase):
+    def test_ce_method_vectors_match_recorded_oracle(self):
+        rustc = shutil.which(os.environ.get("RUSTC", "rustc"))
+        if rustc is None:
+            self.skipTest("requires rustc")
+
+        report = json.loads((ROOT / "reports/native-fifo-method-size-oracle.json").read_text())
+        expected = [(case["mask"], case["bytes"]) for case in report["cases"]]
+        self.assertEqual(len(expected), 563)
+        self.assertEqual(report["runqueues"], 2)
+
+        # Compare before methods.rs narrows masks to u16. Let rustc read the
+        # fixture so this checks values independently of generator formatting.
+        fixture = (ROOT / "src/nvidia/src/fifo/method_vectors.rs").read_text()
+        source = f"""
+            struct Case {{ mask: u32, bytes: u32 }}
+            {fixture}
+            const _: () = {{
+                let expected: &[(u32, u32)] = &{expected};
+                assert!(ORIGINAL_RUNQUEUES == {report["runqueues"]});
+                assert!(CASES.len() == expected.len());
+                let mut i = 0;
+                while i < CASES.len() {{
+                    assert!(CASES[i].mask == expected[i].0);
+                    assert!(CASES[i].bytes == expected[i].1);
+                    i += 1;
+                }}
+            }};
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [rustc, "--crate-type=lib", "--emit=metadata", "--out-dir", tmp, "-"],
+                input=source, text=True, capture_output=True, check=False, timeout=30,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_all_four_import_cleanly_no_asserts_no_hardcoded_paths_and_support_help(self):
         for idx, rel in enumerate(SCRIPTS):
             path = ROOT / rel
@@ -46,6 +84,7 @@ class TestNativeFifoAndMethodSizeOracles(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=60,
             )
             self.assertEqual(proc.returncode, 0, f"--help failed for {rel}: {proc.stderr}")
             self.assertIn("--check", proc.stdout)

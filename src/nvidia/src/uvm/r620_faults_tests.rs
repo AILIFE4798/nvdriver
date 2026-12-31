@@ -594,6 +594,7 @@ const CTX: DecodeCtx = DecodeCtx {
     utlb_per_gpc: 13,
     utlb_count: 12 * 13,
     cpu_va_bits: 48,
+    prefetch_fatal: false,
 };
 
 /// One `NVC369_BUF_ENTRY` (clc369.h) from its fields.
@@ -689,10 +690,16 @@ fn fault_types_and_fatality_follow_the_turing_table() {
         assert_eq!(t.is_fatal_type(), !serviceable, "{hw:#x}");
         let w = packet(0x1000, 0, 0x1000, 64, hw as u32, 0, 0x0, false, 0);
         assert_eq!(decode(&w, &CTX).is_fatal, !serviceable, "{hw:#x}");
-        // a prefetch is never fatal (uvm_gpu_replayable_faults.c:899-906)
+        // a prefetch is never fatal (620.85.02 uvm_gpu_replayable_faults.c:899-906)...
         let w = packet(0x1000, 0, 0x1000, 64, hw as u32, 0, 0x3, false, 0);
         let f = decode(&w, &CTX);
         assert!(!f.is_fatal);
+        // ...but is with every fatal type under 615.71.09's rule (:900)
+        let ctx615 = DecodeCtx {
+            prefetch_fatal: true,
+            ..CTX
+        };
+        assert_eq!(decode(&w, &ctx615).is_fatal, !serviceable, "{hw:#x}");
         let expected_kind = matches!(hw, 0x9 | 0xa | 0xd | 0xe);
         assert_eq!(
             is_unexpected_fatal_prefetch(&f),
@@ -801,6 +808,7 @@ fn gpc_clients_map_to_ampere_utlbs() {
         utlb_per_gpc: 13,
         utlb_count: 13,
         cpu_va_bits: 48,
+        prefetch_fatal: false,
     };
     let f = decode(
         &packet(0x1000, 0, 0x1000, 64, 0x2, 0x28, 0x1, false, 0),

@@ -40,10 +40,27 @@ void nv_rs_dma_context_leaked(struct nv_rs_dma_context *);
  * physical memory (e.g., after an unconfirmed falcon stop on GSP boot failure),
  * while releasing the PCI lease reference so unbind/rmmod can release BAR0 (#739). */
 int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *);
+/* Memory a device may still write although its owner let go of it. The record is
+ * embedded in what it keeps, so keeping it cannot fail. It holds a reference to
+ * the device and pins the module, until nv_rs_free_retained() hands it to `free`. */
+struct nv_rs_retained {
+    struct nv_rs_retained *next;
+    struct device *dev;
+    void (*free)(struct nv_rs_retained *);
+};
+void nv_rs_retain(struct nv_rs_retained *, struct device *dev,
+                  void (*free)(struct nv_rs_retained *));
+bool nv_rs_has_retained(struct device *dev);
+/* Frees everything kept for `dev` and returns how many records that were. The
+ * caller has reset the device since and seen no sign of its firmware after
+ * that (nv_rs_pci_flr_unbound), and holds its device lock. */
+unsigned int nv_rs_free_retained(struct device *dev);
 /* False once every quarantine token is held by a PCI context whose Falcon stop
  * was not confirmed; creating another PCI context then fails with -EBUSY. */
 bool nv_rs_dma_retention_available(void);
 unsigned int nv_rs_dma_retained_count(void);
+/* Reservations held by live and quarantined PCI contexts. */
+unsigned int nvdriver_pci_dma_reserved_count(void);
 int nv_rs_dma_allocate(struct nv_rs_dma_context *, u64 bytes, u64 alignment,
                        struct nv_rs_dma_backing *);
 int nv_rs_dma_map(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,

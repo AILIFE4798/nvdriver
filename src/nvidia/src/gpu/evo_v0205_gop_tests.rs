@@ -29,10 +29,14 @@ fn zotac_1070_pascal_topology() -> PreGspDisplayTopology {
     topo.finalize_init(0x100, ArchFamily::Pascal, 4);
     assert!(topo.board.outputs.get(3).unwrap().is_dp());
     assert_eq!(topo.board.aux_port_for_output(3), Some(2));
+    assert_eq!(topo.board.display_id_for_output(3), Some(DP_DPY));
+    assert_eq!(topo.board.display_id_for_output(4), Some(SIBLING_DPY));
     topo
 }
 
-const DP_DPY: u32 = 1 << 3;
+/// Display IDs of DP output 3 and its TMDS sibling, output 4.
+const DP_DPY: u32 = 1 << 12;
+const SIBLING_DPY: u32 = 1 << 13;
 
 #[test]
 fn pascal_gop_dp_output_is_advertised_and_connected_without_probe() {
@@ -40,7 +44,7 @@ fn pascal_gop_dp_output_is_advertised_and_connected_without_probe() {
     let mut tmds_bits = 0u32;
     for i in 0..topo.board.outputs.output_count() {
         if topo.board.outputs.get(i).unwrap().is_tmds() {
-            tmds_bits |= 1 << i;
+            tmds_bits |= topo.board.display_id_for_output(i).unwrap();
         }
     }
     topo.gop_dp_mask = DP_DPY;
@@ -168,13 +172,13 @@ fn dfp_assign_sor_keeps_the_gop_sors() {
         (0..4u32).find(|&s| idx::u32(&p, 0x28 + s as usize * 8) & dpy != 0)
     };
     // Without a takeover the TMDS sibling gets the SOR its DCB entry names.
-    let cold = assign(&mut topo, 1 << 4).expect("SOR");
+    let cold = assign(&mut topo, SIBLING_DPY).expect("SOR");
     assert_ne!(gop_sors & (1 << cold), 0);
     // With the GOP on that SOR, the sibling gets another one; the GOP DP output keeps it.
     topo = zotac_1070_pascal_topology();
     topo.gop_dp_mask = DP_DPY;
     topo.gop_sor_mask = gop_sors;
-    let sibling = assign(&mut topo, 1 << 4).expect("SOR");
+    let sibling = assign(&mut topo, SIBLING_DPY).expect("SOR");
     assert_eq!(gop_sors & (1 << sibling), 0);
     let gop = assign(&mut topo, DP_DPY).expect("SOR");
     assert_ne!(gop_sors & (1 << gop), 0);
@@ -204,15 +208,18 @@ fn gop_dp_output_keeps_its_state_through_a_sibling_ddc_probe() {
     );
     // Only the TMDS sibling is probed: it reads disconnected, the GOP DP output stays
     // connected with no EDID.
-    assert_eq!(topo.probe_connect_state(&mut DeadIo, &mut delay, 1 << 4), 0);
-    assert_eq!(topo.connected_mask & (DP_DPY | 1 << 4), DP_DPY);
+    assert_eq!(
+        topo.probe_connect_state(&mut DeadIo, &mut delay, SIBLING_DPY),
+        0
+    );
+    assert_eq!(topo.connected_mask & (DP_DPY | SIBLING_DPY), DP_DPY);
     assert!(topo.cached_edid(3).is_none());
     // Both at once: the same.
     assert_eq!(
-        topo.probe_connect_state(&mut DeadIo, &mut delay, DP_DPY | 1 << 4),
+        topo.probe_connect_state(&mut DeadIo, &mut delay, DP_DPY | SIBLING_DPY),
         DP_DPY
     );
-    assert_eq!(topo.connected_mask & (DP_DPY | 1 << 4), DP_DPY);
+    assert_eq!(topo.connected_mask & (DP_DPY | SIBLING_DPY), DP_DPY);
 }
 
 #[test]

@@ -61,6 +61,8 @@ pub struct OsEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Subdevice,
+    /// A subdevice whose nonstall dispatcher posts only OS event records.
+    SubdeviceOsNonstall,
     /// Another object that implements `INotifier` (a channel, an engine object).
     Notifier,
 }
@@ -85,6 +87,9 @@ pub struct Event {
     pub nonstall: bool,
     /// GPU id of `source`, cached at event construction so IRQ dispatch never scans `GpuClasses`.
     pub gpu_id: u32,
+    /// A HOST engine trigger could not queue this event's kernel callback (`SEMSURF_KCB` full):
+    /// the deferred event pass queues it later. One mark per listener, so repeated triggers coalesce.
+    pub host_trigger_pending: bool,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -101,11 +106,16 @@ impl<A: RmAlloc> Default for Table<A> {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
+
+/// `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` (`cl2080_notification.h`): the FIFO method event.
+/// `eventGetEngineTypeFromSubNotifyIndex` maps it to `RM_ENGINE_TYPE_HOST`, so its
+/// listeners are on the HOST engine's non-stall list.
+pub const FIFO_EVENT_MTHD: u32 = 35;
 
 /// `eventGetEngineTypeFromSubNotifyIndex`: whether a subdevice notifier index names an
 /// engine (the non-stall list of that engine receives the event). The indexes are those
@@ -117,7 +127,7 @@ pub fn nonstall_engine_exists(index: u32) -> bool {
         // GR0, PPP, NVDEC0..7, PDEC, CE0..9
         12..=32
         // FIFO_EVENT_MTHD
-        | 35
+        | FIFO_EVENT_MTHD
         // NVENC0..2
         | 38..=40
         // SEC2
@@ -133,6 +143,20 @@ pub fn nonstall_engine_exists(index: u32) -> bool {
         // NVENC3
         | 183
     )
+}
+
+/// Whether `e` is a listener of `gpu`'s HOST engine non-stall list, as
+/// `_gpuEngineEventNotificationListNotify` (`event_notification.c:279-443`) selects it for
+/// `engineNonStallIntrNotifyEvent(pGpu, RM_ENGINE_TYPE_HOST, hEvent)` (what
+/// `subdeviceCtrlCmdEventSetTriggerFifo_IMPL`, `subdevice_ctrl_event_kernel.c:65-75`,
+/// calls): registered with the non-stall flag for index [`FIFO_EVENT_MTHD`] on `gpu`, and
+/// `h_event` is zero or the event's own handle. Stock compares the handle alone; the
+/// client that owns it is not part of the match.
+pub fn host_engine_listener(e: &Event, gpu: u32, h_event: u32) -> bool {
+    e.nonstall
+        && e.gpu_id == gpu
+        && (e.notify_index & NOTIFY_INDEX_MASK) == FIFO_EVENT_MTHD
+        && (h_event == 0 || e.handle == h_event)
 }
 
 /// The parameter fixup every Event-class allocation gets before the resource server
@@ -184,12 +208,19 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
+    pub(super) fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
         self.os
             .iter()
             .flatten()
             .find(|record| record.client == client && record.fd == fd)
             .copied()
+    }
+
+    pub fn record_by_serial(&self, client: u32, serial: u64) -> Option<&OsEvent> {
+        self.os
+            .iter()
+            .flatten()
+            .find(|record| record.client == client && record.serial == serial)
     }
     pub fn os_event_count(&self) -> usize {
         self.os.iter().flatten().count()
@@ -275,12 +306,10 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
-    /// `rm_client_free_os_events`: a root client was freed.
-    pub fn purge_client(&mut self, client: u32) -> usize {
+    pub(super) fn purge_os_events(&mut self, mut matches: impl FnMut(OsEvent) -> bool) -> usize {
         let mut purged = 0;
-        let len = self.os.len();
-        for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.client == client) {
+        for idx in 0..self.os.len() {
+            if self.os[idx].is_some_and(&mut matches) {
                 let _ = self.os.clear_slot(idx);
                 purged += 1;
             }
@@ -291,21 +320,15 @@ impl<A: RmAlloc> Table<A> {
         purged
     }
 
+    /// `rm_client_free_os_events`: a root client was freed.
+    pub fn purge_client(&mut self, client: u32) -> usize {
+        self.purge_os_events(|record| record.client == client)
+    }
+
     /// `free_os_events(nvfp, 0)` of `rm_cleanup_file_private`: a file was closed. The
     /// original's test also matches records whose client handle is 0.
     pub fn purge_file(&mut self, file: u64) -> usize {
-        let mut purged = 0;
-        let len = self.os.len();
-        for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.file == file || record.client == 0) {
-                let _ = self.os.clear_slot(idx);
-                purged += 1;
-            }
-        }
-        if purged != 0 {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        purged
+        self.purge_os_events(|record| record.file == file || record.client == 0)
     }
 
     /// The Event constructor (`eventConstruct_IMPL`, 580.178.04), after [`fixup`].
@@ -343,18 +366,17 @@ impl<A: RmAlloc> Table<A> {
         let (record_serial, callback_fn, callback_arg) = match request.class {
             CLASS_OS_EVENT => {
                 // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
-                let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let fd = crate::le::idx::u64(params, 16);
                 let Some(record) = u32::try_from(fd)
                     .ok()
                     .and_then(|fd| self.record(request.client, fd))
                 else {
                     return status::OBJECT_NOT_FOUND;
                 };
-                params[16..24].copy_from_slice(&record.serial.to_le_bytes());
                 (record.serial, 0, 0)
             }
             CLASS_KERNEL_CALLBACK => {
-                let func = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let func = crate::le::idx::u64(params, 16);
                 if func == 0 {
                     return status::INVALID_ARGUMENT;
                 }
@@ -374,16 +396,25 @@ impl<A: RmAlloc> Table<A> {
         // registerEventNotification.
         let nonstall = notify_index & FLAG_NONSTALL_INTR != 0;
         if nonstall {
-            if kind != Source::Subdevice {
-                return status::INVALID_ARGUMENT;
-            }
-            if !nonstall_engine_exists(notify_index & NOTIFY_INDEX_MASK) {
+            let index = notify_index & NOTIFY_INDEX_MASK;
+            // stock divergence SD-239: OS-event-only nonstall dispatch on GP104.
+            let supported = match kind {
+                Source::Notifier => return status::INVALID_ARGUMENT,
+                Source::SubdeviceOsNonstall => {
+                    callback_fn == 0 && crate::gpu::gp104_nonstall::event_slot(index).is_some()
+                }
+                Source::Subdevice => nonstall_engine_exists(index),
+            };
+            if !supported {
                 return status::NOT_SUPPORTED;
             }
         }
         let Some(slot) = self.events.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        if request.class == CLASS_OS_EVENT {
+            crate::le::idx::put_u64(params, 16, record_serial);
+        }
         *slot = Some(Event {
             client: request.client,
             handle: request.handle,
@@ -395,6 +426,7 @@ impl<A: RmAlloc> Table<A> {
             callback_arg,
             nonstall,
             gpu_id,
+            host_trigger_pending: false,
         });
         self.generation = self.generation.wrapping_add(1);
         status::OK
@@ -413,6 +445,16 @@ impl<A: RmAlloc> Table<A> {
         let removed = self.events.clear_slot(idx)?;
         self.generation = self.generation.wrapping_add(1);
         Some((idx, removed))
+    }
+
+    /// Clears the HOST engine trigger marks of `gpu_id`'s events: the GPU is gone
+    /// (`GpuClasses::remove_gpu_except`), so no deferred pass may call their callbacks.
+    pub fn clear_host_trigger_marks(&mut self, gpu_id: u32) {
+        for e in self.events.iter_mut().flatten() {
+            if e.gpu_id == gpu_id {
+                e.host_trigger_pending = false;
+            }
+        }
     }
 }
 
@@ -482,6 +524,7 @@ mod tests {
                 callback_arg: 0,
                 nonstall: false,
                 gpu_id: 0,
+                host_trigger_pending: false,
             });
         }
         let mut release = |from| {
@@ -530,6 +573,208 @@ mod tests {
 
         for esc in [0x27, 0x34, 0x35, 0x4a, 0x4e, 0x4f, 0x54, 0x57, 0x58, 0x59] {
             assert!(!fast_nonstall_may_mutate(esc, &[0u8; 32]), "{esc:#x}");
+        }
+    }
+
+    /// `_gpuEngineEventNotificationListNotify` (`event_notification.c:305-307`): the HOST
+    /// list holds non-stall index-35 events of this GPU; `hEvent` 0 matches all of them,
+    /// any other value only the event whose handle it is - the client is not compared.
+    #[test]
+    fn host_engine_listener_selects_by_gpu_index_and_handle_only() {
+        let listener = |client: u32,
+                        handle: u32,
+                        source: u32,
+                        notify_index: u32,
+                        nonstall: bool,
+                        gpu_id: u32| Event {
+            client,
+            handle,
+            class: CLASS_OS_EVENT,
+            source,
+            notify_index,
+            record: 1,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall,
+            gpu_id,
+            host_trigger_pending: false,
+        };
+        let nonstall_fifo = FLAG_NONSTALL_INTR | FIFO_EVENT_MTHD;
+        let a = listener(
+            0xc1d0_0001,
+            0x6000_0001,
+            0xceef_0000,
+            nonstall_fifo,
+            true,
+            1,
+        );
+        let b = listener(
+            0xc1d0_0002,
+            0x6000_0002,
+            0xceef_0001,
+            nonstall_fifo,
+            true,
+            1,
+        );
+        // another GPU, another index, or index 35 without the non-stall flag: not on the list
+        assert!(!host_engine_listener(
+            &listener(
+                0xc1d0_0001,
+                0x6000_0003,
+                0xceef_0002,
+                nonstall_fifo,
+                true,
+                2
+            ),
+            1,
+            0
+        ));
+        assert!(!host_engine_listener(
+            &listener(
+                0xc1d0_0001,
+                0x6000_0004,
+                0xceef_0000,
+                FLAG_NONSTALL_INTR | 34,
+                true,
+                1
+            ),
+            1,
+            0
+        ));
+        assert!(!host_engine_listener(
+            &listener(
+                0xc1d0_0001,
+                0x6000_0005,
+                0xceef_0000,
+                FIFO_EVENT_MTHD,
+                false,
+                1
+            ),
+            1,
+            0
+        ));
+
+        // hEvent 0: every listener of the GPU's list
+        assert!(host_engine_listener(&a, 1, 0));
+        assert!(host_engine_listener(&b, 1, 0));
+        // a specific handle: that event, whichever client holds it
+        assert!(host_engine_listener(&a, 1, 0x6000_0001));
+        assert!(!host_engine_listener(&b, 1, 0x6000_0001));
+        assert!(!host_engine_listener(&a, 1, 0x6000_ffff));
+        // the flags above the index do not matter to the match
+        assert!(host_engine_listener(&a, 1, 0x6000_0001));
+    }
+
+    #[test]
+    fn record_by_serial_and_purge_os_events_match_and_bump_generation() {
+        let mut table: Table = Table::new();
+        let mut req = [0u8; ESCAPE_BYTES];
+        put(&mut req, 0, 0xc1d0_0001);
+        put(&mut req, 8, 7);
+        assert_eq!(table.alloc_os_event(0x100, &mut req), Ok(()));
+        assert_eq!(word(&req, 12), status::OK.0);
+        let rec = table.record(0xc1d0_0001, 7).expect("allocated os event");
+        assert_eq!(table.record_by_serial(0xc1d0_0001, rec.serial), Some(&rec));
+        assert_eq!(table.record_by_serial(0xc1d0_0002, rec.serial), None);
+        assert_eq!(table.record_by_serial(0xc1d0_0001, rec.serial + 1), None);
+
+        let gen_before = table.generation;
+        assert_eq!(table.purge_os_events(|r| r.fd == 99), 0);
+        assert_eq!(table.generation, gen_before);
+        assert_eq!(table.purge_os_events(|r| r.serial == rec.serial), 1);
+        assert_eq!(table.generation, gen_before + 1);
+        assert_eq!(table.record_by_serial(0xc1d0_0001, rec.serial), None);
+    }
+
+    #[test]
+    fn os_only_nonstall_source_rejects_kernel_callbacks_and_unrouted_engines() {
+        let mut table = Table::<DefaultAlloc>::new();
+        let mut record = [0u8; ESCAPE_BYTES];
+        put(&mut record, 0, 1);
+        put(&mut record, 8, 10);
+        table.alloc_os_event(1, &mut record).unwrap();
+        for (i, (source, class, notify, data, expected)) in [
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK,
+                FLAG_NONSTALL_INTR | 23,
+                1u64,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK_EX,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 27,
+                10,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::Notifier,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 23,
+                10,
+                status::INVALID_ARGUMENT,
+            ),
+            (
+                Source::Subdevice,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 27,
+                10,
+                status::OK,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 23,
+                10,
+                status::OK,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK_EX,
+                23,
+                1,
+                status::OK,
+            ),
+            (
+                Source::Subdevice,
+                CLASS_KERNEL_CALLBACK,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::OK,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut params = [0u8; PARAMS];
+            put(&mut params, 4, 2);
+            put(&mut params, 12, notify);
+            crate::le::idx::put_u64(&mut params, 16, data);
+            let handle = 100 + i as u32;
+            let got = table.construct(
+                &mut Request {
+                    client: 1,
+                    handle,
+                    class,
+                    kernel: true,
+                    kernel_cb_ex: Some((1, 2)),
+                    params: &mut params,
+                },
+                &|_| Some((source, 0)),
+            );
+            assert_eq!(got, expected, "case {i}");
+            assert_eq!(table.event(1, handle).is_some(), expected == status::OK);
+            if expected != status::OK {
+                assert_eq!(crate::le::idx::u64(&params, 16), data, "case {i}");
+            }
         }
     }
 }

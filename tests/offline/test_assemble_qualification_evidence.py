@@ -29,10 +29,24 @@ class AssemblyTests(unittest.TestCase):
         (self.root / name).write_text(json.dumps(fragment))
         return name
 
+    def test_empty_build_receipt_reports_its_path(self):
+        name = self.save("empty-build-receipt.json", {})
+        (self.root / name).write_bytes(b"")
+        matrix, verdict = self.row(0x17, build_receipt=name)
+        self.assertEqual(matrix["schema"], 2)
+        self.assertTrue(any(f"{name}: invalid JSON" in reason for reason in verdict["rows"][0]["blockers"]))
+
+    def test_undecodable_build_receipt_reports_its_path(self):
+        name = "undecodable-build-receipt.json"
+        (self.root / name).write_bytes(b'{"name":"\xff"}')
+        _, verdict = self.row(0x17, build_receipt=name)
+        self.assertTrue(any(f"{name}: invalid JSON" in reason for reason in verdict["rows"][0]["blockers"]))
+
     def test_one_row_is_not_full_qualification(self):
         m, v = self.row(0x17)
         self.assertEqual(len(m["architectures"]), 1)
         self.assertEqual(v["architectures_passing"], 1)
+        self.assertIn("at least 2 passing architectures required; got 1", v["content_checked_gate_blockers"])
         self.assertFalse(v["passes_declared_checks"])
         self.assertFalse(v["rows"][0]["blockers"])
 
@@ -57,6 +71,25 @@ class AssemblyTests(unittest.TestCase):
         self.assertFalse(v["passes_declared_checks"])
         self.assertEqual(m["architectures"][0]["parity"], a["architectures"][0]["parity"])
         self.assertTrue(any("digest mismatch" in x for x in v["rows"][0]["blockers"]))
+
+    def test_combine_refuses_mixed_fragment_schemas(self):
+        a, _ = self.row(0x17)
+        b, _ = self.row(0x19)
+        b["schema"] = 2
+        names = [self.save("a.json", a), self.save("b.json", b)]
+        for fragments in (names, names[::-1]):
+            with self.subTest(fragments=fragments):
+                with self.assertRaisesRegex(ValueError, "mixed fragment schemas"):
+                    combine(self.root, COMMIT, fragments)
+
+    def test_combine_refuses_fragments_without_exactly_one_row(self):
+        a, _ = self.row(0x17)
+        b, _ = self.row(0x19)
+        for rows in ([], a["architectures"] + b["architectures"]):
+            with self.subTest(count=len(rows)):
+                a["architectures"] = rows
+                with self.assertRaisesRegex(ValueError, "exactly one row"):
+                    combine(self.root, COMMIT, [self.save("bad.json", a)])
 
     def test_operator_attestation_mismatch(self):
         _, v = self.row(0x17, host_id="other")
@@ -86,11 +119,11 @@ class AssemblyTests(unittest.TestCase):
                    "--first-open", row["first_open"]["path"], "--parity", row["parity"]["path"],
                    "--performance", row["performance"]["path"], "--host-id", row["first_open_host_id"],
                    "--firmware", row["first_open_firmware"], "--parity-module-sha256", MODULE]
-        good = subprocess.run(command, capture_output=True, text=True)
+        good = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertEqual(json.loads(good.stdout), m)
         self.assertFalse(json.loads(good.stderr)["passes_declared_checks"])
-        bad = subprocess.run(command[:-1]+["c"*64], capture_output=True, text=True)
+        bad = subprocess.run(command[:-1]+["c"*64], capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(bad.returncode, 1)
         self.assertEqual(bad.stdout, "")
         self.assertTrue(json.loads(bad.stderr)["rows"][0]["blockers"])

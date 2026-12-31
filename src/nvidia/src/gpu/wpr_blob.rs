@@ -10,7 +10,7 @@
 //! reaches through `_nv016931rm`, with the boot descriptor of `_nv028607rm`
 //! and the image copy of `_nv028571rm`. Header fields, placement and the boot
 //! descriptor are in `lsf_entry`; this module orders the clients, writes the
-//! caller's buffer and selects the GV100 or GP104 firmware records.
+//! caller's buffer and selects the GV100, GP104 or GP100 firmware records.
 //!
 //! Compared with the original instructions over client subsets, owner and
 //! lazy-bootstrap settings, signature states, region addresses, DMEM sizes,
@@ -58,7 +58,7 @@ pub enum Error {
     Clients,
     /// The output buffer is smaller than the image.
     Output,
-    /// The scratch buffer is smaller than `gv100_scratch_bytes`.
+    /// The scratch buffer is smaller than the chip's `scratch_bytes`.
     Scratch,
     /// The image bytes supplied for this Falcon id do not cover its length.
     ImageBytes(u32),
@@ -66,12 +66,18 @@ pub enum Error {
     Unsigned(u32),
     /// The inputs select records the container does not carry.
     Unsupported(Unsupported),
+    /// The layout record with this descriptor address places code or data outside its image or
+    /// outside its Falcon's memory.
+    Layout(u32),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsupported {
     /// Bit 0 of register 0x21644 is clear: the original takes the NVDEC
     /// image and descriptor from OBJBSP+0x278 and +0x2c0 instead.
     NvdecAlternateRecords,
+    /// `gp100.fw` comes from an extractor that did not write the graphics records yet. The
+    /// kernel log text for it is `GP100_OLD_PACK_LOG`.
+    Gp100GraphicsRecords,
 }
 impl From<lsf_entry::Error> for Error {
     fn from(error: lsf_entry::Error) -> Self {
@@ -169,15 +175,6 @@ fn decode(record: &Record<'_>, target: &mut [u8], workspace: &mut Workspace) -> 
     )
     .map(|_| ())
     .map_err(|failure| Error::Unpack(failure.kind))
-}
-
-fn store(output: &mut [u8], offset: usize, value: u32) {
-    for (destination, source) in output[offset..offset + 4]
-        .iter_mut()
-        .zip(value.to_le_bytes())
-    {
-        *destination = core::hint::black_box(source);
-    }
 }
 
 /// Compose the image of `clients`, given in image order, into `output`.
@@ -278,13 +275,12 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         .and_then(|storage| storage.get_mut(..bytes))
         .ok_or(Error::Output)?;
     let region_base = region(request)?;
-    for byte in output.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(output);
     composed.total_bytes = total_bytes;
     composed.request = request;
     composed.count = usize::from(count);
     for client in composed.clients.iter_mut() {
+        // hygiene-allow: black_box (prevent LLVM memset lowering for Option<Placed> array in kernel object)
         *client = core::hint::black_box(None);
     }
     let mut slot = 0;
@@ -322,9 +318,7 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         match client.image {
             Image::Bytes(source) => {
                 let source = source.get(..bytes).ok_or(Error::ImageBytes(falcon_id))?;
-                for (destination, value) in target.iter_mut().zip(source) {
-                    *destination = core::hint::black_box(*value);
-                }
+                crate::le::idx::copy(&mut target[..bytes], source);
             }
             Image::Packed(record) => {
                 if record.header.decoded_size != entry.image_bytes() || bytes != target.len() {
@@ -347,7 +341,7 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         });
         slot += 1;
     }
-    store(output, slot * WPR_HEADER_BYTES, u32::MAX);
+    crate::le::idx::put_u32_opaque(output, slot * WPR_HEADER_BYTES, u32::MAX);
     Ok(())
 }
 
@@ -355,6 +349,11 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
 /// configuration register (base + 0x108).
 pub fn dmem_bytes(hwcfg: u32) -> u32 {
     (hwcfg >> 1) & 0x1ff00
+}
+
+/// The IMEM size in the same register, bits 8:0 in blocks of 256 bytes.
+fn imem_bytes(hwcfg: u32) -> u32 {
+    (hwcfg & 0x1ff) << 8
 }
 
 /// Descriptor addresses of the GV100 records, as the original getters
@@ -427,7 +426,7 @@ struct Records {
     gpccs: FalconRecords,
     nvdec: Option<FalconRecords>,
     pmu: FalconRecords,
-    sec2: FalconRecords,
+    sec2: Option<FalconRecords>,
 }
 
 const GV100_RECORDS: Records = Records {
@@ -452,11 +451,11 @@ const GV100_RECORDS: Records = Records {
         layout: gv100::PMU_LOADER,
         signature: gv100::PMU_SIGNATURE,
     },
-    sec2: FalconRecords {
+    sec2: Some(FalconRecords {
         image: gv100::SEC2_IMAGE,
         layout: gv100::SEC2_LOADER,
         signature: gv100::SEC2_SIGNATURE,
-    },
+    }),
 };
 
 // GP104 (HAL 0x1f), verified by check_gpu_wpr_blob_binary.py --gp104.
@@ -486,11 +485,11 @@ const GP104_RECORDS: Records = Records {
         layout: super::gp106_wpr::PMU_LOADER,
         signature: super::gp106_wpr::PMU_SIGNATURE,
     },
-    sec2: FalconRecords {
+    sec2: Some(FalconRecords {
         image: super::gp106_wpr::SEC2_IMAGE,
         layout: super::gp106_wpr::SEC2_LOADER,
         signature: super::gp106_wpr::SEC2_SIGNATURE,
-    },
+    }),
 };
 
 const GP104_ALTERNATE: Records = Records {
@@ -500,6 +499,79 @@ const GP104_ALTERNATE: Records = Records {
         ..GP104_RECORDS.nvdec.unwrap()
     }),
     ..GP104_RECORDS
+};
+
+/// Graphics-engine WPR descriptors (netlist, FECS, GPCCS) for 4-client GP104 WPR1.
+pub const GP104_GR_RECORDS: [u32; 7] = [
+    GP104_RECORDS.netlist,
+    GP104_RECORDS.fecs.image,
+    GP104_RECORDS.fecs.layout,
+    GP104_RECORDS.fecs.signature,
+    GP104_RECORDS.gpccs.image,
+    GP104_RECORDS.gpccs.layout,
+    GP104_RECORDS.gpccs.signature,
+];
+
+pub fn has_any_gp104_gr_record(pack: &Pack<'_>) -> bool {
+    GP104_GR_RECORDS
+        .iter()
+        .any(|&d| pack.descriptor(d).is_some())
+}
+
+pub fn has_all_gp104_gr_records(pack: &Pack<'_>) -> bool {
+    GP104_GR_RECORDS
+        .iter()
+        .all(|&d| pack.descriptor(d).is_some())
+}
+
+/// The netlist of a GP100, with the register lists that PGRAPH and the golden context need.
+pub const GP100_NETLIST: u32 = 0x114_7e20;
+// GP100: the addresses of `GP100_WPR_DIRECT` in the P100 diagnostic patch of PR #382
+// (docs/pascal-validation-2026-12-03/p100-runtime-diagnostic.patch). The patch lists them without
+// their roles. The roles here follow the order of the GV100 and GP104 records, and the composer
+// checks them: a signature names its Falcon, and sizes and layouts must fit. The patch also lists
+// NVDEC and SEC2 records. `gp100.fw` carries those too, but this image has no such client.
+const GP100_RECORDS: Records = Records {
+    netlist: GP100_NETLIST,
+    fecs: FalconRecords {
+        image: 0x11492f0,
+        layout: 0x11493f8,
+        signature: 0x11486c0,
+    },
+    gpccs: FalconRecords {
+        image: 0x114a478,
+        layout: 0x114a568,
+        signature: 0x1149878,
+    },
+    nvdec: None,
+    pmu: FalconRecords {
+        image: 0x114f6c8,
+        layout: 0x114f6b0,
+        signature: 0x114b108,
+    },
+    sec2: None,
+};
+/// Every record the GP100 image is made of.
+pub const GP100_IMAGE_RECORDS: [u32; 10] = {
+    let Records {
+        netlist,
+        fecs,
+        gpccs,
+        pmu,
+        ..
+    } = GP100_RECORDS;
+    [
+        netlist,
+        fecs.image,
+        fecs.layout,
+        fecs.signature,
+        gpccs.image,
+        gpccs.layout,
+        gpccs.signature,
+        pmu.image,
+        pmu.layout,
+        pmu.signature,
+    ]
 };
 
 impl Firmware {
@@ -583,13 +655,15 @@ fn scratch_bytes(pack: &Pack<'_>, records: &Records) -> Result<usize, Error> {
         total += record(pack, descriptor)?.header.decoded_size as usize;
     }
     let mut small = 0;
-    for descriptor in records
-        .nvdec
-        .iter()
-        .map(|video| video.layout)
-        .chain([records.pmu.layout, records.sec2.layout])
+    for client in [
+        records.nvdec.as_ref(),
+        Some(&records.pmu),
+        records.sec2.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
     {
-        small = small.max(record(pack, descriptor)?.header.decoded_size as usize);
+        small = small.max(record(pack, client.layout)?.header.decoded_size as usize);
     }
     Ok(total + small)
 }
@@ -848,7 +922,8 @@ fn compose_selected(
         None
     };
     let pmu_loader = Loader::parse(small(pack, records.pmu.layout, scratch, workspace)?)?;
-    let sec2_loader = Loader::parse(small(pack, records.sec2.layout, scratch, workspace)?)?;
+    let sec2 = records.sec2.as_ref().ok_or(Error::Clients)?;
+    let sec2_loader = Loader::parse(small(pack, sec2.layout, scratch, workspace)?)?;
 
     let mut fecs = None;
     let mut gpccs = None;
@@ -960,7 +1035,8 @@ fn compose_last<'a>(
         region,
     } = build;
     let pmu_image = record(pack, records.pmu.image)?;
-    let sec2_image = record(pack, records.sec2.image)?;
+    let sec2_records = records.sec2.as_ref().ok_or(Error::Clients)?;
+    let sec2_image = record(pack, sec2_records.image)?;
     let mut pmu = Client {
         entry: Entry::from_loader(
             signature(pack, records.pmu.signature, FALCON_PMU)?,
@@ -978,7 +1054,7 @@ fn compose_last<'a>(
     };
     let mut sec2 = Client {
         entry: Entry::from_loader(
-            signature(pack, records.sec2.signature, FALCON_SEC2)?,
+            signature(pack, sec2_records.signature, FALCON_SEC2)?,
             loaders.1,
             sec2_image.header.decoded_size,
             LAZY_BOOTSTRAP,
@@ -1001,6 +1077,187 @@ fn compose_last<'a>(
     compose_with_region(
         clients,
         region,
+        inputs.pmu_debug_word & 0x10_0000 != 0,
+        workspace,
+        output,
+        composed,
+    )
+}
+
+/// `dev_err` text, NUL terminated, for `Unsupported::Gp100GraphicsRecords`.
+pub const GP100_OLD_PACK_LOG: &[u8] = b"pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw is from an older extractor and has no graphics records; extract again with tools/extract_gv100_firmware.py --family gp100, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0";
+
+/// Values the GP100 image takes from the device and from the framebuffer placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100Inputs {
+    /// Address of the protected region in framebuffer memory, as the Falcons see it.
+    pub region_base: u64,
+    /// Register 0x10ac08; bit 20 is the debug mode.
+    pub pmu_debug_word: u32,
+    /// Register 0x10a108, the PMU configuration word.
+    pub pmu_hwcfg: u32,
+}
+
+/// The PMU owns the bootstrap (Falcon id 0) and is not lazy itself.
+const GP100_PMU: Policy = Policy {
+    bootstrap_owner: BootstrapOwner::None,
+    falcon_3a2: false,
+    owner_513: false,
+};
+/// FECS and GPCCS are lazy: the ACR leaves them alone and the PMU firmware starts them when it is
+/// asked to. Nouveau sets the same bit for every Falcon but the RTOS (`gm200_acr_wpr_build`).
+const GP100_GRAPHICS: Policy = Policy {
+    falcon_3a2: true,
+    ..GP100_PMU
+};
+
+/// Scratch bytes `compose_gp100_into` needs for this container.
+pub fn gp100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
+    let complete = GP100_IMAGE_RECORDS
+        .iter()
+        .all(|&descriptor| pack.descriptor(descriptor).is_some());
+    if !complete {
+        return Err(Error::Unsupported(Unsupported::Gp100GraphicsRecords));
+    }
+    scratch_bytes(pack, &GP100_RECORDS)
+}
+
+/// Whether `compose_gp100_into` can use the GP100 records that are stored unpacked: the layouts of
+/// FECS and GPCCS and the three signatures. The container's checksums cover the bytes of a record,
+/// not its header and not whose bytes they are.
+pub fn check_gp100_stored_records(pack: &Pack<'_>) -> Result<(), Error> {
+    let Records {
+        fecs, gpccs, pmu, ..
+    } = &GP100_RECORDS;
+    stored(pack, fecs.layout, 24)?;
+    stored(pack, gpccs.layout, 24)?;
+    signature(pack, fecs.signature, FALCON_FECS)?;
+    signature(pack, gpccs.signature, FALCON_GPCCS)?;
+    signature(pack, pmu.signature, FALCON_PMU)?;
+    Ok(())
+}
+
+/// The PMU layout, refused unless the boot loader and the application lie in the image, code and
+/// data lie in the application, the boot loader ends within the IMEM when it is placed at its
+/// offset in the 256-byte blocks its header states, and the data fits below the argument block at
+/// the end of the DMEM. `hwcfg` is the PMU's `0x108`.
+fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loader, Error> {
+    let loader = Loader::parse(layout)?;
+    let within = |offset: u32, size: u32, limit: u32| {
+        offset.checked_add(size).is_some_and(|end| end <= limit)
+    };
+    let fits = loader.bootloader_size != 0
+        && loader.bootloader_size <= image_bytes
+        && loader
+            .bootloader_size
+            .checked_next_multiple_of(256)
+            .is_some_and(|bytes| within(loader.bootloader_imem_offset, bytes, imem_bytes(hwcfg)))
+        && loader.app_size != 0
+        && within(loader.app_start, loader.app_size, image_bytes)
+        && within(loader.code_offset, loader.code_size, loader.app_size)
+        && within(loader.data_offset, loader.data_size, loader.app_size)
+        && within(
+            loader.data_size,
+            gv100::PMU_ARGUMENT_BYTES,
+            dmem_bytes(hwcfg),
+        );
+    if !fits {
+        return Err(Error::Layout(GP100_RECORDS.pmu.layout));
+    }
+    Ok(loader)
+}
+
+/// The GP100 image with the clients GPCCS, FECS and PMU, from the 580.178.04 records of
+/// `gp100.fw`. Unlike GV100 and GP104 the PMU owns the bootstrap, and NVDEC and SEC2 are left
+/// out: they are not needed to start graphics. All three clients are required, so a missing
+/// signature is an error and never a smaller image.
+#[inline(never)]
+pub fn compose_gp100_into(
+    pack: &Pack<'_>,
+    inputs: &Gp100Inputs,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    if scratch.len() < gp100_scratch_bytes(pack)? {
+        return Err(Error::Scratch);
+    }
+    // The layout first: its fields are copied out of the scratch.
+    let pmu_loader = gp100_pmu_loader(
+        small(pack, GP100_RECORDS.pmu.layout, scratch, workspace)?,
+        record(pack, GP100_RECORDS.pmu.image)?.header.decoded_size,
+        inputs.pmu_hwcfg,
+    )?;
+    let mut fecs = None;
+    let mut gpccs = None;
+    decode_and_plan(
+        pack,
+        &GP100_RECORDS,
+        scratch,
+        workspace,
+        &mut fecs,
+        &mut gpccs,
+    )?;
+    let (Some(fecs), Some(gpccs)) = (fecs.as_ref(), gpccs.as_ref()) else {
+        return Err(Error::Clients);
+    };
+    compose_gp100_clients(
+        pack,
+        inputs,
+        pmu_loader,
+        [gpccs, fecs],
+        workspace,
+        output,
+        composed,
+    )
+}
+
+/// The client stage of `compose_gp100_into`, in a stack frame of its own.
+#[inline(never)]
+fn compose_gp100_clients(
+    pack: &Pack<'_>,
+    inputs: &Gp100Inputs,
+    pmu_loader: Loader,
+    [gpccs, fecs]: [&Plan<'_>; 2],
+    workspace: &mut Workspace,
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    let pmu_records = &GP100_RECORDS.pmu;
+    let pmu_image = record(pack, pmu_records.image)?;
+    let pmu_arguments = dmem_bytes(inputs.pmu_hwcfg)
+        .checked_sub(gv100::PMU_ARGUMENT_BYTES)
+        .ok_or(Error::Layout(pmu_records.layout))?;
+    let mut gpccs = Client {
+        entry: Entry::from_plan(gpccs, GP100_GRAPHICS),
+        image: Image::Assembled(gpccs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    let mut fecs = Client {
+        entry: Entry::from_plan(fecs, GP100_GRAPHICS),
+        image: Image::Assembled(fecs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    let mut pmu = Client {
+        entry: Entry::from_loader(
+            signature(pack, pmu_records.signature, FALCON_PMU)?,
+            pmu_loader,
+            pmu_image.header.decoded_size,
+            GP100_PMU,
+        ),
+        image: Image::Packed(pmu_image),
+        dma_context: 0,
+        arguments: Some(pmu_arguments),
+        required: true,
+    };
+    compose_into(
+        &mut [&mut gpccs, &mut fecs, &mut pmu],
+        inputs.region_base,
         inputs.pmu_debug_word & 0x10_0000 != 0,
         workspace,
         output,

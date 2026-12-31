@@ -213,11 +213,11 @@ class ProbeTests(unittest.TestCase):
                     vanished = Path(p, "asound/card1", name)
                     runner = mock.Mock()
 
-                    def read_after_removal(path, *args, **kwargs):
-                        if path == vanished:
+                    def read_after_removal(path, *args, _vanished=vanished, _read_errno=read_errno, **kwargs):
+                        if path == _vanished:
                             path.unlink()  # already discovered by glob, but gone when opened
-                            if read_errno != errno.ENOENT:
-                                raise OSError(read_errno, os.strerror(read_errno), str(path))
+                            if _read_errno != errno.ENOENT:
+                                raise OSError(_read_errno, os.strerror(_read_errno), str(path))
                         return read_text(path, *args, **kwargs)
 
                     with mock.patch.object(Path, "read_text", read_after_removal):
@@ -251,6 +251,16 @@ class ProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             s, p = tree(d, with_fn1=False)
             self.assertEqual(hp.main(["--bdf", "0000:01:00.0", "--summary", "--sys-root", s, "--proc-root", p]), 2)
+
+    def test_pcm_test_with_alternate_roots_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            for roots in (["--sys-root", s], ["--proc-root", p]):
+                with self.subTest(roots=roots), mock.patch.object(hp, "probe") as probe:
+                    with self.assertRaises(SystemExit) as cm, mock.patch.object(sys, "stderr"):
+                        hp.main(["--bdf", "0000:01:00.0", "--pcm-test", *roots])
+                    self.assertEqual(cm.exception.code, 2)
+                    probe.assert_not_called()
 
 
 if __name__ == "__main__":

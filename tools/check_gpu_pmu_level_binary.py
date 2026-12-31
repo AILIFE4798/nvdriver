@@ -138,6 +138,43 @@ __file__ = str(FBQ)
 exec(compile(_text[:_text.index(_end)], str(FBQ), "exec"), globals())  # noqa: S102
 __file__ = str(SELF)
 
+# Bind the exports of the fixture executed in this module.
+CHIP = globals()["CHIP"]
+DIGEST = globals()["DIGEST"]
+F_PMU = globals()["F_PMU"]
+GPU = globals()["GPU"]
+LSFM = globals()["LSFM"]
+MEMSYS = globals()["MEMSYS"]
+PMU = globals()["PMU"]
+RM = globals()["RM"]
+RODATA = globals()["RODATA"]
+ROOT = globals()["ROOT"]
+STACK = globals()["STACK"]
+STARTED = globals()["STARTED"]
+TEXT = globals()["TEXT"]
+TRANSCRIPT_LINES = globals()["TRANSCRIPT_LINES"]
+TRANSPORT = globals()["TRANSPORT"]
+b = globals()["b"]
+byte = globals()["byte"]
+call = globals()["call"]
+cpu = globals()["cpu"]
+d = globals()["d"]
+emit = globals()["emit"]
+entries = globals()["entries"]
+fixture = globals()["fixture"]
+hooks = globals()["hooks"]
+irq = globals()["irq"]
+pmu_restore = globals()["pmu_restore"]
+pmu_snapshot = globals()["pmu_snapshot"]
+pointer = globals()["pointer"]
+q = globals()["q"]
+ready = globals()["ready"]
+service = globals()["service"]
+state = globals()["state"]
+text = globals()["text"]
+trace = globals()["trace"]
+word = globals()["word"]
+
 rows, counts = [], {}
 STARTED_STATE = pmu_snapshot()
 
@@ -306,7 +343,7 @@ for coefficient in (0, 1, 0x100, 0x101, 0x63c00, 0x60001, 0x6ff01, 0x601ff, 0x6f
                     0x10801, 0xffffffff, 0x3c02, 0xc803):
     clock_case("C", [3, 0x87100004, 0x2020015, coefficient])
     clock_case("C", [3, 0x87100004, 0x2020017, coefficient], g90e=1)
-for unused in range(120):
+for _unused in range(120):
     clock_case("C", [random.pick(MUX_WORDS[:6] + [3] * 8), random.word(),
                      random.pick((1, 0x2020015, random.word() | 1, random.word())),
                      random.pick((0x63c01, random.word(), random.word() & 0xffff))],
@@ -524,7 +561,7 @@ q(GPU + 0x1f50, saved_lpwr[1])
 import subprocess  # noqa: E402
 
 MEMORY = json.loads(subprocess.run([sys.executable, str(SELF), "--memory"], check=True,
-                                   capture_output=True, text=True).stdout.splitlines()[-1])
+                                   capture_output=True, text=True, timeout=180).stdout.splitlines()[-1])
 for line in MEMORY["rows"]:
     row(*line.split("|"))
 q(GPU + 0x22c8, saved_lpwr[0])

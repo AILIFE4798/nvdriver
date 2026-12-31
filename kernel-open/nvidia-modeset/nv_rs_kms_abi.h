@@ -95,6 +95,14 @@ enum nv_rs_kms_connector_type {
 	NV_RS_KMS_CONN_VIRTUAL = 6,
 };
 
+/* OR type/protocol constants shared between nvidia_rs_modeset and nvidia_rs_drm. */
+#define NV_RS_KMS_OR_TYPE_SOR          2U
+#define NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A 1U
+#define NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_B 2U
+#define NV_RS_KMS_SOR_PROTO_DUAL_TMDS  5U
+#define NV_RS_KMS_SOR_PROTO_DP_A       8U
+#define NV_RS_KMS_SOR_PROTO_DP_B       9U
+
 struct nv_rs_kms_connector_info {
 	u32 dpy_id;           /* NV0073 display ID bitmask */
 	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
@@ -106,6 +114,11 @@ struct nv_rs_kms_connector_info {
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
 	u8  is_virtual;       /* Nonzero for headless/VM virtual fallback connectors */
+	u32 physical_location; /* GET_CONNECTOR_DATA data[0].location, or U32_MAX */
+	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
+	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
+	u32 or_location;      /* OR_GET_INFO location (0 = chip) */
+	u32 ddc_partners;     /* GET_CONNECTOR_DATA ddc_partners bitmask (DP++ siblings) */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -145,6 +158,29 @@ struct nv_rs_modeset_dma_buf {
 	bool  retained;
 };
 
+struct sg_table;
+struct device;
+
+/* The backing of a scanout entry that a retained session still holds when the modeset module unloads:
+ * for sysmem its pages, the RM page pin and the DMA mapping the firmware may still read through, for
+ * video memory the token of its allocation.
+ * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
+ * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
+ * Must match modeset_iface_exports.c. */
+struct nv_rs_modeset_sysmem_park {
+	struct list_head link;
+	u32 gpu_id;
+	u64 session_id;
+	u32 h_client;
+	struct page **pages;
+	u32 page_count;
+	u64 pin_token;
+	struct sg_table *sgt;
+	struct device *dma_dev;
+	void *owner;
+	u64 vram_token;
+};
+
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
  * in the last one.  Shared so the core module can re-issue a free for a client whose notifier
  * buffer it holds, without the modeset module being loaded. */
@@ -160,7 +196,12 @@ struct nv_rs_rm_free_cmd {
 
 struct nv_rs_kms_bar1_revoker {
 	struct list_head link;
-	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+	int (*revoke)(struct nv_rs_kms_bar1_revoker *rev, unsigned long deadline,
+		      bool permanent);
+	int (*commit)(struct nv_rs_kms_bar1_revoker *rev, bool permanent,
+		      bool has_deadline, unsigned long deadline);
+	int (*restore)(struct nv_rs_kms_bar1_revoker *rev, bool has_deadline,
+		       unsigned long deadline);
 };
 
 struct nv_rs_kms_memory {
@@ -177,15 +218,25 @@ struct nv_rs_kms_memory {
 	u64 bar1_cookie;
 	struct mutex bar1_lock;
 	bool bar1_revoked;
+	bool bar1_suspended;
+	bool bar1_peer_suspended;
 	bool bar1_zap_done;
+	bool bar1_drain_failed;
+	u64 bar1_revoke_pass;
+	u64 bar1_restore_done_pass;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
 	u32 rm_mem_handle;
 	u32 rm_ctxdma_handle;
 	u64 sysmem_pin_token;
 	struct page **pages;
+	u32 cpu_cache;        /* CPU mappings of pages[]: 0 cached, 1 uncached, 2 write-combined */
 	void *kmap_addr;
 	u32 refcount;
+	u8  has_surface_params;    /* 1 when imported with NvKmsKapiPrivSurfaceParams */
+	u32 surface_layout;        /* 0 = BlockLinear, 1 = Pitch (NvKmsSurfaceMemoryLayout) */
+	u32 log2_gobs_per_block_y; /* Imported blockLinear.log2GobsPerBlock.y */
+	u32 pitch_in_blocks;       /* Imported blockLinear.pitchInBlocks (64B GOB units) */
 };
 
 struct nv_rs_kms_head_commit {
@@ -224,7 +275,12 @@ struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+/* err: 0, or -ENODEV when the wait ended because its GPU went away. */
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
+
+bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post);
 
 struct nv_rs_kms_drm_callbacks {
 	void (*gpu_probe)(u32 gpu_id);
@@ -273,6 +329,10 @@ struct nv_rs_kms_ops {
 				    struct module *release_owner);
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
+	/* The GPU goes: system memory keeps its pages and kernel mapping for the consumers still holding them, and
+	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
+	void (*disown_memory)(struct nv_rs_kms_device *dev,
+			      struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
@@ -293,7 +353,9 @@ struct nv_rs_kms_ops {
 						    u64 size);
 	void (*semsurf_destroy)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_semsurf *ss);
-	u64 (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index);
+	/* 0 and *value, or a negative errno when the value could not be read.
+	 * RM-backed surfaces return -EBUSY when the RM locks are held. */
+	int (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index, u64 *value);
 	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
@@ -314,11 +376,25 @@ struct nv_rs_kms_ops {
 	 * GOP's head): 0 and the timings, or -ENOENT for an ordinary output. */
 	int (*get_fixed_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			      struct nv_rs_kms_mode_timings *out);
+	/* 0 and the caps (os_device_ptr set) of a GPU that nvidia_rs has bound and whose removal has not begun, without
+	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
+	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
 };
 
-#define NV_RS_KMS_ABI_VERSION      2U
+void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
+			  u32 *dpy, u32 *side_mask);
+
+#define NV_RS_KMS_ABI_VERSION      11U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
+u16 nv_rs_device_file_initial_mode(void);
+/* True while the core module still records that the last teardown of this GPU confirmed the
+ * firmware stopped and has not yet settled its parked buffers with that verdict. */
+bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
+/* True while a GPU counts as ended without a confirmed stop of its firmware. */
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id);
+bool nv_rs_modeset_dma_gpu_session_stop_confirmed(u32 gpu_id, u64 session_id);
+u64 nv_rs_modeset_dma_gpu_current_session(u32 gpu_id);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

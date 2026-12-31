@@ -53,7 +53,6 @@ a null function pointer of the unbuilt message queue, which is recorded as
 status `fault` with the accesses up to that call.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 
@@ -71,6 +70,55 @@ require(_end in _text)
 __file__ = str(FBQ)
 exec(compile(_text[:_text.index(_end)], str(FBQ), "exec"), globals())  # noqa: S102
 __file__ = str(HERE)
+
+# Bind the exports of the fixture executed in this module.
+ACR = globals()["ACR"]
+ARGUMENTS = globals()["ARGUMENTS"]
+DIGEST = globals()["DIGEST"]
+ELEMENT = globals()["ELEMENT"]
+F_PMU = globals()["F_PMU"]
+GPU = globals()["GPU"]
+LPQ = globals()["LPQ"]
+LSFM = globals()["LSFM"]
+MESSAGE = globals()["MESSAGE"]
+MSGQ = globals()["MSGQ"]
+PMU = globals()["PMU"]
+READ_BACK = globals()["READ_BACK"]
+ROOT = globals()["ROOT"]
+SCRATCH = globals()["SCRATCH"]
+STACK = globals()["STACK"]
+STOP = globals()["STOP"]
+SURF = globals()["SURF"]
+TRANSPORT = globals()["TRANSPORT"]
+UC_X86_REG_RAX = globals()["UC_X86_REG_RAX"]
+UC_X86_REG_RBP = globals()["UC_X86_REG_RBP"]
+UC_X86_REG_RIP = globals()["UC_X86_REG_RIP"]
+UC_X86_REG_RSP = globals()["UC_X86_REG_RSP"]
+asserts = globals()["asserts"]
+b = globals()["b"]
+begin = globals()["begin"]
+byte = globals()["byte"]
+call = globals()["call"]
+calls = globals()["calls"]
+conditional = globals()["conditional"]
+cpu = globals()["cpu"]
+d = globals()["d"]
+diag = globals()["diag"]
+emit = globals()["emit"]
+fixture = globals()["fixture"]
+function_at = globals()["function_at"]
+half = globals()["half"]
+hook = globals()["hook"]
+init_message = globals()["init_message"]
+install_hooks = globals()["install_hooks"]
+irq = globals()["irq"]
+pointer = globals()["pointer"]
+q = globals()["q"]
+ready = globals()["ready"]
+state = globals()["state"]
+text = globals()["text"]
+trace = globals()["trace"]
+word = globals()["word"]
 
 HPQ = 0x200
 REC = SCRATCH + 0x2000
@@ -141,7 +189,7 @@ def reset_sequence(a, low):
 
 def bounded(name, *arguments):
     """call() with an instruction limit; None when the limit ends the run."""
-    for register, argument in zip(ARGUMENTS, arguments):
+    for register, argument in zip(ARGUMENTS, arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xfff00
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -341,7 +389,7 @@ for changes in (dict(status=3), dict(unit=0xe), dict(kind=1), dict(offset=0x400,
 init_through_service("init-tail", None, tail=1)
 
 # events: every key the original handles, through the whole service
-for key, name in sorted(EVENT_FUNCTIONS.items()):
+for key, _name in sorted(EVENT_FUNCTIONS.items()):
     if key == 0xf04:
         continue  # that pair of bytes is a reply
     service_case("event", [event(unit=key >> 8, b5=key >> 8, b6=key & 0xff, stamp=0xff0)])
@@ -524,7 +572,7 @@ def unload_case(label, plan, checks=(), state_word=4, flags=0, gpu=(), pmu=(), l
     extra = (f"element={first} sha={digest or '-'} bif={word(bif + 0xb9c):x} "
              f"f3a7={byte(F_PMU + 0x3a7):x}:{byte(F_PMU + 0x3aa):x}:{byte(F_PMU + 0x3af):x} "
              f"t9b4={half(pointer(TRANSPORT + 0x9c8) + 0x9b4):x} " + snapshot_fields())
-    for offset, value in gpu:
+    for offset, _value in gpu:
         b(GPU + offset, 0)
     finish("U", f"{label} sw={state_word:x} flags={flags:x} "
            f"gpu={','.join(f'{offset:x}={value:x}' for offset, value in gpu) or '-'} "

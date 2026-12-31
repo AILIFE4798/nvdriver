@@ -1,6 +1,8 @@
 //! GV100 PF non-deferred runlist preemption (_nv028101rm).
 //! Retain the live runlist owner, timeout and register route across waits.
+use super::load::{ENGINE_STATUS, PBDMA_STATUS};
 use crate::gpu::{bringup::ExecutedStatus, registers::RegisterIo};
+use crate::mmu::gv100_channel::{engine_references_channel_or_tsg, pbdma_references_tsg, Id};
 use core::num::NonZeroU32;
 use nv_rs_abi::NvStatus;
 
@@ -133,6 +135,37 @@ impl Request {
         }
         Ok(Wait::Pending)
     }
+}
+
+/// PBDMA and engine status words of a GV100 (nvgpu `hw_fifo_gv100.h`). A stock 580 load on a V100
+/// reads 14 from the PBDMA count register and all 15 engine words.
+const GV100_PBDMAS: u32 = 14;
+const GV100_ENGINES: u32 = 15;
+
+/// Whether a GV100 still has `group` loaded, loading or saving: one pass over the status words
+/// `_nv028339rm` waits on, PBDMAs first. It reads those of the group's runlist; a group id is unique
+/// on the GPU, so reading all of them asks the same and needs no runlist. The preempt pending bit
+/// (0x2634 bit 20) is no answer: it is one bit for all groups, and stock does not read it here.
+///
+/// `read` gives `None` for a word that could not be read, and so does this function: unknown is not
+/// off the GPU. An active word that names a bare channel can't be told from this group's (stock
+/// asserts on a PBDMA, and compares an engine with the group's first channel), so it counts too.
+pub fn gv100_group_on_gpu(group: u32, mut read: impl FnMut(u32) -> Option<u32>) -> Option<bool> {
+    let group = Id::new(group).ok()?;
+    let bare_channel = |raw: u32| raw & 0xe000 != 0 && raw & 0x1000 == 0;
+    for i in 0..GV100_PBDMAS {
+        let raw = read(PBDMA_STATUS + 4 * i)?;
+        if bare_channel(raw) || pbdma_references_tsg(raw, group) {
+            return Some(true);
+        }
+    }
+    for i in 0..GV100_ENGINES {
+        let raw = read(ENGINE_STATUS + 8 * i)?;
+        if bare_channel(raw) || engine_references_channel_or_tsg(raw, group, group) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]

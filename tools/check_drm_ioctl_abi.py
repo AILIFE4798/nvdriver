@@ -12,6 +12,9 @@ Verifies 100% binary ABI parity across three boundaries:
      `_Alignof`, and `offsetof` + field `sizeof` for every field of every struct,
      including nested helper structs and shared constants/enums), plus completeness
      against stock headers and `nv_rs_drm_ioctls[]` registration.
+   - Verifies the 620 ioctls `0x1d` and `0x1e` the same way against the 620.73.04
+     `nv_drm_common_ioctl.h`. If that header is not installed, only their index and
+     field names are checked, unless `STOCK_620_NVIDIA_SRC` names a source tree.
 2. `kernel-open/nvidia-modeset/nv_rs_kms_abi.h` vs stock
    `/usr/src/nvidia-580.178.04/nvidia-modeset/nvkms-ioctl.h`:
    - Verifies `NV_RS_NVKMS_IOCTL_MAGIC == NVKMS_IOCTL_MAGIC`,
@@ -30,6 +33,7 @@ Verifies 100% binary ABI parity across three boundaries:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -45,6 +49,10 @@ STOCK_NVIDIA_SRC = Path(os.environ.get("STOCK_NVIDIA_SRC", "/usr/src/nvidia-580.
 STOCK_DRM_IOCTL_H = STOCK_NVIDIA_SRC / "nvidia-drm" / "nvidia-drm-ioctl.h"
 STOCK_NVKMS_IOCTL_H = STOCK_NVIDIA_SRC / "nvidia-modeset" / "nvkms-ioctl.h"
 STOCK_COMMON_INC = STOCK_NVIDIA_SRC / "common" / "inc"
+
+# Optional: without it the two 620 ioctls are not compared with stock.
+STOCK_620_NVIDIA_SRC = Path(os.environ.get("STOCK_620_NVIDIA_SRC", "/usr/src/nvidia-620.73.04"))
+STOCK_620_DRM_IOCTL_H = STOCK_620_NVIDIA_SRC / "nvidia-drm" / "nv_drm_common_ioctl.h"
 
 RS_DRM_C = ROOT / "kernel-open" / "nvidia-drm" / "nvidia_rs_drm.c"
 RS_KMS_ABI_H = ROOT / "kernel-open" / "nvidia-modeset" / "nv_rs_kms_abi.h"
@@ -217,6 +225,23 @@ DRM_IOCTL_SPECS: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
     ),
 )
 
+# 620 additions registered by nvidia_rs_drm.c but absent from the stock 580 header. decode_nv_drm.py names
+# the ones not implemented (0x19..0x1c) from the stock 620 header when it is installed.
+DRM_IOCTL_SPECS_620: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
+    (
+        "SEMSURF_EXPORT_TO_SYNCOBJ_POINT",
+        0x1D,
+        "drm_nvidia_semsurf_export_to_syncobj_point_params",
+        ("fence_context_handle", "syncobj_handle", "wait_value", "syncobj_point"),
+    ),
+    (
+        "SYNCOBJ_GET_SYNCFD",
+        0x1E,
+        "drm_nvidia_syncobj_get_syncfd_params",
+        ("syncobj_handle", "fd", "syncobj_point"),
+    ),
+)
+
 DRM_HELPER_STRUCTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("drm_nvidia_crtc_crc32", ("value", "supported", "__pad0", "__pad1")),
     (
@@ -265,6 +290,38 @@ def extract_rs_drm_uapi_section(source_text: str) -> str:
     return "\n".join(lines[start_idx : end_idx + 1]) + "\n"
 
 
+def strip_c_comments(text: str) -> str:
+    return re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.DOTALL)
+
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def rs_drm_table_suffixes(source_text: str, compiler: tuple[str, ...] = ("gcc",)) -> set[str]:
+    """Ioctls that nvidia_rs_drm.c registers in its dispatch table.
+
+    The preprocessor of `compiler` reads the table, so an entry in a comment or in an inactive block does not count.
+    """
+    table = re.search(r"^static const struct drm_ioctl_desc nv_rs_drm_ioctls\[\] = \{\n.*?^\};", source_text, re.M | re.S)
+    if table is None:
+        raise ValueError("Could not find 'nv_rs_drm_ioctls' in nvidia_rs_drm.c")
+    cmd = [*compiler, "-E", "-P", "-x", "c", "-"]
+    compiled = subprocess.run(
+        cmd,
+        input=table[0],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=COMPILE_TIMEOUT,
+    ).stdout
+    counts = Counter(re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", compiled))
+    duplicates = sorted(suffix for suffix, count in counts.items() if count > 1)
+    if duplicates:
+        raise ValueError(f"Duplicate nv_rs_drm_ioctls registrations: {', '.join(duplicates)}")
+    return set(counts)
+
+
 def extract_c_struct_fields(source_text: str, struct_name: str) -> list[str]:
     """Parse ordered field names of a flat C struct definition."""
     m = re.search(
@@ -274,8 +331,7 @@ def extract_c_struct_fields(source_text: str, struct_name: str) -> list[str]:
     )
     if m is None:
         raise ValueError(f"Could not find 'struct {struct_name}' definition")
-    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.DOTALL)
-    body = re.sub(r"//.*", "", body)
+    body = strip_c_comments(m.group(1))
     fields: list[str] = []
     for raw_stmt in body.split(";"):
         stmt = raw_stmt.strip()
@@ -317,15 +373,33 @@ def extract_rust_struct_block(source_text: str, struct_name: str) -> tuple[str, 
     return m.group(0), fields
 
 
-def build_drm_probe_body() -> str:
-    """Emit C main() printing JSON for all 24 DRM ioctls, helper structs, and constants."""
+def struct_layout_printf(struct_name: str, fields) -> list[str]:
+    """C printf lines emitting a struct's JSON size, alignment and per-field offset/size."""
+    lines = [
+        f'    printf("      \\"struct_size\\": %zu,\\n", sizeof(struct {struct_name}));',
+        f'    printf("      \\"struct_align\\": %zu,\\n", _Alignof(struct {struct_name}));',
+        '    printf("      \\"fields\\": {\\n");',
+    ]
+    for j, field in enumerate(fields):
+        fcomma = "," if j + 1 < len(fields) else ""
+        lines.append(
+            f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
+            f"offsetof(struct {struct_name}, {field}), "
+            f"sizeof(((struct {struct_name} *)0)->{field}));"
+        )
+    lines.append('    printf("      }\\n");')
+    return lines
+
+
+def build_drm_probe_body(specs=DRM_IOCTL_SPECS) -> str:
+    """Emit C main() printing JSON for the given DRM ioctls, helper structs, and constants."""
     lines = [
         "int main(void) {",
         '    printf("{\\n");',
         '    printf("  \\"ioctls\\": {\\n");',
     ]
-    for i, (suffix, _idx, struct_name, fields) in enumerate(DRM_IOCTL_SPECS):
-        comma = "," if i + 1 < len(DRM_IOCTL_SPECS) else ""
+    for i, (suffix, _idx, struct_name, fields) in enumerate(specs):
+        comma = "," if i + 1 < len(specs) else ""
         cmd_macro = f"DRM_NVIDIA_{suffix}"
         ioctl_macro = f"DRM_IOCTL_NVIDIA_{suffix}"
         lines.append(f'    printf("    \\"{suffix}\\": {{\\n");')
@@ -342,21 +416,7 @@ def build_drm_probe_body() -> str:
             lines.append('    printf("      \\"fields\\": {}\\n");')
         else:
             lines.append(f'    printf("      \\"struct_name\\": \\"{struct_name}\\",\\n");')
-            lines.append(
-                f'    printf("      \\"struct_size\\": %zu,\\n", sizeof(struct {struct_name}));'
-            )
-            lines.append(
-                f'    printf("      \\"struct_align\\": %zu,\\n", _Alignof(struct {struct_name}));'
-            )
-            lines.append('    printf("      \\"fields\\": {\\n");')
-            for j, field in enumerate(fields):
-                fcomma = "," if j + 1 < len(fields) else ""
-                lines.append(
-                    f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
-                    f"offsetof(struct {struct_name}, {field}), "
-                    f"sizeof(((struct {struct_name} *)0)->{field}));"
-                )
-            lines.append('    printf("      }\\n");')
+            lines += struct_layout_printf(struct_name, fields)
         lines.append(f'    printf("    }}{comma}\\n");')
 
     lines.append('    printf("  },\\n");')
@@ -364,21 +424,7 @@ def build_drm_probe_body() -> str:
     for i, (struct_name, fields) in enumerate(DRM_HELPER_STRUCTS):
         comma = "," if i + 1 < len(DRM_HELPER_STRUCTS) else ""
         lines.append(f'    printf("    \\"{struct_name}\\": {{\\n");')
-        lines.append(
-            f'    printf("      \\"struct_size\\": %zu,\\n", sizeof(struct {struct_name}));'
-        )
-        lines.append(
-            f'    printf("      \\"struct_align\\": %zu,\\n", _Alignof(struct {struct_name}));'
-        )
-        lines.append('    printf("      \\"fields\\": {\\n");')
-        for j, field in enumerate(fields):
-            fcomma = "," if j + 1 < len(fields) else ""
-            lines.append(
-                f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
-                f"offsetof(struct {struct_name}, {field}), "
-                f"sizeof(((struct {struct_name} *)0)->{field}));"
-            )
-        lines.append('    printf("      }\\n");')
+        lines += struct_layout_printf(struct_name, fields)
         lines.append(f'    printf("    }}{comma}\\n");')
 
     lines.append('    printf("  },\\n");')
@@ -395,18 +441,46 @@ def build_drm_probe_body() -> str:
     return "\n".join(lines) + "\n"
 
 
+def rs_drm_probe_source(specs=DRM_IOCTL_SPECS) -> str:
+    """C probe source: the UAPI block of nvidia_rs_drm.c compiled against kernel <drm/drm.h>."""
+    return (
+        "#include <stdio.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stddef.h>\n"
+        "#include <drm/drm.h>\n\n"
+        "typedef uint8_t  u8;\n"
+        "typedef uint16_t u16;\n"
+        "typedef uint32_t u32;\n"
+        "typedef uint64_t u64;\n"
+        "typedef int32_t  s32;\n\n"
+        + extract_rs_drm_uapi_section(RS_DRM_C.read_text(encoding="utf-8"))
+        + "\n"
+        + build_drm_probe_body(specs)
+    )
+
+
+# nv_rs_kms_abi.h includes these kernel headers. The structs compared here have no member from them.
+KERNEL_HEADER_STUBS = {
+    "list.h": "#pragma once\nstruct list_head { struct list_head *next, *prev; };\n",
+    "mutex.h": "#pragma once\nstruct mutex { int unused; };\n",
+}
+
+
 def compile_and_run_c(source: str, extra_args: list[str], label: str) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"nvrs-abi-{label}-") as td:
         src_path = Path(td) / f"{label}.c"
         exe_path = Path(td) / label
         src_path.write_text(source, encoding="utf-8")
-        cmd = ["gcc", "-O2", "-Wall", "-Wextra", *extra_args, str(src_path), "-o", str(exe_path)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        (Path(td) / "linux").mkdir()
+        for name, text in KERNEL_HEADER_STUBS.items():
+            (Path(td) / "linux" / name).write_text(text, encoding="utf-8")
+        cmd = ["gcc", "-O2", "-Wall", "-Wextra", *extra_args, "-idirafter", td, str(src_path), "-o", str(exe_path)]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=COMPILE_TIMEOUT)
         if res.returncode != 0:
             raise RuntimeError(
                 f"C probe '{label}' failed to compile:\nCMD: {' '.join(cmd)}\nSTDERR:\n{res.stderr}"
             )
-        out = subprocess.check_output([str(exe_path)], text=True)
+        out = subprocess.check_output([str(exe_path)], text=True, timeout=PROBE_TIMEOUT)
         return json.loads(out)
 
 
@@ -416,13 +490,86 @@ def compile_and_run_rust(source: str, label: str) -> dict:
         exe_path = Path(td) / label
         src_path.write_text(source, encoding="utf-8")
         cmd = ["rustc", "-O", "--edition=2021", str(src_path), "-o", str(exe_path)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=COMPILE_TIMEOUT)
         if res.returncode != 0:
             raise RuntimeError(
                 f"Rust probe '{label}' failed to compile:\nCMD: {' '.join(cmd)}\nSTDERR:\n{res.stderr}"
             )
-        out = subprocess.check_output([str(exe_path)], text=True)
+        out = subprocess.check_output([str(exe_path)], text=True, timeout=PROBE_TIMEOUT)
         return json.loads(out)
+
+
+def run_stock_drm_probe(header: Path, specs, label: str) -> dict:
+    source = (
+        "#include <stdio.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stddef.h>\n"
+        f'#include "{header.name}"\n\n'
+        + build_drm_probe_body(specs)
+    )
+    return compile_and_run_c(source, ["-DNV_LINUX", f"-I{header.parent}"], label)
+
+
+def compare_drm_ioctl(spec, s_entry: dict, r_entry: dict) -> dict:
+    """Result of one DRM ioctl: number and struct layout of the stock probe against nvidia_rs_drm.c."""
+    suffix, expected_idx, struct_name, fields = spec
+    entry_diffs: list[dict] = []
+
+    if s_entry["cmd_index"] != expected_idx or r_entry["cmd_index"] != expected_idx:
+        entry_diffs.append(
+            {
+                "item": f"DRM_NVIDIA_{suffix}.cmd_index",
+                "expected": expected_idx,
+                "stock": s_entry["cmd_index"],
+                "rs": r_entry["cmd_index"],
+            }
+        )
+    if s_entry["ioctl_nr"] != r_entry["ioctl_nr"]:
+        entry_diffs.append(
+            {
+                "item": f"DRM_IOCTL_NVIDIA_{suffix}.ioctl_nr",
+                "stock": hex(s_entry["ioctl_nr"]),
+                "rs": hex(r_entry["ioctl_nr"]),
+            }
+        )
+    if s_entry["struct_size"] != r_entry["struct_size"]:
+        entry_diffs.append(
+            {
+                "item": f"sizeof(struct {struct_name})",
+                "stock": s_entry["struct_size"],
+                "rs": r_entry["struct_size"],
+            }
+        )
+    if s_entry["struct_align"] != r_entry["struct_align"]:
+        entry_diffs.append(
+            {
+                "item": f"_Alignof(struct {struct_name})",
+                "stock": s_entry["struct_align"],
+                "rs": r_entry["struct_align"],
+            }
+        )
+    for field in fields:
+        sf = s_entry["fields"][field]
+        rf = r_entry["fields"][field]
+        if sf != rf:
+            entry_diffs.append(
+                {
+                    "item": f"struct {struct_name}.{field}",
+                    "stock": sf,
+                    "rs": rf,
+                }
+            )
+    return {
+        "name": f"DRM_IOCTL_NVIDIA_{suffix}",
+        "cmd_index": r_entry["cmd_index"],
+        "ioctl_nr": r_entry["ioctl_nr"],
+        "struct_name": struct_name,
+        "struct_size": r_entry["struct_size"],
+        "field_count": len(fields),
+        "compared": s_entry is not r_entry,
+        "passed": len(entry_diffs) == 0,
+        "diffs": entry_diffs,
+    }
 
 
 def verify_drm_ioctl_abi() -> dict:
@@ -440,9 +587,7 @@ def verify_drm_ioctl_abi() -> dict:
     spec_structs = {st for _, _, st, _ in DRM_IOCTL_SPECS if st is not None} | {
         st for st, _ in DRM_HELPER_STRUCTS
     }
-    rs_table_suffixes = set(
-        re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", rs_text)
-    )
+    rs_table_suffixes = rs_drm_table_suffixes(rs_text)
 
     completeness_diffs: list[dict] = []
     if stock_cmd_suffixes != spec_suffixes:
@@ -469,12 +614,13 @@ def verify_drm_ioctl_abi() -> dict:
                 "extra_in_spec": sorted(spec_structs - stock_structs),
             }
         )
-    if rs_table_suffixes != spec_suffixes:
+    rs_spec_suffixes = spec_suffixes | {s for s, _, _, _ in DRM_IOCTL_SPECS_620}
+    if rs_table_suffixes != rs_spec_suffixes:
         completeness_diffs.append(
             {
                 "check": "nvidia_rs_drm_ioctl_table_registration",
-                "missing_in_table": sorted(spec_suffixes - rs_table_suffixes),
-                "extra_in_table": sorted(rs_table_suffixes - spec_suffixes),
+                "missing_in_table": sorted(rs_spec_suffixes - rs_table_suffixes),
+                "extra_in_table": sorted(rs_table_suffixes - rs_spec_suffixes),
             }
         )
 
@@ -500,6 +646,12 @@ def verify_drm_ioctl_abi() -> dict:
                     "spec_fields": list(fields),
                 }
             )
+    for _suffix, _idx, st_name, fields in DRM_IOCTL_SPECS_620:
+        parsed_rs_fields = extract_c_struct_fields(rs_uapi_snippet, st_name)
+        if tuple(parsed_rs_fields) != fields:
+            completeness_diffs.append(
+                {"check": f"rs_fields:{st_name}", "rs_fields": parsed_rs_fields, "spec_fields": list(fields)}
+            )
     for st_name, fields in DRM_HELPER_STRUCTS:
         parsed_stock_fields = extract_c_struct_fields(stock_text, st_name)
         if tuple(parsed_stock_fields) != fields:
@@ -520,101 +672,21 @@ def verify_drm_ioctl_abi() -> dict:
                 }
             )
 
-    probe_body = build_drm_probe_body()
-    stock_probe_src = (
-        "#include <stdio.h>\n"
-        "#include <stdint.h>\n"
-        "#include <stddef.h>\n"
-        '#include "nvidia-drm-ioctl.h"\n\n'
-        + probe_body
-    )
-    rs_probe_src = (
-        "#include <stdio.h>\n"
-        "#include <stdint.h>\n"
-        "#include <stddef.h>\n"
-        "#include <drm/drm.h>\n\n"
-        "typedef uint8_t  u8;\n"
-        "typedef uint16_t u16;\n"
-        "typedef uint32_t u32;\n"
-        "typedef uint64_t u64;\n"
-        "typedef int32_t  s32;\n\n"
-        + rs_uapi_snippet
-        + "\n"
-        + probe_body
-    )
-
-    stock_data = compile_and_run_c(
-        stock_probe_src,
-        ["-DNV_LINUX", f"-I{STOCK_DRM_IOCTL_H.parent}"],
-        "stock_drm_ioctl",
-    )
-    rs_data = compile_and_run_c(rs_probe_src, [], "rs_drm_ioctl")
+    stock_data = run_stock_drm_probe(STOCK_DRM_IOCTL_H, DRM_IOCTL_SPECS, "stock_drm_ioctl")
+    rs_data = compile_and_run_c(rs_drm_probe_source(DRM_IOCTL_SPECS + DRM_IOCTL_SPECS_620), [], "rs_drm_ioctl")
+    if STOCK_620_DRM_IOCTL_H.is_file():
+        stock_620_data = run_stock_drm_probe(STOCK_620_DRM_IOCTL_H, DRM_IOCTL_SPECS_620, "stock_620_drm_ioctl")
+    else:
+        stock_620_data = rs_data  # only the command index and the field names are checked
 
     diffs: list[dict] = list(completeness_diffs)
-    ioctl_results: list[dict] = []
-
-    for suffix, expected_idx, struct_name, fields in DRM_IOCTL_SPECS:
-        s_entry = stock_data["ioctls"][suffix]
-        r_entry = rs_data["ioctls"][suffix]
-        entry_diffs: list[dict] = []
-
-        if s_entry["cmd_index"] != expected_idx or r_entry["cmd_index"] != expected_idx:
-            entry_diffs.append(
-                {
-                    "item": f"DRM_NVIDIA_{suffix}.cmd_index",
-                    "expected": expected_idx,
-                    "stock": s_entry["cmd_index"],
-                    "rs": r_entry["cmd_index"],
-                }
-            )
-        if s_entry["ioctl_nr"] != r_entry["ioctl_nr"]:
-            entry_diffs.append(
-                {
-                    "item": f"DRM_IOCTL_NVIDIA_{suffix}.ioctl_nr",
-                    "stock": hex(s_entry["ioctl_nr"]),
-                    "rs": hex(r_entry["ioctl_nr"]),
-                }
-            )
-        if s_entry["struct_size"] != r_entry["struct_size"]:
-            entry_diffs.append(
-                {
-                    "item": f"sizeof(struct {struct_name})",
-                    "stock": s_entry["struct_size"],
-                    "rs": r_entry["struct_size"],
-                }
-            )
-        if s_entry["struct_align"] != r_entry["struct_align"]:
-            entry_diffs.append(
-                {
-                    "item": f"_Alignof(struct {struct_name})",
-                    "stock": s_entry["struct_align"],
-                    "rs": r_entry["struct_align"],
-                }
-            )
-        for field in fields:
-            sf = s_entry["fields"][field]
-            rf = r_entry["fields"][field]
-            if sf != rf:
-                entry_diffs.append(
-                    {
-                        "item": f"struct {struct_name}.{field}",
-                        "stock": sf,
-                        "rs": rf,
-                    }
-                )
-        diffs.extend(entry_diffs)
-        ioctl_results.append(
-            {
-                "name": f"DRM_IOCTL_NVIDIA_{suffix}",
-                "cmd_index": r_entry["cmd_index"],
-                "ioctl_nr": r_entry["ioctl_nr"],
-                "struct_name": struct_name,
-                "struct_size": r_entry["struct_size"],
-                "field_count": len(fields),
-                "passed": len(entry_diffs) == 0,
-                "diffs": entry_diffs,
-            }
-        )
+    ioctl_results = [
+        compare_drm_ioctl(spec, stock["ioctls"][spec[0]], rs_data["ioctls"][spec[0]])
+        for specs, stock in ((DRM_IOCTL_SPECS, stock_data), (DRM_IOCTL_SPECS_620, stock_620_data))
+        for spec in specs
+    ]
+    for entry in ioctl_results:
+        diffs.extend(entry["diffs"])
 
     helper_results: list[dict] = []
     for struct_name, fields in DRM_HELPER_STRUCTS:
@@ -890,14 +962,16 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Emit full machine-readable JSON report only")
     args = parser.parse_args()
 
-    required_files = (
+    required_files = [
         STOCK_DRM_IOCTL_H,
         STOCK_NVKMS_IOCTL_H,
         STOCK_COMMON_INC / "nvtypes.h",
         RS_DRM_C,
         RS_KMS_ABI_H,
         RS_MODESET_FFI_RS,
-    )
+    ]
+    if "STOCK_620_NVIDIA_SRC" in os.environ:
+        required_files.append(STOCK_620_DRM_IOCTL_H)
     missing = [str(p) for p in required_files if not p.is_file()]
     if missing:
         err = {"status": "error", "passed": False, "missing_files": missing}
@@ -925,13 +999,16 @@ def main() -> int:
         "kms_gpu_caps": caps_res,
     }
 
+    if STOCK_620_DRM_IOCTL_H.is_file():
+        report["files_sha256"][str(STOCK_620_DRM_IOCTL_H)] = sha256_file(STOCK_620_DRM_IOCTL_H)
+
     if args.json:
         print(json.dumps(report, indent=2))
         return 0 if overall_passed else 1
 
     print("[1/3] DRM UAPI: kernel-open/nvidia-drm/nvidia_rs_drm.c vs stock nvidia-drm-ioctl.h")
     for entry in drm_res["ioctls"]:
-        tag = "PASS" if entry["passed"] else "FAIL"
+        tag = "FAIL" if not entry["passed"] else "PASS" if entry["compared"] else "SKIP"
         st_desc = (
             f"sizeof({entry['struct_name']})={entry['struct_size']} ({entry['field_count']} fields)"
             if entry["struct_name"]
@@ -941,6 +1018,8 @@ def main() -> int:
             f"  [{tag}] {entry['name']:<44} cmd=0x{entry['cmd_index']:02x} "
             f"ioctl=0x{entry['ioctl_nr']:08x} {st_desc}"
         )
+    if not STOCK_620_DRM_IOCTL_H.is_file():
+        print(f"  SKIP: not compared with stock 620, no {STOCK_620_DRM_IOCTL_H}")
     for helper in drm_res["helper_structs"]:
         tag = "PASS" if helper["passed"] else "FAIL"
         print(
@@ -977,12 +1056,14 @@ def main() -> int:
     if caps_res["diffs"]:
         print("  DIFFS:", json.dumps(caps_res["diffs"], indent=2))
 
-    total_drm_fields = sum(e["field_count"] for e in drm_res["ioctls"]) + sum(
+    total_drm_fields = sum(e["field_count"] for e in drm_res["ioctls"] if e["compared"]) + sum(
         h["field_count"] for h in drm_res["helper_structs"]
     )
+    drm_ok = sum(e["passed"] and e["compared"] for e in drm_res["ioctls"])
     print(
         f"\nSUMMARY: {'PASS' if overall_passed else 'FAIL'} "
-        f"(24/24 DRM ioctls, {total_drm_fields} DRM fields, "
+        f"({drm_ok}/{drm_res['ioctl_count']} DRM ioctls match stock, "
+        f"{total_drm_fields} DRM fields, "
         f"NVKMS ioctl + 3 fields, NvRsKmsGpuCaps + {caps_res['field_count']} C/Rust fields)"
     )
     return 0 if overall_passed else 1

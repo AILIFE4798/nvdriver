@@ -20,6 +20,8 @@ pub trait SlotStorage<T>: Sized {
     fn as_slice(&self) -> &[Option<T>];
     fn as_mut_slice(&mut self) -> &mut [Option<T>];
     fn push_none(&mut self) -> Option<usize>;
+    /// Drops the last slot.
+    fn pop_slot(&mut self);
 }
 
 /// Backing contiguous vector storage for `DynVec<T, A>`.
@@ -49,7 +51,6 @@ pub struct NoAlloc;
 
 #[cfg(not(test))]
 pub struct EmptySlots<T>(core::marker::PhantomData<T>);
-#[cfg(not(test))]
 pub struct EmptyVec<T>(core::marker::PhantomData<T>);
 
 #[cfg(not(test))]
@@ -67,9 +68,10 @@ impl<T> SlotStorage<T> for EmptySlots<T> {
     fn push_none(&mut self) -> Option<usize> {
         None
     }
+    #[inline]
+    fn pop_slot(&mut self) {}
 }
 
-#[cfg(not(test))]
 impl<T> VecStorage<T> for EmptyVec<T> {
     const EMPTY: Self = Self(core::marker::PhantomData);
     #[inline]
@@ -137,6 +139,30 @@ pub mod fail {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static GROWTH_FROZEN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every [`HostAlloc`] table on this thread unable to grow.
+#[cfg(test)]
+pub fn without_growth<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GROWTH_FROZEN.set(self.0);
+        }
+    }
+    let _reset = Reset(GROWTH_FROZEN.replace(true));
+    f()
+}
+
+#[cfg(test)]
+fn host_reserve<T>(vec: &mut std::vec::Vec<T>, additional: usize) -> bool {
+    vec.capacity() - vec.len() >= additional
+        || (!GROWTH_FROZEN.get() && vec.try_reserve(additional).is_ok())
+}
+
+#[cfg(test)]
 impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
     const EMPTY: Self = Self::new();
     #[inline]
@@ -152,10 +178,14 @@ impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
         if fail::refused::<Self>() {
             return None;
         }
-        self.try_reserve(1).ok()?;
+        host_reserve(self, 1).then_some(())?;
         let idx = self.len();
         self.push(None);
         Some(idx)
+    }
+    #[inline]
+    fn pop_slot(&mut self) {
+        self.pop();
     }
 }
 
@@ -181,7 +211,7 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
     }
     #[inline]
     fn try_push(&mut self, value: T) -> bool {
-        if fail::refused::<Self>() || self.try_reserve(1).is_err() {
+        if fail::refused::<Self>() || !host_reserve(self, 1) {
             return false;
         }
         self.push(value);
@@ -193,10 +223,7 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
     }
     #[inline]
     fn reserve_total(&mut self, min_cap: usize) -> bool {
-        if self.capacity() >= min_cap {
-            return true;
-        }
-        self.try_reserve(min_cap - self.len()).is_ok()
+        self.capacity() >= min_cap || host_reserve(self, min_cap - self.len())
     }
 }
 
@@ -233,6 +260,10 @@ impl<T, const N: usize> SlotStorage<T> for LimitedSlots<T, N> {
             return None;
         }
         self.0.push_none()
+    }
+
+    fn pop_slot(&mut self) {
+        self.0.pop();
     }
 }
 
@@ -337,12 +368,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let len = self.slots.as_slice().len();
         let hint = self.free_hint.min(len);
         self.since_search += 1;
-        if let Some(rel) = self.slots.as_slice()[hint..]
-            .iter()
-            .position(Option::is_none)
-        {
-            let idx = hint + rel;
-            self.free_hint = idx + 1;
+        if let Some(idx) = self.free_from(hint) {
             return Some(idx);
         }
         // Slots that were cleared in place (`*slot = None`) are behind the hint. Looking for them costs up to `len`, so
@@ -386,6 +412,22 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         taken
     }
 
+    /// Drops the empty slots at the end, which every scan of the slab would still visit. Their memory stays allocated.
+    pub fn trim_end(&mut self) {
+        while matches!(self.slots.as_slice().last(), Some(None)) {
+            self.slots.pop_slot();
+        }
+    }
+
+    /// Gives back a slot taken by [`Self::alloc_slot`] and left empty (its insertion failed): it becomes the next slot
+    /// `alloc_slot` takes, as a slot emptied by [`Self::clear_slot`] does. An occupied slot stays as it is.
+    pub fn release_empty(&mut self, idx: usize) {
+        let empty = self.slots.as_slice().get(idx).is_some_and(Option::is_none);
+        if empty && idx < self.free_hint {
+            self.free_hint = idx;
+        }
+    }
+
     /// Like `alloc_slot`, but begins searching for a free (`None`) slot at `start_hint`
     /// so multi-segment allocations avoid quadratic rescans over already-filled slots.
     pub fn alloc_slot_from(&mut self, start_hint: usize) -> Option<usize> {
@@ -405,6 +447,52 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let idx = self.alloc_slot()?;
         self.slots.as_mut_slice()[idx] = Some(value);
         Some(idx)
+    }
+
+    /// A free slot among the existing ones, never growing the slab (the hint first, then behind it).
+    pub fn alloc_slot_in_place(&mut self) -> Option<usize> {
+        let hint = self.free_hint.min(self.slots.as_slice().len());
+        self.free_from(hint).or_else(|| self.free_before(hint))
+    }
+
+    /// The first free slot at or after `hint`, which then moves past it.
+    fn free_from(&mut self, hint: usize) -> Option<usize> {
+        let rel = self.slots.as_slice()[hint..]
+            .iter()
+            .position(Option::is_none)?;
+        let idx = hint + rel;
+        self.free_hint = idx + 1;
+        Some(idx)
+    }
+
+    /// Empty slots at the end of the slab, at or after the free hint, counted up to `max`: the next [`Self::alloc_slot`]
+    /// calls take at least that many without growing the slab or searching behind the hint (an empty slot between
+    /// occupied ones after the hint is taken first, and is not counted). O(`max`), however many occupied slots follow
+    /// the hint, so reusing an early slot does not make the count scan them.
+    pub fn free_after_hint(&self, max: usize) -> usize {
+        let slots = self.slots.as_slice();
+        slots[self.free_hint.min(slots.len())..]
+            .iter()
+            .rev()
+            .take(max)
+            .take_while(|slot| slot.is_none())
+            .count()
+    }
+
+    /// Appends empty slots until [`Self::free_after_hint`] reaches `extra`. False when `CAP` or an allocation stops it;
+    /// the slots appended so far stay.
+    pub fn grow_after_hint(&mut self, extra: usize) -> bool {
+        let mut free = self.free_after_hint(extra);
+        while free < extra {
+            if CAP != 0 && self.slots.as_slice().len() >= CAP {
+                return false;
+            }
+            if self.slots.push_none().is_none() {
+                return false;
+            }
+            free += 1;
+        }
+        true
     }
 
     /// Ensures at least `extra` free (`None`) slots exist in the slab before mutating state.
@@ -566,12 +654,23 @@ impl<T, A: RmAlloc> IndexMut<usize> for DynVec<T, A> {
 /// Number of hash buckets for [`HandleIndex`] (power of two; 16 KiB lazily heap-allocated).
 const HANDLE_INDEX_BUCKETS: usize = 4096;
 
-/// O(1) chained hash index mapping `(u32, u32) -> slab_slot`, backed by two lazily-allocated
+/// `HandleIndex::prev` of the first slot of a chain.
+const CHAIN_HEAD: u32 = u32::MAX;
+
+/// O(1) chained hash index mapping `(u32, u32) -> slab_slot`, backed by lazily-allocated
 /// [`DynVec`] tables. Zero stack footprint, zero changes to stored entry structs, and seamless
 /// fallback to linear scan if allocation fails.
+///
+/// The chains are doubly linked so [`Self::remove`] is O(1): many entries can share one key (every
+/// virtual allocation of a VA space is under that space's key), and a singly linked unlink walked the
+/// whole chain to free the oldest of them.
 pub struct HandleIndex<A: RmAlloc = DefaultAlloc> {
     buckets: DynVec<u32, A>,
     next: DynVec<u32, A>,
+    /// Per slot: `0` not linked, [`CHAIN_HEAD`] first of its chain, else `previous slot + 1`.
+    prev: DynVec<u32, A>,
+    /// Per slot: the bucket of the chain it was linked into.
+    home: DynVec<u32, A>,
     disabled: bool,
 }
 
@@ -586,6 +685,8 @@ impl<A: RmAlloc> HandleIndex<A> {
         Self {
             buckets: DynVec::new(),
             next: DynVec::new(),
+            prev: DynVec::new(),
+            home: DynVec::new(),
             disabled: false,
         }
     }
@@ -619,7 +720,7 @@ impl<A: RmAlloc> HandleIndex<A> {
             }
         }
         while self.next.len() <= slot {
-            if !self.next.try_push(0) {
+            if !self.next.try_push(0) || !self.prev.try_push(0) || !self.home.try_push(0) {
                 self.disabled = true;
                 return;
             }
@@ -627,38 +728,43 @@ impl<A: RmAlloc> HandleIndex<A> {
         let b = Self::bucket(k0, k1);
         let head = self.buckets[b];
         self.next[slot] = head;
+        self.prev[slot] = CHAIN_HEAD;
+        self.home[slot] = b as u32;
+        if head != 0 {
+            self.prev[(head - 1) as usize] = (slot as u32) + 1;
+        }
         self.buckets[b] = (slot as u32) + 1;
     }
 
-    /// Unlinks `slot` from bucket `(k0, k1)`.
+    /// Unlinks `slot` from bucket `(k0, k1)`; nothing when it is not linked there.
     pub fn remove(&mut self, k0: u32, k1: u32, slot: usize) {
         if !self.is_active() || slot >= self.next.len() {
             return;
         }
         let b = Self::bucket(k0, k1);
         let target = (slot as u32) + 1;
-        let head = self.buckets[b];
-        if head == target {
-            self.buckets[b] = self.next[slot];
-            self.next[slot] = 0;
+        let prev = self.prev[slot];
+        if prev == 0 || self.home[slot] != b as u32 {
             return;
         }
-        let mut cur = head;
-        let mut guard = self.next.len() + 1;
-        while cur != 0 && guard > 0 {
-            guard -= 1;
-            let idx = (cur - 1) as usize;
-            if idx >= self.next.len() {
-                break;
-            }
-            let nxt = self.next[idx];
-            if nxt == target {
-                self.next[idx] = self.next[slot];
-                self.next[slot] = 0;
+        let nxt = self.next[slot];
+        if prev == CHAIN_HEAD {
+            if self.buckets[b] != target {
                 return;
             }
-            cur = nxt;
+            self.buckets[b] = nxt;
+        } else {
+            let p = (prev - 1) as usize;
+            if p >= self.next.len() || self.next[p] != target {
+                return;
+            }
+            self.next[p] = nxt;
         }
+        if nxt != 0 && ((nxt - 1) as usize) < self.prev.len() {
+            self.prev[(nxt - 1) as usize] = prev;
+        }
+        self.next[slot] = 0;
+        self.prev[slot] = 0;
     }
 
     /// Walks the chain for `(k0, k1)` and returns the first slot where `matches(slot)` is true.
@@ -681,11 +787,113 @@ impl<A: RmAlloc> HandleIndex<A> {
         }
         None
     }
+
+    /// The lowest slot under `(k0, k1)` where `matches(slot)` is true: the one a scan of the backing `Slab` in slot
+    /// order finds first. Caller must check `self.is_active()` first.
+    pub fn lowest(
+        &self,
+        k0: u32,
+        k1: u32,
+        mut matches: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        let mut lowest: Option<usize> = None;
+        self.find(k0, k1, |slot| {
+            if lowest.is_none_or(|l| slot < l) && matches(slot) {
+                lowest = Some(slot);
+            }
+            false
+        });
+        lowest
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The slots `index` holds under `(k0, k1)`, in the order [`HandleIndex::find`] visits them.
+    fn chain(index: &HandleIndex, k0: u32, k1: u32) -> std::vec::Vec<usize> {
+        let mut seen = std::vec::Vec::new();
+        index.find(k0, k1, |slot| {
+            seen.push(slot);
+            false
+        });
+        seen
+    }
+
+    #[test]
+    fn index_removes_any_slot_of_a_shared_key_and_keeps_the_order() {
+        // Every virtual allocation of a VA space shares the space's key: newest first.
+        let mut index: HandleIndex = HandleIndex::new();
+        for slot in 0..8 {
+            index.insert(7, 9, slot);
+        }
+        assert_eq!(chain(&index, 7, 9), [7, 6, 5, 4, 3, 2, 1, 0]);
+        // oldest (tail), middle, newest (head)
+        for (slot, left) in [
+            (0, &[7, 6, 5, 4, 3, 2, 1][..]),
+            (4, &[7, 6, 5, 3, 2, 1]),
+            (7, &[6, 5, 3, 2, 1]),
+        ] {
+            index.remove(7, 9, slot);
+            assert_eq!(chain(&index, 7, 9), left, "after removing {slot}");
+        }
+        index.insert(7, 9, 4);
+        assert_eq!(chain(&index, 7, 9), [4, 6, 5, 3, 2, 1]);
+        for slot in [1, 2, 3, 4, 5, 6] {
+            index.remove(7, 9, slot);
+        }
+        assert!(chain(&index, 7, 9).is_empty());
+        assert!(index.buckets.iter().all(|&head| head == 0));
+    }
+
+    #[test]
+    fn index_removes_nothing_that_is_not_linked_under_the_key() {
+        let mut index: HandleIndex = HandleIndex::new();
+        let (other, _) = (1..)
+            .map(|k| (k, HandleIndex::<DefaultAlloc>::bucket(k, 0)))
+            .find(|&(_, b)| b != HandleIndex::<DefaultAlloc>::bucket(5, 0))
+            .unwrap();
+        for slot in 0..4 {
+            index.insert(5, 0, slot);
+        }
+        index.insert(other, 0, 4);
+        // a slot of another chain, under the wrong key
+        index.remove(5, 0, 4);
+        assert_eq!(chain(&index, other, 0), [4]);
+        // a chain's slots under the other chain's key
+        for slot in 0..4 {
+            index.remove(other, 0, slot);
+        }
+        assert_eq!(chain(&index, 5, 0), [3, 2, 1, 0]);
+        // removed twice, and never inserted
+        index.remove(5, 0, 2);
+        index.remove(5, 0, 2);
+        index.remove(5, 0, 9);
+        assert_eq!(chain(&index, 5, 0), [3, 1, 0]);
+        assert_eq!(chain(&index, other, 0), [4]);
+    }
+
+    #[test]
+    fn index_leaves_links_that_do_not_agree_alone() {
+        // `prev` says where a slot is; when the chain does not say so too, the unlink would cut another chain.
+        let mut index: HandleIndex = HandleIndex::new();
+        for slot in 0..3 {
+            index.insert(5, 0, slot);
+        }
+        let b = HandleIndex::<DefaultAlloc>::bucket(5, 0);
+        // a head whose bucket names another slot
+        index.buckets[b] = 2; // slot 1
+        index.remove(5, 0, 2);
+        assert_eq!(index.buckets[b], 2);
+        assert_eq!(chain(&index, 5, 0), [1, 0]);
+        // a slot whose predecessor does not point at it
+        index.buckets[b] = 3;
+        index.next[2] = 1; // slot 2 -> slot 0, past slot 1
+        index.remove(5, 0, 1);
+        assert_eq!(chain(&index, 5, 0), [2, 0]);
+        assert_eq!(index.next[1], 1);
+    }
 
     #[test]
     fn slots_cleared_in_place_are_reused() {
@@ -740,5 +948,101 @@ mod tests {
         slab[1] = None;
         assert_eq!(slab.insert(5), Some(1));
         assert_eq!(slab.insert(6), None);
+    }
+
+    #[test]
+    fn room_after_the_hint_is_what_alloc_slot_takes_without_growing() {
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..8 {
+            slab.insert(value).unwrap();
+        }
+        assert_eq!(slab.free_after_hint(4), 0);
+        assert!(slab.grow_after_hint(4));
+        assert_eq!((slab.len(), slab.free_after_hint(8)), (12, 4));
+        // already there: nothing more appended
+        assert!(slab.grow_after_hint(4));
+        assert_eq!(slab.len(), 12);
+        for _ in 0..4 {
+            let idx = slab.alloc_slot().unwrap();
+            assert!(idx >= 8);
+            slab[idx] = Some(0);
+        }
+        assert_eq!(slab.len(), 12);
+        // a capped slab stops at its cap and keeps what it appended
+        let mut capped: Slab<u32, 3> = Slab::new();
+        capped.insert(0).unwrap();
+        assert!(!capped.grow_after_hint(4));
+        assert_eq!((capped.len(), capped.free_after_hint(4)), (3, 2));
+    }
+
+    #[test]
+    fn room_after_the_hint_counts_the_empty_end_only() {
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..64 {
+            slab.insert(value).unwrap();
+        }
+        assert!(slab.grow_after_hint(4));
+        assert_eq!(slab.len(), 68);
+        // an early slot freed and reused: the count does not walk the occupied slots after it, and the room at the end
+        // is still what the reservation holds
+        slab.clear_slot(1);
+        assert_eq!(slab.free_after_hint(4), 4);
+        assert_eq!(slab.alloc_slot(), Some(1));
+        slab[1] = Some(1);
+        assert_eq!(slab.free_after_hint(4), 4);
+        assert!(slab.grow_after_hint(4));
+        assert_eq!(slab.len(), 68);
+        // an empty slot between occupied ones after the hint is taken first and not counted
+        slab[10] = None;
+        assert_eq!(slab.free_after_hint(8), 4);
+        assert_eq!(slab.alloc_slot(), Some(10));
+        assert_eq!(slab.len(), 68);
+    }
+
+    #[test]
+    fn a_released_empty_slot_is_taken_again() {
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..4 {
+            slab.insert(value).unwrap();
+        }
+        let idx = slab.alloc_slot().unwrap();
+        assert_eq!(idx, 4);
+        // the insertion failed: the slot is given back, and the next allocation takes it without growing
+        slab.release_empty(idx);
+        assert_eq!(slab.alloc_slot(), Some(4));
+        assert_eq!(slab.len(), 5);
+        // an occupied slot is not given back
+        slab[4] = Some(4);
+        slab.release_empty(0);
+        assert_eq!(slab.alloc_slot(), Some(5));
+    }
+
+    #[test]
+    fn alloc_slot_in_place_never_grows() {
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..4 {
+            slab.insert(value).unwrap();
+        }
+        assert_eq!(slab.alloc_slot_in_place(), None);
+        assert_eq!(slab.len(), 4);
+        slab.clear_slot(1);
+        assert_eq!(slab.alloc_slot_in_place(), Some(1));
+        assert_eq!(slab.len(), 4);
+    }
+
+    #[test]
+    fn without_growth_blocks_host_alloc_growth_and_restores_on_exit() {
+        let mut slab: Slab<u32> = Slab::new();
+        let mut vec: super::DynVec<u32> = super::DynVec::new();
+        without_growth(|| {
+            assert_eq!(slab.insert(1), None);
+            assert!(!vec.try_push(1));
+            assert!(!vec.reserve_total(4));
+        });
+        assert!(slab.insert(1).is_some());
+        assert!(vec.reserve_total(4));
+        without_growth(|| {
+            assert!(vec.try_push(1));
+        });
     }
 }

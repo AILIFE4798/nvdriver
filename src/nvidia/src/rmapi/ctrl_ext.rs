@@ -68,13 +68,32 @@ pub const CMD_CIPHER_SESSION_KEY: u32 = 0x2080_0902;
 pub const CMD_CIPHER_SESSION_KEY_STATUS: u32 = 0x2080_0905;
 
 // INTERNAL (`0x20800axx`)
-/// `_nv057596rm` (36 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO, `_nv057596rm` (36 B): `disp (gpu+0x1f70) == 0` on headless GV100
+/// -> `NOT_SUPPORTED`; with a display object it tail-calls the display's static-info HAL (`disp+0x16a8`).
+///
+/// This and the other display INTERNAL controls here (0x20800a4b, 0x20800af0) carry ROUTE_TO_PHYSICAL | INTERNAL
+/// (0xc0): stock refuses them to every caller outside RM (`serverControl_ValidateCookie`, `_nv056312rm` +0x65:
+/// NOT_SUPPORTED), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
+/// nvdriver's in-kernel callers get here, with the headless answer on every pre-GSP chip (stock divergence SD-245).
 pub const CMD_INTERNAL_DISP_0A01: u32 = 0x2080_0a01;
 /// `_nv058065rm` (1 B): reads `nvlink+0x306d0` (`0` on GV100), returns `OK`.
 pub const CMD_INTERNAL_NVLINK_GET_306D0: u32 = 0x2080_0a29;
-/// `_nv058104rm` (0 B): `perf+0x1ff8 == 0` on GV100 -> `INVALID_STATE` (`0x40`).
+/// NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK, `_nv058104rm` (0 B).
+///
+/// The whole handler: `INVALID_STATE` without the Perf object (`gpu+0x2068`), the Pmgr object (`gpu+0x22e8`), Perf's
+/// Virtual P-state container (`perf+0x1ff8`) or Pmgr's child object (`pmgr+0x2d8`); `NOT_SUPPORTED` when the container
+/// is empty (byte 0 clear or u16 `+0x1a == 0xffff`); else `OK`. Stock builds both objects on every pre-GSP chip, so a
+/// working GPU answers `OK` or `NOT_SUPPORTED`: `GpuFacts::vbios_has_vpstates` decides on Pascal and GV100, and this
+/// module's `INVALID_STATE` is left for a GPU without that fact (stock divergence SD-246).
+///
+/// Its flags are ROUTE_TO_PHYSICAL | INTERNAL (0xc0): stock refuses it to every caller outside RM
+/// (`serverControl_ValidateCookie`, `_nv056312rm` +0x65: `NOT_SUPPORTED`; its one caller is RM's own platform
+/// request handler), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
+/// nvdriver's in-kernel callers get here.
 pub const CMD_INTERNAL_PERF_CHECK_1FF8: u32 = 0x2080_0a45;
-/// `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION, `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100
+/// -> `NOT_SUPPORTED`; with a display object `ipVersion` is the GPU HAL's (`gpu+0x6e0`: display register `0x610018`,
+/// 0xffffffff if the display is fused off, 0 on GM108) and `OK` (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0A4B: u32 = 0x2080_0a4b;
 /// `_nv058146rm` (6 B): exact u16 ID lookup table -> writes `0x0301` or `0x0201` at `[4..6]`, returns `OK`.
 pub const CMD_INTERNAL_LOOKUP_DEVID_0A55: u32 = 0x2080_0a55;
@@ -100,7 +119,9 @@ pub const CMD_INTERNAL_GSP_GET_LOG_0ADA: u32 = 0x2080_0ada;
 pub const CMD_INTERNAL_NOOP_0AE4: u32 = 0x2080_0ae4;
 /// `_nv058024rm` (8 B): unconditionally returns `OK`.
 pub const CMD_INTERNAL_NOOP_0AE9: u32 = 0x2080_0ae9;
-/// `_nv057993rm` (0 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED, `_nv057993rm` (0 B): `disp (gpu+0x1f70) == 0` on
+/// headless GV100 -> `NOT_SUPPORTED`; with a display object it runs the display's ACPI pass (`_nv024892rm`), drops its
+/// status and returns `OK` (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0AF0: u32 = 0x2080_0af0;
 /// `_nv058056rm` (96 B): unconditionally returns `NOT_SUPPORTED`.
 pub const CMD_INTERNAL_UNSUP_0AFA: u32 = 0x2080_0afa;
@@ -193,7 +214,9 @@ pub const CMD_VGPU_SET_FLAG_400B: u32 = 0x2080_400b;
 // THERM (`0x208085xx`) & BIOS (`0x208088xx`)
 /// `_nv058645rm` (4 B): writes `0u32`, returns `OK`.
 pub const CMD_THERM_GET_ZERO_8524: u32 = 0x2080_8524;
-/// `_nv057392rm` (624 B): copies 624 bytes from `vbios+0xfdc` (zero on GV100), returns `OK`.
+/// `_nv057392rm` (624 B, flags 0x48: ROUTE_TO_PHYSICAL): copies the VBIOS load record at
+/// `OBJVBIOS+0xfdc` and returns `OK`, or `NOT_SUPPORTED` without an OBJVBIOS
+/// (`rom_acquire::LoadRecord`). GSP-RM answers it on a GSP GPU.
 pub const CMD_BIOS_GET_TABLE_880A: u32 = 0x2080_880a;
 /// `_nv057405rm` (49 B): `vbios+0x12ce == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_BIOS_GET_BOARD_880F: u32 = 0x2080_880f;
@@ -520,18 +543,36 @@ pub fn dev_gpu_get_sparse_texture_compute_mode(
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let is_maxwell = matches!(
-        (architecture, implementation),
-        (0x110, 7 | 8) | (0x120, 0 | 4 | 6)
-    );
-    let fb_mib = (fb_size_bytes.saturating_add(0xfffff) >> 20).max(0x80);
-    if !is_maxwell || fb_mib.saturating_mul(0x400) <= 0x3e87f {
+    if !sparse_texture_compute_default(architecture, implementation, fb_size_bytes) {
         return status::NOT_SUPPORTED;
     }
     put_u32(params, 0, 1);
     put_u32(params, 4, 1);
     put_u32(params, 8, 1);
     status::OK
+}
+
+/// Whether stock's default sparse-texture/compute mode is enabled for this Maxwell GPU.
+/// `_nv005825rm` establishes the Maxwell chip property and `_nv040636rm` applies the
+/// framebuffer threshold (more than 250 MiB). The page-size control reuses this predicate only
+/// for GM107/GM108: it stands in for stock KernelGmmu `+0x498`, which `_nv040636rm` sets from the
+/// same threshold when `+0x4e8` is clear. GM200/GM204/GM206 do not use this predicate.
+pub fn sparse_texture_compute_default(
+    architecture: u32,
+    implementation: u32,
+    fb_size_bytes: u64,
+) -> bool {
+    let is_maxwell = matches!(
+        (architecture, implementation),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6)
+    );
+    let rounded_fb_mib = fb_size_bytes.saturating_add(0xfffff) >> 20;
+    let fb_mib = if rounded_fb_mib < 0x80 {
+        0x80
+    } else {
+        rounded_fb_mib
+    };
+    is_maxwell && fb_mib.saturating_mul(0x400) > 0x3e87f
 }
 
 /// `0x2080a709` (`_nv058610rm`): `u64::from(*(u32*)(gpu+0x6b40))`, then `OK`.
@@ -568,6 +609,30 @@ pub const fn lpwr_a709_value(architecture: u32, implementation: u32) -> u32 {
 // Unified `#[inline(never)]` dispatcher
 // ---------------------------------------------------------------------------
 
+/// `_nv058697rm` (`0x20802605`, 20 bytes). Stock answers `NOT_SUPPORTED` when OBJVOLT `+0x152`
+/// is set, which `_nv060808rm` does once it has built the VOLT 3.x rail, device and policy
+/// groups (`volt3x_built`, from [`super::nvml_ctrl::read_prom_vbios_volt3x_built`]). Otherwise
+/// stock copies the legacy speedo and voltage-map block (`legacy_block`, from
+/// [`super::nvml_ctrl::read_prom_volt_legacy_block`]). Without one the reply is 20 zero bytes.
+pub fn volt_get_rail_info_2605(
+    params: &mut [u8],
+    volt3x_built: Option<bool>,
+    legacy_block: Option<&[u8; 20]>,
+) -> NvStatus {
+    const PARAMS_BYTES: usize = 20;
+    if params.len() < PARAMS_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if volt3x_built == Some(true) {
+        return status::NOT_SUPPORTED;
+    }
+    let st = zero_and_return(params, PARAMS_BYTES, status::OK);
+    if let Some(block) = legacy_block {
+        crate::le::idx::copy(&mut params[..PARAMS_BYTES], block);
+    }
+    st
+}
+
 /// Dispatch an extended REA-verified RM control. Returns `Some(status)` if handled here,
 /// or `None` if the command is not in this module.
 #[inline(never)]
@@ -601,12 +666,14 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_CIPHER_SESSION_KEY_STATUS => zero_and_return(params, 4, status::OK),
 
         // ---- Subdevice: INTERNAL (`0x20800axx`) ----
+        // The display ones answer as a GPU without a display object (stock divergence SD-245).
         CMD_INTERNAL_DISP_0A01
         | CMD_INTERNAL_DISP_0A4B
         | CMD_INTERNAL_2360_0A57
         | CMD_INTERNAL_DISP_0AF0
         | CMD_INTERNAL_UNSUP_0AFA => status::NOT_SUPPORTED,
         CMD_INTERNAL_NVLINK_GET_306D0 => zero_and_return(params, 1, status::OK),
+        // 0x20800a45: `GpuFacts::vbios_has_vpstates` is not known for this GPU (stock divergence SD-246).
         CMD_INTERNAL_PERF_CHECK_1FF8 | CMD_INTERNAL_GSP_GET_LOG_0ADA => status::INVALID_STATE,
         CMD_INTERNAL_LOOKUP_DEVID_0A55 => internal_lookup_devid_0a55(params),
         CMD_INTERNAL_ZERO_UNSUP_0A5C => zero_and_return(params, 2112, status::NOT_SUPPORTED),
@@ -632,7 +699,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_BUS_GET_PEX_UTIL_LIST_1821 => zero_and_return(params, 1, status::OK),
 
         // ---- Subdevice: VOLT (`0x208026xx`) & LPWR (`0x208028xx`) ----
-        CMD_VOLT_GET_RAIL_INFO_2605 => zero_and_return(params, 20, status::OK),
+        CMD_VOLT_GET_RAIL_INFO_2605 => volt_get_rail_info_2605(params, None, None),
         CMD_VOLT_GET_DEVICE_INFO_2620 => zero_and_return(params, 56, status::OK),
         CMD_LPWR_GET_STATE_2806 => zero_and_return(params, 4, status::OK),
 
@@ -687,6 +754,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
 
         // ---- Subdevice: THERM (`0x208085xx`) & BIOS (`0x208088xx`) ----
         CMD_THERM_GET_ZERO_8524 => zero_and_return(params, 4, status::OK),
+        // No load record kept for this GPU (`GpuFacts::vbios_load_record`): stock divergence SD-167.
         CMD_BIOS_GET_TABLE_880A => zero_and_return(params, 624, status::OK),
         CMD_BIOS_GET_BOARD_880F => status::NOT_SUPPORTED,
 

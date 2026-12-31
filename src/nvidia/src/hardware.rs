@@ -162,6 +162,212 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         name: "NVIDIA P102-100 (GP102 Unlocked)",
         route: Route::Proprietary,
     },
+    // NVIDIA GB10 / GB20B (shipping DGX Spark P4242 reports subsystem 10de:0000, whereas
+    // the pinned 580.178.04 product matrix only lists 10de:21ec; without this fallback
+    // KernelGpu::prepare rejects shipping DGX Spark silicon with -ENODEV).
+    Product {
+        device: 0x2e12,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GB10",
+        route: Route::OpenOnly,
+    },
+];
+
+/// Post-580.178.04 products that do not exist in the hash-pinned fixtures.
+///
+/// `abi/hardware/{provenance,product-matrix,chip-tuples,pci-blacklist}.json`
+/// remain the untouched 580.178.04 `nv-kernel.o_binary` baseline. Entries here
+/// are consulted only after the pinned tables, so existing IDs keep precedence.
+///
+/// NVIDIA 620.85.02 userspace / R620 driver release:
+/// - `10de:2f06` = GB205 GeForce RTX 5060 (live silicon: GALAX `1b4c:2294`,
+///   VBIOS `98.05.5F.00.C7`, 8 GiB; GSP-RM boot verified with R620).
+pub const POST_580_PRODUCTS: &[Product] = &[Product {
+    device: 0x2f06,
+    subvendor: None,
+    subdevice: None,
+    name: "NVIDIA GeForce RTX 5060",
+    route: Route::OpenOnly,
+}];
+
+/// Post-580.178.04 chip tuples kept outside the pinned 113-entry `CHIPS`
+/// factory gate. `CHIPS` and `chip_dispatch` stay byte-for-byte the original
+/// 580.178.04 dispatch table; runtime admission consults this overlay too.
+///
+/// R620 620.85.02: `(arch 0x1b, impl 0x0a)` = GB205 (RTX 5060 `10de:2f06`).
+pub const POST_580_CHIPS: &[ChipTuple] = &[ChipTuple {
+    architecture: 0x1b,
+    implementation: 0x0a,
+    soc: 0,
+}];
+
+/// Kepler GK10x (`GK104`/`GK106`/`GK107`) products and chip tuples sourced from the
+/// NVIDIA 470.256.02 oracle rather than the pinned 580.178.04 fixtures.
+///
+/// The 580 product matrix starts at Maxwell, and its legacy blacklist marks the
+/// 470-era Kepler branch unsupported (`branch: 8`), so these entries are admitted
+/// explicitly as an overlay. Chip tuples (`arch 0x0e`, impls 4/6/7) match the
+/// 470 82-row chip table in `analysis/closed-driver-470/chip-tuples.json`
+/// (indices 17..19). PCI IDs and names are from the host `pci.ids`
+/// (sha256 6537dd81c73e63a39897a50be13ba2b177ba25b3e49c71ac92e667bbda179f39).
+/// The pinned tables in `abi/hardware/` remain byte-identical.
+#[rustfmt::skip]
+pub const KEPLER_PRODUCTS: &[Product] = &[
+    Product { device: 0x0fc0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640 OEM", route: Route::Proprietary }, // GK107 [GeForce GT 640 OEM]
+    Product { device: 0x0fc1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640", route: Route::Proprietary }, // GK107 [GeForce GT 640]
+    Product { device: 0x0fc2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 630 OEM", route: Route::Proprietary }, // GK107 [GeForce GT 630 OEM]
+    Product { device: 0x0fc4, subvendor: None, subdevice: None, name: "NVIDIA D14P1-15", route: Route::Proprietary }, // GK107 [D14P1-15]
+    Product { device: 0x0fc5, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 1030", route: Route::Proprietary }, // GK107 [GeForce GT 1030]
+    Product { device: 0x0fc6, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650", route: Route::Proprietary }, // GK107 [GeForce GTX 650]
+    Product { device: 0x0fc8, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 740", route: Route::Proprietary }, // GK107 [GeForce GT 740]
+    Product { device: 0x0fc9, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 730", route: Route::Proprietary }, // GK107 [GeForce GT 730]
+    Product { device: 0x0fcb, subvendor: None, subdevice: None, name: "NVIDIA EXK107", route: Route::Proprietary }, // GK107 [EXK107]
+    Product { device: 0x0fcc, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 720", route: Route::Proprietary }, // GK107 [GeForce GT 720]
+    Product { device: 0x0fcd, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 755M", route: Route::Proprietary }, // GK107M [GeForce GT 755M]
+    Product { device: 0x0fce, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640M LE", route: Route::Proprietary }, // GK107M [GeForce GT 640M LE]
+    Product { device: 0x0fcf, subvendor: None, subdevice: None, name: "NVIDIA GEN3 ESI", route: Route::Proprietary }, // GK107 [GEN3 ESI]
+    Product { device: 0x0fd0, subvendor: None, subdevice: None, name: "NVIDIA NB1G", route: Route::Proprietary }, // GK107 [NB1G]
+    Product { device: 0x0fd1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 650M", route: Route::Proprietary }, // GK107M [GeForce GT 650M]
+    Product { device: 0x0fd2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640M", route: Route::Proprietary }, // GK107M [GeForce GT 640M]
+    Product { device: 0x0fd3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640M LE", route: Route::Proprietary }, // GK107M [GeForce GT 640M LE]
+    Product { device: 0x0fd4, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660M", route: Route::Proprietary }, // GK107M [GeForce GTX 660M]
+    Product { device: 0x0fd5, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 650M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GT 650M Mac Edition]
+    Product { device: 0x0fd6, subvendor: None, subdevice: None, name: "NVIDIA N13P-GS-W", route: Route::Proprietary }, // GK107M [N13P-GS-W]
+    Product { device: 0x0fd7, subvendor: None, subdevice: None, name: "NVIDIA GK107-GTX", route: Route::Proprietary }, // GK107 [GK107-GTX]
+    Product { device: 0x0fd8, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 640M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GT 640M Mac Edition]
+    Product { device: 0x0fd9, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 645M", route: Route::Proprietary }, // GK107M [GeForce GT 645M]
+    Product { device: 0x0fda, subvendor: None, subdevice: None, name: "NVIDIA GK107-ES-A1", route: Route::Proprietary }, // GK107 [GK107-ES-A1]
+    Product { device: 0x0fdb, subvendor: None, subdevice: None, name: "NVIDIA GK107-ESP-A1", route: Route::Proprietary }, // GK107 [GK107-ESP-A1]
+    Product { device: 0x0fdc, subvendor: None, subdevice: None, name: "NVIDIA GK107-INT22-A1", route: Route::Proprietary }, // GK107 [GK107-INT22-A1]
+    Product { device: 0x0fdd, subvendor: None, subdevice: None, name: "NVIDIA GK107-INT11-A1", route: Route::Proprietary }, // GK107 [GK107-INT11-A1]
+    Product { device: 0x0fde, subvendor: None, subdevice: None, name: "NVIDIA GK107-ES-KA-E1", route: Route::Proprietary }, // GK107 [GK107-ES-KA-E1]
+    Product { device: 0x0fdf, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 740M", route: Route::Proprietary }, // GK107M [GeForce GT 740M]
+    Product { device: 0x0fe0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GTX 660M Mac Edition]
+    Product { device: 0x0fe1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 730M", route: Route::Proprietary }, // GK107M [GeForce GT 730M]
+    Product { device: 0x0fe2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 745M", route: Route::Proprietary }, // GK107M [GeForce GT 745M]
+    Product { device: 0x0fe3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 745M", route: Route::Proprietary }, // GK107M [GeForce GT 745M]
+    Product { device: 0x0fe4, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 750M", route: Route::Proprietary }, // GK107M [GeForce GT 750M]
+    Product { device: 0x0fe5, subvendor: None, subdevice: None, name: "NVIDIA GeForce K340 USM", route: Route::Proprietary }, // GK107 [GeForce K340 USM]
+    Product { device: 0x0fe6, subvendor: None, subdevice: None, name: "NVIDIA GRID K1 NVS USM", route: Route::Proprietary }, // GK107 [GRID K1 NVS USM]
+    Product { device: 0x0fe7, subvendor: None, subdevice: None, name: "NVIDIA GRID K100 vGPU", route: Route::Proprietary }, // GK107GL [GRID K100 vGPU]
+    Product { device: 0x0fe8, subvendor: None, subdevice: None, name: "NVIDIA N14P-GS", route: Route::Proprietary }, // GK107M [N14P-GS]
+    Product { device: 0x0fe9, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 750M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GT 750M Mac Edition]
+    Product { device: 0x0fea, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 755M Mac Edition", route: Route::Proprietary }, // GK107M [GeForce GT 755M Mac Edition]
+    Product { device: 0x0fec, subvendor: None, subdevice: None, name: "NVIDIA GeForce 710A", route: Route::Proprietary }, // GK107M [GeForce 710A]
+    Product { device: 0x0fed, subvendor: None, subdevice: None, name: "NVIDIA GeForce 820M", route: Route::Proprietary }, // GK107M [GeForce 820M]
+    Product { device: 0x0fee, subvendor: None, subdevice: None, name: "NVIDIA GeForce 810M", route: Route::Proprietary }, // GK107M [GeForce 810M]
+    Product { device: 0x0fef, subvendor: None, subdevice: None, name: "NVIDIA GRID K340", route: Route::Proprietary }, // GK107GL [GRID K340]
+    Product { device: 0x0ff0, subvendor: None, subdevice: None, name: "NVIDIA NB1Q", route: Route::Proprietary }, // GK107 [NB1Q]
+    Product { device: 0x0ff1, subvendor: None, subdevice: None, name: "NVIDIA NVS 1000", route: Route::Proprietary }, // GK107 [NVS 1000]
+    Product { device: 0x0ff2, subvendor: None, subdevice: None, name: "NVIDIA GRID K1", route: Route::Proprietary }, // GK107GL [GRID K1]
+    Product { device: 0x0ff3, subvendor: None, subdevice: None, name: "NVIDIA Quadro K420", route: Route::Proprietary }, // GK107GL [Quadro K420]
+    Product { device: 0x0ff5, subvendor: None, subdevice: None, name: "NVIDIA GRID K1 Tesla USM", route: Route::Proprietary }, // GK107GL [GRID K1 Tesla USM]
+    Product { device: 0x0ff6, subvendor: None, subdevice: None, name: "NVIDIA Quadro K1100M", route: Route::Proprietary }, // GK107GLM [Quadro K1100M]
+    Product { device: 0x0ff7, subvendor: None, subdevice: None, name: "NVIDIA GRID K140Q vGPU", route: Route::Proprietary }, // GK107GL [GRID K140Q vGPU]
+    Product { device: 0x0ff8, subvendor: None, subdevice: None, name: "NVIDIA Quadro K500M", route: Route::Proprietary }, // GK107GLM [Quadro K500M]
+    Product { device: 0x0ff9, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2000D", route: Route::Proprietary }, // GK107GL [Quadro K2000D]
+    Product { device: 0x0ffa, subvendor: None, subdevice: None, name: "NVIDIA Quadro K600", route: Route::Proprietary }, // GK107GL [Quadro K600]
+    Product { device: 0x0ffb, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2000M", route: Route::Proprietary }, // GK107GLM [Quadro K2000M]
+    Product { device: 0x0ffc, subvendor: None, subdevice: None, name: "NVIDIA Quadro K1000M", route: Route::Proprietary }, // GK107GLM [Quadro K1000M]
+    Product { device: 0x0ffd, subvendor: None, subdevice: None, name: "NVIDIA NVS 510", route: Route::Proprietary }, // GK107 [NVS 510]
+    Product { device: 0x0ffe, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2000", route: Route::Proprietary }, // GK107GL [Quadro K2000]
+    Product { device: 0x0fff, subvendor: None, subdevice: None, name: "NVIDIA Quadro 410", route: Route::Proprietary }, // GK107GL [Quadro 410]
+    Product { device: 0x1180, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 680", route: Route::Proprietary }, // GK104 [GeForce GTX 680]
+    Product { device: 0x1182, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760 Ti", route: Route::Proprietary }, // GK104 [GeForce GTX 760 Ti]
+    Product { device: 0x1183, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660 Ti", route: Route::Proprietary }, // GK104 [GeForce GTX 660 Ti]
+    Product { device: 0x1184, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 770", route: Route::Proprietary }, // GK104 [GeForce GTX 770]
+    Product { device: 0x1185, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660 OEM", route: Route::Proprietary }, // GK104 [GeForce GTX 660 OEM]
+    Product { device: 0x1186, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660 Ti", route: Route::Proprietary }, // GK104 [GeForce GTX 660 Ti]
+    Product { device: 0x1187, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760", route: Route::Proprietary }, // GK104 [GeForce GTX 760]
+    Product { device: 0x1188, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 690", route: Route::Proprietary }, // GK104 [GeForce GTX 690]
+    Product { device: 0x1189, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 670", route: Route::Proprietary }, // GK104 [GeForce GTX 670]
+    Product { device: 0x118a, subvendor: None, subdevice: None, name: "NVIDIA GRID K520", route: Route::Proprietary }, // GK104GL [GRID K520]
+    Product { device: 0x118b, subvendor: None, subdevice: None, name: "NVIDIA GRID K2 GeForce USM", route: Route::Proprietary }, // GK104GL [GRID K2 GeForce USM]
+    Product { device: 0x118c, subvendor: None, subdevice: None, name: "NVIDIA GRID K2 NVS USM", route: Route::Proprietary }, // GK104 [GRID K2 NVS USM]
+    Product { device: 0x118d, subvendor: None, subdevice: None, name: "NVIDIA GRID K200 vGPU", route: Route::Proprietary }, // GK104GL [GRID K200 vGPU]
+    Product { device: 0x118e, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760 OEM", route: Route::Proprietary }, // GK104 [GeForce GTX 760 OEM]
+    Product { device: 0x118f, subvendor: None, subdevice: None, name: "NVIDIA Tesla K10", route: Route::Proprietary }, // GK104GL [Tesla K10]
+    Product { device: 0x1191, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760 Rev. 2", route: Route::Proprietary }, // GK104 [GeForce GTX 760 Rev. 2]
+    Product { device: 0x1193, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760 Ti OEM", route: Route::Proprietary }, // GK104 [GeForce GTX 760 Ti OEM]
+    Product { device: 0x1194, subvendor: None, subdevice: None, name: "NVIDIA Tesla K8", route: Route::Proprietary }, // GK104GL [Tesla K8]
+    Product { device: 0x1195, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660 Rev. 2", route: Route::Proprietary }, // GK104 [GeForce GTX 660 Rev. 2]
+    Product { device: 0x1198, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 880M", route: Route::Proprietary }, // GK104M [GeForce GTX 880M]
+    Product { device: 0x1199, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 870M", route: Route::Proprietary }, // GK104M [GeForce GTX 870M]
+    Product { device: 0x119a, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 860M", route: Route::Proprietary }, // GK104M [GeForce GTX 860M]
+    Product { device: 0x119d, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 775M Mac Edition", route: Route::Proprietary }, // GK104M [GeForce GTX 775M Mac Edition]
+    Product { device: 0x119e, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 780M Mac Edition", route: Route::Proprietary }, // GK104M [GeForce GTX 780M Mac Edition]
+    Product { device: 0x119f, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 780M", route: Route::Proprietary }, // GK104M [GeForce GTX 780M]
+    Product { device: 0x11a0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 680M", route: Route::Proprietary }, // GK104M [GeForce GTX 680M]
+    Product { device: 0x11a1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 670MX", route: Route::Proprietary }, // GK104M [GeForce GTX 670MX]
+    Product { device: 0x11a2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 675MX Mac Edition", route: Route::Proprietary }, // GK104M [GeForce GTX 675MX Mac Edition]
+    Product { device: 0x11a3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 680MX", route: Route::Proprietary }, // GK104M [GeForce GTX 680MX]
+    Product { device: 0x11a4, subvendor: None, subdevice: None, name: "NVIDIA GK104-ESA", route: Route::Proprietary }, // GK104 [GK104-ESA]
+    Product { device: 0x11a5, subvendor: None, subdevice: None, name: "NVIDIA GK104-ESA", route: Route::Proprietary }, // GK104 [GK104-ESA]
+    Product { device: 0x11a7, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 675MX", route: Route::Proprietary }, // GK104M [GeForce GTX 675MX]
+    Product { device: 0x11a8, subvendor: None, subdevice: None, name: "NVIDIA Quadro K5100M", route: Route::Proprietary }, // GK104GLM [Quadro K5100M]
+    Product { device: 0x11a9, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 870M", route: Route::Proprietary }, // GK104M [GeForce GTX 870M]
+    Product { device: 0x11aa, subvendor: None, subdevice: None, name: "NVIDIA GK104-INT", route: Route::Proprietary }, // GK104 [GK104-INT]
+    Product { device: 0x11ac, subvendor: None, subdevice: None, name: "NVIDIA GK104-CS", route: Route::Proprietary }, // GK104 [GK104-CS]
+    Product { device: 0x11af, subvendor: None, subdevice: None, name: "NVIDIA GRID IceCube", route: Route::Proprietary }, // GK104GLM [GRID IceCube]
+    Product { device: 0x11b0, subvendor: None, subdevice: None, name: "NVIDIA GRID K240Q / K260Q vGPU", route: Route::Proprietary }, // GK104GL [GRID K240Q / K260Q vGPU]
+    Product { device: 0x11b1, subvendor: None, subdevice: None, name: "NVIDIA GRID K2 Tesla USM", route: Route::Proprietary }, // GK104GL [GRID K2 Tesla USM]
+    Product { device: 0x11b4, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4200", route: Route::Proprietary }, // GK104GL [Quadro K4200]
+    Product { device: 0x11b6, subvendor: None, subdevice: None, name: "NVIDIA Quadro K3100M", route: Route::Proprietary }, // GK104GLM [Quadro K3100M]
+    Product { device: 0x11b7, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4100M", route: Route::Proprietary }, // GK104GLM [Quadro K4100M]
+    Product { device: 0x11b8, subvendor: None, subdevice: None, name: "NVIDIA Quadro K5100M", route: Route::Proprietary }, // GK104GLM [Quadro K5100M]
+    Product { device: 0x11b9, subvendor: None, subdevice: None, name: "NVIDIA GK104GLM", route: Route::Proprietary }, // GK104GLM
+    Product { device: 0x11ba, subvendor: None, subdevice: None, name: "NVIDIA Quadro K5000", route: Route::Proprietary }, // GK104GL [Quadro K5000]
+    Product { device: 0x11bb, subvendor: None, subdevice: None, name: "NVIDIA Quadro 4100", route: Route::Proprietary }, // GK104GL [Quadro 4100]
+    Product { device: 0x11bc, subvendor: None, subdevice: None, name: "NVIDIA Quadro K5000M", route: Route::Proprietary }, // GK104GLM [Quadro K5000M]
+    Product { device: 0x11bd, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4000M", route: Route::Proprietary }, // GK104GLM [Quadro K4000M]
+    Product { device: 0x11be, subvendor: None, subdevice: None, name: "NVIDIA Quadro K3000M", route: Route::Proprietary }, // GK104GLM [Quadro K3000M]
+    Product { device: 0x11bf, subvendor: None, subdevice: None, name: "NVIDIA GRID K2", route: Route::Proprietary }, // GK104GL [GRID K2]
+    Product { device: 0x11c0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 660", route: Route::Proprietary }, // GK106 [GeForce GTX 660]
+    Product { device: 0x11c1, subvendor: None, subdevice: None, name: "NVIDIA D14P2-30", route: Route::Proprietary }, // GK106 [D14P2-30]
+    Product { device: 0x11c2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650 Ti Boost", route: Route::Proprietary }, // GK106 [GeForce GTX 650 Ti Boost]
+    Product { device: 0x11c3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650 Ti OEM", route: Route::Proprietary }, // GK106 [GeForce GTX 650 Ti OEM]
+    Product { device: 0x11c4, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 645 OEM", route: Route::Proprietary }, // GK106 [GeForce GTX 645 OEM]
+    Product { device: 0x11c5, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 740", route: Route::Proprietary }, // GK106 [GeForce GT 740]
+    Product { device: 0x11c6, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650 Ti", route: Route::Proprietary }, // GK106 [GeForce GTX 650 Ti]
+    Product { device: 0x11c7, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 750 Ti", route: Route::Proprietary }, // GK106 [GeForce GTX 750 Ti]
+    Product { device: 0x11c8, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 650 OEM", route: Route::Proprietary }, // GK106 [GeForce GTX 650 OEM]
+    Product { device: 0x11cb, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 740", route: Route::Proprietary }, // GK106 [GeForce GT 740]
+    Product { device: 0x11d0, subvendor: None, subdevice: None, name: "NVIDIA GK106-INT353", route: Route::Proprietary }, // GK106 [GK106-INT353]
+    Product { device: 0x11d1, subvendor: None, subdevice: None, name: "NVIDIA GK106-INT343", route: Route::Proprietary }, // GK106 [GK106-INT343]
+    Product { device: 0x11d2, subvendor: None, subdevice: None, name: "NVIDIA GK106-INT232", route: Route::Proprietary }, // GK106 [GK106-INT232]
+    Product { device: 0x11d3, subvendor: None, subdevice: None, name: "NVIDIA GK106-ES", route: Route::Proprietary }, // GK106 [GK106-ES]
+    Product { device: 0x11e0, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 770M", route: Route::Proprietary }, // GK106M [GeForce GTX 770M]
+    Product { device: 0x11e1, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 765M", route: Route::Proprietary }, // GK106M [GeForce GTX 765M]
+    Product { device: 0x11e2, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 765M", route: Route::Proprietary }, // GK106M [GeForce GTX 765M]
+    Product { device: 0x11e3, subvendor: None, subdevice: None, name: "NVIDIA GeForce GTX 760M", route: Route::Proprietary }, // GK106M [GeForce GTX 760M]
+    Product { device: 0x11e7, subvendor: None, subdevice: None, name: "NVIDIA GK106M", route: Route::Proprietary }, // GK106M
+    Product { device: 0x11fa, subvendor: None, subdevice: None, name: "NVIDIA Quadro K4000", route: Route::Proprietary }, // GK106GL [Quadro K4000]
+    Product { device: 0x11fc, subvendor: None, subdevice: None, name: "NVIDIA Quadro K2100M", route: Route::Proprietary }, // GK106GLM [Quadro K2100M]
+    Product { device: 0x11ff, subvendor: None, subdevice: None, name: "NVIDIA NB1Q", route: Route::Proprietary }, // GK106 [NB1Q]
+];
+
+/// Kepler GK10x chip tuples admitted from the 470.256.02 table.
+///
+/// Only the three `arch 0x0e` implementations with profiles in
+/// `gpu::legacy_hal::chip` are admitted; GK110/GK208 tuples stay out until
+/// their class-set B profiles and HAL are ported.
+pub const KEPLER_CHIPS: &[ChipTuple] = &[
+    ChipTuple {
+        architecture: 0x0e,
+        implementation: 0x04,
+        soc: 0,
+    },
+    ChipTuple {
+        architecture: 0x0e,
+        implementation: 0x06,
+        soc: 0,
+    },
+    ChipTuple {
+        architecture: 0x0e,
+        implementation: 0x07,
+        soc: 0,
+    },
 ];
 
 /// The board name stock prints as `Model:` in `/proc/driver/nvidia/gpus/<bdf>/information`:
@@ -176,6 +382,7 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
 /// (`abi/hardware/product-matrix.json`), whose rows and names differ from the RM table for
 /// many boards (vGPU profiles, OEM Quadro variants, Tesla M10), and keeps the CMP unlock rows.
 /// Stock uses this table for the procfs name, so the two lookups stay separate.
+/// Devices with no 580.178.04 row fall back to `POST_580_PRODUCTS`.
 pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str {
     let mut name = None;
     for &(row_device, row_subvendor, row_subdevice, row_name) in &device_names::DEVICE_NAMES {
@@ -189,9 +396,34 @@ pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str 
             break;
         }
     }
-    name.and_then(|index| device_names::NAMES.get(usize::from(index)))
+    if let Some(name) = name
+        .and_then(|index| device_names::NAMES.get(usize::from(index)))
         .copied()
-        .unwrap_or("Unknown")
+    {
+        return name;
+    }
+    if let Some(p) = POST_580_PRODUCTS.iter().find(|p| p.device == device) {
+        return p.name;
+    }
+    // Shipping DGX Spark P4242 reports 10de:2e12 with subsystem 10de:0000 while keeping
+    // pinned 580.178.04 lookup vectors (such as 0xffff:0xffff -> "Unknown") intact.
+    if device == 0x2e12 && subvendor == 0x10de && subdevice == 0 {
+        return "NVIDIA GB10";
+    }
+    "Unknown"
+}
+
+/// The `Model:` name for procfs: the Kepler overlay name, else [`device_name`].
+///
+/// The pinned 580.178.04 table lists GK10x boards only as legacy rows whose name pointer is
+/// null, so [`device_name`] answers `"(null)"` for a listed subsystem and `"Unknown"` for any
+/// other. It has to keep those answers (they are checked against the original function), so
+/// the overlay is applied here.
+pub fn procfs_model_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str {
+    match kepler_product(device) {
+        Some(p) => p.name,
+        None => device_name(device, subvendor, subdevice),
+    }
 }
 
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
@@ -230,8 +462,28 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
     if generic.is_some() {
         return generic;
     }
-    CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == device)
+    CMP_UNLOCK_PRODUCTS
+        .iter()
+        .chain(POST_580_PRODUCTS.iter())
+        .chain(KEPLER_PRODUCTS.iter())
+        .find(|p| p.device == device)
 }
+fn kepler_product(device: u16) -> Option<&'static Product> {
+    KEPLER_PRODUCTS.iter().find(|p| p.device == device)
+}
+
+/// Returns true when `device` is in the 470.256.02-derived Kepler GK10x
+/// diagnostic-only overlay (not in the pinned 580.178.04 product matrix).
+pub fn is_kepler_device(device: u16) -> bool {
+    kepler_product(device).is_some()
+}
+/// Whether probe may take an admitted device. Kepler GK10x is diagnostic-only (first open
+/// returns `-EOPNOTSUPP`), so it needs both `hardware_inventory=1` and a `pci_target` that
+/// names the card: with the `*` default a working driver must stay free to bind it.
+pub fn claim_allowed(device: u16, inventory: bool, named: bool) -> bool {
+    !is_kepler_device(device) || (inventory && named)
+}
+
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
     class: u8,
@@ -244,7 +496,7 @@ pub fn pci_admitted(
     if class != 3 || subclass & 0xfd != 0 || vendor != 0x10de || device <= 0x1f {
         return false;
     }
-    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) {
+    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) || is_kepler_device(device) {
         return true;
     }
     let index = &generated::LEGACY_INDEX;
@@ -287,6 +539,29 @@ pub fn chip_dispatch(boot0: u32, boot42: u32, factory_slots: &[bool; 113]) -> Op
                 }
         })
         .map(|(i, _)| i)
+}
+
+/// Runtime chip-tuple admission: the exact 580.178.04 `CHIPS` gate plus the
+/// post-580 overlay. `chip_dispatch` itself stays the untouched factory-slot
+/// dispatch of the original 113-entry table.
+pub fn runtime_chip_admitted(boot0: u32, boot42: u32) -> bool {
+    let architecture = (boot42 >> 24) & 63;
+    let implementation = (boot42 >> 20) & 15;
+    let soc = soc_key(boot0);
+    CHIPS
+        .iter()
+        .chain(POST_580_CHIPS.iter())
+        .chain(KEPLER_CHIPS.iter())
+        .any(|t| {
+            if t.soc == 0 {
+                boot42 != 0
+                    && t.architecture != 0
+                    && t.architecture == architecture
+                    && t.implementation == implementation
+            } else {
+                t.soc == soc
+            }
+        })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootRegisters {
@@ -431,7 +706,10 @@ mod tests {
                     return Some(p);
                 }
             }
-            generic.or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+            generic
+                .or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+                .or_else(|| POST_580_PRODUCTS.iter().find(|p| p.device == d))
+                .or_else(|| KEPLER_PRODUCTS.iter().find(|p| p.device == d))
         }
         fn check(d: u16, v: u16, s: u16) {
             match (product(d, v, s), old_product(d, v, s)) {
@@ -453,6 +731,7 @@ mod tests {
             }
             let old = d > 0x1f
                 && (CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == d)
+                    || KEPLER_PRODUCTS.iter().any(|p| p.device == d)
                     || !LEGACY.iter().any(|r| {
                         r.device == d
                             && r.branch != 0
@@ -495,7 +774,7 @@ mod tests {
     #[test]
     fn tesla_m10_is_listed() {
         let card = product(0x13bd, 0x10de, 0x1160).expect("Tesla M10 product entry");
-        assert_eq!(card.name, "NVIDIA Tesla M10");
+        assert_eq!(card.name, "Tesla M10"); // as stock 580.196.07 answers
         assert_eq!(card.route, Route::Proprietary);
         assert!(product(0x13bd, 0x10de, 0xffff).is_none());
         assert!(pci_admitted(3, 2, 0x10de, 0x13bd, 0x10de, 0x1160));
@@ -725,6 +1004,35 @@ mod tests {
         );
     }
     #[test]
+    fn tu102_quadro_products_and_names() {
+        // Quadro RTX 6000 (10de:1e30) as in the TU102 VFIO guest: subsystem 10de:12ba has no
+        // specific row and falls back to the generic product; the 8000 rows match subsystem
+        // 0x129e; TITAN RTX (1e02) is the third TU102 workstation/consumer product.
+        let rtx6000 = product(0x1e30, 0x10de, 0x12ba).expect("Quadro RTX 6000");
+        assert_eq!(rtx6000.name, "Quadro RTX 6000");
+        assert_eq!(rtx6000.route, Route::BothGsp);
+        assert!(pci_admitted(3, 0, 0x10de, 0x1e30, 0x10de, 0x12ba));
+        let rtx8000 = product(0x1e30, 0x10de, 0x129e).expect("Quadro RTX 8000");
+        assert_eq!(rtx8000.name, "Quadro RTX 8000");
+        assert_eq!(rtx8000.route, Route::BothGsp);
+        let rtx6000_1e36 = product(0x1e36, 0x10de, 0).expect("Quadro RTX 6000 (1e36)");
+        assert_eq!(rtx6000_1e36.name, "Quadro RTX 6000");
+        let titan = product(0x1e02, 0x10de, 0).expect("TITAN RTX");
+        assert_eq!(titan.name, "NVIDIA TITAN RTX");
+        assert_eq!(titan.route, Route::BothGsp);
+
+        // RM procfs names from the stock device_names table for the same boards.
+        assert_eq!(device_name(0x1e30, 0x10de, 0x12ba), "Quadro RTX 6000");
+        assert_eq!(device_name(0x1e30, 0x10de, 0x129e), "Quadro RTX 8000");
+        assert_eq!(device_name(0x1e02, 0x10de, 0), "NVIDIA TITAN RTX");
+
+        // TU102 is a real discrete chip tuple (architecture 0x16, implementation 2).
+        assert!(CHIPS
+            .iter()
+            .any(|c| c.architecture == 0x16 && c.implementation == 2 && c.soc == 0));
+    }
+
+    #[test]
     fn tesla_t10_pci_id_admitted() {
         // 10de:1e37 TU102GL Tesla T10 16GB: not in the pinned product matrix or legacy blacklist.
         for subdevice in [0x1304u16, 0x1370, 0] {
@@ -761,6 +1069,108 @@ mod tests {
                     .count(),
                 1
             );
+        }
+    }
+    #[test]
+    fn post_580_rtx_5060_overlay_without_touching_580_fixtures() {
+        let card = product(0x2f06, 0x1b4c, 0x2294).expect("RTX 5060 product entry");
+        assert_eq!(card.name, "NVIDIA GeForce RTX 5060");
+        assert_eq!(card.route, Route::OpenOnly);
+        assert_eq!(product(0x2f06, 0, 0).unwrap().name, card.name);
+        assert_eq!(device_name(0x2f06, 0x1b4c, 0x2294), card.name);
+        assert_eq!(device_name(0x2f06, 0, 0), card.name);
+        assert!(pci_admitted(3, 2, 0x10de, 0x2f06, 0x1b4c, 0x2294));
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x2f06));
+        assert!(!CHIPS
+            .iter()
+            .any(|t| { t.soc == 0 && t.architecture == 0x1b && t.implementation == 0x0a }));
+        let boot42 = (0x1b << 24) | (0x0a << 20);
+        assert!(runtime_chip_admitted(0, boot42));
+        assert_eq!(chip_dispatch(0, boot42, &[true; 113]), None);
+    }
+
+    #[test]
+    fn gb10_dgx_spark_subsystem_zero_admitted() {
+        // Shipping DGX Spark GB10 reports PCI ID 10de:2e12 with subsystem 10de:0000.
+        let spark = product(0x2e12, 0x10de, 0x0000).expect("GB10 subsystem 0x0000 fallback");
+        assert_eq!(spark.name, "NVIDIA GB10");
+        assert_eq!(spark.route, Route::OpenOnly);
+        assert_eq!(device_name(0x2e12, 0x10de, 0), "NVIDIA GB10");
+        assert!(pci_admitted(3, 0, 0x10de, 0x2e12, 0x10de, 0x0000));
+        // The pinned 10de:21ec row still takes precedence when matched.
+        let matrix = product(0x2e12, 0x10de, 0x21ec).expect("GB10 matrix row");
+        assert_eq!(matrix.name, "NVIDIA GB10");
+        assert_eq!(matrix.route, Route::OpenOnly);
+    }
+
+    #[test]
+    fn kepler_gk10x_products_and_tuples_are_admitted_from_470_overlay() {
+        // NVS 510 (GK107, 10de:0ffd) is the bring-up target; 580 lists it in
+        // LEGACY with branch 8 and omits it from both the product matrix and
+        // the chip tuple table.
+        let nvs510 = product(0x0ffd, 0x103c, 0x0967).expect("NVS 510 product entry");
+        assert_eq!(nvs510.name, "NVIDIA NVS 510");
+        assert_eq!(nvs510.route, Route::Proprietary);
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x0ffd));
+        assert!(LEGACY.iter().any(|r| r.device == 0x0ffd && r.branch == 8));
+        assert!(pci_admitted(3, 0, 0x10de, 0x0ffd, 0x103c, 0x0967));
+        // Another representative GK107 and a GK104 entry from the same list.
+        assert_eq!(
+            product(0x0ffd, 0, 0).map(|p| p.name),
+            Some("NVIDIA NVS 510")
+        );
+        assert_eq!(
+            product(0x1184, 0, 0).map(|p| p.name),
+            Some("NVIDIA GeForce GTX 770")
+        );
+        assert_eq!(KEPLER_PRODUCTS.len(), 131);
+        // The 470 GK10x tuples are admitted, while unrelated Kepler tuples
+        // (GK110/GK208) remain outside the GK10x profile set.
+        for implementation in [0x04u32, 0x06, 0x07] {
+            let boot42 = (0x0e << 24) | (implementation << 20);
+            assert!(runtime_chip_admitted(0, boot42), "impl {implementation:#x}");
+            assert!(!CHIPS.iter().any(|t| {
+                t.soc == 0 && t.architecture == 0x0e && t.implementation == implementation
+            }));
+        }
+        assert!(!runtime_chip_admitted(0, 0x0f << 24));
+        assert!(!runtime_chip_admitted(0, (0x10 << 24) | (0x08 << 20)));
+        assert!(!KEPLER_CHIPS.iter().any(|t| t.architecture != 0x0e));
+    }
+
+    #[test]
+    fn kepler_procfs_model_uses_the_overlay_name() {
+        // An exact legacy row and a subsystem the 580 table does not list.
+        assert_eq!(device_name(0x0ffd, 0x103c, 0x0967), "(null)");
+        assert_eq!(device_name(0x0ffd, 0xffff, 0xffff), "Unknown");
+        for (subvendor, subdevice) in [(0x103c, 0x0967), (0xffff, 0xffff)] {
+            assert_eq!(
+                procfs_model_name(0x0ffd, subvendor, subdevice),
+                "NVIDIA NVS 510"
+            );
+        }
+        // The overlay never hides a real 580 name.
+        for &(device, subvendor, subdevice, _) in &device_names::DEVICE_NAMES {
+            if is_kepler_device(device) {
+                assert_eq!(device_name(device, subvendor, subdevice), "(null)");
+            } else {
+                assert_eq!(
+                    procfs_model_name(device, subvendor, subdevice),
+                    device_name(device, subvendor, subdevice)
+                );
+            }
+        }
+    }
+    #[test]
+    fn kepler_is_claimed_only_when_named_with_inventory() {
+        const NVS_510: u16 = 0x0ffd;
+        const V100_SXM2: u16 = 0x1db1;
+        for (inventory, named) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(
+                super::claim_allowed(NVS_510, inventory, named),
+                inventory && named
+            );
+            assert!(super::claim_allowed(V100_SXM2, inventory, named));
         }
     }
 }

@@ -15,6 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1 << 20
+SUBPROCESS_TIMEOUT = 60
 
 
 class StrideSweepTests(unittest.TestCase):
@@ -25,9 +26,10 @@ class StrideSweepTests(unittest.TestCase):
         cls.tool = cls.dir / "cuda-stride-sweep"
         cls.fake = cls.dir / "libcuda-fake.so"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(ROOT / "tools/cuda_stride_sweep.c"),
-                        "-ldl", "-lm", "-o", str(cls.tool)], check=True)
+                        "-ldl", "-lm", "-o", str(cls.tool)], check=True, timeout=SUBPROCESS_TIMEOUT)
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC",
-                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(cls.fake)], check=True)
+                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(cls.fake)],
+                       check=True, timeout=SUBPROCESS_TIMEOUT)
 
     @classmethod
     def tearDownClass(cls):
@@ -43,7 +45,10 @@ class StrideSweepTests(unittest.TestCase):
         if "FAKE_VIRTUAL_MS_STEP" in clean:
             clean["LD_PRELOAD"] = str(self.fake)     # the fake's clock_gettime replaces the tool's
         kwargs.setdefault("stdout", subprocess.PIPE)
-        return subprocess.run(command, stderr=subprocess.PIPE, text=True, timeout=timeout, env=clean, **kwargs)
+        check = kwargs.pop("check", False)
+        return subprocess.run(
+            command, stderr=subprocess.PIPE, text=True, check=check, timeout=timeout, env=clean, **kwargs
+        )
 
     @staticmethod
     def parse(text):
@@ -137,7 +142,7 @@ class StrideSweepTests(unittest.TestCase):
         for name in ("cuda_stride_sweep.c", "cuda_ptx_target.h"):
             shutil.copy(ROOT / "tools" / name, checkout / "tools" / name)
         for command in commands:
-            subprocess.run(command.split(), cwd=checkout, check=True)
+            subprocess.run(command.split(), cwd=checkout, check=True, timeout=SUBPROCESS_TIMEOUT)
         self.assertTrue(os.access(checkout / "target/hardware-hello/cuda-stride-sweep", os.X_OK))
 
     def test_legacy_section_does_not_claim_the_report_method(self):
@@ -295,9 +300,219 @@ class StrideSweepTests(unittest.TestCase):
         path = self.dir / "launch.csv"
         path.write_text(done.stdout)
         compare = subprocess.run(["python3", str(ROOT / "tools/compare_stride_sweeps.py"), str(path), str(path)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 check=False, timeout=SUBPROCESS_TIMEOUT)
         self.assertNotEqual(compare.returncode, 0)
         self.assertIn("no sweep rows", compare.stderr)
+
+    # Address-pattern mode. n = S/G = 1,024 groups in every case below.
+    SMALL_PATTERNS = ("--pattern-span", "64M", "--pattern-group", "64K", "--loads", "65536")
+    # (addresses, groups_aligned, windows_unaligned) with offset 0, whatever the VA.
+    PATTERN_COUNTS = {"P1": (1024, 1024, 1024), "P2": (1024, 512, 512), "P3": (512, 512, 512),
+                      "P4": (1024, 1024, 512), "P5": (2048, 512, 512)}
+    M2000M_VA = 0x1301fe0000     # the #1381 M2000M allocation: 1.875 MiB into a 2 MiB group
+
+    @staticmethod
+    def reference_counts(pattern, va, span, group, offset):
+        """The pattern definitions of the tool's header, written again here, and what they touch."""
+        base = va + (-va) % group + offset
+        n = span // group
+        rel = {"P1": [k * group for k in range(n)],
+               "P2": [k * group + q * group // 2 for k in range(0, n, 2) for q in range(2)],
+               "P3": [k * group for k in range(0, n, 2)],
+               "P4": [k * group + side * group // 16 for k in range(1, n, 2) for side in (-1, 1)],
+               "P5": [k * group + q * group // 4 for k in range(0, n, 2) for q in range(4)]}[pattern]
+        addresses = sorted(base + r for r in rel)
+        windows, end = 0, -1
+        for address in addresses:
+            if address >= end:
+                start = address // (group // 16) * (group // 16)
+                windows, end = windows + 1, start + group
+        return {"addresses": len(addresses), "groups_aligned": len({a // group for a in addresses}),
+                "windows_unaligned": windows, "lines_128b": len({a // 128 for a in addresses}),
+                "pages_4k": len({a >> 12 for a in addresses}), "pages_128k": len({a >> 17 for a in addresses}),
+                "range_bytes": addresses[-1] - addresses[0] + 4, "va_offset_in_group": va % group,
+                "table_entries": 2 * n}
+
+    def pattern_matrix(self, *args):
+        done = self.run_tool("--address-pattern", "P1,P2,P3,P4,P5", "--print-matrix", *args, fake=False, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return {row["pattern"]: row for row in csv.DictReader(done.stdout.splitlines())}
+
+    def test_pattern_matrix_counts(self):
+        cases = ((2 << 30, 2 * MIB, 0, 0), (2 << 30, 2 * MIB, self.M2000M_VA, 0),
+                 (64 * MIB, 64 << 10, 0x7f0000f000, 0), (64 * MIB, 64 << 10, 0x7f0000f000 + 256, 0),
+                 (2 << 30, 2 * MIB, self.M2000M_VA, MIB), (64 * MIB, 64 << 10, 0x1000, 4),
+                 # The last window ends past the 64-bit range; the second allocation ends at its last byte.
+                 (8 << 10, 4 << 10, 2**64 - (16 << 10), 2 << 10), (8 << 10, 4 << 10, 2**64 - (12 << 10), 2 << 10))
+        for span, group, va, offset in cases:
+            with self.subTest(span=span, group=group, va=hex(va), offset=offset):
+                rows = self.pattern_matrix("--pattern-span", str(span), "--pattern-group", str(group),
+                                           "--pattern-va", hex(va), "--pattern-offset", str(offset))
+                self.assertEqual(sorted(rows), ["P1", "P2", "P3", "P4", "P5"])
+                for name, row in rows.items():
+                    self.assertEqual(int(row["va"], 16), va)
+                    for key, value in self.reference_counts(name, va, span, group, offset).items():
+                        self.assertEqual(int(row[key]), value, (name, key))
+                    if offset == 0 and span // group == 1024:
+                        counts = tuple(int(row[k]) for k in ("addresses", "groups_aligned", "windows_unaligned"))
+                        self.assertEqual(counts, self.PATTERN_COUNTS[name], name)
+        # The defaults are S = 2 GiB and G = 2 MiB; at the M2000M VA P2 has 1,024 addresses in 512
+        # groups and P4 touches 1,024 groups in 512 windows.
+        rows = self.pattern_matrix("--pattern-va", hex(self.M2000M_VA))
+        self.assertEqual({(int(r["span_bytes"]), int(r["group_bytes"])) for r in rows.values()}, {(2 << 30, 2 * MIB)})
+        self.assertEqual(int(rows["P1"]["va_offset_in_group"]), 1920 << 10)
+        self.assertEqual((rows["P2"]["addresses"], rows["P2"]["groups_aligned"]), ("1024", "512"))
+        self.assertEqual((rows["P4"]["groups_aligned"], rows["P4"]["windows_unaligned"]), ("1024", "512"))
+        # An offset of G/2 is reported, not corrected: P2's pairs then straddle and P4's do not.
+        rows = self.pattern_matrix("--pattern-va", hex(self.M2000M_VA), "--pattern-offset", "1M")
+        self.assertEqual((rows["P2"]["groups_aligned"], rows["P4"]["groups_aligned"]), ("1024", "512"))
+
+    def test_address_pattern_arguments_are_checked(self):
+        bad = (["--address-pattern", "P0"], ["--address-pattern", "P6"], ["--address-pattern", "Q1"],
+               ["--address-pattern", "P12"], ["--address-pattern", "P1,"], ["--address-pattern", "P1,,P2"],
+               ["--address-pattern", ",".join(["P1"] * 17)],
+               ["--address-pattern", "P1", "--pattern-group", "3M"],
+               ["--address-pattern", "P1", "--pattern-group", "2K"],
+               ["--address-pattern", "P1", "--pattern-span", "2M", "--pattern-group", "2M"],
+               ["--address-pattern", "P1", "--pattern-span", "8G", "--pattern-group", "64K"],
+               ["--address-pattern", "P1", "--pattern-span", "16G"],
+               ["--address-pattern", "P1", "--pattern-offset", "2"],
+               ["--address-pattern", "P1", "--pattern-offset", "1028K"],
+               ["--address-pattern", "P1", "--pattern-va", "0x1000"],
+               ["--address-pattern", "P1", "--pattern-va", "0x1002", "--print-matrix"],
+               ["--address-pattern", "P1", "--pattern-va", "-1", "--print-matrix"],
+               # S + G bytes from this address pass the end of the 64-bit range.
+               ["--address-pattern", "P4", "--pattern-span", "8K", "--pattern-group", "4K", "--pattern-offset", "2K",
+                "--pattern-va", "0xffffffffffffe000", "--print-matrix"],
+               ["--address-pattern", "P1", "--pattern-span", "8K", "--pattern-group", "4K",
+                "--pattern-va", "0xffffffffffffd004", "--print-matrix"],
+               ["--address-pattern", "P1", "--launch-counts", "1"],
+               ["--pattern-span", "64M"], ["--pattern-group", "64K", "--print-matrix"])
+        for args in bad:
+            with self.subTest(args=args):
+                done = self.run_tool(*args, fake=False, timeout=20)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertEqual(done.stdout, "")
+        good = (["p1,P1,P5"], ["P1", "--pattern-offset", "0"], ["P1", "--pattern-offset", "1M"],
+                ["P1", "--pattern-span", "8G", "--pattern-group", "128K"], ["P1", "--pattern-va", "4096"])
+        for args in good:
+            with self.subTest(args=args):
+                done = self.run_tool("--address-pattern", *args, "--print-matrix", fake=False, timeout=20)
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+    def pattern_mode(self, patterns="P1,P2,P3,P4,P5,P1", *extra, env=None):
+        # The fake places allocations 60 KiB into a 64 KiB group: 15/16 of a group, as on the M2000M.
+        return self.run_tool("--address-pattern", patterns, *self.SMALL_PATTERNS, "--reps", "2",
+                             "--label", "fake-pattern", *extra,
+                             env=dict({"FAKE_ALLOC_ALIGN": str(64 << 10), "FAKE_ALLOC_PHASE": str(60 << 10)},
+                                      **(env or {})))
+
+    def test_address_pattern_mode_end_to_end(self):
+        log = self.dir / "pattern.log"
+        log.unlink(missing_ok=True)
+        done = self.pattern_mode(env={"FAKE_LOG": str(log)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual(header["format"], "address-pattern/1")
+        self.assertEqual(header["patterns"], "P1,P2,P3,P4,P5,P1")
+        self.assertEqual((header["table_entries"], header["loads_per_launch"]), ("2048", "65536"))
+        self.assertEqual(header["complete"], "1")
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("# complete=1 "))
+        va = int(re.search(r"^# pattern allocation bytes=(\d+) va=0x([0-9a-f]+)", done.stdout, re.M).group(2), 16)
+        self.assertEqual(va % (64 << 10), 60 << 10)
+        self.assertEqual({row["section"] for row in rows}, {"address_pattern"})
+        self.assertEqual([(r["pattern"], r["rep"]) for r in rows],
+                         [(p, str(rep)) for p in ("P1", "P2", "P3", "P4", "P5", "P1") for rep in range(2)])
+        # The counts in the run are the dry run's at the VA the run got.
+        matrix = self.pattern_matrix(*self.SMALL_PATTERNS[:4], "--pattern-va", hex(va))
+        columns = [c for c in matrix["P1"] if c != "va"]
+        for row in rows:
+            self.assertEqual([row[c] for c in columns], [matrix[row["pattern"]][c] for c in columns])
+            self.assertEqual(int(row["loads_per_launch"]), 65536)
+            self.assertTrue(1 <= int(row["launches"]) <= 64)
+            self.assertAlmostEqual(float(row["mreads_per_s"]), 65536 / float(row["seconds_per_launch"]) / 1e6,
+                                   delta=float(row["mreads_per_s"]) * 1e-3)
+        by_pattern = {row["pattern"]: row for row in rows}
+        self.assertEqual((by_pattern["P2"]["addresses"], by_pattern["P2"]["groups_aligned"]), ("1024", "512"))
+        self.assertEqual((by_pattern["P4"]["groups_aligned"], by_pattern["P4"]["windows_unaligned"]), ("1024", "512"))
+        # Every launch is the pattern kernel with the same table mask; no sweep or legacy launches.
+        launches = log.read_text().splitlines()
+        self.assertEqual(set(launches), {"65536 2047 table"})
+        self.assertEqual(len(launches), sum(1 + 2 * int(rows[2 * c]["launches"]) for c in range(6)))
+        self.assertIn("summary of the address patterns", done.stderr)
+        self.assertNotIn("summary of the sweep", done.stderr)
+
+    def test_address_pattern_table_selects_the_pattern_addresses(self):
+        # The allocation starts 60 KiB into a 64 KiB group, so the first aligned group is 4 KiB in.
+        # Word 9216 (4 KiB + G/2) is read by P2 and P5 only; word 16384 (4 KiB + G - G/16) by P4 only.
+        for word, patterns, passing in (("9216", "P1,P3,P4,P2", ["P1", "P3", "P4"]),
+                                        ("16384", "P1,P2,P3,P5,P4", ["P1", "P2", "P3", "P5"])):
+            with self.subTest(word=word):
+                done, trace = self.traced("--address-pattern", patterns, *self.SMALL_PATTERNS, "--reps", "2",
+                                          env={"FAKE_ALLOC_ALIGN": str(64 << 10), "FAKE_ALLOC_PHASE": str(60 << 10),
+                                               "FAKE_CORRUPT_WORD": word})
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("read checksum", done.stderr)
+                header, rows = self.parse(done.stdout)
+                self.assertEqual(header["complete"], "0")
+                self.assertEqual(sorted({row["pattern"] for row in rows}), passing)
+                calls = [line.split()[0] for line in trace]
+                self.assertEqual(calls.count("mem_alloc"), calls.count("mem_free"))
+
+    def test_compare_tool_refuses_an_address_pattern_csv(self):
+        done = self.pattern_mode("P1,P3")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        path = self.dir / "pattern.csv"
+        path.write_text(done.stdout)
+        compare = subprocess.run(["python3", str(ROOT / "tools/compare_stride_sweeps.py"), str(path), str(path)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 check=False, timeout=SUBPROCESS_TIMEOUT)
+        self.assertNotEqual(compare.returncode, 0)
+        self.assertIn("no sweep rows", compare.stderr)
+
+    def test_address_pattern_mode_stops_at_the_deadline(self):
+        done, trace = self.traced("--address-pattern", "P1,P2,P3,P4,P5", *self.SMALL_PATTERNS, "--reps", "3",
+                                  "--max-seconds", "1", env={"FAKE_VIRTUAL_MS_STEP": "10"})
+        self.assertEqual(done.returncode, 3, done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual(header["complete"], "0")
+        self.assertTrue(rows)
+        self.assertLess(len(rows), 15)
+        self.assertIn("stopped by --max-seconds", done.stderr)
+        calls = [line.split()[0] for line in trace]
+        self.assertEqual(calls.count("mem_alloc"), calls.count("mem_free"))
+
+    def test_address_pattern_allocation_that_ends_past_the_deadline_starts_no_fill(self):
+        log = self.dir / "pattern-late.log"
+        log.unlink(missing_ok=True)
+        done, trace = self.traced("--address-pattern", "P1", *self.SMALL_PATTERNS, "--max-seconds", "0.5",
+                                  env={"FAKE_VIRTUAL_MS_STEP": "1", "FAKE_VIRTUAL_ALLOC_MS": "1000",
+                                       "FAKE_LOG": str(log)})
+        self.assertEqual(done.returncode, 3, done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual((header["complete"], rows), ("0", []))
+        self.assertNotIn("pattern allocation", done.stdout)            # no fill was started
+        self.assertFalse(log.exists())                                  # no read kernel was launched
+        calls = [line.split()[0] for line in trace]
+        self.assertEqual(calls.count("mem_alloc"), 3)                   # output, pattern memory, table
+        self.assertEqual(calls.count("mem_alloc"), calls.count("mem_free"))
+        # A deadline already passed before the allocation allocates no pattern memory at all.
+        done, trace = self.traced("--address-pattern", "P1", *self.SMALL_PATTERNS, "--max-seconds", "1e-9",
+                                  env={"FAKE_VIRTUAL_MS_STEP": "60"})
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertEqual([line for line in trace if line.startswith("mem_alloc")], ["mem_alloc 32768 0"])
+
+    def test_address_pattern_fill_that_ends_past_the_deadline_uploads_no_table(self):
+        args = ("--address-pattern", "P1", *self.SMALL_PATTERNS, "--reps", "1", "--max-seconds", "0.5")
+        copies = lambda trace: sum(line.startswith("copy_to_device") for line in trace)
+        done, trace = self.traced(*args, env={"FAKE_VIRTUAL_MS_STEP": "0"})
+        self.assertEqual((done.returncode, copies(trace)), (0, 1), done.stderr)
+        done, trace = self.traced(*args, env={"FAKE_VIRTUAL_MS_STEP": "1", "FAKE_VIRTUAL_FILL_MS": "1000"})
+        self.assertEqual((done.returncode, copies(trace)), (3, 0), done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual((header["complete"], rows), ("0", []))
+        self.assertIn("pattern allocation", done.stdout)                # the fill was started
 
     def test_one_allocation_and_one_context_serve_the_whole_sweep(self):
         done = self.run_tool("--max-span", "16M", "--loads", "65536", "--no-legacy")
@@ -366,6 +581,44 @@ class StrideSweepTests(unittest.TestCase):
         trace.unlink(missing_ok=True)
         done = self.run_tool(*args, env=dict(env or {}, FAKE_TRACE=str(trace)), **kwargs)
         return done, trace.read_text().splitlines()
+
+    def test_library_closes_once_after_device_cleanup(self):
+        wrapper = self.dir / "wrap-dlclose.c"
+        tool = self.dir / "cuda-stride-sweep-wrapped"
+        missing = self.dir / "libcuda-missing.so"
+        wrapper.write_text(r"""
+#undef dlclose
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+int trace_dlclose(void *handle)
+{
+    FILE *f = fopen(getenv("FAKE_TRACE"), "a");
+    if (!f)
+        abort();
+    fputs("dlclose\n", f);
+    fclose(f);
+    return dlclose(handle);
+}
+""")
+        subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Ddlclose=trace_dlclose",
+                        str(ROOT / "tools/cuda_stride_sweep.c"), str(wrapper), "-ldl", "-lm", "-o", str(tool)],
+                       check=True, timeout=60)
+        subprocess.run(["cc", "-shared", "-fPIC", "-DcuInit=missing_cuInit",
+                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(missing)],
+                       check=True, timeout=60)
+        cases = (
+            ("success", self.SMALL, {}, self.fake, 0, self.ACQUIRE + self.RELEASE),
+            ("fatal launch", self.SMALL, {"FAKE_FAIL_READ_AT": "3"}, self.fake, 1, self.ACQUIRE + self.RELEASE),
+            ("missing symbol", self.SMALL, {}, missing, 1, []),
+            ("CSV open", self.SMALL + ("--csv", str(self.dir / "missing-dir/out.csv")), {}, self.fake, 1, []),
+        )
+        for label, args, env, library, code, events in cases:
+            with self.subTest(label=label), mock.patch.object(self, "tool", tool), \
+                    mock.patch.object(self, "fake", library):
+                result, trace = self.traced(*args, env=env)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(trace, events + ["dlclose"])
 
     def test_successful_run_releases_in_the_same_order_as_before(self):
         done, trace = self.traced(*self.SMALL)
