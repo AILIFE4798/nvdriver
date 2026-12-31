@@ -4443,14 +4443,14 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		kms_retire_retained_sessions(dev->gpu_id, true);
 		/* Keep FE_PBCLIENT live while GSP-RM executes detach_pushbuf and RmFree
 		 * on display channels (prevents 0xffffff92 teardown RPC timeouts on TU102,
-		 * refs #2048), then save (SD-98) and stop it before pushbuffer DMA is freed. */
-		if (dev->disp_fe && dev->rm_disp_ready) {
+		 * refs #2048), then save (SD-98) and stop it before pushbuffer DMA is freed.
+		 * On EVO, 0x610010 points at instance memory that nvidia_rs keeps until the GPU goes. It
+		 * sets the pointer once, so the next session finds no ContextDMA without it. */
+		if (!kms_is_evo(dev) && dev->disp_fe && dev->rm_disp_ready) {
 			u32 cfg_before = readl(dev->disp_fe + 0x10010U);
 			u32 addr_before = readl(dev->disp_fe + 0x10014U);
 
-			/* EVO sets the pointer itself, to memory it allocates per bring-up. */
-			if (!kms_is_evo(dev))
-				kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before);
+			kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before);
 			writel(0U, dev->disp_fe + 0x10010U);
 			writel(0U, dev->disp_fe + 0x10014U);
 			/* Read back: the write is posted only once the
