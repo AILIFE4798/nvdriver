@@ -2017,7 +2017,14 @@ pub(crate) unsafe fn alloc_channel(
             Err(e) => return Some(e),
         };
 
-        let allocated = ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) != 0;
+        let allocated = match rd32_checked(pci, info.chnctl_reg) {
+            Ok(v) if v != u32::MAX => ((v >> 16) & 0x1f) != 0,
+            _ => {
+                // State unknown: program nothing. The channel was not touched, so nothing is kept.
+                slot.rt.unreserve_channel(ch_slot);
+                return Some(NV_ERR_GENERIC);
+            }
+        };
         if info.is_core && slot.rt.gop_core_in_place && !allocated {
             // The GOP's Core was freed since the display init, and its heads went off with it. Finish
             // the init the takeover left out; this Core connects like one of a cold GPU.
