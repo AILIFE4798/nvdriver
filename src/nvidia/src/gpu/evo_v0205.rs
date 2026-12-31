@@ -1951,7 +1951,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::gpu::display_outputs::BoardOutputs;
+    use crate::gpu::display_outputs::read_prom_dcb_board_info_checked_into;
     use nv_rs_abi::NvStatus;
 
     /// Real 128-byte EDID from EIZO S2431W attached to MSI GTX 980 Ti `DVI-I-1` (1920x1200@60Hz).
@@ -2099,10 +2099,21 @@ mod tests {
         const DCB_OFFSET: usize = 0x5075;
         let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
         rom[DCB_OFFSET..].copy_from_slice(SLICE);
+        // The fixture holds only the DCB; the checked reader finds it through the legacy ROM header.
+        rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x36..0x38].copy_from_slice(&(DCB_OFFSET as u16).to_le_bytes());
 
         let mut topo = PreGspDisplayTopology::empty();
-        topo.board.outputs =
-            BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        assert!(
+            read_prom_dcb_board_info_checked_into(&mut topo.board, |off| {
+                let mut word = [0u8; 4];
+                for (i, b) in word.iter_mut().enumerate() {
+                    *b = rom.get(off as usize + i).copied().unwrap_or(0);
+                }
+                Ok::<u32, ()>(u32::from_le_bytes(word))
+            }),
+            "valid GM200 DCB"
+        );
         topo.finalize_init(0x0000_0800, ArchFamily::Maxwell2, 4);
 
         // Physical mask excludes output 9 (WFD writeback), keeping outputs 0..=8 (0x1ff).
