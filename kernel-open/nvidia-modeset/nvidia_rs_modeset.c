@@ -10153,6 +10153,9 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		    evo_proto != NVDISP_SOR_PROTO_DUAL_TMDS &&
 		    mode->pixel_clock_khz > 165000U)
 			return -EINVAL;
+		/* HDMI needs SCDC scrambling above 340 MHz, which the EVO path does not set up. */
+		if (connector_type == NV_RS_KMS_CONN_HDMI && mode->pixel_clock_khz > 340000U)
+			return -EINVAL;
 		return 0;
 	}
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
@@ -10763,7 +10766,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		bool base_interlock = false;
 		int proto_rc, sv_rc, base_rc;
 
-		if (m->pixel_clock_khz < 20000U || m->pixel_clock_khz > 600000U)
+		if (m->pixel_clock_khz < 20000U || m->pixel_clock_khz > 600000U ||
+		    (commit->connector_type == NV_RS_KMS_CONN_HDMI && m->pixel_clock_khz > 340000U))
 			return -EINVAL;
 		proto_rc = kms_query_evo_tmds_proto(dev, commit->dpy_id,
 						    m->pixel_clock_khz, &sor_proto, &or_index);

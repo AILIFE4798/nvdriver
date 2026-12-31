@@ -634,8 +634,10 @@ unsafe fn quiesce_channel(
 /// display PLLs must not be re-tuned under a live head. Observed on GTX 1060 (GP106) as boot
 /// display: the full cold write set halts Core execution; the capability copies alone give a
 /// clean UPDATE and the modeset that follows works. SOR power-up moves to the supervisor-2 step
-/// on that path (`pascal_sor_power_up`).
-unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) {
+/// on that path (`pascal_sor_power_up`). Returns `false`, with the capabilities unset, when the
+/// hardware ones cannot be read.
+#[must_use]
+unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) -> bool {
     unsafe {
         let mut h = 0u32;
         if !gop_takeover {
@@ -651,7 +653,7 @@ unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) {
         }
         let sys_cap = rd32(pci, 0x612004);
         if sys_cap == 0 || sys_cap == u32::MAX {
-            return;
+            return false;
         }
         let mut s = 0u32;
         while s < 4 {
@@ -682,7 +684,7 @@ unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) {
             h += 1;
         }
         if gop_takeover {
-            return;
+            return true;
         }
         h = 0;
         while h < 4 {
@@ -755,6 +757,7 @@ unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) {
             wr32(pci, 0x6100c0 + h * 0x800, rd32(pci, 0x6100c0 + h * 0x800) | 0x40);
             h += 1;
         }
+        true
     }
 }
 
@@ -1319,8 +1322,8 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
         // Populate EVO DSI software capability registers (`0x6101a0` SYS_CAP: bits `[3:0]` heads,
         // bits `[11:8]` SORs; `0x6101b4..bc` HEAD_CAP from HW `0x616104..0c`; and `0x6301c4`
         // SOR_CAP per `_nv035466rm` / `_nv057085rm`) if cleared (e.g., after a PDISP reset).
-        if rt.pascal {
-            init_pascal_sw_caps(pci, gop_takeover);
+        if rt.pascal && !init_pascal_sw_caps(pci, gop_takeover) {
+            return;
         }
         let cur_sys_cap = rd32(pci, 0x6101a0);
         if !rt.pascal
@@ -2028,8 +2031,12 @@ pub(crate) unsafe fn alloc_channel(
         if info.is_core && slot.rt.gop_core_in_place && !allocated {
             // The GOP's Core was freed since the display init, and its heads went off with it. Finish
             // the init the takeover left out; this Core connects like one of a cold GPU.
+            if !init_pascal_sw_caps(pci, false) {
+                // The takeover stays recorded, so the next Core allocation tries again.
+                slot.rt.unreserve_channel(ch_slot);
+                return Some(NV_ERR_GENERIC);
+            }
             slot.end_gop_takeover();
-            init_pascal_sw_caps(pci, false);
         }
         // A GOP-armed Core (Pascal takeover) is connected in place, not torn down first.
         let gop_takeover = slot.rt.gop_core_in_place;
