@@ -5830,42 +5830,33 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 #endif
 #endif
 
-/* Physical EVO (pre-C370) primary plane: what the 987D base channel can scan out. */
+/* Physical EVO (pre-C370) primary plane: what the 987D base channel can scan out. nv_rs_plane_atomic_check() checks
+ * the pitch. */
 static int nv_rs_evo_primary_atomic_check(struct drm_plane *plane,
 					  struct drm_plane_state *new_state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
 
 	if (nv_dev->has_physical_connectors && nv_rs_is_evo(nv_dev)) {
-		struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
-		u64 mod = nv_fb->has_modifier ?
-			  new_state->fb->modifier : DRM_FORMAT_MOD_INVALID;
-		u32 pitch = new_state->fb->pitches[0];
-		bool is_bl;
+		struct nv_rs_gem_object *nv_gem = to_nv_fb(new_state->fb)->nv_gem;
+		struct nv_rs_kms_device *kms;
+		bool has_ctxdma;
+		int idx;
 
 		/* Physical EVO primary scanout requires a KMS memory object with a bound
 		 * ContextDMA and 256-byte-aligned offset (`fb_offset >> 8` hardware field). */
-		if (!nv_fb->nv_gem || nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF ||
-		    !nv_fb->nv_gem->kms_mem ||
-		    nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U)
+		if (!nv_gem || nv_gem->kind == NV_RS_GEM_DMABUF)
+			return -EINVAL;
+		/* A commit can get here after the GPU's removal let go of the modeset locks. */
+		kms = nv_rs_kms_enter(nv_dev, &idx);
+		has_ctxdma = kms && nv_gem->kms_mem && nv_gem->kms_mem->rm_ctxdma_handle != 0U;
+		nv_rs_kms_exit(idx);
+		if (!has_ctxdma)
 			return -EINVAL;
 		if ((new_state->fb->offsets[0] & 0xffU) != 0U)
 			return -EINVAL;
 		if (new_state->src_x != 0U || new_state->src_y != 0U)
 			return -EINVAL;
-
-		is_bl = (mod == 0ULL) ? false :
-			(((mod >> 56) == 0x03ULL) ?
-			 ((mod & 0x10ULL) != 0ULL) :
-			 (nv_fb->nv_gem->kms_mem->block_linear != 0));
-
-		if (is_bl) {
-			if (pitch < 64U || (pitch & 0x3fU) != 0U || (pitch >> 6) > 0x1fffU)
-				return -EINVAL;
-		} else {
-			if (pitch < 256U || (pitch & 0xffU) != 0U || (pitch >> 8) > 0x1fffU)
-				return -EINVAL;
-		}
 	}
 	return 0;
 }

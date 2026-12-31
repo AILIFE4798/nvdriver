@@ -240,12 +240,8 @@ impl PreGspDisplayTopology {
     /// display identity in `head_pending_detach_dpy` / `pending_detach_mask` so `GET_ACTIVE`
     /// agrees with KMS, `DFP_ASSIGN_SOR` keeps the head's SOR reserved against reuse, and
     /// a subsequent confirmed detach releases that SOR cleanly.
-    pub fn clear_head_active_keep_sor(&mut self, head: u32) {
-        self.clear_head_active_keep_attempted_sor(head, 0);
-    }
-
-    /// `clear_head_active_keep_sor` for an enable that failed after its update was submitted:
-    /// the head's active display, the attempted one and any display already pending detach on it
+    ///
+    /// For an enable that failed after its update was submitted: the head's active display, the attempted one and any display already pending detach on it
     /// all stay pending detach (OR-ed), so every SOR the head may still have armed stays reserved
     /// until a confirmed detach releases them together (`attempted_dpy` 0: nothing to add).
     pub fn clear_head_active_keep_attempted_sor(&mut self, head: u32, attempted_dpy: u32) {
@@ -1595,14 +1591,14 @@ impl EvoRuntimeState {
 
     /// Computes hash slot and 8-byte entry to bind `h_ctxdma` to `h_channel` (using hardware
     /// `client_id = 1`, matching `NV_PDISP_CLIENT_ID` programmed during channel allocation).
-    /// Returns `(bucket, prev_slot, hash_offset_bytes, entry)`.
+    /// Returns `(bucket, hash_offset_bytes, entry)`.
     pub fn bind_ctxdma(
         &mut self,
         h_client: u32,
         h_channel: u32,
         h_ctxdma: u32,
         hw_client_id: u32,
-    ) -> Result<(usize, EvoHashSlot, u64, [u32; 2]), u32> {
+    ) -> Result<(usize, u64, [u32; 2]), u32> {
         let ch = self
             .find_channel(h_client, h_channel)
             .ok_or(NV_ERR_INVALID_ARGUMENT)?;
@@ -1634,7 +1630,6 @@ impl EvoRuntimeState {
         let Some(bucket) = chosen.or(first_free) else {
             return Err(NV_ERR_INSUFFICIENT_RESOURCES);
         };
-        let prev = self.hash_slots[bucket];
         self.hash_slots[bucket] = EvoHashSlot {
             in_use: true,
             chn_num: chn_u8,
@@ -1643,13 +1638,7 @@ impl EvoRuntimeState {
         };
         // `_nv037460rm` shifts 16-byte unit index right by 1 (32-byte units) for `_nv037470rm`.
         let entry = evo_hash_entry(h_ctxdma, hw_client_id, ch.chn_num, ctx.inst_16b_idx >> 1);
-        Ok((bucket, prev, (bucket as u64) * 8, entry))
-    }
-
-    pub fn rollback_hash_slot(&mut self, bucket: usize, prev: EvoHashSlot) {
-        if bucket < EVO_HASH_ENTRIES {
-            self.hash_slots[bucket] = prev;
-        }
+        Ok((bucket, (bucket as u64) * 8, entry))
     }
 
     pub fn has_any_channel(&self) -> bool {
@@ -1782,9 +1771,15 @@ impl EvoRuntimeState {
 
     /// Removes any memory/ctxdma/channel matching `(h_client, h_object)` once all hardware
     /// hash references have been cleared; keeps any ContextDMA descriptor or channel slot
-    /// reserved while hash references still point to it.
-    pub fn release_object_handles_if_unreferenced(&mut self, h_client: u32, h_object: u32) -> bool {
+    /// reserved while hash references still point to it. Returns `(owned, retained)`: whether a
+    /// record matched, and whether one had to be kept.
+    pub fn release_object_handles_if_unreferenced(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+    ) -> (bool, bool) {
         let mut owned = false;
+        let mut retained = false;
         let mut i = 0;
         while i < EVO_MAX_CHANNELS {
             if self.channels[i].in_use
@@ -1794,6 +1789,8 @@ impl EvoRuntimeState {
                 owned = true;
                 if !self.has_hash_refs_for_channel(h_client, self.channels[i].chn_num as u8) {
                     self.channels[i].in_use = false;
+                } else {
+                    retained = true;
                 }
             }
             i += 1;
@@ -1807,6 +1804,8 @@ impl EvoRuntimeState {
                 owned = true;
                 if !self.has_hash_refs_for_ctxdma(h_client, h_object) {
                     self.ctxdmas[i].in_use = false;
+                } else {
+                    retained = true;
                 }
             }
             i += 1;
@@ -1820,11 +1819,13 @@ impl EvoRuntimeState {
                 owned = true;
                 if !self.has_ctxdma_refs_for_mem(h_client, h_object) {
                     self.mems[i].in_use = false;
+                } else {
+                    retained = true;
                 }
             }
             i += 1;
         }
-        owned
+        (owned, retained)
     }
 }
 
@@ -2331,7 +2332,7 @@ mod tests {
         topo.set_head_active(1, 0, false);
         assert_eq!(topo.sor_assign[2], 0);
 
-        // Failed in-place enable (`clear_head_active_keep_sor`) clears GET_ACTIVE / active_mask
+        // Failed in-place enable (`clear_head_active_keep_attempted_sor`) clears GET_ACTIVE / active_mask
         // while keeping SOR 2 reserved against reuse by output 5 until confirmed detach clears it.
         let mut assign_out3_retry = [0u8; 80];
         idx::put_u32(&mut assign_out3_retry, 4, out3);
@@ -2346,7 +2347,7 @@ mod tests {
         );
         assert_eq!(topo.sor_assign[2], out3);
         topo.set_head_active(0, out3, true);
-        topo.clear_head_active_keep_sor(0);
+        topo.clear_head_active_keep_attempted_sor(0, 0);
         assert_eq!(topo.active_head_mask, 0);
         assert_eq!(topo.active_mask, 0);
         assert_eq!(topo.pending_detach_mask, out3);
@@ -2638,11 +2639,11 @@ mod tests {
             .reserve_channel(2, 0xc1d0_0020, 0x927c, 0, base0_info)
             .is_ok());
 
-        let (b1, _pb1, h_off1, h_ent1) = rt.bind_ctxdma(1, 0xc1d0_0010, 0xc1d2_0001, 1).unwrap();
+        let (b1, h_off1, h_ent1) = rt.bind_ctxdma(1, 0xc1d0_0010, 0xc1d2_0001, 1).unwrap();
         assert_eq!(h_ent1[0], 0xc1d2_0001);
         assert_eq!(h_ent1[1], 1 | (0x80 << 14));
         assert_eq!(h_off1, u64::from(evo_hash_index(0xc1d2_0001, 1, 0)) * 8);
-        let (b2, _pb2, h_off2, _h_ent2) = rt.bind_ctxdma(2, 0xc1d0_0020, 0xc1d2_0001, 1).unwrap();
+        let (b2, h_off2, _h_ent2) = rt.bind_ctxdma(2, 0xc1d0_0020, 0xc1d2_0001, 1).unwrap();
 
         // Freeing client 1's ContextDMA keeps its descriptor slot reserved while its hash bucket
         // is still uncleared, and releases it immediately once clear_hash_bucket confirms zeroing.
@@ -2650,14 +2651,30 @@ mod tests {
         let (cnt, _) = rt.find_hash_buckets(1, Some(0xc1d2_0001), None, 0, &mut found);
         assert_eq!(cnt, 1);
         assert_eq!(found[0], (b1, h_off1));
-        assert!(rt.release_object_handles_if_unreferenced(1, 0xc1d2_0001));
+        assert_eq!(
+            rt.release_object_handles_if_unreferenced(1, 0xc1d2_0001),
+            (true, true)
+        );
         assert!(rt.ctxdmas[_s1].in_use); // still reserved while hash bucket b1 is uncleared
         assert!(rt.hash_slots[b1].in_use);
         rt.clear_hash_bucket(b1);
         assert!(!rt.hash_slots[b1].in_use);
-        assert!(rt.release_object_handles_if_unreferenced(1, 0xc1d2_0001));
+        assert_eq!(
+            rt.release_object_handles_if_unreferenced(1, 0xc1d2_0001),
+            (true, false)
+        );
         assert!(!rt.ctxdmas[_s1].in_use); // released once hash clear confirmed
         assert!(rt.hash_slots[b2].in_use);
+
+        // Client 2's ContextDMA still points at its memory, so that memory is kept; client 1's is not.
+        assert_eq!(
+            rt.release_object_handles_if_unreferenced(2, 0xc1d1_0001),
+            (true, true)
+        );
+        assert_eq!(
+            rt.release_object_handles_if_unreferenced(1, 0xc1d1_0001),
+            (true, false)
+        );
 
         // Freeing client 2's channel keeps its channel reservation active while b2 is uncleared,
         // and releases it once b2 is confirmed cleared.
@@ -2665,14 +2682,20 @@ mod tests {
         let (cnt2, _) = rt.find_hash_buckets(2, None, Some(ch2_num), 0, &mut found);
         assert_eq!(cnt2, 1);
         assert_eq!(found[0], (b2, h_off2));
-        assert!(rt.release_object_handles_if_unreferenced(2, 0xc1d0_0020));
+        assert_eq!(
+            rt.release_object_handles_if_unreferenced(2, 0xc1d0_0020),
+            (true, true)
+        );
         assert_eq!(
             rt.reserve_channel(1, 0xc1d0_0098, 0x927c, 0, base0_info),
             Err(NvStatus::STATE_IN_USE.0)
         );
         rt.clear_hash_bucket(b2);
         assert!(!rt.hash_slots[b2].in_use);
-        assert!(rt.release_object_handles_if_unreferenced(2, 0xc1d0_0020));
+        assert_eq!(
+            rt.release_object_handles_if_unreferenced(2, 0xc1d0_0020),
+            (true, false)
+        );
         assert!(rt
             .reserve_channel(1, 0xc1d0_0098, 0x927c, 0, base0_info)
             .is_ok());
@@ -2717,13 +2740,13 @@ mod tests {
             .expect("colliding handle");
         let _ = rt.alloc_ctxdma(1, h1, 0x2001, 0, 0xffff).unwrap();
         let _ = rt.alloc_ctxdma(1, h2, 0x2001, 0, 0xffff).unwrap();
-        let (b1, _, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h1, 1).unwrap();
-        let (b2, _, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h2, 1).unwrap();
+        let (b1, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h1, 1).unwrap();
+        let (b2, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h2, 1).unwrap();
         assert_eq!(b1, b_start as usize);
         assert_eq!(b2, (b1 + 1) & (EVO_HASH_ENTRIES - 1));
         // Free first bucket creating a hole, then rebind `h2`: must update `b2`, not duplicate into `b1`.
         rt.clear_hash_bucket(b1);
-        let (b2_rebound, _, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h2, 1).unwrap();
+        let (b2_rebound, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h2, 1).unwrap();
         assert_eq!(b2_rebound, b2);
         assert!(!rt.hash_slots[b1].in_use);
         assert!(rt.hash_slots[b2].in_use);

@@ -904,7 +904,98 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *d,
 """
 
 
+EVO_PREFIX = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+struct nv_rs_kms_memory {
+    u64 size;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks;
+    u8 block_linear, has_surface_params;
+};
+struct nv_rs_kms_device { struct { u8 sector_layout, page_kind_generation, generic_page_kind; } caps; };
+struct nv_rs_kms_head_commit {
+    struct nv_rs_kms_memory *primary_mem;
+    u64 fb_modifier;
+    u32 fb_width, fb_height, fb_pitch, fb_offset;
+};
+#include "nv_rs_surface_valid.h"
+"""
+
+# EVO HEAD_SET_STORAGE comes from the layout the framebuffer was validated with.
+EVO_STORAGE_MAIN = r"""
+int main(void)
+{
+    struct nv_rs_kms_device *dev = calloc(1, sizeof(*dev));
+    struct nv_rs_kms_memory mem = { 0 };
+    struct nv_rs_kms_head_commit c = { 0 };
+    struct nv_rs_surface_resolved surf;
+
+    assert(dev);
+    dev->caps.sector_layout = 1U;
+    dev->caps.generic_page_kind = 0xfeU;
+    c.primary_mem = &mem;
+    c.fb_width = 1920U;
+    c.fb_height = 1080U;
+    c.fb_pitch = 8192U;
+    c.fb_modifier = NV_RS_DRM_MOD_INVALID;
+    mem.size = 8192ULL * 1080ULL;
+
+    /* An imported surface: its own block height and pitch count, not the framebuffer's. */
+    mem.block_linear = 1U;
+    mem.has_surface_params = 1U;
+    mem.surface_layout = NV_RS_SURFACE_LAYOUT_BLOCK_LINEAR;
+    mem.log2_gobs_per_block_y = 2U;
+    mem.pitch_in_blocks = 120U;
+    assert(evo_resolve_surface(dev, &c, &surf));
+    assert(evo_head_storage(&surf) == ((120U << 8) | 2U));
+
+    /* Block-linear memory of this driver: 16 GOBs high. */
+    mem.has_surface_params = 0U;
+    assert(evo_resolve_surface(dev, &c, &surf));
+    assert(evo_head_storage(&surf) == ((128U << 8) | 4U));
+
+    /* A modifier decides on its own. */
+    c.fb_modifier = nv_rs_surface_encode_bl_mod(0U, 1U, 0U, 0xfeU, 3U);
+    assert(evo_resolve_surface(dev, &c, &surf));
+    assert(evo_head_storage(&surf) == ((128U << 8) | 3U));
+    c.fb_modifier = NV_RS_DRM_MOD_LINEAR;
+    assert(evo_resolve_surface(dev, &c, &surf));
+    assert(evo_head_storage(&surf) == (0x01000000U | (32U << 8)));
+
+    c.fb_pitch = 7680U + 64U; /* linear rows are 256-byte aligned */
+    assert(!evo_resolve_surface(dev, &c, &surf));
+    c.fb_pitch = 8192U;
+    mem.size--; /* the last row does not fit */
+    assert(!evo_resolve_surface(dev, &c, &surf));
+    free(dev);
+    return 0;
+}
+"""
+
+
 class TestModesetWinSurfaceValidation(unittest.TestCase):
+    def test_evo_storage_follows_the_resolved_layout(self) -> None:
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        compile_and_run_c(
+            self,
+            "test_evo_storage",
+            "\n".join(
+                [
+                    EVO_PREFIX,
+                    extract_function(source, "static bool evo_resolve_surface("),
+                    extract_function(source, "static u32 evo_head_storage("),
+                    EVO_STORAGE_MAIN,
+                ]
+            ),
+        )
+
     def test_compiled_window_surface_validation_all_generations(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         defines = extract_block(

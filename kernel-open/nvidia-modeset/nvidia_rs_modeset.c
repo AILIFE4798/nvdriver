@@ -10385,36 +10385,36 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
-static bool evo_commit_is_block_linear(const struct nv_rs_kms_head_commit *commit)
+/* The layout the framebuffer was validated with (nv_rs_drm_resolve_fb_layout), so that every EVO path programs the
+ * block height and pitch of an imported surface. */
+static bool evo_resolve_surface(const struct nv_rs_kms_device *dev,
+				const struct nv_rs_kms_head_commit *commit,
+				struct nv_rs_surface_resolved *surf)
 {
-	return (commit->fb_modifier == 0ULL) ? false :
-	       (((commit->fb_modifier >> 56) == 0x03ULL) ?
-		((commit->fb_modifier & 0x10ULL) != 0ULL) :
-		(commit->primary_mem ? (commit->primary_mem->block_linear != 0) : false));
-}
+	struct nv_rs_surface_backing_meta meta = { 0 };
 
-static bool evo_pitch_valid(bool is_bl, u32 pitch)
-{
-	if (is_bl)
-		return pitch >= 64U && (pitch & 0x3fU) == 0U && (pitch >> 6) <= 0x1fffU;
-	return pitch >= 256U && (pitch & 0xffU) == 0U && (pitch >> 8) <= 0x1fffU;
+	nv_rs_surface_fill_backing_meta(commit->primary_mem, &meta);
+	return nv_rs_surface_resolve_layout(commit->fb_modifier, 0U,
+					    commit->fb_width, commit->fb_height,
+					    commit->fb_pitch,
+					    dev->caps.sector_layout,
+					    dev->caps.page_kind_generation,
+					    dev->caps.generic_page_kind,
+					    &meta, surf) &&
+	       nv_rs_surface_pitch_valid_for_layer(surf->is_block_linear, surf->pitch_bytes, 0ULL) &&
+	       nv_rs_surface_extent_fits(commit->fb_height, surf->pitch_bytes,
+					 (u64)commit->fb_offset, commit->primary_mem->size);
 }
 
 /* Encodes NV957D_HEAD_SET_STORAGE (0x46c) per 580.178.04 _nv000297kms + _nv002823kms:
  * - PITCH:       bit 24 = 1, bits [20:8] = (pitch_bytes >> 8) & 0x1fff
  * - BLOCKLINEAR: bit 24 = 0, bits [20:8] = (pitch_bytes >> 6) & 0x1fff (64B GOB columns),
  *                bits [3:0] = log2_gobs_per_block_y & 0xf */
-static u32 evo_head_storage(const struct nv_rs_kms_head_commit *commit)
+static u32 evo_head_storage(const struct nv_rs_surface_resolved *surf)
 {
-	if (evo_commit_is_block_linear(commit)) {
-		u32 log2_gobs = 4U;
-		u32 blocks = (commit->fb_pitch >> 6) & 0x1fffU;
-
-		if ((commit->fb_modifier >> 56) == 0x03ULL)
-			log2_gobs = (u32)(commit->fb_modifier & 0xfULL);
-		return (blocks << 8) | (log2_gobs & 0xfU);
-	}
-	return 0x01000000U | (((commit->fb_pitch >> 8) & 0x1fffU) << 8);
+	if (surf->is_block_linear)
+		return ((surf->hw_pitch_units & 0x1fffU) << 8) | (surf->log2_gobs_y & 0xfU);
+	return 0x01000000U | (((surf->pitch_bytes >> 8) & 0x1fffU) << 8);
 }
 
 /* Verifies the board-wired EVO output resource is a TMDS SOR and selects single vs dual link.
@@ -10466,7 +10466,8 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 #define EVO987_BASE_FLIP_PACKETS 33U
 
 static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
-			    const struct nv_rs_kms_head_commit *commit, bool interlock_core)
+			    const struct nv_rs_kms_head_commit *commit, u32 storage,
+			    bool interlock_core)
 {
 	void __iomem *ctrl;
 	struct nv_rs_modeset_dma_buf *pb;
@@ -10513,7 +10514,7 @@ static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
 			h = mt->vdisplay;
 		nvdisp_pb_push1(pb, put, 0x408U, ((h & 0x7fffU) << 16) | (w & 0x7fffU));
 	}
-	nvdisp_pb_push1(pb, put, 0x40cU, evo_head_storage(commit));
+	nvdisp_pb_push1(pb, put, 0x40cU, storage);
 	nvdisp_pb_push1(pb, put, 0x410U, params);
 	/* UPDATE: INTERLOCK_WITH_CORE (0x1) for a modeset, so the new surface latches together
 	 * with the Core UPDATE that carries this head's base interlock bit (stock order). */
@@ -10588,6 +10589,7 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	u32 head = commit->head, gop_head = 4U, sor = 4U, hw_fmt = 0U, i;
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
 	struct nv_rs_kms_mode_timings tm;
+	struct nv_rs_surface_resolved layout;
 	u32 surf[5];
 	int sv_rc;
 
@@ -10628,7 +10630,8 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0 ||
 	    commit->fb_width < tm.hdisplay || commit->fb_height < tm.vdisplay ||
 	    (commit->fb_offset & 0xffULL) != 0ULL ||
-	    !evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt))
+	    !evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt) ||
+	    !evo_resolve_surface(dev, commit, &layout))
 		return -EINVAL;
 
 	if (!hs->gop_surface_saved) {
@@ -10642,7 +10645,7 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	}
 	surf[0] = (u32)(commit->fb_offset >> 8);
 	surf[1] = ((tm.vdisplay & 0x7fffU) << 16) | (tm.hdisplay & 0x7fffU);
-	surf[2] = evo_head_storage(commit);
+	surf[2] = evo_head_storage(&layout);
 	surf[3] = hw_fmt;
 	surf[4] = commit->primary_mem->rm_ctxdma_handle;
 	if (surf[1] != hs->gop_surface[1] || surf[2] != hs->gop_surface[2] ||
@@ -10690,6 +10693,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	void __iomem *core_ctrl = dev->disp_bar0;
 	struct nv_rs_kms_head_state *hs;
 	bool needs_modeset, will_flip;
+	u32 storage = 0U;
 
 	if (!dev->has_physical_connectors)
 		return 0;
@@ -10732,14 +10736,16 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		    commit->fb_width > 0 && commit->fb_height > 0;
 
 	if (will_flip) {
+		struct nv_rs_surface_resolved layout;
 		u32 hw_fmt = 0;
 
 		if ((commit->fb_offset & 0xffULL) != 0ULL)
 			return -EINVAL;
 		if (!evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt))
 			return -EINVAL;
-		if (!evo_pitch_valid(evo_commit_is_block_linear(commit), commit->fb_pitch))
+		if (!evo_resolve_surface(dev, commit, &layout))
 			return -EINVAL;
+		storage = evo_head_storage(&layout);
 	}
 
 	if (needs_modeset) {
@@ -10795,7 +10801,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			/* The base channel carries the primary surface on NV987D: without it the
 			 * modeset would light the head with the old (or no) surface. It fails
 			 * before pushing anything, so nothing is queued on the Core yet. */
-			base_rc = evo987_base_flip(dev, head, commit, true);
+			base_rc = evo987_base_flip(dev, head, commit, storage, true);
 			if (base_rc != 0)
 				return base_rc;
 			base_interlock = true;
@@ -10841,7 +10847,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 
 				flip_wh = ((min(commit->fb_height, m->vdisplay) & 0x7fffU) << 16) |
 					  (min(commit->fb_width, m->hdisplay) & 0x7fffU);
-				flip_storage = evo_head_storage(commit);
+				flip_storage = storage;
 				(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
 				P987(hbase + 0x460U, (u32)(commit->fb_offset >> 8));
 				P987(hbase + 0x468U, flip_wh);
@@ -10901,7 +10907,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 
 			flip_wh = ((commit->fb_height & 0x7fffU) << 16) |
 				  (commit->fb_width & 0x7fffU);
-			flip_storage = evo_head_storage(commit);
+			flip_storage = storage;
 			(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
 
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U,
@@ -10966,7 +10972,6 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	if (will_flip) {
 		u32 wh = ((commit->fb_height & 0x7fffU) << 16) |
 			 (commit->fb_width & 0x7fffU);
-		u32 storage = evo_head_storage(commit);
 		u32 params = 0U;
 		bool iso_geom_changed = (wh != hs->hw_evo_wh) ||
 					(storage != hs->hw_evo_storage) ||
@@ -10978,7 +10983,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		 * new surface is larger than the current raster (Xorg grows its screen pixmap by
 		 * flipping before the modeset). */
 		if (dev->caps.core_channel_class == 0x987dU) {
-			int brc = evo987_base_flip(dev, head, commit, false);
+			int brc = evo987_base_flip(dev, head, commit, storage, false);
 
 			if (brc != 0)
 				return brc;

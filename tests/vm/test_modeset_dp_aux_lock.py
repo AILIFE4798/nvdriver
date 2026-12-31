@@ -245,7 +245,7 @@ class DpAuxLockTests(unittest.TestCase):
         unregister = close.index("nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot)")
         cancel = close.index("cancel_work_sync(&dev->hotplug_work)")
         self.assertLess(unregister, cancel)
-        self.assertLess(cancel, close.index("kms_free_memory_entry("))
+        self.assertLess(cancel, close.index("kms_free_device_mem_list("))
 
 
 if __name__ == "__main__":

@@ -107,6 +107,13 @@ impl EvoGpuSlot {
             || self.quiesce_pending
             || !self.pci.is_null()
     }
+
+    /// Drops the GOP takeover: the GPU's heads, SORs and outputs are ordinary ones from here on.
+    fn end_gop_takeover(&mut self) {
+        self.rt.set_gop_takeover(None);
+        self.topo.gop_dp_mask = 0;
+        self.topo.gop_sor_mask = 0;
+    }
 }
 
 #[inline(never)]
@@ -1262,6 +1269,11 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
             wr32(pci, REG_PDISP_SOR0_PLL3, saved_pll3);
             wr32(pci, REG_PDISP_SOR0_LANE_SEQ_CTL, saved_lane_seq & !0x8000_0000);
         }
+        if !channels_deallocated(pci, !gop_takeover) {
+            // A channel that still runs reads its context DMAs from the instance memory replaced below. As
+            // above, `instmem_phys` stays 0 and the slot stays inactive; the next init tries again.
+            return;
+        }
 
         // Program EVO class register `NV_PDISP_CLASS` (`0x61000c`, `_nv024775rm`) from
         // `NV_PDISP_CLASSES(0)` (`0x610000`, e.g. `0x9570` on GM200) and clear VBIOS bit
@@ -1424,6 +1436,27 @@ unsafe fn clear_evo_disp_objects(gpu_id: u32) {
             }
             o += 1;
         }
+    }
+}
+
+/// Whether the Base and Cursor channels, and the Core with `with_core`, all read back `DEALLOC`. Only the
+/// status field counts for a Cursor: GP10x keeps CHNCTL bit 7 set (`quiesce_channel`).
+#[inline(never)]
+unsafe fn channels_deallocated(pci: *mut c_void, with_core: bool) -> bool {
+    unsafe {
+        let idle = |reg: u32, busy: u32| {
+            rd32_checked(pci, reg).is_ok_and(|v| v != u32::MAX && (v & busy) == 0)
+        };
+        let mut h = 0u32;
+        while h < 4 {
+            if !idle(REG_PDISP_CHNCTL_BASE0 + h * 0x10, 0x001f_0000)
+                || !idle(REG_PDISP_CHNCTL_CURS0 + h * 0x10, 0x0003_0000)
+            {
+                return false;
+            }
+            h += 1;
+        }
+        !with_core || idle(REG_PDISP_CHNCTL_CORE, 0x001f_0000)
     }
 }
 
@@ -1890,9 +1923,10 @@ pub(crate) unsafe fn bind_ctxdma(
             .rt
             .bind_ctxdma(h_client, h_channel, h_ctxdma, EVO_HW_CLIENT_ID)
         {
-            Ok((bucket, prev, hash_off, entry)) => {
+            Ok((_, hash_off, entry)) => {
                 if let Err(e) = pramin_write_words(pci, slot.rt.instmem_phys + hash_off, &entry) {
-                    slot.rt.rollback_hash_slot(bucket, prev);
+                    // The entry may have been written: its bucket stays taken until a free of the
+                    // ContextDMA or the channel clears it, or a new bind rewrites it.
                     Some(e)
                 } else {
                     Some(0)
@@ -1983,13 +2017,24 @@ pub(crate) unsafe fn alloc_channel(
             Err(e) => return Some(e),
         };
 
+        let allocated = ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) != 0;
+        if info.is_core && slot.rt.gop_core_in_place && !allocated {
+            // The GOP's Core was freed since the display init, and its heads went off with it. Finish
+            // the init the takeover left out; this Core connects like one of a cold GPU.
+            slot.end_gop_takeover();
+            init_pascal_sw_caps(pci, false);
+        }
         // A GOP-armed Core (Pascal takeover) is connected in place, not torn down first.
-        let in_place = info.is_core && slot.rt.gop_core_in_place;
-        // First disable channel cleanly using TRASH_AND_ABORT if not already DEALLOC (0).
         let gop_takeover = slot.rt.gop_core_in_place;
-        if !in_place && ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) != 0 {
+        let in_place = info.is_core && gop_takeover;
+        // First disable channel cleanly using TRASH_AND_ABORT if not already DEALLOC (0).
+        if !in_place && allocated {
             let (reg, chn) = (info.chnctl_reg, info.chn_num);
-            quiesce_channel(pci, reg, chn, info.is_core, info.is_dma, gop_takeover);
+            if !quiesce_channel(pci, reg, chn, info.is_core, info.is_dma, gop_takeover) {
+                // It may still fetch from its old push buffer: leave PBBASE alone, and keep
+                // `chn_num` reserved until a free confirms DEALLOC.
+                return Some(nv_rs_core::rmapi::status::TIMEOUT.0);
+            }
         }
 
         let mut ready = false;
@@ -2190,9 +2235,12 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
                     }
                     b += 1;
                 }
-                if slot.rt.release_object_handles_if_unreferenced(h_client, h_object) {
-                    owned = true;
-                }
+                let (found, retained) =
+                    slot.rt.release_object_handles_if_unreferenced(h_client, h_object);
+                owned |= found;
+                // A record kept for a hash entry or a ContextDMA: the hardware can still reach the
+                // object, so RM must not release what backs it.
+                failed |= retained;
             }
             s_idx += 1;
         }
@@ -3082,17 +3130,17 @@ pub(crate) unsafe fn service_supervisor(
             }
         }
         if rc == 0 {
-            if let Some(err) = sv2_err {
-                if enable_mode == 1 {
-                    slot.topo.clear_head_active_keep_sor(head);
-                }
-                return err;
-            }
+            rc = sv2_err.unwrap_or(0);
+        }
+        if rc == 0 {
             if enable_mode == 1 {
                 slot.topo.set_head_active(head, target_dpy, true);
             } else if enable_mode == 2 {
                 slot.topo.set_head_active(head, 0, false);
             }
+        } else if enable_mode == 1 {
+            // As on Pascal: the update was submitted, so the attempted display keeps its SOR.
+            slot.topo.clear_head_active_keep_attempted_sor(head, target_dpy);
         }
         rc
     }
@@ -3222,6 +3270,15 @@ mod gop_takeover_tests {
             // A GPU without a display slot has no takeover either.
             assert_eq!(pascal_gop_heads(0x6ff), 0);
             assert_eq!(pascal_gop_fb_reserve(0x6ff), 0);
+
+            // Neither does the boot display once its GOP Core is freed and allocated again.
+            let boot = slot_for_gpu_mut(BOOT_GPU).expect("boot slot");
+            (boot.topo.gop_dp_mask, boot.topo.gop_sor_mask) = (1 << 3, 0x4);
+            boot.end_gop_takeover();
+            assert!(!boot.rt.gop_core_in_place);
+            assert_eq!((boot.topo.gop_dp_mask, boot.topo.gop_sor_mask), (0, 0));
+            assert_eq!(pascal_gop_heads(BOOT_GPU) | pascal_gop_dpys(BOOT_GPU), 0);
+            boot.rt.set_gop_takeover(Some(armed()));
 
             // Retiring the boot display's slot drops its record; nothing is left behind.
             unregister_pre_gsp_display(BOOT_GPU);

@@ -1238,6 +1238,15 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
                 ptr::read_unaligned(alloc_parms.add(1)),
             )
         };
+        // A channel class or instance `evo_display` cannot drive (the Overlay channels) is refused, not
+        // handed out as an object with no hardware behind it.
+        #[cfg(not(nv_rs_edu_guest))]
+        if target_is_evo
+            && nv_rs_core::gpu::display::display_channels::DispChannelClass::from_rm_class(h_class).is_ok()
+            && nv_rs_core::gpu::evo_v0205::evo_channel_info(h_class, instance).is_none()
+        {
+            return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_NOT_SUPPORTED);
+        }
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
             Ok(_) => {
                 #[cfg(not(nv_rs_edu_guest))]
