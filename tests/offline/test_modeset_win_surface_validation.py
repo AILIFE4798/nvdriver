@@ -983,7 +983,76 @@ int main(void)
 """
 
 
+EVO_TMDS_PREFIX = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define NV_KMS_H_DISP_COMMON 1U
+#define NV0073_CMD_SPECIFIC_OR_GET_INFO 2U
+#define NVDISP_SOR_PROTO_SINGLE_TMDS_A 1U
+#define NVDISP_SOR_PROTO_SINGLE_TMDS_B 2U
+#define NVDISP_SOR_PROTO_DUAL_TMDS 5U
+enum { NV_RS_KMS_CONN_DP = 1, NV_RS_KMS_CONN_HDMI, NV_RS_KMS_CONN_DVI };
+struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
+static u32 or_info[3];
+static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size)
+{
+    (void)client; (void)object; (void)cmd; (void)size;
+    memcpy((u8 *)params + 0x08, or_info, sizeof(or_info));
+    return 0;
+}
+"""
+
+EVO_TMDS_MAIN = r"""
+/* The protocol for `khz` on `core`, or 0 when the mode is refused. */
+static u32 link(u32 core, u32 conn, u32 board_proto, u32 khz)
+{
+    struct nv_rs_kms_device dev = { .h_client = 1, .caps = { core } };
+    u32 proto = 0, or_index = 0;
+
+    or_info[0] = 1; or_info[1] = 2; or_info[2] = board_proto;
+    assert(kms_query_evo_tmds_proto(&dev, 0x100, khz, &proto, &or_index) == 0 && or_index == 1);
+    return kms_evo_tmds_rate_ok(conn, proto, khz) ? proto : 0;
+}
+
+int main(void)
+{
+    /* A dual-link DVI output: Maxwell uses both links above 165 MHz, Pascal refuses the mode. */
+    assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 165000) == 1);
+    assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 268500) == 5);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 5, 165000) == 1);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 5, 165001) == 0);
+    /* One link: DVI ends at 165 MHz, the other connectors at 340 MHz. */
+    assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 2, 165001) == 0);
+    assert(link(0x987dU, NV_RS_KMS_CONN_HDMI, 2, 340000) == 2);
+    assert(link(0x987dU, NV_RS_KMS_CONN_HDMI, 2, 340001) == 0);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 1, 340001) == 0);
+    assert(link(0x957dU, NV_RS_KMS_CONN_HDMI, 5, 340001) == 0);
+    return 0;
+}
+"""
+
+
 class TestModesetWinSurfaceValidation(unittest.TestCase):
+    def test_evo_tmds_link_limits(self) -> None:
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        compile_and_run_c(
+            self,
+            "test_evo_tmds",
+            "\n".join(
+                [
+                    EVO_TMDS_PREFIX,
+                    extract_function(source, "static int kms_query_evo_tmds_proto("),
+                    extract_function(source, "static bool kms_evo_tmds_rate_ok("),
+                    EVO_TMDS_MAIN,
+                ]
+            ),
+        )
+
     def test_evo_storage_follows_the_resolved_layout(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         compile_and_run_c(

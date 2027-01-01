@@ -10,6 +10,7 @@ use super::display::nvdisp_pushbuf::{
     SOR_PROTOCOL_SINGLE_TMDS_A, SOR_PROTOCOL_SINGLE_TMDS_B,
 };
 use super::display::DisplayProfile;
+#[cfg(test)]
 use super::rom;
 use super::rom_bit;
 use super::rom_dcb::{
@@ -432,6 +433,7 @@ impl BoardDisplayInfo {
 }
 
 /// BAR0 PROM base (`NV_PROM_DATA`, shared with [`super::rom::PROM_BASE`]).
+#[cfg(test)]
 const PROM_BASE: u64 = rom::PROM_BASE as u64;
 /// 16-bit PCI option-ROM address space enclosing DCB 4.x headers and subtables (64 KiB).
 const DCB_ROM_LIMIT: usize = 0x1_0000;
@@ -710,7 +712,7 @@ where
 /// Parses VBIOS DCB 4.x outputs, connectors, I2C/AUX ports, and HPD GPIOs directly into `info`
 /// through a `PROM_BASE = 0x30_0000` 32-bit reader (BAR0 PROM or `CachedPromPage` ACPI `_ROM`)
 /// without allocating `BoardDisplayInfo` on the kernel stack.
-#[inline(never)]
+#[cfg(test)]
 pub fn read_prom_dcb_board_info_into(
     info: &mut BoardDisplayInfo,
     mut rd32: impl FnMut(u64) -> u32,

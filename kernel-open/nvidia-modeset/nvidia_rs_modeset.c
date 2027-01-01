@@ -1429,6 +1429,7 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool 
 static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit);
 static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 pclk_khz, u32 *out_proto, u32 *out_or_index);
+static bool kms_evo_tmds_rate_ok(u32 connector_type, u32 proto, u32 pclk_khz);
 
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev)
 {
@@ -5712,7 +5713,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					    h_mem, 0x0040U, va.vram_offset, va.size,
 					    va.pte_kind, 0) == 0) {
 					entry->mem.rm_mem_handle = h_mem;
-					ctx_ok = kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx,
+					/* EVO has few ContextDma slots: none for a buffer that is never
+					 * scanned out. */
+					ctx_ok = entry->mem.no_scanout ||
+						 kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx,
 								    &ctx_freed);
 				}
 				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
@@ -10276,14 +10280,8 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					      &evo_proto, &evo_or_idx);
 		if (rc != 0)
 			return rc;
-		if (connector_type == NV_RS_KMS_CONN_DVI &&
-		    evo_proto != NVDISP_SOR_PROTO_DUAL_TMDS &&
-		    mode->pixel_clock_khz > 165000U)
-			return -EINVAL;
-		/* HDMI needs SCDC scrambling above 340 MHz, which the EVO path does not set up. */
-		if (connector_type == NV_RS_KMS_CONN_HDMI && mode->pixel_clock_khz > 340000U)
-			return -EINVAL;
-		return 0;
+		return kms_evo_tmds_rate_ok(connector_type, evo_proto, mode->pixel_clock_khz) ?
+		       0 : -EINVAL;
 	}
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 	if (connector_type == NV_RS_KMS_CONN_HDMI) {
@@ -10571,7 +10569,8 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 		*out_or_index = or_index;
 	switch (or_proto) {
 	case NVDISP_SOR_PROTO_DUAL_TMDS:
-		*out_proto = (pclk_khz > 165000U) ?
+		/* The Pascal supervisor programs one link only. */
+		*out_proto = (pclk_khz > 165000U && dev->caps.core_channel_class != 0x987dU) ?
 			     NVDISP_SOR_PROTO_DUAL_TMDS : NVDISP_SOR_PROTO_SINGLE_TMDS_A;
 		return 0;
 	case NVDISP_SOR_PROTO_SINGLE_TMDS_A:
@@ -10581,6 +10580,15 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 	default:
 		return -EOPNOTSUPP;
 	}
+}
+
+/* Whether the TMDS link the EVO path sets up carries `pclk_khz`. DVI allows 165 MHz per link. Above 340 MHz a
+ * link needs SCDC scrambling, which the EVO path does not set up. */
+static bool kms_evo_tmds_rate_ok(u32 connector_type, u32 proto, u32 pclk_khz)
+{
+	if (proto == NVDISP_SOR_PROTO_DUAL_TMDS && connector_type != NV_RS_KMS_CONN_HDMI)
+		return true;
+	return pclk_khz <= (connector_type == NV_RS_KMS_CONN_DVI ? 165000U : 340000U);
 }
 
 /* EVO v02_05 (NV957D Core) physical modeset & page-flip commit path.
@@ -10893,13 +10901,14 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		bool base_interlock = false;
 		int proto_rc, sv_rc, base_rc;
 
-		if (m->pixel_clock_khz < 20000U || m->pixel_clock_khz > 600000U ||
-		    (commit->connector_type == NV_RS_KMS_CONN_HDMI && m->pixel_clock_khz > 340000U))
+		if (m->pixel_clock_khz < 20000U || m->pixel_clock_khz > 600000U)
 			return -EINVAL;
 		proto_rc = kms_query_evo_tmds_proto(dev, commit->dpy_id,
 						    m->pixel_clock_khz, &sor_proto, &or_index);
 		if (proto_rc != 0)
 			return proto_rc;
+		if (!kms_evo_tmds_rate_ok(commit->connector_type, sor_proto, m->pixel_clock_khz))
+			return -EINVAL;
 		assign_st = kms_assign_sor_gsp_status(dev, commit->dpy_id, &sor);
 		if (assign_st == 0x56U) {
 			/* DCB 4.0 boards without SOR crossbar (e.g. GM107): use OR_GET_INFO index. */

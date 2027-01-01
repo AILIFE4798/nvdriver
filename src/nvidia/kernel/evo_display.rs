@@ -14,7 +14,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
 use nv_rs_core::gpu::display::nvdisp_pushbuf::{SOR_PROTOCOL_DP_A, SOR_PROTOCOL_DP_B};
-use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_into;
+use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_checked_into;
 use nv_rs_core::gpu::evo_v0205::{
     bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_inst_mem0_reg,
     evo_pbbase_reg, mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem,
@@ -1145,6 +1145,9 @@ unsafe fn setup_pascal_bar1(
             delay_us(1);
             t += 1;
         }
+        if t == 10_000 {
+            return;
+        }
         for op in &ops[..3] {
             let MmioOp::Write32 { reg, mut val } = *op else {
                 return;
@@ -1159,11 +1162,17 @@ unsafe fn setup_pascal_bar1(
             delay_us(1);
             t += 1;
         }
+        if t == 10_000 {
+            return;
+        }
         wr32(pci, 0x7_0000, 1);
         t = 0;
         while t < 10_000 && rd32(pci, 0x7_0000) & 3 != 0 {
             delay_us(1);
             t += 1;
+        }
+        if t == 10_000 {
+            return;
         }
         *bar1_identity_bytes = mapped;
     }
@@ -1663,10 +1672,8 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         slot.owner_gpu_id = Some(gpu_id);
         slot.bar1_attempted = false;
         slot.bar1_identity_bytes = 0;
-        let ok = read_prom_dcb_board_info_into(&mut slot.topo.board, |addr| {
-            let mut val = 0u32;
-            let _ = nv_rs_pci_read32(pci, addr, &mut val);
-            val
+        let ok = read_prom_dcb_board_info_checked_into(&mut slot.topo.board, |off| {
+            rd32_checked(pci, nv_rs_core::gpu::rom::PROM_BASE + off)
         });
         if ok {
             slot.topo.finalize_init(gpu_id, family, u32::from(prof.max_heads));
@@ -2195,7 +2202,7 @@ pub(crate) struct EvoFreeResult {
 #[inline(never)]
 pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult {
     unsafe {
-        let mut owned = unregister_disp_object(h_client, h_object);
+        let mut owned = gpu_for_disp_object(h_client, h_object).is_some();
         let mut failed = false;
         let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
         let zero = [0u32; 2];
@@ -2257,6 +2264,10 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
                 failed |= retained;
             }
             s_idx += 1;
+        }
+        if !failed {
+            // A failed free keeps the record, so that controls still reach the GPU that holds the object.
+            unregister_disp_object(h_client, h_object);
         }
         EvoFreeResult { owned, failed }
     }
