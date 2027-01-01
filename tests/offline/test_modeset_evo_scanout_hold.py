@@ -269,6 +269,17 @@ static void flips(u32 core_class, bool gop)
 
     reset(core_class, gop);
     assert(commit(0) == 0);
+    /* Without a surface the head would keep fb 0 on screen: refused, and nothing is pushed. */
+    {
+        struct nv_rs_kms_head_commit c = { .enable = 1, .dpy_id = 0x100, .mode = mode };
+        u32 core_put = dev.core_put, base_put = dev.win_put[0], holds = fb[0].evo_holds;
+
+        assert(kms_hw_commit_head_evo(&dev, &c) == -EINVAL);
+        c.mode.vtotal++; /* and as a mode set */
+        assert(kms_hw_commit_head_evo(&dev, &c) == -EINVAL);
+        assert(dev.core_put == core_put && dev.win_put[0] == base_put);
+        assert(fb[0].evo_holds == holds && dev.heads[0].hw_active);
+    }
     run_frames(5);
     assert(commit(1) == 0);
     drm_drops(0); /* the switch to fb 1 has not taken effect yet */

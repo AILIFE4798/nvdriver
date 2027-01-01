@@ -1874,6 +1874,7 @@ int c_test_main(void) {
 """
 
 DRM_CLOCK_TEST_HEADER = r"""
+#undef nv_rs_is_evo /* the real one: an EVO head needs its primary plane */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -1906,9 +1907,11 @@ struct drm_crtc_state {
     bool active;
     bool async_flip;
     bool needs_modeset;
+    u32 plane_mask;
     struct drm_display_mode adjusted_mode;
 };
 typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
+static u32 drm_plane_mask(const struct drm_plane *plane) { (void)plane; return 1U << 2; }
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_kms_mode_timings {
@@ -1919,6 +1922,7 @@ struct nv_rs_kms_mode_timings {
 };
 struct nv_rs_kms_gpu_caps {
     u8  display_present;
+    u32 disp_class;
     u32 core_channel_class;
 };
 struct nv_rs_kms_connector_info {
@@ -1970,6 +1974,7 @@ static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
 struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_device *kms_dev;
+    bool has_physical_connectors;
     u32 num_connectors;
     struct nv_rs_drm_connector connectors[2];
 };
@@ -2163,6 +2168,28 @@ int main(void) {
     st.needs_modeset = true;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
+
+    /* A lit EVO head keeps its primary plane: an atomic disable of the plane alone is refused
+     * with the -EINVAL that makes atomic_remove_fb() turn the CRTC off as well. */
+    mock_validate_rc = 0;
+    st.plane_mask = 1U << 3; /* the cursor only */
+    for (int modeset = 0; modeset < 2; modeset++) {
+        st.needs_modeset = modeset;
+        mock_nv_dev.caps.disp_class = 0x9870U;
+        mock_nv_dev.has_physical_connectors = true;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+        st.plane_mask |= 1U << 2;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        st.plane_mask &= ~(1U << 2);
+        st.active = false; /* DPMS off, or the CRTC goes off with it */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        st.active = true;
+        mock_nv_dev.has_physical_connectors = false; /* a virtual head */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        mock_nv_dev.has_physical_connectors = true;
+        mock_nv_dev.caps.disp_class = 0xc370U; /* window channels */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    }
     return 0;
 }
 """
@@ -2599,7 +2626,8 @@ fn main() {{
         drm_source = DRM_SOURCE.read_text()
         timings_helper = extract_function(drm_source, "static void nv_rs_drm_mode_to_kms_timings(")
         pclk_helper = extract_function(drm_source, "static bool nv_rs_drm_pclk_exceeds_31bit_limit(")
-        atomic_check = (extract_function(drm_source, "static int nv_rs_crtc_atomic_check_kms(") + "\n\n" +
+        atomic_check = (extract_function(drm_source, "static bool nv_rs_is_evo(") + "\n\n" +
+                        extract_function(drm_source, "static int nv_rs_crtc_atomic_check_kms(") + "\n\n" +
                         extract_function(drm_source, "static int nv_rs_crtc_atomic_check("))
         mode_valid_typedef = extract_block(
             drm_source,

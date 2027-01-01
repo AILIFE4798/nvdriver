@@ -10952,8 +10952,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	u32 hbase = head * 0x300U;
 	void __iomem *core_ctrl = dev->disp_bar0;
 	struct nv_rs_kms_head_state *hs;
-	bool needs_modeset, will_flip;
-	u32 storage = 0U;
+	struct nv_rs_surface_resolved layout;
+	bool needs_modeset;
+	u32 storage, params = 0U;
 
 	if (!dev->has_physical_connectors)
 		return 0;
@@ -10990,23 +10991,18 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	if ((commit->primary_dma_addr != 0 && !commit->primary_mem) ||
 	    (commit->primary_mem && commit->primary_mem->rm_ctxdma_handle == 0))
 		return -EOPNOTSUPP;
+	/* A lit head needs a surface: success without one would leave the old one on screen
+	 * (nv_rs_crtc_atomic_check_kms refuses it first). */
+	if (!commit->primary_mem || commit->fb_width == 0 || commit->fb_height == 0)
+		return -EINVAL;
 
-	will_flip = commit->primary_mem &&
-		    commit->primary_mem->rm_ctxdma_handle != 0 &&
-		    commit->fb_width > 0 && commit->fb_height > 0;
-
-	if (will_flip) {
-		struct nv_rs_surface_resolved layout;
-		u32 hw_fmt = 0;
-
-		if ((commit->fb_offset & 0xffULL) != 0ULL)
-			return -EINVAL;
-		if (!evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt))
-			return -EINVAL;
-		if (!evo_resolve_surface(dev, commit, &layout))
-			return -EINVAL;
-		storage = evo_head_storage(&layout);
-	}
+	if ((commit->fb_offset & 0xffULL) != 0ULL)
+		return -EINVAL;
+	if (!evo_fourcc_to_hw_fmt(commit->fb_format, &params))
+		return -EINVAL;
+	if (!evo_resolve_surface(dev, commit, &layout))
+		return -EINVAL;
+	storage = evo_head_storage(&layout);
 
 	if (needs_modeset) {
 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
@@ -11019,7 +11015,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		u32 vp = ((m->vdisplay & 0x7fffU) << 16) | (m->hdisplay & 0x7fffU);
 		u32 pclk_hz = (m->pixel_clock_khz * 1000U) & 0x7ffffff8U;
 		u32 sor = 4U, sor_proto = 0, or_index = 4U, assign_st;
-		u32 flip_wh = 0U, flip_storage = 0U;
+		u32 flip_wh;
 		bool base_interlock = false;
 		int proto_rc, sv_rc, base_rc;
 
@@ -11051,7 +11047,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			return -EBUSY;
 		}
 
-		/* Up to 35 nvdisp_pb_push1 calls (280 bytes) when will_flip is true. */
+		/* Up to 35 nvdisp_pb_push1 calls (280 bytes). */
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 640U)) {
 			pr_warn("nvidia_rs_modeset: EVO modeset pb full core_put=0x%x hw_put=0x%x hw_get=0x%x disp_class=0x%x bar0=0x%llx\n",
 				dev->core_put, readl(core_ctrl), readl(core_ctrl + 4U),
@@ -11059,7 +11055,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			return -EBUSY;
 		}
 
-		if (dev->caps.core_channel_class == 0x987dU && will_flip) {
+		if (dev->caps.core_channel_class == 0x987dU) {
 			/* The base channel carries the primary surface on NV987D: without it the
 			 * modeset would light the head with the old (or no) surface. It fails
 			 * before pushing anything, so nothing is queued on the Core yet. */
@@ -11104,19 +11100,13 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			P987(hbase + 0x4d0U, 0x00200301U);
 			P987(hbase + 0x4d4U, 0x00002100U);
 			P987(hbase + 0x4b0U, 0U);
-			if (will_flip) {
-				u32 params = 0U;
-
-				flip_wh = ((min(commit->fb_height, m->vdisplay) & 0x7fffU) << 16) |
-					  (min(commit->fb_width, m->hdisplay) & 0x7fffU);
-				flip_storage = storage;
-				(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
-				P987(hbase + 0x460U, (u32)(commit->fb_offset >> 8));
-				P987(hbase + 0x468U, flip_wh);
-				P987(hbase + 0x46cU, flip_storage);
-				P987(hbase + 0x470U, params);
-				P987(hbase + 0x474U, commit->primary_mem->rm_ctxdma_handle);
-			}
+			flip_wh = ((min(commit->fb_height, m->vdisplay) & 0x7fffU) << 16) |
+				  (min(commit->fb_width, m->hdisplay) & 0x7fffU);
+			P987(hbase + 0x460U, (u32)(commit->fb_offset >> 8));
+			P987(hbase + 0x468U, flip_wh);
+			P987(hbase + 0x46cU, storage);
+			P987(hbase + 0x470U, params);
+			P987(hbase + 0x474U, commit->primary_mem->rm_ctxdma_handle);
 			for (hh = 0x4f0U; hh <= 0x51cU; hh += 4U)
 				P987(hbase + hh, 0U);
 			P987(hbase + 0x47cU, 0U);
@@ -11163,23 +11153,16 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x524U, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x52cU,
 				commit->dpy_id ? commit->dpy_id : 1U);
-		/* Primary surface on Core ISO channel if provided */
-		if (will_flip) {
-			u32 params = 0U;
-
-			flip_wh = ((commit->fb_height & 0x7fffU) << 16) |
-				  (commit->fb_width & 0x7fffU);
-			flip_storage = storage;
-			(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
-
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U,
-					(u32)(commit->fb_offset >> 8));
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x468U, flip_wh);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x46cU, flip_storage);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x470U, params);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U,
-					commit->primary_mem->rm_ctxdma_handle);
-		}
+		/* Primary surface on Core ISO channel */
+		flip_wh = ((commit->fb_height & 0x7fffU) << 16) |
+			  (commit->fb_width & 0x7fffU);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U,
+				(u32)(commit->fb_offset >> 8));
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x468U, flip_wh);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x46cU, storage);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x470U, params);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U,
+				commit->primary_mem->rm_ctxdma_handle);
 		/* Disable HW cursor (_nv002821kms: 0x01000000) and set NV957D viewport
 		 * (_nv000373kms 0x4b0=point_in(0), _nv000369kms 0x4b8=size_in(vp),
 		 * 0x4bc=out_adjust(0), 0x4c0=size_out(vp), 0x4c4=out_min(vp), 0x4c8=out_max(vp)). */
@@ -11195,10 +11178,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		 * for head 3, when the base channel was pre-loaded above). */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U,
 				base_interlock ? (1U << (4U * head + 1U)) : 0U);
-		if (will_flip)
-			kms_evo_hold_scanout(commit->primary_mem,
-					     base_interlock ? KMS_EVO_HOLD_CORE(head) :
-							      KMS_EVO_HOLD_PRIMARY(head));
+		kms_evo_hold_scanout(commit->primary_mem,
+				     base_interlock ? KMS_EVO_HOLD_CORE(head) :
+						      KMS_EVO_HOLD_PRIMARY(head));
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 
 		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor,
@@ -11231,84 +11213,80 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_mode = commit->mode;
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = flip_wh;
-		hs->hw_evo_storage = flip_storage;
-		if (will_flip && base_rc == 0)
+		hs->hw_evo_storage = storage;
+		if (base_rc == 0)
 			kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_HEAD(head),
 						commit->primary_mem, false);
 		return base_rc;
 	}
 
-	if (will_flip) {
-		u32 wh = ((commit->fb_height & 0x7fffU) << 16) |
-			 (commit->fb_width & 0x7fffU);
-		u32 params = 0U;
-		bool iso_geom_changed = (wh != hs->hw_evo_wh) ||
-					(storage != hs->hw_evo_storage) ||
-					(commit->fb_format != hs->hw_fb_format);
+	u32 wh = ((commit->fb_height & 0x7fffU) << 16) |
+		 (commit->fb_width & 0x7fffU);
+	bool iso_geom_changed = (wh != hs->hw_evo_wh) ||
+				(storage != hs->hw_evo_storage) ||
+				(commit->fb_format != hs->hw_fb_format);
 
-		(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
-		/* NV987D: a page flip only re-points the base channel (stock flips go to the base
-		 * channel). Rewriting the Core surface here is rejected with INVALID_STATE when the
-		 * new surface is larger than the current raster (Xorg grows its screen pixmap by
-		 * flipping before the modeset). */
-		if (dev->caps.core_channel_class == 0x987dU) {
-			int brc = evo987_base_flip(dev, head, commit, storage, false);
+	/* NV987D: a page flip only re-points the base channel (stock flips go to the base
+	 * channel). Rewriting the Core surface here is rejected with INVALID_STATE when the
+	 * new surface is larger than the current raster (Xorg grows its screen pixmap by
+	 * flipping before the modeset). */
+	if (dev->caps.core_channel_class == 0x987dU) {
+		int brc = evo987_base_flip(dev, head, commit, storage, false);
 
-			if (brc != 0)
-				return brc;
-			hs->hw_fb_format = commit->fb_format;
-			hs->hw_evo_wh = wh;
-			hs->hw_evo_storage = storage;
-			kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_PRIMARY(head),
-						commit->primary_mem, false);
-			return 0;
-		}
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U)) {
-			pr_warn_ratelimited("nvidia_rs_modeset: EVO flip pb full put=0x%x get=0x%x dpca=0x%08x\n",
-					    dev->core_put, readl(core_ctrl + 4U),
-					    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
-			return -EBUSY;
-		}
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U,
-				(u32)(commit->fb_offset >> 8));
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x468U, wh);
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x46cU, storage);
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x470U, params);
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U,
-				commit->primary_mem->rm_ctxdma_handle);
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
-		kms_evo_hold_scanout(commit->primary_mem, KMS_EVO_HOLD_PRIMARY(head));
-		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-		/* EVO Core ISO geometry/format changes (e.g. direct-scanout surface size or
-		 * XRGB8888 <-> XBGR8888 switch) raise SV1/SV2/SV3 on UPDATE; service the
-		 * supervisor cycle without reprogramming VPLL/SOR clocks and require both
-		 * supervisor completion and ring idle before publishing the new geometry. */
-		if (iso_geom_changed) {
-			int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
-								 commit->dpy_id, 0U, 0U);
-			if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
-				pr_warn_ratelimited("nvidia_rs_modeset: EVO flip SV/stall rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
-						    sv_rc, dev->core_put, readl(core_ctrl + 4U),
-						    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
-				hs->hw_detach_pending = true;
-				return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
-			}
-		} else if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
-			int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
-								 commit->dpy_id, 0U, 0U);
-			if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
-				pr_warn_ratelimited("nvidia_rs_modeset: EVO flip stall rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
-						    sv_rc, dev->core_put, readl(core_ctrl + 4U),
-						    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
-				hs->hw_detach_pending = true;
-				return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
-			}
-		}
+		if (brc != 0)
+			return brc;
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = wh;
 		hs->hw_evo_storage = storage;
-		kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_PRIMARY(head), commit->primary_mem, false);
+		kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_PRIMARY(head),
+					commit->primary_mem, false);
+		return 0;
 	}
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: EVO flip pb full put=0x%x get=0x%x dpca=0x%08x\n",
+				    dev->core_put, readl(core_ctrl + 4U),
+				    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
+		return -EBUSY;
+	}
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U,
+			(u32)(commit->fb_offset >> 8));
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x468U, wh);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x46cU, storage);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x470U, params);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U,
+			commit->primary_mem->rm_ctxdma_handle);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+	kms_evo_hold_scanout(commit->primary_mem, KMS_EVO_HOLD_PRIMARY(head));
+	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+	/* EVO Core ISO geometry/format changes (e.g. direct-scanout surface size or
+	 * XRGB8888 <-> XBGR8888 switch) raise SV1/SV2/SV3 on UPDATE; service the
+	 * supervisor cycle without reprogramming VPLL/SOR clocks and require both
+	 * supervisor completion and ring idle before publishing the new geometry. */
+	if (iso_geom_changed) {
+		int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
+							 commit->dpy_id, 0U, 0U);
+		if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+			pr_warn_ratelimited("nvidia_rs_modeset: EVO flip SV/stall rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
+					    sv_rc, dev->core_put, readl(core_ctrl + 4U),
+					    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
+			hs->hw_detach_pending = true;
+			return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+		}
+	} else if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+		int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
+							 commit->dpy_id, 0U, 0U);
+		if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+			pr_warn_ratelimited("nvidia_rs_modeset: EVO flip stall rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
+					    sv_rc, dev->core_put, readl(core_ctrl + 4U),
+					    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
+			hs->hw_detach_pending = true;
+			return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+		}
+	}
+	hs->hw_fb_format = commit->fb_format;
+	hs->hw_evo_wh = wh;
+	hs->hw_evo_storage = storage;
+	kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_PRIMARY(head), commit->primary_mem, false);
 	return 0;
 }
 

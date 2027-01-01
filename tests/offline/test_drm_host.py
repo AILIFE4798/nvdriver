@@ -775,6 +775,7 @@ MOCK_HEADERS: dict[str, str] = {
             struct list_head head;
         };
         static inline u32 drm_crtc_mask(const struct drm_crtc *c) { return 1U << c->index; }
+        static inline u32 drm_plane_mask(const struct drm_plane *plane) { (void)plane; return 1U; }
         static inline bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s) {
             return s->mode_changed || s->active_changed || s->connectors_changed;
         }

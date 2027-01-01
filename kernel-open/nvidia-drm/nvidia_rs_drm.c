@@ -6445,6 +6445,11 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
+		/* EVO has no commit for a lit head without its primary surface. On -EINVAL
+		 * atomic_remove_fb() turns the CRTC off together with the plane. */
+		if (nv_dev->has_physical_connectors && nv_rs_is_evo(nv_dev) && crtc->primary &&
+		    !(crtc_state->plane_mask & drm_plane_mask(crtc->primary)))
+			return -EINVAL;
 		if (crtc_state->async_flip) {
 			struct drm_plane_state *aps = crtc->primary ?
 				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
