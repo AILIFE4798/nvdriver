@@ -10740,6 +10740,9 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 						     hs->gop_surface[4]);
 			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
 				head, sv_rc);
+			/* A failed restore leaves the head on its framebuffer with its reference and state. */
+			if (sv_rc != 0)
+				return sv_rc;
 			/* Off the framebuffer only once the restore flip is confirmed. */
 			if (sv_rc == 0 && hs->gop_scanout_mem) {
 				struct nv_rs_kms_memory *old = hs->gop_scanout_mem;

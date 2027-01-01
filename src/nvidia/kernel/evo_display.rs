@@ -209,6 +209,43 @@ unsafe fn wr32_checked(pci: *mut c_void, off: u32, val: u32) -> Result<(), u32> 
     }
 }
 
+/// Sets `bits` in a live channel's `CHNCTL`. Returns `false` when an access failed or read all ones.
+/// The bits are not compared: on a GTX 1060 `0x0d0500b9 | 0x87` reads back as `0x2d0b00bb`, with
+/// bit 2 clear, and the channel works.
+unsafe fn chnctl_or_checked(pci: *mut c_void, reg: u32, bits: u32) -> bool {
+    unsafe {
+        // SAFETY: `pci` is the live BAR0 token of the GPU whose display lock the caller holds; the
+        // read-modify-write is checked at each step and nothing is written from a failed read.
+        let Ok(v) = rd32_checked(pci, reg) else {
+            return false;
+        };
+        if v == u32::MAX || wr32_checked(pci, reg, v | bits).is_err() {
+            return false;
+        }
+        rd32_checked(pci, reg).is_ok_and(|b| b != u32::MAX)
+    }
+}
+
+/// Polls `reg` until the bits in `mask` are all set (`want_set`) or all clear, at most 10 000
+/// reads 1 us apart. Returns `false` on timeout or on a failed read.
+unsafe fn poll_bits(pci: *mut c_void, reg: u32, mask: u32, want_set: bool) -> bool {
+    unsafe {
+        // SAFETY: `pci` is the live BAR0 token held by the caller under `nv_rs_rm_api_lock`; the
+        // loop only reads `reg`.
+        let mut t = 0u32;
+        while t < 10_000 {
+            match rd32_checked(pci, reg) {
+                Err(_) => return false,
+                Ok(v) if v != u32::MAX && ((v & mask) != 0) == want_set => return true,
+                Ok(_) => {}
+            }
+            delay_us(1);
+            t += 1;
+        }
+        false
+    }
+}
+
 #[inline(always)]
 fn delay_us(us: u32) {
     let _ = crate::scheduling::LinuxScheduling.delay_us(us);
@@ -834,6 +871,8 @@ fn core_left_for_takeover(core: u32) -> bool {
 /// 20:8 (bytes / 256 for pitch layout, 64-byte GOB columns for block-linear), `BLOCK_HEIGHT` 3:0
 /// (8-row GOBs), `MEMORY_LAYOUT` 24.
 unsafe fn pascal_record_gop_scanout(pci: *mut c_void) -> GopTakeover {
+    // SAFETY: `pci` is a live BAR0 token held by the caller under `nv_rs_rm_api_lock`; only reads
+    // of display registers are made here.
     unsafe {
         let mut heads = 0u32;
         let mut sors = 0u32;
@@ -946,6 +985,8 @@ pub(crate) unsafe fn pascal_gop_dpys(gpu_id: u32) -> u32 {
 /// all-ones read is never taken as the cleared trigger, and nothing is written from it) or the
 /// trigger bit did not clear in time.
 unsafe fn pascal_sor_power_up(pci: *mut c_void, rt: &EvoRuntimeState, sor: u32) -> bool {
+    // SAFETY: `pci` is a live BAR0 token held by the caller under `nv_rs_rm_api_lock`; every access
+    // is a checked read or write and a failed read is never written back.
     unsafe {
         if rt.gop_takeover().is_none() || sor >= 4 || rt.gop_owns_sor(sor) {
             return true;
@@ -1023,6 +1064,8 @@ unsafe fn setup_pascal_bar1(
     use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal as v2;
     use nv_rs_core::gpu::legacy_hal::MmioOp;
     use nv_rs_core::mmu::ramin;
+    // SAFETY: `pci` is a live BAR0 token held by the caller under `nv_rs_rm_api_lock`; the PRAMIN
+    // and BAR1 writes target the VRAM tables this function allocates at the top of VRAM.
     unsafe {
         let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
         if cur == u32::MAX || cur >> 20 == 0xbad || cur & 0x8000_0000 != 0 {
@@ -1140,12 +1183,8 @@ unsafe fn setup_pascal_bar1(
             ack_type: 1,
             cache_level: 0,
         });
-        t = 0;
-        while t < 10_000 && rd32(pci, v2::NV_PFB_PRI_MMU_CTRL) & v2::MMU_CTRL_PRI_FIFO_SPACE == 0 {
-            delay_us(1);
-            t += 1;
-        }
-        if t == 10_000 {
+        // Unflushed translations stay unconfirmed: a timed-out poll leaves the identity unpublished.
+        if !poll_bits(pci, v2::NV_PFB_PRI_MMU_CTRL, v2::MMU_CTRL_PRI_FIFO_SPACE, true) {
             return;
         }
         for op in &ops[..3] {
@@ -1157,21 +1196,11 @@ unsafe fn setup_pascal_bar1(
             }
             wr32(pci, reg, val);
         }
-        t = 0;
-        while t < 10_000 && rd32(pci, v2::NV_PFB_PRI_MMU_CTRL) & v2::MMU_CTRL_PRI_FIFO_EMPTY == 0 {
-            delay_us(1);
-            t += 1;
-        }
-        if t == 10_000 {
+        if !poll_bits(pci, v2::NV_PFB_PRI_MMU_CTRL, v2::MMU_CTRL_PRI_FIFO_EMPTY, true) {
             return;
         }
         wr32(pci, 0x7_0000, 1);
-        t = 0;
-        while t < 10_000 && rd32(pci, 0x7_0000) & 3 != 0 {
-            delay_us(1);
-            t += 1;
-        }
-        if t == 10_000 {
+        if !poll_bits(pci, 0x7_0000, 3, false) {
             return;
         }
         *bar1_identity_bytes = mapped;
@@ -2087,10 +2116,11 @@ pub(crate) unsafe fn alloc_channel(
                 // literal `0x0100_0013` on the live Core, and stock does not poll the channel
                 // state after the chain. Observed on GTX 1060 as boot display: `0x0d0500b9` ->
                 // `0x2d0b00bb` -> `0x2d0b02bb`, and the Core executes the following modesets.
-                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x10);
-                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x87);
-                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x200);
-                ready = true;
+                // Every access is checked; a failed one leaves `ready` false, so the
+                // channel goes through the normal quiesce.
+                ready = chnctl_or_checked(pci, info.chnctl_reg, 0x10)
+                    && chnctl_or_checked(pci, info.chnctl_reg, 0x87)
+                    && chnctl_or_checked(pci, info.chnctl_reg, 0x200);
             } else {
                 wr32(pci, info.chnctl_reg, 0x0000_0010);
                 wr32(pci, REG_PDISP_USER_BASE + info.chn_num * 0x1000, 0);
