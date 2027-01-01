@@ -3331,7 +3331,11 @@ mod gop_takeover_tests {
     }
 
     /// Claims a free slot for `gpu_id` without hardware (no PCI token: teardown does no MMIO).
+    ///
+    /// # Safety
+    /// Caller holds `SLOTS`.
     unsafe fn claim(gpu_id: u32, gop: Option<GopTakeover>) {
+        // SAFETY: the caller holds `SLOTS`, so nothing else reaches `EVO_SLOTS` meanwhile.
         unsafe {
             let slot = alloc_slot_for_gpu_mut(gpu_id).expect("free EVO slot");
             slot.rt.reset();
@@ -3350,6 +3354,8 @@ mod gop_takeover_tests {
         const DEVICE: u32 = 0x1;
         let _slots = SLOTS.lock().unwrap();
         let result = |owned, failed| EvoFreeResult { owned, failed };
+        // SAFETY: `_slots` keeps the other tests away from `EVO_SLOTS` and `EVO_DISP_OBJS`. The slots
+        // have no PCI token, so nothing here does MMIO.
         unsafe {
             claim(GPU, None);
             let slot = slot_for_gpu_mut(GPU).expect("slot");
@@ -3387,6 +3393,8 @@ mod gop_takeover_tests {
     #[test]
     fn gop_takeover_queries_follow_the_gpu_that_owns_it() {
         let _slots = SLOTS.lock().unwrap();
+        // SAFETY: `_slots` keeps the other tests away from `EVO_SLOTS` and `EVO_DISP_OBJS`. The slots
+        // have no PCI token, so nothing here does MMIO.
         unsafe {
             claim(BOOT_GPU, Some(armed()));
             claim(COLD_GPU, None);
