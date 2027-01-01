@@ -10276,6 +10276,9 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					      &evo_proto, &evo_or_idx);
 		if (rc != 0)
 			return rc;
+		/* NV987D has no dual-link TMDS supervisor path yet (pascal_sv2_tmds). */
+		if (dev->caps.core_channel_class == 0x987dU && evo_proto == NVDISP_SOR_PROTO_DUAL_TMDS)
+			return -EOPNOTSUPP;
 		if (connector_type == NV_RS_KMS_CONN_DVI &&
 		    evo_proto != NVDISP_SOR_PROTO_DUAL_TMDS &&
 		    mode->pixel_clock_khz > 165000U)
@@ -10732,6 +10735,9 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 						     hs->gop_surface[4]);
 			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
 				head, sv_rc);
+			/* A failed restore leaves the head on its framebuffer with its reference and state. */
+			if (sv_rc != 0)
+				return sv_rc;
 			/* Off the framebuffer only once the restore flip is confirmed. */
 			if (sv_rc == 0 && hs->gop_scanout_mem) {
 				struct nv_rs_kms_memory *old = hs->gop_scanout_mem;
@@ -10900,6 +10906,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 						    m->pixel_clock_khz, &sor_proto, &or_index);
 		if (proto_rc != 0)
 			return proto_rc;
+		/* NV987D has no dual-link TMDS supervisor path yet (pascal_sv2_tmds): refuse before any push. */
+		if (dev->caps.core_channel_class == 0x987dU && sor_proto == NVDISP_SOR_PROTO_DUAL_TMDS)
+			return -EOPNOTSUPP;
 		assign_st = kms_assign_sor_gsp_status(dev, commit->dpy_id, &sor);
 		if (assign_st == 0x56U) {
 			/* DCB 4.0 boards without SOR crossbar (e.g. GM107): use OR_GET_INFO index. */

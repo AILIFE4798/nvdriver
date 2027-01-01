@@ -1604,7 +1604,7 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
                     return;
                 }
             }
-            Some(RmKernelOp::DupObject) if allow_local_fallback => {
+            Some(RmKernelOp::DupObject) => {
                 // NVOS55_PARAMETERS at ops_cmd + 8:
                 // +0x00 hClient, +0x08 hObject, +0x18 status. A duplicate
                 // into a handle a display object owns is the same collision.
