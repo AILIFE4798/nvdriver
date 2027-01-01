@@ -125,8 +125,10 @@ struct nv_rs_drm_fb {
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
     u64 modifiers[8];
+    bool has_physical_connectors;
     struct {
         uint8_t display_present;
+        u32 disp_class;
         u32 window_channel_class;
         u8 generic_page_kind;
         u8 page_kind_generation;
@@ -199,10 +201,6 @@ typedef struct drm_atomic_state {
     struct drm_crtc_state *cs;
 } nv_rs_drm_atomic_state_t;
 
-/* nvdriver's physical-EVO primary check: no EVO display in this test. */
-static int nv_rs_evo_primary_atomic_check(struct drm_plane *p, struct drm_plane_state *s) {
-    (void)p; (void)s; return 0;
-}
 static struct drm_plane_state *drm_atomic_get_new_plane_state(
     nv_rs_drm_atomic_state_t *s, struct drm_plane *p) {
     (void)p;
@@ -949,8 +947,92 @@ int main(void) {
 }
 """
 
+IGNORE_UNUSED = "\n".join(
+    f'#pragma GCC diagnostic ignored "-Wunused-{kind}"' for kind in ("function", "variable", "const-variable")
+)
+
+# What a physical EVO head (GP107: display 0x9870, base channel 0x927c) scans out.
+EVO_MAIN = r"""
+static struct nv_rs_kms_memory mem;
+static struct nv_rs_gem_object gem;
+static struct nv_rs_drm_fb nv_fb;
+static struct drm_device dev;
+static struct drm_plane_state ps;
+
+static int check(void) {
+    static struct drm_crtc crtc;
+    static struct drm_crtc_state cs;
+    struct drm_plane plane = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
+    nv_rs_drm_atomic_state_t st = { .ps = &ps, .cs = &cs };
+    int rc;
+
+    ps.crtc = &crtc;
+    rc = nv_rs_plane_atomic_check(&plane, &st);
+    assert(kms_depth == 0);
+    return rc;
+}
+
+/* A framebuffer that the check accepts; each case below breaks one thing. */
+static void reset(void) {
+    static const struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1, .cpp = 4 };
+
+    mem = (struct nv_rs_kms_memory){ .rm_ctxdma_handle = 0x1234 };
+    gem = (struct nv_rs_gem_object){ .base = { .size = 1ULL << 26 }, .kind = NV_RS_GEM_NVKMS, .kms_mem = &mem };
+    nv_fb = (struct nv_rs_drm_fb){
+        .base = { .width = 1920, .height = 1080, .pitches = { 7680 }, .format = &format }, .nv_gem = &gem };
+    memset(&dev, 0, sizeof(dev));
+    dev.nv.kms_dev = &live_kms_dev;
+    dev.nv.modifiers[1] = DRM_FORMAT_MOD_INVALID;
+    dev.nv.has_physical_connectors = true;
+    dev.nv.caps.display_present = 1;
+    dev.nv.caps.disp_class = 0x9870;
+    dev.nv.caps.window_channel_class = 0x927c;
+    dev.nv.caps.generic_page_kind = 0xfe;
+    dev.nv.caps.sector_layout = 1;
+    ps = (struct drm_plane_state){ .fb = &nv_fb.base, .src_w = 1920U << 16, .src_h = 1080U << 16,
+                                   .crtc_w = 1920, .crtc_h = 1080 };
+}
+
+int main(void) {
+    reset(); assert(check() == 0);
+    reset(); nv_fb.base.offsets[0] = 0x1000; assert(check() == 0);
+    reset(); nv_fb.base.offsets[0] = 0x1080; assert(check() == -EINVAL);
+    reset(); ps.src_x = 1U << 16; assert(check() == -EINVAL);
+    reset(); ps.src_y = 1U << 16; assert(check() == -EINVAL);
+    reset(); mem.rm_ctxdma_handle = 0; assert(check() == -EINVAL);
+    reset(); gem.kms_mem = NULL; assert(check() == -EINVAL);
+    reset(); gem.kind = NV_RS_GEM_DMABUF; assert(check() == -EINVAL);
+    reset(); nv_fb.nv_gem = NULL; assert(check() == -EINVAL);
+    /* The GPU is being removed. */
+    reset(); dev.nv.kms_dev = NULL; assert(check() == -EINVAL);
+    /* The rules are those of a physical EVO display: a virtual output and NvDisplay have others. */
+    reset(); mem.rm_ctxdma_handle = 0; dev.nv.has_physical_connectors = false; assert(check() == 0);
+    reset(); mem.rm_ctxdma_handle = 0; dev.nv.caps.disp_class = 0xc370; assert(check() == 0);
+    return 0;
+}
+"""
+
 
 class TestModesetPlaneSrcRect(unittest.TestCase):
+    def test_physical_evo_primary_plane_check(self) -> None:
+        drm_src = DRM_SOURCE.read_text(encoding="utf-8")
+        funcs = [
+            extract_function(drm_src, name)
+            for name in (
+                "static bool nv_rs_has_window(",
+                "static bool nv_rs_is_evo(",
+                "static int nv_rs_drm_resolve_fb_layout(",
+                "static int nv_rs_evo_primary_atomic_check(",
+                "static int nv_rs_plane_atomic_check(",
+            )
+        ]
+        compile_and_run_c(
+            self,
+            "test_evo_plane",
+            # The framebuffer creation mocks are for the other test.
+            "\n".join([IGNORE_UNUSED, HARNESS_PREFIX, *funcs, EVO_MAIN]),
+        )
+
     def test_compiled_src_rect_resolution_and_atomic_check(self) -> None:
         modeset_src = MODESET_SOURCE.read_text(encoding="utf-8")
         drm_src = DRM_SOURCE.read_text(encoding="utf-8")
@@ -958,9 +1040,11 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
             [
                 extract_function(modeset_src, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(drm_src, "static bool nv_rs_has_window("),
+                extract_function(drm_src, "static bool nv_rs_is_evo("),
                 extract_function(drm_src, "static bool nv_rs_import_scannable("),
                 extract_function(drm_src, "static int nv_rs_drm_resolve_fb_layout("),
                 extract_function(drm_src, "static struct drm_framebuffer *nv_rs_fb_create("),
+                extract_function(drm_src, "static int nv_rs_evo_primary_atomic_check("),
                 extract_function(drm_src, "static int nv_rs_plane_atomic_check("),
             ]
         )
