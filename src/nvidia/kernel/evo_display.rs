@@ -108,6 +108,13 @@ impl EvoGpuSlot {
             || !self.pci.is_null()
     }
 
+    /// Whether this slot was torn down without a confirmed stop of its channels and still holds records of
+    /// `h_client` (of `h_object`, if given). The hardware may still reach their memory, so a free must fail until
+    /// `unregister_slot` or `configure_pre_gsp_display` has stopped the channels.
+    fn quarantines(&self, h_client: u32, h_object: Option<u32>) -> bool {
+        !self.rt.active && self.quiesce_pending && self.rt.holds_handles(h_client, h_object)
+    }
+
     /// Drops the GOP takeover: the GPU's heads, SORs and outputs are ordinary ones from here on.
     fn end_gop_takeover(&mut self) {
         self.rt.set_gop_takeover(None);
@@ -2248,7 +2255,10 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
         let mut s_idx = 0usize;
         while s_idx < MAX_EVO_GPUS {
             let slot = &mut *base.add(s_idx);
-            if slot.rt.active && !slot.pci.is_null() {
+            if slot.quarantines(h_client, Some(h_object)) {
+                owned = true;
+                failed = true;
+            } else if slot.rt.active && !slot.pci.is_null() {
                 let pci = slot.pci;
                 // Quiesce any matching hardware channel BEFORE clearing hash entries or
                 // releasing software ownership.
@@ -2330,7 +2340,10 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
         let mut s_idx = 0usize;
         while s_idx < MAX_EVO_GPUS {
             let slot = &mut *base.add(s_idx);
-            if slot.rt.active && !slot.pci.is_null() {
+            if slot.quarantines(h_client, None) {
+                owned = true;
+                failed = true;
+            } else if slot.rt.active && !slot.pci.is_null() {
                 let pci = slot.pci;
                 let mut slot_failed = false;
                 let mut i = 0;
@@ -3287,6 +3300,9 @@ mod gop_takeover_tests {
         assert!(!core_left_for_takeover(0));
     }
 
+    /// The tests below share `EVO_SLOTS`.
+    static SLOTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     const BOOT_GPU: u32 = 0x601;
     const COLD_GPU: u32 = 0x602;
 
@@ -3314,7 +3330,45 @@ mod gop_takeover_tests {
     }
 
     #[test]
+    fn frees_fail_until_a_quarantined_channel_has_stopped() {
+        const GPU: u32 = 0x603;
+        const CLIENT: u32 = 0xc1d0_0603;
+        const CORE: u32 = 0x100;
+        const DEVICE: u32 = 0x1;
+        let _slots = SLOTS.lock().unwrap();
+        let result = |owned, failed| EvoFreeResult { owned, failed };
+        unsafe {
+            claim(GPU, None);
+            let slot = slot_for_gpu_mut(GPU).expect("slot");
+            slot.rt.channels[0].in_use = true;
+            slot.rt.channels[0].h_client = CLIENT;
+            slot.rt.channels[0].h_channel = CORE;
+            // What `unregister_slot` leaves of a GPU whose channels did not stop.
+            slot.rt.active = false;
+            slot.quiesce_pending = true;
+
+            assert_eq!(free_object(CLIENT, CORE), result(true, true));
+            assert_eq!(free_client(CLIENT), result(true, true));
+            // A retry changes nothing, and the record is still there for the next teardown.
+            assert_eq!(free_client(CLIENT), result(true, true));
+            assert!(slot_for_gpu_mut(GPU).expect("slot").rt.has_any_channel());
+            // Other clients, and objects the display does not know, are not held back.
+            assert_eq!(free_client(CLIENT + 1), result(false, false));
+            assert_eq!(free_object(CLIENT, DEVICE), result(false, false));
+
+            // The channels have stopped.
+            let slot = slot_for_gpu_mut(GPU).expect("slot");
+            slot.rt.reset();
+            slot.quiesce_pending = false;
+            assert_eq!(free_client(CLIENT), result(false, false));
+            unregister_pre_gsp_display(GPU);
+            assert!(slot_for_gpu_mut(GPU).is_none());
+        }
+    }
+
+    #[test]
     fn gop_takeover_queries_follow_the_gpu_that_owns_it() {
+        let _slots = SLOTS.lock().unwrap();
         unsafe {
             claim(BOOT_GPU, Some(armed()));
             claim(COLD_GPU, None);

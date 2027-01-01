@@ -1652,6 +1652,28 @@ impl EvoRuntimeState {
         false
     }
 
+    /// Whether `h_client` still has a record here: any of its objects, or only `h_object`.
+    pub fn holds_handles(&self, h_client: u32, h_object: Option<u32>) -> bool {
+        let wanted = |client: u32, object: u32| {
+            client == h_client && h_object.is_none_or(|wanted| wanted == object)
+        };
+        self.channels
+            .iter()
+            .any(|c| c.in_use && wanted(c.h_client, c.h_channel))
+            || self
+                .ctxdmas
+                .iter()
+                .any(|c| c.in_use && wanted(c.h_client, c.h_ctxdma))
+            || self
+                .mems
+                .iter()
+                .any(|m| m.in_use && wanted(m.h_client, m.h_memory))
+            || self
+                .hash_slots
+                .iter()
+                .any(|h| h.in_use && wanted(h.h_client, h.h_ctxdma))
+    }
+
     /// Reserves an EVO hardware channel slot before programming hardware registers.
     /// Rejects duplicate hardware channel ownership (`chn_num`) across handles/clients so a second
     /// allocation cannot clobber an active channel.
