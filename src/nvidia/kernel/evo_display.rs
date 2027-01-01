@@ -209,10 +209,10 @@ unsafe fn wr32_checked(pci: *mut c_void, off: u32, val: u32) -> Result<(), u32> 
     }
 }
 
-/// Sets `bits` in a live channel's `CHNCTL`. Returns `false` when an access failed or read all ones.
-/// The bits are not compared: on a GTX 1060 `0x0d0500b9 | 0x87` reads back as `0x2d0b00bb`, with
-/// bit 2 clear, and the channel works.
-unsafe fn chnctl_or_checked(pci: *mut c_void, reg: u32, bits: u32) -> bool {
+/// Sets `bits` in a live channel's `CHNCTL` and reads it back. Returns `false` unless the readback
+/// shows all of `verify` set. `verify` is the subset that must remain set: hardware does not keep
+/// every written command bit (GP10x readback `0x2d0b00bb` after a write of `0x87` lacks `0x4`).
+unsafe fn chnctl_or_verified(pci: *mut c_void, reg: u32, bits: u32, verify: u32) -> bool {
     unsafe {
         // SAFETY: `pci` is the live BAR0 token of the GPU whose display lock the caller holds; the
         // read-modify-write is checked at each step and nothing is written from a failed read.
@@ -222,7 +222,7 @@ unsafe fn chnctl_or_checked(pci: *mut c_void, reg: u32, bits: u32) -> bool {
         if v == u32::MAX || wr32_checked(pci, reg, v | bits).is_err() {
             return false;
         }
-        rd32_checked(pci, reg).is_ok_and(|b| b != u32::MAX)
+        rd32_checked(pci, reg).is_ok_and(|b| b != u32::MAX && (b & verify) == verify)
     }
 }
 
@@ -1701,8 +1701,16 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         slot.owner_gpu_id = Some(gpu_id);
         slot.bar1_attempted = false;
         slot.bar1_identity_bytes = 0;
-        let ok = read_prom_dcb_board_info_checked_into(&mut slot.topo.board, |off| {
-            rd32_checked(pci, nv_rs_core::gpu::rom::PROM_BASE + off)
+        // A failed PCI read is not an end-of-list: it fails the topology parse instead.
+        let ok = read_prom_dcb_board_info_checked_into(&mut slot.topo.board, |addr| {
+            let mut val = 0u32;
+            // The reader passes ROM-relative offsets; BAR0 reads need the PROM base added.
+            let bar0 = u64::from(nv_rs_core::gpu::rom::PROM_BASE) + u64::from(addr);
+            if nv_rs_pci_read32(pci, bar0, &mut val) == 0 {
+                Ok(val)
+            } else {
+                Err(())
+            }
         });
         if ok {
             slot.topo.finalize_init(gpu_id, family, u32::from(prof.max_heads));
@@ -2118,9 +2126,10 @@ pub(crate) unsafe fn alloc_channel(
                 // `0x2d0b00bb` -> `0x2d0b02bb`, and the Core executes the following modesets.
                 // Every access is checked; a failed one leaves `ready` false, so the
                 // channel goes through the normal quiesce.
-                ready = chnctl_or_checked(pci, info.chnctl_reg, 0x10)
-                    && chnctl_or_checked(pci, info.chnctl_reg, 0x87)
-                    && chnctl_or_checked(pci, info.chnctl_reg, 0x200);
+                // The `0x87` step verifies ALLOC|CONN|bit 7 only: bit 2 is not kept on readback.
+                ready = chnctl_or_verified(pci, info.chnctl_reg, 0x10, 0x10)
+                    && chnctl_or_verified(pci, info.chnctl_reg, 0x87, 0x83)
+                    && chnctl_or_verified(pci, info.chnctl_reg, 0x200, 0x200);
             } else {
                 wr32(pci, info.chnctl_reg, 0x0000_0010);
                 wr32(pci, REG_PDISP_USER_BASE + info.chn_num * 0x1000, 0);
