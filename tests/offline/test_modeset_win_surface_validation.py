@@ -1024,6 +1024,8 @@ int main(void)
     /* A dual-link DVI output: Maxwell uses both links above 165 MHz, Pascal refuses the mode. */
     assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 165000) == 1);
     assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 268500) == 5);
+    assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 330000) == 5);
+    assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 330001) == 0);
     assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 5, 165000) == 1);
     assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 5, 165001) == 0);
     /* One link: DVI and passive DisplayPort adapters end at 165 MHz, HDMI at 340 MHz. */

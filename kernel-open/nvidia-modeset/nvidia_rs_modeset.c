@@ -967,6 +967,10 @@ struct nv_rs_kms_mem_entry {
 	bool bar1_put_queued;
 	u32 quarantine_gpu_id;
 	u32 quarantine_h_client;
+	/* An EVO head may still scan the memory out (evo_scanout_unconfirmed): a drain of its BAR1
+	 * mappings is not enough to free it (kms_quarantine_reclaim_one_drained). */
+	bool quarantine_scanout;
+	u64 quarantine_dma_session_id;
 };
 
 static DEFINE_SPINLOCK(nv_rs_kms_disowned_lock);
@@ -3603,8 +3607,10 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			 * to unwind.  Publishing it instead would answer -EIO to every flip
 			 * for the rest of the device's life. */
 			kms_map_disp_bar0(dev);
+			/* EVO reads the head's frame counter through the front-end mapping: without it
+			 * no replaced framebuffer could ever be released (kms_evo_frame). */
 			if (dev->caps.display_present && dev->caps.bar0_phys != 0 &&
-			    !dev->disp_bar0) {
+			    (!dev->disp_bar0 || (kms_is_evo(dev) && !dev->disp_fe))) {
 				pr_warn("nvidia_rs_modeset: display user area unmappable, refusing to open gpu_id=%u\n",
 					gpu_id);
 				/* The front-end mapping is separate and may have come
@@ -4042,7 +4048,7 @@ static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id)
 
 /* This module is unloading while a retained session's client free is still unconfirmed, so the
  * backings on its list cannot be released yet and nothing here outlives the unload to release them
- * later.  The core module takes each over (nv_rs_modeset_sysmem_park) with the entry that embeds its
+ * later. The same goes for quarantined memory that an EVO head may still scan out: its device is gone.  The core module takes each over (nv_rs_modeset_sysmem_park) with the entry that embeds its
  * record, and releases it on the evidence the session would have waited for: a confirmed free of the
  * client on the next open of the GPU, or the GPU's stop verdict.  No DRM consumer can still hold one
  * here: nvidia_rs_drm links against this module, so it is gone and its last kms_free_memory() has
@@ -4092,7 +4098,8 @@ static bool kms_quarantine_exiting;
 static void kms_quarantine_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(kms_quarantine_work, kms_quarantine_work_fn);
 
-static void kms_quarantine_reclaim_one_drained(struct nv_rs_kms_mem_entry *entry)
+/* True when the core module has taken the entry over: the caller must not touch it again. */
+static bool kms_quarantine_reclaim_one_drained(struct nv_rs_kms_mem_entry *entry)
 {
 	void __iomem *kmap_io = NULL;
 
@@ -4108,6 +4115,17 @@ static void kms_quarantine_reclaim_one_drained(struct nv_rs_kms_mem_entry *entry
 		nv_rs_modeset_bar1_unmap(entry->quarantine_gpu_id, entry->mem.bar1_cookie);
 		entry->mem.bar1_cookie = 0;
 		entry->mem.bar1_phys = 0;
+	}
+	if (entry->quarantine_scanout) {
+		LIST_HEAD(scanout);
+
+		/* A head may be lit on it. Freeing the ContextDma or the memory object succeeds even
+		 * then, so neither is asked: the core module keeps the memory until the free of the
+		 * client or the GPU's stop is confirmed, as it does for a retained session. */
+		list_add_tail(&entry->link, &scanout);
+		kms_park_retained_mem_list(&scanout, entry->quarantine_gpu_id, entry->quarantine_h_client,
+					   entry->quarantine_dma_session_id);
+		return true;
 	}
 	if (entry->quarantine_h_client) {
 		u32 h_ctx = entry->mem.rm_ctxdma_handle ?
@@ -4132,6 +4150,7 @@ static void kms_quarantine_reclaim_one_drained(struct nv_rs_kms_mem_entry *entry
 		nv_rs_modeset_vram_free(entry->quarantine_gpu_id, entry->mem.vram_token);
 		entry->mem.vram_token = 0;
 	}
+	return false;
 }
 
 static void kms_quarantine_work_fn(struct work_struct *work)
@@ -4154,7 +4173,8 @@ static void kms_quarantine_work_fn(struct work_struct *work)
 						    true) == 0) {
 			entry->mem.bar1_zap_done = true;
 			entry->mem.bar1_drain_failed = false;
-			kms_quarantine_reclaim_one_drained(entry);
+			if (kms_quarantine_reclaim_one_drained(entry))
+				continue;
 			if (!entry->mem.bar1_cookie && !entry->mem.rm_mem_handle &&
 			    !entry->mem.rm_ctxdma_handle &&
 			    !entry->unconfirmed_ctxdma_handle &&
@@ -4199,11 +4219,13 @@ static void kms_quarantined_vidmem_free_all(void)
 			entry->mem.bar1_zap_done = true;
 			entry->mem.bar1_drain_failed = false;
 		}
-		if (entry->mem.bar1_zap_done || !entry->mem.bar1_phys)
-			kms_quarantine_reclaim_one_drained(entry);
-		else
+		if (entry->mem.bar1_zap_done || !entry->mem.bar1_phys) {
+			if (kms_quarantine_reclaim_one_drained(entry))
+				continue;
+		} else {
 			pr_err("nvidia_rs_modeset: unloading with undrained quarantined BAR1/VRAM handle 0x%llx on GPU 0x%08x\n",
 			       entry->mem.handle_id, entry->quarantine_gpu_id);
+		}
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 	}
@@ -4218,7 +4240,10 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		void __iomem *kmap_io = NULL;
 		bool drain_failed = READ_ONCE(entry->mem.bar1_drain_failed);
 		bool bar1_drained = !entry->mem.bar1_phys || entry->mem.bar1_zap_done;
-		bool hold;
+		/* An EVO head whose detach is unconfirmed may still scan this out. */
+		bool hold = dev && dev->evo_scanout_unconfirmed &&
+			    (entry->mem.rm_ctxdma_handle != 0 ||
+			     entry->unconfirmed_ctxdma_handle != 0);
 
 		/* Never treat an already-failed drain (possibly with an empty revoker
 		 * list after GEM detach) as drained. */
@@ -4245,10 +4270,6 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				entry->mem.bar1_cookie = 0;
 				entry->mem.bar1_phys = 0;
 			}
-			/* An EVO head whose detach is unconfirmed may still scan this out. */
-			hold = dev && dev->evo_scanout_unconfirmed &&
-			       (entry->mem.rm_ctxdma_handle != 0 ||
-				entry->unconfirmed_ctxdma_handle != 0);
 			if ((hold || !kms_release_entry_rm_handles(dev, entry, true)) &&
 			    dev && entry->mem.vram_token) {
 				kms_retain_mem_entry(dev, entry);
@@ -4267,6 +4288,8 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			       entry->mem.handle_id, dev ? dev->gpu_id : 0U);
 			entry->quarantine_gpu_id = dev ? dev->gpu_id : 0U;
 			entry->quarantine_h_client = dev ? dev->h_client : 0U;
+			entry->quarantine_scanout = hold;
+			entry->quarantine_dma_session_id = dev ? dev->dma_session_id : 0ULL;
 			spin_lock_irqsave(&nv_rs_kms_quarantined_lock, qflags);
 			list_add_tail(&entry->link, &nv_rs_kms_quarantined_vidmem);
 			if (!kms_quarantine_exiting && nv_rs_kms_wq)
@@ -10689,9 +10712,9 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
  * EVO path does not set up. */
 static bool kms_evo_tmds_rate_ok(u32 connector_type, u32 proto, u32 pclk_khz)
 {
-	if (proto == NVDISP_SOR_PROTO_DUAL_TMDS && connector_type != NV_RS_KMS_CONN_HDMI)
-		return true;
-	return pclk_khz <= (connector_type == NV_RS_KMS_CONN_HDMI ? 340000U : 165000U);
+	if (connector_type == NV_RS_KMS_CONN_HDMI)
+		return pclk_khz <= 340000U;
+	return pclk_khz <= (proto == NVDISP_SOR_PROTO_DUAL_TMDS ? 2U * 165000U : 165000U);
 }
 
 /* EVO v02_05 (NV957D Core) physical modeset & page-flip commit path.
@@ -10902,6 +10925,9 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 				    hs->gop_surface[2], hs->gop_surface[3]);
 		return -EINVAL;
 	}
+	/* A flip that fails after its kickoff leaves the head to the teardown's detach, which needs
+	 * the SOR. */
+	hs->hw_sor = sor;
 	sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4], commit->primary_mem);
 	if (!hs->hw_active)
 		pr_info("nvidia_rs_modeset: GOP head %u in place: sor %u %ux%u core surface 0x%x/0x%x/0x%x/0x%x/0x%x (GOP 0x%x/0x%x/0x%x/0x%x/0x%x) sv_rc=%d\n",
@@ -10914,7 +10940,6 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	hs->hw_detach_pending = false;
 	hs->hw_disable_cleanup_pending = false;
 	hs->hw_dpy_id = commit->dpy_id;
-	hs->hw_sor = sor;
 	hs->hw_mode = commit->mode;
 	hs->hw_fb_format = commit->fb_format;
 	return 0;

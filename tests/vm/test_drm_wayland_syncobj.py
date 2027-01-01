@@ -2601,6 +2601,8 @@ struct nv_rs_kms_mem_entry {
     bool bar1_put_queued;
     u32 quarantine_gpu_id;
     u32 quarantine_h_client;
+    bool quarantine_scanout;
+    u64 quarantine_dma_session_id;
 };
 static int nv_rs_kms_disowned_lock;
 static int nv_rs_kms_quarantined_lock;
@@ -2619,6 +2621,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
     bool evo_scanout_unconfirmed;
+    u64 dma_session_id;
     struct list_head retained_mem_list;
     int retained_mem_lock;
     u64 bar1_revoke_epoch;

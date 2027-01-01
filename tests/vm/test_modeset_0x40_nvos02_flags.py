@@ -218,6 +218,8 @@ struct nv_rs_kms_mem_entry {
     bool bar1_put_queued;
     u32 quarantine_gpu_id;
     u32 quarantine_h_client;
+    bool quarantine_scanout;
+    u64 quarantine_dma_session_id;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
 static spinlock_t nv_rs_kms_quarantined_lock;
@@ -238,6 +240,7 @@ struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
     bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool has_physical_connectors;
     bool evo_scanout_unconfirmed;
+    u64 dma_session_id;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;

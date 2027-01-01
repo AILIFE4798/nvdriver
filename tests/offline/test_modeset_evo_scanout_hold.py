@@ -103,10 +103,10 @@ struct nv_rs_kms_head_commit {
 static char bar0[0x10000], fe[0x20000];
 static bool gop_restore_on_disable;
 
-/* The mock display. core_arm / base_arm: the ctxdma each channel of head 0 scans out;
- * old_arm: the one it still fetches until the next frame. */
+/* The mock display, per channel of head 0: the ctxdma it was told to show (arm) and the one it
+ * fetches (scan), which follows at the next frame, however many flips come before it. */
 static struct nv_rs_kms_device dev;
-static u32 core_arm, base_arm, old_arm, core_next, base_next;
+static u32 core_arm, base_arm, core_scan, base_scan, core_next, base_next;
 static bool room, idle_fails, sv_fails, frames_run, gop_head;
 static u32 sleeps, freed;
 
@@ -119,7 +119,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_m
     assert(!e->freed);
     /* The point of it all: no channel reads the memory. */
     assert(e->mem.rm_ctxdma_handle != core_arm && e->mem.rm_ctxdma_handle != base_arm);
-    assert(e->mem.rm_ctxdma_handle != old_arm);
+    assert(e->mem.rm_ctxdma_handle != core_scan && e->mem.rm_ctxdma_handle != base_scan);
     e->freed = true;
     freed++;
 }
@@ -130,8 +130,10 @@ static void set_dpca(u32 v) { memcpy(fe + 0x16340, &v, 4); }
 static void run_frames(u32 n)
 {
     set_dpca(readl(fe + 0x16340) + (n << 16));
-    if (n)
-        old_arm = 0;
+    if (n) {
+        core_scan = core_arm;
+        base_scan = base_arm;
+    }
 }
 static void usleep_range(u32 a, u32 b)
 {
@@ -166,22 +168,20 @@ static void nvdisp_pb_kickoff(char *ch, u32 put)
     must_be_held(ch == dev.disp_bar0 ? core_next : base_next);
     if (idle_fails || sv_fails)
         return; /* the old surface stays armed */
-    if (ch == dev.disp_bar0) {
-        old_arm = core_arm != core_next ? core_arm : old_arm;
+    if (ch == dev.disp_bar0)
         core_arm = core_next;
-    } else {
-        old_arm = base_arm != base_next ? base_arm : old_arm;
+    else
         base_arm = base_next;
-    }
 }
 static bool nvdisp_pb_wait_idle(char *ch, u32 put) { (void)ch; (void)put; return !idle_fails; }
 static int nv_rs_modeset_evo_service_sv(u32 gpu, u32 head, u32 sor, u32 dpy, u32 khz, u32 enable)
 {
-    (void)gpu; (void)head; (void)sor; (void)dpy; (void)khz;
+    (void)gpu; (void)head; (void)dpy; (void)khz;
+    assert(sor == 1); /* the SOR of every route here */
     if (sv_fails || idle_fails)
         return -ETIMEDOUT;
     if (enable == 2) { /* detach: the head stops */
-        core_arm = base_arm = old_arm = 0;
+        core_arm = base_arm = core_scan = base_scan = 0;
     }
     return 0;
 }
@@ -230,7 +230,7 @@ static void reset(u32 core_class, bool gop)
     dev.disp_fe = fe;
     dev.core_pb.cpu_va = dev.win_pb[0].cpu_va = bar0;
     dev.heads[3].hw_mode = mode; /* what kms_gop_fixed_mode() reports */
-    core_arm = base_arm = old_arm = core_next = base_next = 0;
+    core_arm = base_arm = core_scan = base_scan = core_next = base_next = 0;
     sleeps = freed = 0;
     set_dpca(0xfffe0000U); /* the counter wraps in every scenario */
     gop_head = gop;
@@ -243,7 +243,7 @@ static void reset(u32 core_class, bool gop)
         memcpy(bar0 + 0x46c, &storage, 4);
         memcpy(bar0 + 0x470, &fmt, 4);
         memcpy(bar0 + 0x474, &ctxdma, 4);
-        core_arm = ctxdma;
+        core_arm = core_scan = ctxdma;
     }
 }
 static int commit(int n)
@@ -272,7 +272,9 @@ static void flips(u32 core_class, bool gop)
     run_frames(5);
     assert(commit(1) == 0);
     drm_drops(0); /* the switch to fb 1 has not taken effect yet */
-    assert(!fb[0].freed);
+    /* More flips in the same frame change nothing: fb 0 is still on screen. */
+    assert(commit(6) == 0 && commit(7) == 0 && commit(1) == 0);
+    assert(!freed);
 
     /* This flip fails: the head stays on fb 1. DRM drops fb 1, and then the new one as well
      * when its recovery gives up. Nothing goes, however long it takes. */
@@ -391,6 +393,14 @@ int main(void)
     dev.heads[1].hw_active = true;
     assert(kms_evo_needs_detach(&dev, 1));
 
+    /* The very first GOP flip fails after its kickoff: the detach goes to the GOP's SOR. */
+    reset(0x987dU, true);
+    idle_fails = true;
+    assert(commit(0) < 0);
+    idle_fails = false;
+    assert(kms_evo_needs_detach(&dev, 0) && dev.heads[0].hw_sor == 1);
+    assert(kms_hw_detach_head_evo(&dev, 0) == 0);
+
     /* The GOP surface restore: a failed one ends nothing. A confirmed one waits until the GOP's
      * surface is on screen, so that teardown leaves the head alone. */
     reset(0x987dU, true);
@@ -416,7 +426,201 @@ int main(void)
 """
 
 
+QUARANTINE_PREFIX = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __iomem
+#define __force
+#define HZ 250
+#define NV_KMS_H_DEVICE 0x80001U
+#define READ_ONCE(v) (v)
+#define WARN_ON_ONCE(v) (v)
+#define pr_err(...) ((void)0)
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define msecs_to_jiffies(ms) (ms)
+#define queue_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d))
+
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+static void INIT_LIST_HEAD(struct list_head *l) { l->next = l->prev = l; }
+static bool list_empty(const struct list_head *l) { return l->next == l; }
+static void list_del_init(struct list_head *l)
+{
+    l->prev->next = l->next;
+    l->next->prev = l->prev;
+    INIT_LIST_HEAD(l);
+}
+static void list_add_tail(struct list_head *l, struct list_head *head)
+{
+    l->prev = head->prev;
+    l->next = head;
+    head->prev->next = l;
+    head->prev = l;
+}
+static void list_splice_init(struct list_head *from, struct list_head *to)
+{
+    while (!list_empty(from)) {
+        struct list_head *l = from->next;
+
+        list_del_init(l);
+        list_add_tail(l, to);
+    }
+}
+#define list_splice_tail list_splice_init
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = container_of((head)->next, typeof(*pos), member), \
+         n = container_of(pos->member.next, typeof(*pos), member); &pos->member != (head); \
+         pos = n, n = container_of(n->member.next, typeof(*n), member))
+
+struct work_struct { int unused; };
+struct page;
+struct sg_table;
+struct device;
+struct nv_rs_modeset_sysmem_park {
+    struct list_head link;
+    u32 gpu_id, h_client, page_count;
+    u64 session_id, pin_token, vram_token;
+    struct page **pages;
+    struct sg_table *sgt;
+    struct device *dma_dev;
+    void *owner;
+};
+struct nv_rs_kms_memory {
+    u64 handle_id, vram_token, bar1_phys, bar1_cookie, sysmem_pin_token;
+    bool is_vidmem, bar1_zap_done, bar1_drain_failed;
+    int bar1_lock;
+    u32 rm_mem_handle, rm_ctxdma_handle, page_count;
+    struct page **pages;
+    void *kmap_addr;
+};
+struct nv_rs_kms_mem_entry {
+    struct list_head link;
+    struct nv_rs_kms_memory mem;
+    u32 unconfirmed_ctxdma_handle;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
+    bool dma_unconfirmed, consumer_held, rm_pending;
+    struct nv_rs_modeset_sysmem_park park;
+    u32 quarantine_gpu_id, quarantine_h_client;
+    bool quarantine_scanout;
+    u64 quarantine_dma_session_id;
+};
+struct nv_rs_kms_device { u32 gpu_id, h_client; u64 dma_session_id; bool evo_scanout_unconfirmed; };
+
+static int nv_rs_kms_disowned_lock, nv_rs_kms_quarantined_lock, kms_quarantine_work;
+static LIST_HEAD(nv_rs_kms_quarantined_vidmem);
+static bool kms_quarantine_exiting, drains;
+static void *nv_rs_kms_wq;
+static long jiffies;
+static u32 rm_frees, vram_frees, kfrees;
+static struct nv_rs_modeset_sysmem_park *parked;
+
+static void iounmap(void *p) { (void)p; }
+static void vunmap(void *p) { (void)p; }
+static void kfree(void *p) { kfrees++; free(p); }
+static int kms_zap_mem_bar1_revokers_until(struct nv_rs_kms_memory *m, long deadline, bool permanent)
+{ (void)m; (void)deadline; (void)permanent; return drains ? 0 : -1; }
+static void nv_rs_modeset_bar1_unmap(u32 gpu, u64 cookie) { (void)gpu; (void)cookie; assert(drains); }
+static bool kms_rm_free_confirmed(u32 client, u32 parent, u32 h)
+{ (void)client; (void)parent; (void)h; rm_frees++; return true; }
+static void nv_rs_modeset_vram_free(u32 gpu, u64 token) { (void)gpu; (void)token; vram_frees++; }
+static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e, bool vram)
+{ (void)d; (void)e; (void)vram; return true; }
+static void kms_retain_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }
+static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu, u32 client)
+{ assert(!parked && gpu == 0x100 && client == 0xc1d0); parked = p; }
+"""
+
+QUARANTINE_MAIN = r"""
+/* Frees an entry while its BAR1 mappings do not drain: it goes to the quarantine list. */
+static struct nv_rs_kms_mem_entry *quarantine(bool scanout_unconfirmed)
+{
+    struct nv_rs_kms_device dev = { 0x100, 0xc1d0, 77, scanout_unconfirmed };
+    struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+
+    assert(e);
+    INIT_LIST_HEAD(&e->link);
+    e->mem.is_vidmem = true;
+    e->mem.bar1_phys = e->mem.bar1_cookie = 0x1000;
+    e->mem.rm_mem_handle = 0x2001;
+    e->mem.rm_ctxdma_handle = 0x3001;
+    e->mem.vram_token = 42;
+    drains = false;
+    rm_frees = vram_frees = kfrees = 0;
+    parked = NULL;
+    kms_free_memory_entry(&dev, e);
+    kms_quarantine_work_fn(NULL);
+    assert(!rm_frees && !vram_frees && !kfrees && !parked && !list_empty(&nv_rs_kms_quarantined_vidmem));
+    drains = true;
+    return e;
+}
+static void check_parked(struct nv_rs_kms_mem_entry *e)
+{
+    /* No handle was freed under the head, and the core module has the memory. */
+    assert(!rm_frees && !vram_frees && !kfrees && list_empty(&nv_rs_kms_quarantined_vidmem));
+    assert(parked == &e->park && parked->owner == e && parked->vram_token == 42 && parked->session_id == 77);
+    free(e);
+}
+
+int main(void)
+{
+    struct nv_rs_kms_mem_entry *e;
+
+    /* No head can have it: freed as soon as the mappings have drained. */
+    quarantine(false);
+    kms_quarantine_work_fn(NULL);
+    assert(rm_frees == 2 && vram_frees == 1 && kfrees == 1 && !parked);
+    assert(list_empty(&nv_rs_kms_quarantined_vidmem));
+
+    e = quarantine(true);
+    kms_quarantine_work_fn(NULL);
+    check_parked(e);
+
+    /* The same when the drain is seen only at module exit. */
+    e = quarantine(true);
+    kms_quarantined_vidmem_free_all();
+    check_parked(e);
+    return 0;
+}
+"""
+
+
 class EvoScanoutHold(unittest.TestCase):
+    def test_quarantined_scanout_memory_waits_for_the_client(self) -> None:
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        functions = [
+            "static void kms_park_retained_mem_list(",
+            "static bool kms_quarantine_reclaim_one_drained(",
+            "static void kms_quarantine_work_fn(",
+            "static void kms_quarantined_vidmem_free_all(",
+            "static void kms_free_memory_entry(",
+        ]
+        compile_and_run_c(
+            self,
+            "test_evo_quarantine",
+            "\n".join([QUARANTINE_PREFIX] + [extract_function(source, name) for name in functions] + [QUARANTINE_MAIN]),
+        )
+
+    def test_evo_open_needs_the_frame_counter_mapping(self) -> None:
+        source = " ".join(MODESET_SOURCE.read_text(encoding="utf-8").split())
+        gate = "(!dev->disp_bar0 || (kms_is_evo(dev) && !dev->disp_fe))) { pr_warn("
+        self.assertEqual(source.count(gate), 1)
+        self.assertIn("kms_map_disp_bar0(dev);", source[source.index(gate) - 500 : source.index(gate)])
+
     def test_a_head_never_scans_out_freed_memory(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         functions = [
