@@ -3052,7 +3052,6 @@ struct nv_rs_kms_head_state {{
     bool crc_stop_pending;
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
-    void *gop_scanout_mem;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;
@@ -3827,7 +3826,6 @@ struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, crc_stop_pending;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
-    void *gop_scanout_mem;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;

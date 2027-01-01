@@ -7048,7 +7048,9 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
-	/* nv_rs_crtc_atomic_flush() ended any earlier recovery, so no event or framebuffer is held here. */
+	/* nv_rs_crtc_atomic_flush() ended any earlier recovery, so no event or framebuffer is held here.
+	 * The recovery holds the new framebuffer, because it commits that one again. The old one, which
+	 * the head may still scan out, is held by the KMS side (kms_evo_hold_scanout). */
 	if (is_phys_evo && commit_rc != 0) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 

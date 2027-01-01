@@ -938,6 +938,7 @@ struct nv_rs_kms_mem_entry {
 	u32 fb_slot;
 	u8 scanout_vram_valid;
 	u32 unconfirmed_ctxdma_handle;
+	u32 evo_holds; /* KMS_EVO_HOLD_*, one reference each; under nv_rs_kms_lock */
 	struct sg_table *sysmem_dma_sgt;
 	struct device *sysmem_dma_dev;
 	bool exported;
@@ -1074,11 +1075,6 @@ struct nv_rs_kms_head_state {
 	/* Pascal GOP head: the GOP's armed Core surface (0x460..0x474), restored on disable. */
 	u32  gop_surface[5];
 	bool gop_surface_saved;
-	/* Pascal GOP head: the framebuffer it scans out, held by a reference from the flip that
-	 * put it there until a later flip (or the GOP surface restore) is confirmed: DRM may free
-	 * it after a later commit that fails before kickoff, or after a disable that leaves the
-	 * head on it. */
-	struct nv_rs_kms_memory *gop_scanout_mem;
 	bool hw_10bpc; /* Actual programmed output depth after kms_validate_output_bpc_locked */
 	/* The last window update sent turned the window off. False = it may hold a surface, also one from
 	 * before this driver. */
@@ -1426,6 +1422,7 @@ static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev);
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
 static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool audio_returns);
+static bool kms_evo_head_holds(struct nv_rs_kms_device *dev, u32 head);
 static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit);
 static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 pclk_khz, u32 *out_proto, u32 *out_or_index);
@@ -4321,16 +4318,13 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
-/* Frees every memory entry the device still lists. EVO teardown calls it once its heads are
- * detached, and then no head holds a reference to what it scans out any more. */
+/* Frees every memory entry the device still lists, whatever references it has. EVO teardown
+ * calls it once its heads are detached (kms_evo_head_holds). */
 static void kms_free_device_mem_list(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
-	int i;
 
 	mutex_lock(&nv_rs_kms_lock);
-	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-		dev->heads[i].gop_scanout_mem = NULL;
 	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
 		kms_bar1_restore_cursor_del_locked(dev, entry);
 		list_del(&entry->link);
@@ -4491,7 +4485,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				kms_audio_disable_head(dev, &dev->heads[i], false);
 				if (kms_head_needs_quiesce(&dev->heads[i]) ||
-				    (kms_is_evo(dev) && dev->heads[i].hw_active)) {
+				    (kms_is_evo(dev) && (dev->heads[i].hw_active || kms_evo_head_holds(dev, (u32)i)))) {
 					need_quiesce = true;
 					if (kms_hw_detach_head_core(dev, (u32)i, false) == 0) {
 						dev->heads[i].hw_active = false;
@@ -6256,6 +6250,103 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	kms_free_memory_entry(disowned ? NULL : dev, entry);
+}
+
+/* Framebuffers an EVO head may be scanning out. DRM drops the old framebuffer after every
+ * commit, also after one that failed or left the head lit, while the head may still fetch it.
+ * So each one is held here from before the kickoff that arms it until a later flip, or the
+ * head's detach, is confirmed. A failed flip ends no hold: the head is on either buffer.
+ *
+ * PRIMARY is the surface of the channel that flips (NV987D: Base, else Core). CORE is, on
+ * NV987D, the surface of the last mode set in the Core channel: the Base flips that follow do
+ * not replace it. */
+#define KMS_EVO_HOLD_PRIMARY(head) (1U << (head))
+#define KMS_EVO_HOLD_CORE(head) (1U << (16U + (head)))
+#define KMS_EVO_HOLD_HEAD(head) (KMS_EVO_HOLD_PRIMARY(head) | KMS_EVO_HOLD_CORE(head))
+
+static void kms_evo_hold_scanout(struct nv_rs_kms_memory *mem, u32 holds)
+{
+	struct nv_rs_kms_mem_entry *entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
+
+	mutex_lock(&nv_rs_kms_lock);
+	holds &= ~entry->evo_holds;
+	entry->evo_holds |= holds;
+	entry->mem.refcount += hweight32(holds);
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
+static bool kms_evo_head_holds(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_mem_entry *entry;
+	bool held = false;
+
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(entry, &dev->mem_list, link) {
+		if (entry->evo_holds & KMS_EVO_HOLD_HEAD(head)) {
+			held = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	return held;
+}
+
+/* A fetched UPDATE takes effect at the next frame boundary. Two steps of the frame counter
+ * (NV_PDISP_RG_DPCA 31:16) after the channel went idle contain one. */
+static bool kms_evo_wait_latched(struct nv_rs_kms_device *dev, u32 head)
+{
+	u32 start = nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head), now, i;
+
+	for (i = 0; i < 100U; i++) {
+		usleep_range(1000, 1500);
+		now = nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head);
+		if (now == 0xffffffffU)
+			return false;
+		if ((u16)((now >> 16) - (start >> 16)) >= 2U)
+			return true;
+	}
+	return false;
+}
+
+/* The head is confirmed off every framebuffer but `keep`: ends the `holds` of the others.
+ * `stopped`: the head's detach was confirmed, so there is no frame to wait for. Otherwise the
+ * last reference of a framebuffer is dropped only after the new surface has latched, and stays
+ * until the next flip if that is not seen. */
+static void kms_evo_release_scanout(struct nv_rs_kms_device *dev, u32 head, u32 holds,
+				    const struct nv_rs_kms_memory *keep, bool stopped)
+{
+	struct nv_rs_kms_mem_entry *entry, *found;
+	bool latched = stopped;
+	u32 drop = 0U;
+
+	for (;;) {
+		found = NULL;
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(entry, &dev->mem_list, link) {
+			if (&entry->mem != keep && (entry->evo_holds & holds)) {
+				found = entry;
+				break;
+			}
+		}
+		if (found) {
+			drop = hweight32(found->evo_holds & holds);
+			if (!latched && found->mem.refcount <= drop) {
+				mutex_unlock(&nv_rs_kms_lock);
+				latched = kms_evo_wait_latched(dev, head);
+				if (latched)
+					continue;
+				pr_warn_ratelimited("nvidia_rs_modeset: EVO head %u: flip not seen to latch, old framebuffer kept\n",
+						    head);
+				return;
+			}
+			found->evo_holds &= ~holds;
+			found->mem.refcount -= drop - 1U;
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!found)
+			return;
+		kms_free_memory(dev, &found->mem);
+	}
 }
 
 /*
@@ -9624,6 +9715,30 @@ static bool ca_firmware_head(const struct nv_rs_kms_device *dev, u32 head)
 	       !hs->hw_active && !hs->hw_mode.hdisplay && !hs->hw_win_off;
 }
 
+static int kms_hw_detach_head_evo(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	void __iomem *core_ctrl = dev->disp_bar0;
+	u32 hbase = head * 0x300U, sor = hs->hw_sor < 4U ? hs->hw_sor : 0U;
+	int sv_rc;
+
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 48U))
+		return -EBUSY;
+	/* NV957D_SOR_SET_CONTROL(sor) = 0, HEAD_SET_CONTEXT_DMA_ISO = 0, DISPLAY_ID = 0, UPDATE = 0 */
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x200U + sor * 0x20U, 0U);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, 0U);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x52cU, 0U);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+	sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 2U);
+	if (sv_rc != 0)
+		return sv_rc;
+	if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
+		return -ETIMEDOUT;
+	kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_HEAD(head), NULL, true);
+	return 0;
+}
+
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits until the update has latched, as stock's heads-off update does (nvEvoUpdateAndKickOff with
  * sync, 620.85.02 nvkms-evo.c), so scanout is confirmed quiesced before the caller touches DP sink DSC / GPU FEC link
@@ -9645,24 +9760,8 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool 
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
 
-	if (kms_is_evo(dev)) {
-		u32 evo_hbase = head * 0x300U;
-		u32 sor = hs->hw_sor < 4U ? hs->hw_sor : 0U;
-		int sv_rc;
-
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 48U))
-			return -EBUSY;
-		/* NV957D_SOR_SET_CONTROL(sor) = 0, HEAD_SET_CONTEXT_DMA_ISO = 0, DISPLAY_ID = 0, UPDATE = 0 */
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x200U + sor * 0x20U, 0U);
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, evo_hbase + 0x474U, 0U);
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, evo_hbase + 0x52cU, 0U);
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
-		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 2U);
-		if (sv_rc != 0)
-			return sv_rc;
-		return nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ? 0 : -ETIMEDOUT;
-	}
+	if (kms_is_evo(dev))
+		return kms_hw_detach_head_evo(dev, head);
 
 	/* ca_restore_boot() can give the firmware's window its owner back, but not its surface. The window goes off before
 	 * the core is asked for room: DRM frees the old framebuffer after a refused commit too. */
@@ -10659,6 +10758,7 @@ static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
 	/* UPDATE: INTERLOCK_WITH_CORE (0x1) for a modeset, so the new surface latches together
 	 * with the Core UPDATE that carries this head's base interlock bit (stock order). */
 	nvdisp_pb_push1(pb, put, 0x080U, interlock_core ? 1U : 0U);
+	kms_evo_hold_scanout(commit->primary_mem, KMS_EVO_HOLD_PRIMARY(head));
 	nvdisp_pb_kickoff(ctrl, *put);
 	if (interlock_core)
 		return 0;
@@ -10689,9 +10789,9 @@ static u32 evo9x7d_output_resource(const struct nv_rs_kms_mode_timings *m)
  * (not done). The base channel is not used on this head: the GOP left its usage bounds at
  * USABLE 0 (0x4d0 = 0x00110300; observed: a base surface raised INVALID_STATE). Completion as
  * the Core flip path below: the supervisor is serviced without programming only if the ring
- * stalls. */
+ * stalls. `mem`: the framebuffer flipped to, NULL for the GOP's own surface. */
 static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor, u32 offset,
-				u32 ctxdma)
+				u32 ctxdma, struct nv_rs_kms_memory *mem)
 {
 	void __iomem *core_ctrl = dev->disp_bar0;
 	u32 hbase = head * 0x300U;
@@ -10702,15 +10802,18 @@ static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor,
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, offset);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, ctxdma);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+	if (mem)
+		kms_evo_hold_scanout(mem, KMS_EVO_HOLD_PRIMARY(head));
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-	if (nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
-		return 0;
-	sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 0U);
-	if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
-		pr_warn_ratelimited("nvidia_rs_modeset: GOP head %u flip SV/stall rc=%d put=0x%x get=0x%x\n",
-				    head, sv_rc, dev->core_put, readl(core_ctrl + 4U));
-		return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+	if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 0U);
+		if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+			pr_warn_ratelimited("nvidia_rs_modeset: GOP head %u flip SV/stall rc=%d put=0x%x get=0x%x\n",
+					    head, sv_rc, dev->core_put, readl(core_ctrl + 4U));
+			return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+		}
 	}
+	kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_HEAD(head), mem, false);
 	return 0;
 }
 
@@ -10739,22 +10842,15 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 		 * for, leave the head on the last framebuffer. */
 		if (hs->hw_active && hs->gop_surface_saved && READ_ONCE(gop_restore_on_disable)) {
 			sv_rc = evo987_gop_core_flip(dev, head, hs->hw_sor, hs->gop_surface[0],
-						     hs->gop_surface[4]);
+						     hs->gop_surface[4], NULL);
 			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
 				head, sv_rc);
-			/* A failed restore leaves the head on its framebuffer with its reference and state. */
+			/* A failed restore leaves the head on its framebuffer with its hold and state. */
 			if (sv_rc != 0)
 				return sv_rc;
-			/* Off the framebuffer only once the restore flip is confirmed. */
-			if (sv_rc == 0 && hs->gop_scanout_mem) {
-				struct nv_rs_kms_memory *old = hs->gop_scanout_mem;
-
-				hs->gop_scanout_mem = NULL;
-				kms_free_memory(dev, old);
-			}
 		} else if (hs->hw_active) {
-			/* DRM frees the framebuffer after this commit; the flip's reference keeps
-			 * it while the head scans it out. */
+			/* DRM frees the framebuffer after this commit; the flip's hold keeps it while
+			 * the head scans it out, and teardown detaches the head before it goes. */
 			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
 		}
 		hs->hw_active = false;
@@ -10798,7 +10894,7 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 				    hs->gop_surface[2], hs->gop_surface[3]);
 		return -EINVAL;
 	}
-	sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4]);
+	sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4], commit->primary_mem);
 	if (!hs->hw_active)
 		pr_info("nvidia_rs_modeset: GOP head %u in place: sor %u %ux%u core surface 0x%x/0x%x/0x%x/0x%x/0x%x (GOP 0x%x/0x%x/0x%x/0x%x/0x%x) sv_rc=%d\n",
 			head, sor, tm.hdisplay, tm.vdisplay, surf[0], surf[1], surf[2], surf[3],
@@ -10806,18 +10902,6 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 			hs->gop_surface[3], hs->gop_surface[4], sv_rc);
 	if (sv_rc != 0)
 		return sv_rc;
-	/* The head scans out the new framebuffer now: hold it, and only then drop the previous
-	 * one, which a failed flip would have kept on screen. */
-	if (hs->gop_scanout_mem != commit->primary_mem) {
-		struct nv_rs_kms_memory *old = hs->gop_scanout_mem;
-
-		mutex_lock(&nv_rs_kms_lock);
-		commit->primary_mem->refcount++;
-		mutex_unlock(&nv_rs_kms_lock);
-		hs->gop_scanout_mem = commit->primary_mem;
-		if (old)
-			kms_free_memory(dev, old);
-	}
 	hs->hw_active = true;
 	hs->hw_detach_pending = false;
 	hs->hw_disable_cleanup_pending = false;
@@ -11078,6 +11162,10 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		 * for head 3, when the base channel was pre-loaded above). */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U,
 				base_interlock ? (1U << (4U * head + 1U)) : 0U);
+		if (will_flip)
+			kms_evo_hold_scanout(commit->primary_mem,
+					     base_interlock ? KMS_EVO_HOLD_CORE(head) :
+							      KMS_EVO_HOLD_PRIMARY(head));
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 
 		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor,
@@ -11111,6 +11199,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = flip_wh;
 		hs->hw_evo_storage = flip_storage;
+		if (will_flip && base_rc == 0)
+			kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_HEAD(head),
+						commit->primary_mem, false);
 		return base_rc;
 	}
 
@@ -11135,6 +11226,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			hs->hw_fb_format = commit->fb_format;
 			hs->hw_evo_wh = wh;
 			hs->hw_evo_storage = storage;
+			kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_PRIMARY(head),
+						commit->primary_mem, false);
 			return 0;
 		}
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U)) {
@@ -11151,6 +11244,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U,
 				commit->primary_mem->rm_ctxdma_handle);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+		kms_evo_hold_scanout(commit->primary_mem, KMS_EVO_HOLD_PRIMARY(head));
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 		/* EVO Core ISO geometry/format changes (e.g. direct-scanout surface size or
 		 * XRGB8888 <-> XBGR8888 switch) raise SV1/SV2/SV3 on UPDATE; service the
@@ -11180,6 +11274,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = wh;
 		hs->hw_evo_storage = storage;
+		kms_evo_release_scanout(dev, head, KMS_EVO_HOLD_PRIMARY(head), commit->primary_mem, false);
 	}
 	return 0;
 }
