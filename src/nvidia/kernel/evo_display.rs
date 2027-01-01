@@ -32,7 +32,9 @@ use nv_rs_core::gpu::evo_v0205::{
     REG_PDISP_VPLL0_SSD0, REG_PFB_PRI_MMU_CTRL, REG_PFB_PRI_MMU_INVALIDATE,
     REG_PFB_PRI_MMU_INVALIDATE_PDB, REG_PRAMIN_BASE,
 };
-use nv_rs_core::gpu::evo_v0205::{gp10x_sv3_or_route, gp10x_tmds_link_route, gp10x_vpll_coeffs};
+use nv_rs_core::gpu::evo_v0205::{
+    gp10x_sv3_or_route, gp10x_sv3_other_route, gp10x_tmds_link_route, gp10x_vpll_coeffs,
+};
 use nv_rs_core::gpu::registers::RegisterIo;
 
 unsafe extern "C" {
@@ -2938,20 +2940,36 @@ unsafe fn service_supervisor_pascal(
                 if program {
                     rmw_same(pci, 0x61c10c + sb);
                     rmw_same(pci, 0x616600 + hb);
+                    // Only this head's routes change: another lit head keeps what the Core
+                    // still gives it. The Core already shows the new owners here (stock reads
+                    // 0x640200 in SV3 as well).
+                    let mut owners = [0u32; 4];
+                    let mut s = 0u32;
+                    while s < 4 {
+                        // A failed read (all ones) keeps the routes that name this SOR.
+                        owners[s as usize] = rd32(pci, 0x640200 + s * 0x20) & 0xf;
+                        s += 1;
+                    }
+                    wr32(pci, 0x619e0c + head * 0x10, 0);
                     let mut i = 0u32;
                     while i < 4 {
-                        wr32(pci, 0x619e0c + i * 0x10, 0);
+                        let reg = 0x619e08 + i * 0x10;
                         // SOR/sublink bitmask: bit 4 * SOR + (B ? 1 : 3) (stock: SOR0/A 0x8,
                         // SOR0/B 0x2, SOR1/B 0x20).
-                        let route = gp10x_sv3_or_route(sor, sublink_b);
-                        wr32(pci, 0x619e08 + i * 0x10, if i == head { route } else { 0 });
+                        let route = if i == head {
+                            gp10x_sv3_or_route(sor, sublink_b)
+                        } else {
+                            gp10x_sv3_other_route(rd32(pci, reg), i, sor, owners)
+                        };
+                        wr32(pci, reg, route);
                         i += 1;
                     }
-                    i = 0;
-                    while i < 4 {
-                        wr32(pci, 0x619e04 + i * 0x10, u32::from(i == 0));
-                        i += 1;
+                    // Stock, enabling head 3: 0x619e34 goes to 0, 0x619e04 to 1, and the words
+                    // of heads 1 and 2 are written back as read.
+                    if head != 0 {
+                        wr32(pci, 0x619e04 + head * 0x10, 0);
                     }
+                    wr32(pci, 0x619e04, 1);
                     wr32(pci, 0x6100bc + hb, 0x0033_3f85);
                     wr32(pci, 0x6100c0 + hb, rd32(pci, 0x6100c0 + hb) & !0x5);
                     wr32(pci, 0x619480, rd32(pci, 0x619480) | 0x4000);

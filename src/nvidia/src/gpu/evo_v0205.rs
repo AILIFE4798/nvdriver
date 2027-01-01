@@ -16,6 +16,7 @@ use crate::gpu::display_outputs::{BoardDisplayInfo, DisplayOutput, MAX_BOARD_OUT
 use crate::gpu::pmgr_i2c::{self, EDID_BLOCK_BYTES, PMGR_I2C_MAX_PORTS};
 use crate::gpu::registers::RegisterIo;
 use crate::le::idx;
+use crate::uvm::status::INVALID_LIMIT;
 
 /// `NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS` (`0x0073011e`, 8 bytes).
 pub const NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS: u32 = 0x0073_011e;
@@ -1502,6 +1503,9 @@ impl EvoRuntimeState {
     }
 
     /// Allocates a ContextDMA slot and returns `(slot, prev_entry, inst_offset_bytes, 6-dword descriptor)`.
+    ///
+    /// `limit` is inclusive: as RM's `ctxdmaConstruct_IMPL`, `offset + limit` must lie inside the
+    /// memory object, or the descriptor would let the display engine read past it.
     pub fn alloc_ctxdma(
         &mut self,
         h_client: u32,
@@ -1513,12 +1517,14 @@ impl EvoRuntimeState {
         let mem = self
             .find_mem(h_client, h_memory)
             .ok_or(NV_ERR_INVALID_ARGUMENT)?;
-        let phys_base = mem.phys_addr.saturating_add(offset);
-        let eff_limit = if limit != 0 {
-            limit
-        } else {
-            mem.size.saturating_sub(1)
-        };
+        let last = offset.checked_add(limit).filter(|&last| last < mem.size);
+        if last
+            .and_then(|last| mem.phys_addr.checked_add(last))
+            .is_none()
+        {
+            return Err(INVALID_LIMIT.0);
+        }
+        let phys_base = mem.phys_addr + offset;
         let mut slot = None;
         let mut i = 0;
         while i < EVO_MAX_CTXDMA_HANDLES {
@@ -1546,12 +1552,12 @@ impl EvoRuntimeState {
             h_ctxdma,
             h_memory,
             phys_base,
-            limit: eff_limit,
+            limit,
             target: mem.target,
             pte_kind: mem.pte_kind,
             inst_16b_idx,
         };
-        let desc = evo_ctxdma_descriptor(mem.target, phys_base, eff_limit, mem.pte_kind);
+        let desc = evo_ctxdma_descriptor(mem.target, phys_base, limit, mem.pte_kind);
         Ok((idx, prev, u64::from(inst_16b_idx) << 4, desc))
     }
 
@@ -1923,6 +1929,23 @@ pub const fn gp10x_sv3_or_route(sor: u32, sublink_b: bool) -> u32 {
     1u32 << (4 * (sor & 3) + if sublink_b { 1 } else { 3 })
 }
 
+/// The `0x619e08 + other * 0x10` route of a head that is not the one SV3 enables on `sor`. It
+/// keeps the route of every SOR the Core still gives that head (`owners`: the head masks of
+/// `0x640200 + sor * 0x20`) and loses `sor`, which the enabled head now drives, and the SORs it
+/// no longer owns. `[T]` Stock P400: SV3 reads each head's route and writes it back unless the
+/// head's own SOR changes.
+pub const fn gp10x_sv3_other_route(route: u32, other: u32, sor: u32, owners: [u32; 4]) -> u32 {
+    let mut keep = 0;
+    let mut s = 0;
+    while s < 4 {
+        if s != (sor & 3) && owners[s as usize] & (1 << (other & 3)) != 0 {
+            keep |= 0xf << (4 * s);
+        }
+        s += 1;
+    }
+    route & keep
+}
+
 #[cfg(test)]
 #[path = "evo_v0205_gop_tests.rs"]
 mod gop_tests;
@@ -1972,6 +1995,68 @@ mod tests {
         assert_eq!(super::gp10x_sv3_or_route(0, false), 0x08);
         assert_eq!(super::gp10x_sv3_or_route(0, true), 0x02);
         assert_eq!(super::gp10x_sv3_or_route(1, true), 0x20);
+    }
+
+    #[test]
+    fn gp10x_sv3_leaves_the_routes_of_other_heads() {
+        use super::gp10x_sv3_other_route as other;
+        // Head 0 is lit on SOR0/B (0x2) when head 3 is enabled on SOR1: head 0 keeps its route.
+        assert_eq!(other(0x02, 0, 1, [0x1, 0x8, 0, 0]), 0x02);
+        // Head 0 drives SOR0 and SOR2; both stay.
+        assert_eq!(other(0x0802, 0, 1, [0x1, 0x8, 0x1, 0]), 0x0802);
+        // The SOR moves from head 0 to head 3: head 0 loses it, and only it.
+        assert_eq!(other(0x0802, 0, 0, [0x8, 0, 0x1, 0]), 0x0800);
+        // Even if the old owner bit were still there, two heads never route to one SOR.
+        assert_eq!(other(0x02, 0, 0, [0x9, 0, 0, 0]), 0);
+        // A head that was detached keeps nothing.
+        assert_eq!(other(0x20, 1, 0, [0x8, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn ctxdma_must_lie_inside_its_memory() {
+        let mut rt = super::EvoRuntimeState::empty();
+        rt.active = true;
+        rt.register_mem(
+            1,
+            0x2001,
+            0x10_0000,
+            0x2_0000,
+            super::EvoAperture::VidMem,
+            0,
+        )
+        .unwrap();
+        let bad = Err(super::INVALID_LIMIT.0);
+        let mut at = |off: u64, limit: u64| {
+            rt.alloc_ctxdma(1, 0x3001, 0x2001, off, limit)
+                .map(|(slot, ..)| slot)
+        };
+        assert_eq!(at(0, 0x2_0000), bad); // one byte past the end
+        assert_eq!(at(0x1_0000, 0x1_0000), bad);
+        assert_eq!(at(0x2_0000, 0), bad); // starts past the end
+        assert_eq!(at(u64::MAX, 1), bad); // wraps
+        assert_eq!(at(1, u64::MAX), bad);
+        assert!(at(0, 0x1_ffff).is_ok());
+        assert!(at(0x1_0000, 0xffff).is_ok());
+        assert_eq!(rt.ctxdmas.iter().filter(|c| c.in_use).count(), 1);
+        assert_eq!(rt.ctxdmas[0].phys_base, 0x11_0000);
+        // A refused request leaves the descriptor of the same handle as it was.
+        assert_eq!(
+            rt.alloc_ctxdma(1, 0x3001, 0x2001, 0, 0x2_0000).map(|_| ()),
+            bad.map(|_: usize| ())
+        );
+        assert_eq!(rt.ctxdmas[0].phys_base, 0x11_0000);
+
+        // Memory registered at the top of the address space does not wrap either.
+        rt.register_mem(
+            1,
+            0x2002,
+            u64::MAX - 0xff,
+            0x1000,
+            super::EvoAperture::VidMem,
+            0,
+        )
+        .unwrap();
+        assert!(rt.alloc_ctxdma(1, 0x3002, 0x2002, 0, 0xfff).is_err());
     }
 
     use super::*;
