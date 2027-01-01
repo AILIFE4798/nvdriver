@@ -3041,11 +3041,6 @@ pub(crate) unsafe fn service_supervisor(
         let has_sor_crossbar = slot.topo.has_sor_crossbar();
         let pci = slot.pci;
         if slot.rt.pascal {
-            // A SOR the GOP drives keeps what it lit: a TMDS enable there would reprogram its
-            // pad, drive and link registers. Refused before any write.
-            if enable_mode == 1 && slot.rt.gop_owns_sor(sor) {
-                return -16; // -EBUSY
-            }
             // DCB link field 2 = sublink B (SOR protocol SINGLE_TMDS_B = 2).
             let sublink_b = sor_proto == 2;
             let power_failed = enable_mode == 1 && !pascal_sor_power_up(pci, &slot.rt, sor);
