@@ -72,7 +72,8 @@ struct nv_rs_modeset_dma_buf { void *cpu_va; };
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
-    u32 evo_holds;
+    u32 evo_holds, evo_replaced;
+    u16 evo_replaced_at[NV_RS_KMS_MAX_HEADS];
     bool disowned, dma_unconfirmed, freed;
 };
 struct nv_rs_kms_head_state {
@@ -85,7 +86,7 @@ struct nv_rs_kms_device {
     struct list_head mem_list;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     bool has_physical_connectors, hw_channels_ready, win_ready[NV_RS_KMS_MAX_HEADS];
-    char *disp_bar0;
+    char *disp_bar0, *disp_fe;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     struct { u32 core_channel_class, disp_class; u64 bar0_phys; } caps;
@@ -99,14 +100,15 @@ struct nv_rs_kms_head_commit {
     u32 fb_width, fb_height, fb_format, fb_offset;
 };
 
-static char bar0[0x10000];
+static char bar0[0x10000], fe[0x20000];
 static bool gop_restore_on_disable;
 
-/* The mock display. core_arm / base_arm: the ctxdma each channel of head 0 scans out. */
+/* The mock display. core_arm / base_arm: the ctxdma each channel of head 0 scans out;
+ * old_arm: the one it still fetches until the next frame. */
 static struct nv_rs_kms_device dev;
-static u32 core_arm, base_arm, core_next, base_next;
-static bool room, idle_fails, sv_fails, frames_run, latched, gop_head;
-static u32 frames, sleeps;
+static u32 core_arm, base_arm, old_arm, core_next, base_next;
+static bool room, idle_fails, sv_fails, frames_run, gop_head;
+static u32 sleeps, freed;
 
 static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e)
 { (void)d; (void)e; }
@@ -115,21 +117,29 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_m
 {
     (void)d;
     assert(!e->freed);
-    /* The point of it all: neither channel reads the memory, and no switch is waiting. */
+    /* The point of it all: no channel reads the memory. */
     assert(e->mem.rm_ctxdma_handle != core_arm && e->mem.rm_ctxdma_handle != base_arm);
-    assert(latched);
+    assert(e->mem.rm_ctxdma_handle != old_arm);
     e->freed = true;
+    freed++;
 }
 
-static u32 nv_rs_modeset_evo_rg_dpca(u32 gpu, u32 head) { (void)gpu; (void)head; return frames << 16; }
+static u32 readl(const char *reg) { u32 v; memcpy(&v, reg, 4); return v; }
+static void set_dpca(u32 v) { memcpy(fe + 0x16340, &v, 4); }
+/* Scans out `n` frames: the switch of the last flip takes effect. */
+static void run_frames(u32 n)
+{
+    set_dpca(readl(fe + 0x16340) + (n << 16));
+    if (n)
+        old_arm = 0;
+}
 static void usleep_range(u32 a, u32 b)
 {
     (void)a; (void)b;
     sleeps++;
-    if (frames_run && ++frames)
-        latched = true;
+    if (frames_run)
+        run_frames(1);
 }
-static u32 readl(const char *reg) { u32 v; memcpy(&v, reg, 4); return v; }
 
 static bool nvdisp_pb_make_room(char *ch, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 need)
 { (void)ch; (void)pb; (void)put; (void)need; return room; }
@@ -154,13 +164,15 @@ static void nvdisp_pb_kickoff(char *ch, u32 put)
 {
     (void)put;
     must_be_held(ch == dev.disp_bar0 ? core_next : base_next);
-    latched = false;
     if (idle_fails || sv_fails)
         return; /* the old surface stays armed */
-    if (ch == dev.disp_bar0)
+    if (ch == dev.disp_bar0) {
+        old_arm = core_arm != core_next ? core_arm : old_arm;
         core_arm = core_next;
-    else
+    } else {
+        old_arm = base_arm != base_next ? base_arm : old_arm;
         base_arm = base_next;
+    }
 }
 static bool nvdisp_pb_wait_idle(char *ch, u32 put) { (void)ch; (void)put; return !idle_fails; }
 static int nv_rs_modeset_evo_service_sv(u32 gpu, u32 head, u32 sor, u32 dpy, u32 khz, u32 enable)
@@ -169,8 +181,7 @@ static int nv_rs_modeset_evo_service_sv(u32 gpu, u32 head, u32 sor, u32 dpy, u32
     if (sv_fails || idle_fails)
         return -ETIMEDOUT;
     if (enable == 2) { /* detach: the head stops */
-        core_arm = base_arm = 0;
-        latched = true;
+        core_arm = base_arm = old_arm = 0;
     }
     return 0;
 }
@@ -216,11 +227,14 @@ static void reset(u32 core_class, bool gop)
     dev.caps.core_channel_class = core_class;
     dev.has_physical_connectors = dev.hw_channels_ready = dev.win_ready[0] = true;
     dev.disp_bar0 = bar0;
+    dev.disp_fe = fe;
     dev.core_pb.cpu_va = dev.win_pb[0].cpu_va = bar0;
     dev.heads[3].hw_mode = mode; /* what kms_gop_fixed_mode() reports */
-    core_arm = base_arm = core_next = base_next = 0;
+    core_arm = base_arm = old_arm = core_next = base_next = 0;
+    sleeps = freed = 0;
+    set_dpca(0xfffe0000U); /* the counter wraps in every scenario */
     gop_head = gop;
-    room = frames_run = latched = true;
+    room = frames_run = true;
     idle_fails = sv_fails = gop_restore_on_disable = false;
     if (gop) { /* the GOP's armed surface matches the framebuffers */
         u32 wh = (1080U << 16) | 1920U, storage = 0x01007800, fmt = 0xcf00, ctxdma = 0xf0;
@@ -245,67 +259,83 @@ static int commit(int n)
     }
     return kms_hw_commit_head_evo(&dev, &c);
 }
-/* DRM's last reference goes, after a successful commit once the flip's vblank has passed. */
-static void drm_drops(int n)
-{
-    if (!idle_fails && !sv_fails)
-        latched = true;
-    kms_free_memory(&dev, &fb[n].mem);
-}
+/* DRM's reference goes at once, as after an asynchronous flip: no frame has to pass first. */
+static void drm_drops(int n) { kms_free_memory(&dev, &fb[n].mem); }
 
-/* Mode set to fb 0, flip to 1, failed flip to 2, recovery, disable. `two_surfaces`: NV987D. */
+/* Mode set to fb 0, flip to 1, failed flip to 2, recovery, disable. */
 static void flips(u32 core_class, bool gop)
 {
     bool two_surfaces = core_class == 0x987dU && !gop;
 
     reset(core_class, gop);
     assert(commit(0) == 0);
+    run_frames(5);
     assert(commit(1) == 0);
-    /* The flip is done, and DRM drops fb 0: the Core of NV987D still has it. */
-    drm_drops(0);
-    assert(fb[0].freed == !two_surfaces);
+    drm_drops(0); /* the switch to fb 1 has not taken effect yet */
+    assert(!fb[0].freed);
 
     /* This flip fails: the head stays on fb 1. DRM drops fb 1, and then the new one as well
-     * when its recovery gives up. Both stay. */
+     * when its recovery gives up. Nothing goes, however long it takes. */
     idle_fails = true;
     assert(commit(2) < 0);
     drm_drops(1);
     drm_drops(2);
-    assert(!fb[1].freed && !fb[2].freed);
+    run_frames(9);
+    assert(commit(2) < 0);
+    assert(!freed);
 
     /* A commit refused before its kickoff changes nothing, and holds nothing new. */
     idle_fails = false;
     room = false;
     assert(commit(3) == -EBUSY);
-    assert(!fb[3].evo_holds && fb[3].mem.refcount == 1);
-    assert(!fb[1].freed && !fb[2].freed);
+    assert(!fb[3].evo_holds && fb[3].mem.refcount == 1 && !freed);
     room = true;
 
-    /* No frame passes, so the next flip is not seen to latch: still nothing goes. */
-    frames_run = false;
+    /* The next flip replaces fb 1 and 2. fb 0 was replaced long ago and goes, except on NV987D,
+     * where the Core channel still has it. */
     assert(commit(3) == 0);
-    assert(!fb[1].freed && !fb[2].freed);
-    /* The flip after it is seen, and ends both. */
-    frames_run = true;
+    assert(fb[0].freed == !two_surfaces && !fb[1].freed && !fb[2].freed);
+    /* One step of the counter may be the frame that was running: not enough. */
+    run_frames(1);
     assert(commit(4) == 0);
-    assert(fb[1].freed && fb[2].freed && !fb[3].freed && fb[3].mem.refcount == 1);
+    assert(!fb[1].freed && !fb[2].freed);
+    run_frames(1);
+    assert(commit(5) == 0);
+    assert(fb[1].freed && fb[2].freed && !fb[3].freed);
 
-    /* DRM still has the old framebuffer in a normal flip: no waiting. */
-    sleeps = 0;
-    assert(commit(3) == 0 && sleeps == 0);
-    assert(commit(3) == 0 && fb[3].mem.refcount == 2); /* held once, however often */
+    /* A failed read of the counter ends no hold and starts no count. */
+    drm_drops(3);
+    set_dpca(0xffffffffU);
+    assert(commit(4) == 0 && commit(5) == 0);
+    set_dpca(0xbadf1100U);
+    assert(commit(4) == 0 && commit(5) == 0);
+    assert(!fb[3].freed && !fb[4].evo_replaced);
+    set_dpca(0x00010000U);
+
+    /* Back on screen: the count of an earlier replacement is void. */
+    assert(commit(4) == 0);
+    run_frames(3);
+    assert(commit(5) == 0);
+    drm_drops(4);
+    run_frames(1);
+    assert(commit(5) == 0);
+    assert(!fb[4].freed);
+    run_frames(1);
+    assert(commit(5) == 0);
+    assert(fb[4].freed && fb[5].mem.refcount == 2); /* held once, however often */
+    assert(sleeps == 0); /* no flip waits */
 
     if (gop)
         return;
     /* A disable whose detach is not confirmed keeps all; the confirmed one frees all. */
-    drm_drops(3);
+    drm_drops(5);
     sv_fails = true;
     assert(commit(-1) == -EBUSY && dev.heads[0].hw_detach_pending);
-    assert(!fb[3].freed && kms_evo_head_holds(&dev, 0));
+    assert(!fb[5].freed && kms_evo_needs_detach(&dev, 0));
     sv_fails = false;
     assert(commit(-1) == 0);
-    assert(fb[3].freed && !kms_evo_head_holds(&dev, 0));
-    assert(!two_surfaces || fb[0].freed);
+    assert(fb[5].freed && !kms_evo_needs_detach(&dev, 0));
+    assert(fb[0].freed);
 }
 
 int main(void)
@@ -325,7 +355,24 @@ int main(void)
     assert(!fb[0].freed && !fb[1].freed);
     sv_fails = false;
     assert(commit(2) == 0);
+    assert(!freed);
+    run_frames(2);
+    assert(commit(2) == 0); /* a flip: the Core surfaces wait for a mode set or the detach */
+    dev.heads[0].hw_dpy_id = 0x300;
+    assert(commit(2) == 0);
     assert(fb[0].freed && fb[1].freed && !fb[2].freed);
+
+    /* Two heads on one framebuffer: each ends its own hold. */
+    reset(0x957dU, false);
+    assert(commit(0) == 0);
+    kms_evo_hold_scanout(&fb[0].mem, KMS_EVO_HOLD_PRIMARY(1));
+    drm_drops(0);
+    assert(commit(1) == 0);
+    run_frames(2);
+    assert(commit(1) == 0);
+    assert(!fb[0].freed && !kms_evo_head_holds(&dev, 2) && kms_evo_needs_detach(&dev, 1));
+    kms_evo_release_scanout(&dev, 1, KMS_EVO_HOLD_HEAD(1), NULL, true);
+    assert(fb[0].freed);
 
     /* A GOP head that DRM turns off stays lit on its framebuffer: the head is inactive, and
      * teardown has to detach it before the memory goes. */
@@ -333,15 +380,19 @@ int main(void)
     assert(commit(0) == 0);
     assert(commit(-1) == 0 && !dev.heads[0].hw_active);
     drm_drops(0);
-    assert(!fb[0].freed && kms_evo_head_holds(&dev, 0) && !kms_evo_head_holds(&dev, 1));
+    assert(!fb[0].freed && kms_evo_needs_detach(&dev, 0) && !kms_evo_needs_detach(&dev, 1));
     sv_fails = true;
     assert(kms_hw_detach_head_evo(&dev, 0) != 0);
-    assert(!fb[0].freed && kms_evo_head_holds(&dev, 0));
+    assert(!fb[0].freed && kms_evo_needs_detach(&dev, 0));
     sv_fails = false;
     assert(kms_hw_detach_head_evo(&dev, 0) == 0);
-    assert(fb[0].freed && !kms_evo_head_holds(&dev, 0));
+    assert(fb[0].freed && !kms_evo_needs_detach(&dev, 0));
+    /* A head that is on without a framebuffer of ours is detached too. */
+    dev.heads[1].hw_active = true;
+    assert(kms_evo_needs_detach(&dev, 1));
 
-    /* The GOP surface restore: a failed one ends nothing. */
+    /* The GOP surface restore: a failed one ends nothing. A confirmed one waits until the GOP's
+     * surface is on screen, so that teardown leaves the head alone. */
     reset(0x987dU, true);
     gop_restore_on_disable = true;
     assert(commit(0) == 0);
@@ -350,6 +401,16 @@ int main(void)
     assert(commit(-1) < 0 && dev.heads[0].hw_active && !fb[0].freed);
     idle_fails = false;
     assert(commit(-1) == 0 && !dev.heads[0].hw_active && fb[0].freed);
+    assert(!kms_evo_needs_detach(&dev, 0));
+
+    /* No frame passes after the restore: the framebuffer stays, and teardown detaches. */
+    reset(0x987dU, true);
+    gop_restore_on_disable = true;
+    assert(commit(0) == 0);
+    drm_drops(0);
+    frames_run = false;
+    assert(commit(-1) == 0 && sleeps == 100);
+    assert(!fb[0].freed && kms_evo_needs_detach(&dev, 0));
     return 0;
 }
 """
@@ -362,7 +423,8 @@ class EvoScanoutHold(unittest.TestCase):
             "static void kms_free_memory(",
             "static void kms_evo_hold_scanout(",
             "static bool kms_evo_head_holds(",
-            "static bool kms_evo_wait_latched(",
+            "static bool kms_evo_needs_detach(",
+            "static bool kms_evo_frame(",
             "static void kms_evo_release_scanout(",
             "static int kms_hw_detach_head_evo(",
             "static int evo987_base_flip(",
@@ -383,13 +445,18 @@ class EvoScanoutHold(unittest.TestCase):
             ),
         )
 
-    def test_teardown_detaches_every_head_that_holds_memory(self) -> None:
+    def test_teardown_detaches_the_heads_that_need_it(self) -> None:
+        # kms_evo_needs_detach() itself runs above; teardown has to act on it alone.
         source = MODESET_SOURCE.read_text(encoding="utf-8")
-        put = extract_function(source, "static void kms_put_device_locked(")
-        check = put.index("kms_evo_head_holds(dev, (u32)i)")
-        detach = put.index("kms_hw_detach_head_core(dev, (u32)i, false)")
-        self.assertLess(check, detach)
-        self.assertLess(detach, put.index("kms_free_device_mem_list(dev)", detach))
+        put = " ".join(extract_function(source, "static void kms_put_device_locked(").split())
+        gate = (
+            "if (kms_head_needs_quiesce(&dev->heads[i]) || "
+            "(kms_is_evo(dev) && kms_evo_needs_detach(dev, (u32)i))) { "
+            "need_quiesce = true; "
+            "if (kms_hw_detach_head_core(dev, (u32)i, false) == 0) {"
+        )
+        self.assertTrue(gate in put, "teardown does not detach by kms_evo_needs_detach()")
+        self.assertTrue("kms_free_device_mem_list(dev)" in put[put.index(gate) :])
 
 
 if __name__ == "__main__":
