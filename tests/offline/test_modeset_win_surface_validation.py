@@ -1026,11 +1026,14 @@ int main(void)
     assert(link(0x957dU, NV_RS_KMS_CONN_DVI, 5, 268500) == 5);
     assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 5, 165000) == 1);
     assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 5, 165001) == 0);
-    /* One link: DVI ends at 165 MHz, the other connectors at 340 MHz. */
+    /* One link: DVI and passive DisplayPort adapters end at 165 MHz, HDMI at 340 MHz. */
     assert(link(0x987dU, NV_RS_KMS_CONN_DVI, 2, 165001) == 0);
     assert(link(0x987dU, NV_RS_KMS_CONN_HDMI, 2, 340000) == 2);
     assert(link(0x987dU, NV_RS_KMS_CONN_HDMI, 2, 340001) == 0);
-    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 1, 340001) == 0);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 1, 148500) == 1);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 1, 165000) == 1);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 1, 170000) == 0);
+    assert(link(0x987dU, NV_RS_KMS_CONN_DP, 5, 170000) == 0);
     assert(link(0x957dU, NV_RS_KMS_CONN_HDMI, 5, 340001) == 0);
     return 0;
 }

@@ -10582,13 +10582,15 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 }
 
-/* Whether the TMDS link the EVO path sets up carries `pclk_khz`. DVI allows 165 MHz per link. Above 340 MHz a
- * link needs SCDC scrambling, which the EVO path does not set up. */
+/* Whether the TMDS link the EVO path sets up carries `pclk_khz`. DVI allows 165 MHz per link, and so does a
+ * passive adapter on a DisplayPort connector: a DP++ type 1 adapter ends there, and nothing here reads the
+ * adapter ID that would show a faster type 2. Above 340 MHz an HDMI link needs SCDC scrambling, which the
+ * EVO path does not set up. */
 static bool kms_evo_tmds_rate_ok(u32 connector_type, u32 proto, u32 pclk_khz)
 {
 	if (proto == NVDISP_SOR_PROTO_DUAL_TMDS && connector_type != NV_RS_KMS_CONN_HDMI)
 		return true;
-	return pclk_khz <= (connector_type == NV_RS_KMS_CONN_DVI ? 165000U : 340000U);
+	return pclk_khz <= (connector_type == NV_RS_KMS_CONN_HDMI ? 340000U : 165000U);
 }
 
 /* EVO v02_05 (NV957D Core) physical modeset & page-flip commit path.
