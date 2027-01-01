@@ -588,6 +588,7 @@ int fixture_fault_word(unsigned index, unsigned word, u32 *value)
  if(!mock_last_cpu || word>=8 || offset>mock_last_bytes || mock_last_bytes-offset<4)return -EINVAL;
  *value=READ_ONCE(*(u32*)((char*)mock_last_cpu+offset));return 0;
 }
+void fixture_on_dma_rmb(void (*hook)(void)){mock_on_dma_rmb=hook;}
 unsigned fixture_dma_acquires(void){return mock_cpu_barriers;}
 unsigned fixture_dma_releases(void){return mock_device_barriers;}
 

@@ -12,6 +12,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 #include "acpi_power_adapter.h"
+#include "nv_rs_nongpl.h"
 #include "nv_rs_pci_id.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
@@ -88,6 +89,7 @@ struct nv_rs_acpi_slot {
     u8 psr_retries;
     u8 dnot_retries;
     int pending_aux;
+    int last_aux; /* level of the last D-notifier, -1 before the first one */
     spinlock_t dnot_lock;
     struct pci_dev *pdev;
     acpi_handle dev_handle;
@@ -114,9 +116,17 @@ static acpi_handle nvpcf_device_handle;
 static bool nvpcf_handler_installed;
 static atomic_t nvpcf_present = ATOMIC_INIT(0);
 static atomic_t nvpcf_event_count = ATOMIC_INIT(0);
+#ifdef KBUILD_MODNAME
+static atomic_t psr_in_flight = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(psr_idle_wq);
+#endif
 
 static void nv_rs_acpi_psr_work_fn(struct work_struct *work);
+#ifdef KBUILD_MODNAME
+static DECLARE_DELAYED_WORK(psr_work, nv_rs_acpi_psr_work_fn);
+#else
 static DECLARE_WORK(psr_work, nv_rs_acpi_psr_work_fn);
+#endif
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(psr_retry_work, nv_rs_acpi_psr_retry_fn);
 
@@ -294,14 +304,14 @@ static void nv_rs_acpi_dnot_work_fn(struct work_struct *work)
             slot->pending_aux = aux;
             slot->dnot_retries = retries + 1;
             requeue = true;
+            if (!READ_ONCE(slot->removing) && !atomic_read(&psr_exiting))
+                queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work,
+                                   msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
         }
         spin_unlock_irqrestore(&slot->dnot_lock, flags);
 
-        if (requeue && !READ_ONCE(slot->removing) && !atomic_read(&psr_exiting)) {
-            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work,
-                               msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+        if (requeue && !READ_ONCE(slot->removing) && !atomic_read(&psr_exiting))
             return;
-        }
     }
 }
 
@@ -318,9 +328,10 @@ static void nv_rs_acpi_dev_notify(acpi_handle handle, u32 event_type, void *data
         event_type <= NV_RS_ACPI_NOTIFY_POWER_LEVEL_D5) {
         spin_lock_irqsave(&slot->dnot_lock, flags);
         slot->pending_aux = (int)(event_type - NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1);
+        slot->last_aux = slot->pending_aux;
         slot->dnot_retries = 0;
+        nv_rs_mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
         spin_unlock_irqrestore(&slot->dnot_lock, flags);
-        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
     }
 }
 
@@ -515,19 +526,33 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
 static void nv_rs_acpi_psr_work_fn(struct work_struct *work)
 {
     (void)work;
+#ifdef KBUILD_MODNAME
+    atomic_inc(&psr_in_flight);
+#endif
     nv_rs_acpi_psr_sync_all(false);
 
     /* Some firmware notifies before _PSR reflects the new source. Recheck even
      * when the first read succeeded and matched the last delivered value. */
     if (!atomic_read(&psr_exiting))
-        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
-                         msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+        nv_rs_mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
+                               msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+#ifdef KBUILD_MODNAME
+    if (atomic_dec_and_test(&psr_in_flight))
+        wake_up_all(&psr_idle_wq);
+#endif
 }
 
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work)
 {
     (void)work;
+#ifdef KBUILD_MODNAME
+    atomic_inc(&psr_in_flight);
+#endif
     nv_rs_acpi_psr_sync_all(true);
+#ifdef KBUILD_MODNAME
+    if (atomic_dec_and_test(&psr_in_flight))
+        wake_up_all(&psr_idle_wq);
+#endif
 }
 
 static void nv_rs_acpi_psr_notify(acpi_handle handle, u32 event_type, void *data)
@@ -539,7 +564,11 @@ static void nv_rs_acpi_psr_notify(acpi_handle handle, u32 event_type, void *data
         return;
     if (event_type == NV_RS_ACPI_POWER_SOURCE_CHANGE ||
         event_type == NV_RS_ACPI_POWER_SOURCE_BUS_CHANGE) {
+#ifdef KBUILD_MODNAME
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_work, 0);
+#else
         queue_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_work);
+#endif
     }
 }
 
@@ -646,7 +675,11 @@ void nv_rs_acpi_power_exit(void)
                                    nv_rs_acpi_psr_notify);
         WRITE_ONCE(psr_handler_installed, false);
     }
+#ifdef KBUILD_MODNAME
+    cancel_delayed_work_sync(&psr_work);
+#else
     cancel_work_sync(&psr_work);
+#endif
     cancel_delayed_work_sync(&psr_retry_work);
     WRITE_ONCE(psr_device_handle, NULL);
 }
@@ -688,6 +721,7 @@ int nv_rs_acpi_power_register(struct pci_dev *pdev)
             slot->psr_retries = 0;
             slot->dnot_retries = 0;
             slot->pending_aux = -1;
+            slot->last_aux = -1;
             spin_lock_init(&slot->dnot_lock);
             slot->gpu_id = nv_rs_pci_dev_id32(pdev);
             slot->pdev = pdev;
@@ -744,9 +778,12 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
         acpi_remove_notify_handler(handle, ACPI_DEVICE_NOTIFY, nv_rs_acpi_dev_notify);
 
     cancel_delayed_work_sync(&slot->dnot_work);
+#ifdef KBUILD_MODNAME
+    wait_event(psr_idle_wq, atomic_read(&psr_in_flight) == 0);
+#else
     flush_work(&psr_work);
-    /* Join a running sample without expiring the timer for GPUs still bound. */
     flush_work(&psr_retry_work.work);
+#endif
 
     mutex_lock(&acpi_slots_lock);
     slot->pdev = NULL;
@@ -759,6 +796,7 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
     slot->psr_retries = 0;
     slot->dnot_retries = 0;
     slot->pending_aux = -1;
+    slot->last_aux = -1;
     slot->in_use = false;
     mutex_unlock(&acpi_slots_lock);
 }
@@ -848,6 +886,36 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
     pci_dev_put(pdev_ref);
 }
 
+/* A new GSP-RM instance knows no power level, and one that arrived while the GPU was off reached nobody. Not every
+ * firmware answers the request below, so the last level is applied again (stock divergence SD-5274). An answer comes as
+ * a new D-notifier and replaces it. */
+static void nv_rs_acpi_replay_dnotifier(struct pci_dev *pdev)
+{
+    unsigned long flags;
+    int i;
+
+    mutex_lock(&acpi_slots_lock);
+    for (i = 0; i < NV_RS_ACPI_MAX_GPUS; i++) {
+        struct nv_rs_acpi_slot *slot = &acpi_slots[i];
+        bool replay;
+
+        if (!slot->in_use || slot->removing || slot->pdev != pdev)
+            continue;
+        spin_lock_irqsave(&slot->dnot_lock, flags);
+        replay = slot->last_aux >= 0;
+        if (replay) {
+            slot->pending_aux = slot->last_aux;
+            slot->dnot_retries = 0;
+        }
+        spin_unlock_irqrestore(&slot->dnot_lock, flags);
+        /* under acpi_slots_lock: an unregister sets `removing` there before it cancels the work */
+        if (replay && !atomic_read(&psr_exiting))
+            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
+        break;
+    }
+    mutex_unlock(&acpi_slots_lock);
+}
+
 void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
@@ -855,6 +923,7 @@ void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci)
 
     if (!handle)
         return;
+    nv_rs_acpi_replay_dnotifier(pdev);
     (void)nv_rs_acpi_eval_dsm_u32(handle, &nv_rs_gps_guid,
                                   NV_RS_GPS_2X_REV, NV_RS_GPS_FUNC_REQUESTDXSTATE,
                                   0, NULL);

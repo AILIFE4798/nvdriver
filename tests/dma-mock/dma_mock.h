@@ -87,7 +87,8 @@ static unsigned mock_errors,mock_infos;
 #define dev_err(device,...) do{(void)(device);mock_errors++;(void)snprintf(NULL,0,__VA_ARGS__);}while(0)
 #define dev_info_ratelimited(device,...) do{(void)(device);mock_infos++;(void)snprintf(NULL,0,__VA_ARGS__);}while(0)
 #define mb() do {atomic_thread_fence(memory_order_seq_cst);mock_full_barriers++;} while(0)
-#define dma_rmb() do{atomic_thread_fence(memory_order_acquire);mock_cpu_barriers++;}while(0)
+static void (*mock_on_dma_rmb)(void); /* the device acts between the reads on both sides of the barrier */
+#define dma_rmb() do{atomic_thread_fence(memory_order_acquire);mock_cpu_barriers++;if(mock_on_dma_rmb)mock_on_dma_rmb();}while(0)
 struct mock_cpuinfo_x86 { unsigned int x86_clflush_size; };
 static struct mock_cpuinfo_x86 boot_cpu_data = { 64 };
 static unsigned mock_cache_line_flushes;

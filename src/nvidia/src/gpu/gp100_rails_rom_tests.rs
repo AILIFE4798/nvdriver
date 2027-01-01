@@ -16,7 +16,7 @@ extern crate std;
 use super::{
     gp100_perf_tables::{self as perf, Vfe},
     gp100_vbios_tables::{Gp100Rom, Gp100Tables},
-    gp100_voltage as volt,
+    gp100_vfe as vfe, gp100_voltage as volt,
 };
 use std::{format, string::String, vec::Vec};
 
@@ -442,6 +442,73 @@ fn check(card: &str, rom: &[u8]) {
     }
     assert_eq!(at(p.delta_min_equation, 25.0), Some(0.0), "{card}");
     assert_eq!(at(p.delta_max_equation, 25.0), Some(181_250.0), "{card}");
+
+    // The production evaluator reproduces the known limits and every present
+    // rail or policy root the inferred evaluator above evaluates.
+    let defaults = |temp_c: i32| vfe::Inputs::new(temp_c, 800_000).with_vbios_defaults(&t.vfe);
+    for temp_c in [25i32, 85] {
+        let prod = vfe::rail_limits(&t.vfe, &t.voltage, &defaults(temp_c));
+        let mut roots: Vec<(&str, u8, Option<Result<i64, vfe::Refusal>>)> = Vec::new();
+        for (index, rail) in t.voltage.rails().iter().enumerate() {
+            let names = ["rel", "alt", "ov", "boot", "vmin", "margin"];
+            let produced = [
+                prod.rails[index].reliability_uv,
+                prod.rails[index].alternate_reliability_uv,
+                prod.rails[index].over_voltage_uv,
+                prod.rails[index].boot_uv,
+                prod.rails[index].vmin_uv,
+                prod.rails[index].margin_uv,
+            ];
+            for ((name, &root), ours) in names.iter().zip(&rail.vfe_equations).zip(produced) {
+                if root != 0xff {
+                    roots.push((name, root, ours));
+                }
+            }
+        }
+        for (name, root, ours) in [
+            ("delta min", p.delta_min_equation, prod.delta_min_uv),
+            ("delta max", p.delta_max_equation, prod.delta_max_uv),
+        ] {
+            if root != 0xff {
+                roots.push((name, root, ours));
+            }
+        }
+        for (name, root, ours) in roots {
+            let expected = chain_value(
+                &t.vfe,
+                root,
+                Inputs {
+                    temp_c: f64::from(temp_c),
+                    volt_uv: 800_000.0,
+                },
+                0,
+            );
+            match (expected, ours) {
+                (Some(expected), Some(Ok(uv))) => assert!(
+                    (uv as f64 - expected).abs() <= 0.5,
+                    "{card}: {name} at {temp_c} C: production {uv} uV, inferred {expected}"
+                ),
+                (None, Some(Err(_))) | (None, None) => {}
+                (Some(expected), other) => panic!(
+                    "{card}: {name} at {temp_c} C: inferred {expected}, production {other:?}"
+                ),
+                (None, Some(Ok(uv))) => {
+                    panic!("{card}: {name} at {temp_c} C: inferred None, production {uv} uV")
+                }
+            }
+        }
+    }
+    let prod = vfe::rail_limits(&t.vfe, &t.voltage, &defaults(25));
+    for rail in &prod.rails {
+        assert_eq!(rail.over_voltage_uv, Some(Ok(1_125_000)), "{card}");
+        assert_eq!(rail.reliability_uv, Some(Ok(1_068_750)), "{card}");
+    }
+    assert_eq!(prod.delta_min_uv, Some(Ok(0)), "{card}");
+    assert_eq!(prod.delta_max_uv, Some(Ok(181_250)), "{card}");
+    let prod = vfe::rail_limits(&t.vfe, &t.voltage, &defaults(85));
+    for rail in &prod.rails {
+        assert_eq!(rail.reliability_uv, Some(Ok(1_000_000)), "{card}");
+    }
     std::println!("{}{}", report(card, rom), limits(rom));
 }
 

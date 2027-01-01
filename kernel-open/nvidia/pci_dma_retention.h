@@ -39,7 +39,11 @@ static inline void nv_rs_pci_capture_claim_dma(struct nv_rs_pci_claim *claim)
     struct device *dev = &claim->pdev->dev;
 
     claim->dma_ops = get_dma_ops(dev);
+#if defined(NV_RS_GPL_IOMMU) || !defined(__KERNEL__)
     claim->dma_domain = iommu_get_domain_for_dev(dev);
+#else
+    claim->dma_domain = NULL;
+#endif
     claim->dma_ranges = dev->dma_range_map;
     claim->direct_dma = !claim->dma_ops && !device_iommu_mapped(dev) && !claim->dma_ranges;
 }

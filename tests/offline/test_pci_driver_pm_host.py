@@ -637,6 +637,8 @@ struct mock_state {
     int sleep_save_ret;
     bool sleep_save_last_hibernate;
     int sleep_restore_calls;
+    int acpi_sync_calls;
+    int acpi_request_calls;
     int sleep_restore_ret;
     bool sleep_restore_last_powered;
     int sleep_discard_calls;
@@ -1085,6 +1087,8 @@ bool nv_rs_rmapi_owns_nvidia_procfs(void) { return false; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
+void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id) { (void)pdev; (void)gpu_id; }
+void nv_rs_gsp_log_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_hwmon_register(struct pci_dev *pdev) {
     (void)pdev;
     M.hwmon_register_calls++;
@@ -1100,6 +1104,8 @@ int nv_rs_acpi_power_init(void) { return 0; }
 void nv_rs_acpi_power_exit(void) {}
 int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci) { assert(pci && !M.ga10x_asleep); M.acpi_sync_calls++; }
+void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci) { assert(pci && !M.ga10x_asleep); M.acpi_request_calls++; }
 int nv_rs_platform_driver_register(void) { return 0; }
 void nv_rs_platform_driver_unregister(void) {}
 void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 s) { (void)pdev; (void)gpu_id; (void)s; }
@@ -1695,6 +1701,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     /* PM_POST_HIBERNATION wakes the saved GPU, restores VRAM, and opens gate. */
     assert(M.registered_pm_nb->notifier_call(M.registered_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
     assert(M.sleep_restore_calls == 1 && M.sleep_restore_last_powered == true);
+    assert(M.acpi_sync_calls == 1 && M.acpi_request_calls == 1);
     assert(M.ga10x_asleep == false);
     assert(M.modeset_resume_calls == 1);
     assert(M.gate_open_calls >= 1);
@@ -1744,6 +1751,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     assert(pm->suspend(&pdev.dev) == 0);
     M.sleep_restore_ret = -EIO;
     assert(pm->restore(&pdev.dev) == 0);
+    assert(M.acpi_sync_calls == 0 && M.acpi_request_calls == 0); /* left to the new start */
     assert(M.runtime_stop_calls == 1);
     assert(M.runtime_start_calls == 1);
     assert(M.resume_finish_calls == 1);

@@ -88,6 +88,7 @@ typedef unsigned short umode_t;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define IS_REACHABLE(x) (x)
 #define CONFIG_CRYPTO_HASH 1
+#define PAGE_SIZE 4096UL
 
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define WRITE_ONCE(x, val) __atomic_store_n(&(x), (val), __ATOMIC_RELAXED)
@@ -309,12 +310,22 @@ struct task_struct {
     int refcount;
     bool started;
     bool joined;
+    bool should_stop;
+    bool wake_pending;
     pthread_mutex_t m;
     pthread_cond_t c;
 };
 
 struct task_struct *mock_get_current(void);
 #define current (mock_get_current())
+
+/* Scheduler states and helpers that the kernel's kthread.h exposes. */
+#define TASK_RUNNING 0
+#define TASK_INTERRUPTIBLE 1
+#define set_current_state(state) do { (void)(state); } while (0)
+#define __set_current_state(state) do { (void)(state); } while (0)
+void schedule(void);
+bool kthread_should_stop(void);
 
 struct task_struct *kthread_create(int (*threadfn)(void *data), void *data, const char *namefmt, ...);
 int wake_up_process(struct task_struct *p);
@@ -355,6 +366,8 @@ bool flush_work(struct work_struct *work);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool cancel_delayed_work_sync(struct delayed_work *dw);
+bool cancel_delayed_work(struct delayed_work *dw);
+void flush_workqueue(struct workqueue_struct *wq);
 bool delayed_work_pending(struct delayed_work *dw);
 #endif
 """
@@ -575,7 +588,6 @@ struct firmware {
     const u8 *data;
 };
 int request_firmware(const struct firmware **fw, const char *name, struct device *device);
-int request_firmware_direct(const struct firmware **fw, const char *name, struct device *device);
 void release_firmware(const struct firmware *fw);
 #endif
 """
@@ -713,10 +725,6 @@ static struct {
     bool in_atomic_flag;
     bool process_ctx;
 
-    /* Crypto hash mock */
-    int crypto_alloc_err;
-    int crypto_digest_err;
-
     /* Workqueue tracking */
     struct delayed_work *last_dwork;
     unsigned long last_dwork_delay;
@@ -789,8 +797,6 @@ static void reset_mock(void)
     __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
     M.in_atomic_flag = false;
     M.process_ctx = true;
-    M.crypto_alloc_err = 0;
-    M.crypto_digest_err = 0;
     M.last_dwork = NULL;
     M.last_dwork_delay = 0;
     M.queue_dwork_calls = 0;
@@ -972,9 +978,27 @@ struct task_struct *kthread_create(int (*threadfn)(void *data), void *data, cons
 int wake_up_process(struct task_struct *p) {
     pthread_mutex_lock(&p->m);
     p->started = true;
+    p->wake_pending = true;
     pthread_cond_broadcast(&p->c);
     pthread_mutex_unlock(&p->m);
     return 1;
+}
+/* Blocks the calling kthread until wake_up_process() or kthread_stop(). */
+void schedule(void) {
+    struct task_struct *t = current;
+    pthread_mutex_lock(&t->m);
+    while (!t->wake_pending && !t->should_stop)
+        pthread_cond_wait(&t->c, &t->m);
+    t->wake_pending = false;
+    pthread_mutex_unlock(&t->m);
+}
+bool kthread_should_stop(void) {
+    struct task_struct *t = current;
+    bool stop;
+    pthread_mutex_lock(&t->m);
+    stop = t->should_stop;
+    pthread_mutex_unlock(&t->m);
+    return stop;
 }
 void get_task_struct(struct task_struct *t) { __atomic_add_fetch(&t->refcount, 1, __ATOMIC_SEQ_CST); }
 void put_task_struct(struct task_struct *t) {
@@ -983,6 +1007,9 @@ void put_task_struct(struct task_struct *t) {
 }
 int kthread_stop(struct task_struct *k) {
     int r;
+    pthread_mutex_lock(&k->m);
+    k->should_stop = true;
+    pthread_mutex_unlock(&k->m);
     wake_up_process(k);
     if (!k->joined) {
         pthread_join(k->tid, NULL);
@@ -1137,6 +1164,15 @@ bool cancel_delayed_work_sync(struct delayed_work *dw) {
     M.cancel_dwork_calls++;
     return true;
 }
+bool cancel_delayed_work(struct delayed_work *dw) {
+    bool was_pending = dw->pending;
+    dw->pending = false;
+    M.cancel_dwork_calls++;
+    return was_pending;
+}
+void flush_workqueue(struct workqueue_struct *wq) {
+    assert(wq != NULL);
+}
 bool delayed_work_pending(struct delayed_work *dw) { return dw->pending; }
 
 struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from) {
@@ -1226,26 +1262,16 @@ int request_firmware(const struct firmware **fw, const char *name, struct device
     (void)fw; (void)name; (void)device;
     return -ENOENT;
 }
-int request_firmware_direct(const struct firmware **fw, const char *name, struct device *device) {
-    (void)fw; (void)name; (void)device;
-    return -ENOENT;
-}
 void release_firmware(const struct firmware *fw) { (void)fw; }
 
 static struct crypto_shash g_tfm = { .id = 1 };
 struct crypto_shash *crypto_alloc_shash(const char *alg_name, u32 type, u32 mask) {
     (void)alg_name; (void)type; (void)mask;
-    if (M.crypto_alloc_err)
-        return ERR_PTR(M.crypto_alloc_err);
     return &g_tfm;
 }
 unsigned int crypto_shash_descsize(struct crypto_shash *tfm) { (void)tfm; return 16; }
 int crypto_shash_digest(struct shash_desc *desc, const u8 *data, unsigned int len, u8 *out) {
     (void)desc;
-    if (M.crypto_digest_err) {
-        memset(out, 0xa5, 32);
-        return M.crypto_digest_err;
-    }
     for (unsigned int i = 0; i < 32; i++)
         out[i] = (u8)((data[i % len] ^ (u8)i) + 1u);
     return 0;
@@ -1530,7 +1556,7 @@ static void test_gsp_clk_overrides(void)
     assert(kp.ops->set("210", &kp) == 0);
     assert(nv_rs_gpc_clk_max_mhz() == 210u);
     assert(nv_rs_gsp_clk_any_override_configured() == true);
-    assert(M.mod_dwork_calls == 1 && M.last_dwork_delay == 0);
+    assert(M.cancel_dwork_calls == 1 && M.queue_dwork_calls == 1 && M.last_dwork_delay == 0);
 
     /* Signed BDF map parsing: valid & invalid edge cases. */
     kp.ops = mock_cb_ops_gpc_clk_offset_map();
@@ -1822,25 +1848,25 @@ static void test_metadata_clamps_and_sha256(void)
     assert(M.pci_dev_refs == 0);
     M.pci_dev_count = 0;
 
-    /* Boot input SHA-256 validation & failure output preservation */
+    /* Boot input SHA-256 validation & known-answer digest */
     u8 input[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
-    u8 sentinel[32], expected[32], out[32];
-    memset(sentinel, 0x55, sizeof(sentinel));
-    for (unsigned int i = 0; i < 32; i++)
-        expected[i] = (u8)((input[i % 4] ^ (u8)i) + 1u);
-    memcpy(out, sentinel, sizeof(out));
+    u8 abc[3] = { 'a', 'b', 'c' };
+    /* FIPS 180-4 example vector: SHA-256("abc"). */
+    static const u8 abc_digest[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+        0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    };
+    u8 out[32];
     assert(nv_rs_boot_input_sha256(NULL, 4, out) == -EINVAL);
     assert(nv_rs_boot_input_sha256(input, 0, out) == -EINVAL);
     assert(nv_rs_boot_input_sha256(input, 64 * 1024 * 1024 + 1, out) == -EINVAL);
     M.process_ctx = false;
     assert(nv_rs_boot_input_sha256(input, 4, out) == -EWOULDBLOCK);
     M.process_ctx = true;
-    M.crypto_digest_err = -EIO;
-    assert(nv_rs_boot_input_sha256(input, 4, out) == -EIO);
-    assert(memcmp(out, sentinel, sizeof(out)) == 0); /* all 32 bytes unchanged on failure */
-    M.crypto_digest_err = 0;
-    assert(nv_rs_boot_input_sha256(input, 4, out) == 0);
-    assert(memcmp(out, expected, sizeof(out)) == 0); /* all 32 bytes match mock digest */
+    assert(nv_rs_boot_input_sha256(abc, sizeof(abc), out) == 0);
+    assert(memcmp(out, abc_digest, sizeof(out)) == 0);
 }
 
 static void test_owner_lifecycle_and_diag_open(void)

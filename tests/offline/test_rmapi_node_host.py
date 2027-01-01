@@ -1057,6 +1057,7 @@ MOCK_HEADERS: dict[str, str] = {
             struct miscdevice *misc_devs[8];
             struct cdev *cdevs[8];
             int cdev_count;
+            struct { bool live; dev_t devt; char name[32]; } class_devs[16];
 
             /* Files / PIDs */
             struct file *fds[MOCK_MAX_FDS];
@@ -1270,6 +1271,7 @@ MOCK_HEADERS: dict[str, str] = {
         bool cancel_delayed_work(struct delayed_work *dwork);
         bool cancel_delayed_work_sync(struct delayed_work *dwork);
         bool flush_work(struct work_struct *work);
+        bool flush_delayed_work(struct delayed_work *dwork);
         void flush_workqueue(struct workqueue_struct *wq);
 
         int register_chrdev_region(dev_t from, unsigned int count, const char *name);
@@ -1283,6 +1285,7 @@ MOCK_HEADERS: dict[str, str] = {
         struct device *device_create(const struct class *cls, struct device *parent, dev_t devt,
                                      void *drvdata, const char *fmt, ...);
         void device_destroy(const struct class *cls, dev_t devt);
+        long class_dev(const char *name);
         struct device *get_device(struct device *dev);
         void put_device(struct device *dev);
         struct pci_dev *pci_dev_get(struct pci_dev *pdev);
@@ -1626,6 +1629,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.active_proc_entries == 0);
         assert(M.proc_entry_count == 0);
         assert(M.active_cdevs == 0);
+        for (int i = 0; i < 16; i++) assert(!M.class_devs[i].live);
         assert(M.active_misc_devs == 0);
         assert(M.active_shrinkers == 0);
         assert(M.active_workqueues == 0);
@@ -1891,6 +1895,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
+    bool flush_delayed_work(struct delayed_work *dwork) { (void)dwork; drain_pending_works(); return true; }
     void flush_workqueue(struct workqueue_struct *wq) { (void)wq; drain_pending_works(); }
 
     /* ---- Chrdev / Class / Device / PCI / DMA / Miscdev / Procfs / Shrinker ---- */
@@ -1924,10 +1929,35 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void class_destroy(struct class *cls) { (void)cls; }
     struct device *device_create(const struct class *cls, struct device *parent, dev_t devt,
                                  void *drvdata, const char *fmt, ...) {
-        (void)cls; (void)parent; (void)devt; (void)drvdata; (void)fmt;
-        return (struct device *)0x1000UL;
+        (void)cls; (void)parent; (void)drvdata;
+        for (int i = 0; i < 16; i++) {
+            if (M.class_devs[i].live) continue;
+            va_list args;
+            va_start(args, fmt);
+            vsnprintf(M.class_devs[i].name, sizeof(M.class_devs[i].name), fmt, args);
+            va_end(args);
+            M.class_devs[i].devt = devt;
+            M.class_devs[i].live = true;
+            return (struct device *)0x1000UL;
+        }
+        assert(!"too many class devices");
+        return NULL;
     }
-    void device_destroy(const struct class *cls, dev_t devt) { (void)cls; (void)devt; }
+    void device_destroy(const struct class *cls, dev_t devt) {
+        (void)cls;
+        for (int i = 0; i < 16; i++)
+            if (M.class_devs[i].live && M.class_devs[i].devt == devt) {
+                M.class_devs[i].live = false;
+                return;
+            }
+        assert(!"device_destroy without a device");
+    }
+    /* The device number of a live node, -1 without one. */
+    long class_dev(const char *name) {
+        for (int i = 0; i < 16; i++)
+            if (M.class_devs[i].live && strcmp(M.class_devs[i].name, name) == 0) return (long)M.class_devs[i].devt;
+        return -1;
+    }
     struct device *get_device(struct device *dev) {
         if (dev) { dev->refs++; M.total_dev_refs++; }
         return dev;
@@ -2329,6 +2359,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar) { (void)pdev; return (int)bar; }
     bool nv_rs_pci_resizable_bar_enabled(void) { return false; }
     u32 nv_rs_pci_relaxed_ordering_mode(void) { return 0; }
+    bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *pci) { (void)pci; return false; }
+    bool nv_rs_pci_atomic_ops_root_route(struct nv_rs_pci *pci) { (void)pci; return false; }
     int nv_rs_pci_power_get(struct nv_rs_pci *pci) {
         (void)pci;
         M.pci_power_get_calls++;
@@ -3297,27 +3329,24 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_rmapi_bar1_static_clear(gpu_id);
 
         /* Open GPU file, install IO mmap, and verify pause/unpause/fail fault transitions */
-        struct miscdevice *gpu_misc = NULL;
-        for (int i = 0; i < M.active_misc_devs; i++) {
-            if (strcmp(M.misc_devs[i]->name, "nvidia-rs-rmapi-gpu0") == 0)
-                gpu_misc = M.misc_devs[i];
-        }
-        assert(gpu_misc != NULL && gpu_misc->fops != NULL);
+        /* The first character device that module init adds serves the per-GPU nodes. */
+        assert(M.cdev_count > 0 && M.cdevs[0]->count == 32);
+        const struct file_operations *gpu_fops = M.cdevs[0]->ops;
+        assert(class_dev("nvidia-rs-rmapi-gpu0") == (long)M.cdevs[0]->dev);
 
         struct address_space gpu_mapping = { 0 };
         struct inode gpu_ino = { .i_rdev = 0 };
         struct file gpu_file = {
             .f_inode = &gpu_ino,
-            .f_op = gpu_misc->fops,
+            .f_op = gpu_fops,
             .f_mapping = &gpu_mapping,
-            .private_data = gpu_misc,
             .refs = 1,
         };
         assert(M.pci_power_holds == 0);
-        assert(gpu_misc->fops->open(&gpu_ino, &gpu_file) == 0);
+        assert(gpu_fops->open(&gpu_ino, &gpu_file) == 0);
         assert(M.pci_power_holds == 1);
         u64 gpu_owner = (u64)(uintptr_t)gpu_file.private_data;
-        assert(gpu_owner != 0 && gpu_owner != (u64)(uintptr_t)gpu_misc);
+        assert(gpu_owner != 0);
 
         M.mock_io_map_valid = true;
         M.mock_io_map_owner = gpu_owner;
@@ -3328,12 +3357,11 @@ TEST_HARNESS_C = textwrap.dedent(
         struct address_space gpu_mapping2 = { 0 };
         struct file gpu_file2 = {
             .f_inode = &gpu_ino,
-            .f_op = gpu_misc->fops,
+            .f_op = gpu_fops,
             .f_mapping = &gpu_mapping2,
-            .private_data = gpu_misc,
             .refs = 1,
         };
-        assert(gpu_misc->fops->open(&gpu_ino, &gpu_file2) == 0);
+        assert(gpu_fops->open(&gpu_ino, &gpu_file2) == 0);
         assert(M.pci_power_holds == 2);
         u64 gpu_owner2 = (u64)(uintptr_t)gpu_file2.private_data;
         assert(gpu_owner2 != 0 && gpu_owner2 != gpu_owner);
@@ -3344,8 +3372,8 @@ TEST_HARNESS_C = textwrap.dedent(
         vma2.vm_end = 0x70010000UL + 2 * PAGE_SIZE;
         vma2.vm_flags = VM_SHARED;
         vma2.vm_file = &gpu_file2;
-        assert(gpu_misc->fops->mmap(&gpu_file2, &vma2) != 0);
-        assert(gpu_misc->fops->release(&gpu_ino, &gpu_file2) == 0);
+        assert(gpu_fops->mmap(&gpu_file2, &vma2) != 0);
+        assert(gpu_fops->release(&gpu_ino, &gpu_file2) == 0);
         assert(M.pci_power_holds == 1);
         assert(M.mock_io_map_valid);
 
@@ -3356,7 +3384,7 @@ TEST_HARNESS_C = textwrap.dedent(
         vma.vm_end = 0x70000000UL + 2 * PAGE_SIZE;
         vma.vm_flags = VM_SHARED;
         vma.vm_file = &gpu_file;
-        assert(gpu_misc->fops->mmap(&gpu_file, &vma) == 0);
+        assert(gpu_fops->mmap(&gpu_file, &vma) == 0);
         assert(M.remap_pfn_range_calls == 1);
         assert(M.last_remap_vma == &vma);
         assert(M.last_remap_addr == 0x70000000UL);
@@ -3407,7 +3435,7 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_rmapi_node_unlock();
         assert(M.dmabuf_drop_pins_calls == 1 && M.last_dmabuf_drop_pdev == &gpdev);
 
-        assert(gpu_misc->fops->release(&gpu_ino, &gpu_file) == 0);
+        assert(gpu_fops->release(&gpu_ino, &gpu_file) == 0);
         assert(M.pci_power_holds == 0);
         assert(!M.mock_io_map_valid);
 

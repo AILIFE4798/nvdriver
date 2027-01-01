@@ -1409,6 +1409,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         })
     }
 
+    /// Candidate userspace table for an R620+ caller issuing v1 `MSENC_GET_CAPS` (`0x0080_1b01`)
+    /// against an R580 GSP-RM backend, where the caller's `NV0080_CTRL_MSENC_CAPS_TBL_SIZE`
+    /// exceeds R580's five-byte table. The adapter checks `userspace_from_r620_for` under the
+    /// node lock; R580 callers stay bounded to five bytes in [`Self::nested_plan`].
+    pub fn msenc_caps_v1_r620_nested(top: &[u8], params: &[u8]) -> Option<Nested> {
+        if !Self::r580_caps_v1_header(top)
+            || word(top, 8) != crate::rmapi::gpu::CMD_MSENC_GET_CAPS
+            || params.len() != 16
+        {
+            return None;
+        }
+        let len = word(params, 0);
+        let ptr = quad(params, 8);
+        // Only the six-byte R620+ table is copied. Other sizes keep the native error ordering.
+        (len == 6 && ptr != 0).then_some(Nested {
+            input: ptr,
+            output: ptr,
+            len: len as usize,
+        })
+    }
+
     /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
     /// A control that failed keeps the caller's bytes unless its method is exported with
     /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR`: `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) marks the
@@ -2103,12 +2124,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         || (!channel.internal_userd && channel.userd == 0)
                         || (channel.internal_userd
                             && self.gpus.facts(channel.gpu).is_some_and(|gpu| {
-                                crate::gpu::legacy_hal::fifo::arch_supports_pascal_userd_bar1(
-                                    gpu.arch(),
-                                )
+                                crate::gpu::legacy_hal::fifo::arch_has_bar1_userd_pool(gpu.arch())
                             }))
                     {
-                        // Internal Pascal USERD on GP100/GP104/GP106/GP107 requires the driver-owned
+                        // Internal USERD on GM107/GP100/GP104/GP106/GP107 requires the driver-owned
                         // BAR1 pool (`pascal_bar1_userd`). Caller-owned contiguous video USERD
                         // (`!channel.internal_userd`) proceeds through object extent validation
                         // to `os.map_video_with_cookie`, which maps through BAR1 when BAR1
@@ -7880,7 +7899,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(celsius) = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
             values[ATTACH_TEMPERATURE]
         }) {
-            facts.temp_celsius = celsius;
+            facts.set_temp_celsius(Some(celsius));
         }
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. The decoder puts a default or a fallback word in
         // place of some words, so a result replaces an earlier one only if it rests on each word of that one, and

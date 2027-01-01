@@ -21,6 +21,7 @@ const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EOPNOTSUPP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
+const NS_PER_S: u64 = 1_000_000_000;
 #[derive(Clone, Copy)]
 enum Abi { R580 }
 const RPC_ABI: Abi = Abi::R580;

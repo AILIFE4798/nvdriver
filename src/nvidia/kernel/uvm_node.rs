@@ -5161,11 +5161,6 @@ fn map_peer_bar1(
     prot: Protection,
     kind: u64,
 ) -> Result<(), (u64, NvStatus)> {
-    let p = if matches!(prot, Protection::ReadWriteAtomic) {
-        Protection::ReadWrite
-    } else {
-        prot
-    };
     let mut cur = 0u64;
     while cur < length {
         if !tree.v1
@@ -5179,7 +5174,7 @@ fn map_peer_bar1(
                 // do not issue coherent snoops that stall/return 0xFFFFFFFF (#522).
                 mmu_v2::make_pte_sys_non_coherent_4k_kind(
                     bus + cur + w * PAGE_2M,
-                    p,
+                    prot,
                     false,
                     kind,
                 )
@@ -5192,7 +5187,8 @@ fn map_peer_bar1(
                 Err(mapped) => return Err((cur + mapped * PAGE_2M, status::NO_MEMORY)),
             }
         }
-        let Some(pte) = tree.encode_pte_sys_non_coherent_4k_kind(bus + cur, p, false, kind) else {
+        let Some(pte) = tree.encode_pte_sys_non_coherent_4k_kind(bus + cur, prot, false, kind)
+        else {
             return Err((cur, status::INVALID_ADDRESS));
         };
         if !tree.write_pte_4k(base + cur, pte) {
@@ -6357,17 +6353,26 @@ impl Backend for KernelUvmBackend {
             Ok(kind) => kind,
             Err(st) => return Ok(st),
         };
+        let mut bar1_peer_prot = prot;
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
             // even if the caller passes `caching_type=2` (`ForceCached`).
-            // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
-            // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
+            // Route-aware atomics: BAR1-routed mappings (`map_peer_bar1`) only allow `ReadWriteAtomic`
+            // when the PCIe pair itself permits PCIe P2P atomics (`pcie_peer_atomics_allowed`),
+            // whereas peer-aperture mappings (`map_external_vram_segment`) allow reciprocal NVLink
+            // or allowed PCIe atomics (`peer_atomics_allowed`).
             cached = false;
-            let has_nvlink = unsafe {
-                rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
-                    && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
+            let raw_prot = prot;
+            // SAFETY: the map ioctl holds `nv_rs_rmapi_node_lock`, so the RM API node and its GPU table stay in place.
+            let allow_peer_atomics = unsafe {
+                rmapi_node::peer_atomics_allowed(tree.gpu_id, mem_gpu_id)
             };
-            prot = mmu_v2::peer_protection(prot, has_nvlink);
+            // SAFETY: as above.
+            let allow_bar1_atomics = unsafe {
+                rmapi_node::pcie_peer_atomics_allowed(tree.gpu_id, mem_gpu_id)
+            };
+            prot = mmu_v2::peer_protection(raw_prot, allow_peer_atomics);
+            bar1_peer_prot = mmu_v2::peer_protection(raw_prot, allow_bar1_atomics);
         }
         self.last_map_cached_sysmem = cached && !is_video;
         if is_video {
@@ -6448,7 +6453,14 @@ impl Backend for KernelUvmBackend {
                                 seg_phys,
                                 seg_len,
                             ) {
-                                match map_peer_bar1(tree, base + cur, bus, seg_len, prot, kind) {
+                                match map_peer_bar1(
+                                    tree,
+                                    base + cur,
+                                    bus,
+                                    seg_len,
+                                    bar1_peer_prot,
+                                    kind,
+                                ) {
                                     Ok(()) => {
                                         mapped_bytes = mapped_bytes.saturating_add(seg_len);
                                         return Ok(());
@@ -24965,49 +24977,52 @@ mod tests {
         }
 
         // 3. Peer BAR1 (20 x 2 MiB = 16 + 4) -> 2 write64_batch calls with SYSTEM_NON_COHERENT_MEMORY
-        //    PTEs (downgrading ReadWriteAtomic -> ReadWrite) and 1 zero64_batch on unmap.
+        //    PTEs preserving caller-resolved protection (`peer_protection()` already downgraded
+        //    ReadWriteAtomic -> ReadWrite when atomics are disallowed) and 1 zero64_batch on unmap.
         let peer_va = vram_va + 64 * PAGE_2M;
         let peer_bus = 0x5_0000_0000u64;
-        fake_vid_mem::with(|f| {
-            f.scalar_writes = 0;
-            f.batch_writes = 0;
-            f.batch_zeros = 0;
-        });
-        locked(|| {
-            map_peer_bar1(
-                &mut tree,
-                peer_va,
-                peer_bus,
-                20 * PAGE_2M,
-                Protection::ReadWriteAtomic,
-                mmu_v2::PTE_KIND_PITCH,
-            )
-            .unwrap();
-        });
-        fake_vid_mem::with(|f| {
-            assert_eq!(f.scalar_writes, 0);
-            assert_eq!(
-                f.batch_writes, 2,
-                "20 x 2 MiB peer BAR1 span coalesces into 16 + 4"
-            );
-        });
-        for w in 0..20u64 {
-            let (dir, slot) = tree.pde0_of(peer_va + w * PAGE_2M).unwrap();
-            let want = mmu_v2::make_pte_sys_non_coherent_4k_kind(
-                peer_bus + w * PAGE_2M,
-                Protection::ReadWrite,
-                false,
-                mmu_v2::PTE_KIND_PITCH,
-            );
-            assert_eq!(tree.read64(dir, u32::from(slot) * 16).unwrap(), want);
-            assert_eq!(tree.read64(dir, u32::from(slot) * 16 + 8).unwrap(), 0);
+        for prot in [Protection::ReadWrite, Protection::ReadWriteAtomic] {
+            fake_vid_mem::with(|f| {
+                f.scalar_writes = 0;
+                f.batch_writes = 0;
+                f.batch_zeros = 0;
+            });
+            locked(|| {
+                map_peer_bar1(
+                    &mut tree,
+                    peer_va,
+                    peer_bus,
+                    20 * PAGE_2M,
+                    prot,
+                    mmu_v2::PTE_KIND_PITCH,
+                )
+                .unwrap();
+            });
+            fake_vid_mem::with(|f| {
+                assert_eq!(f.scalar_writes, 0);
+                assert_eq!(
+                    f.batch_writes, 2,
+                    "20 x 2 MiB peer BAR1 span coalesces into 16 + 4"
+                );
+            });
+            for w in 0..20u64 {
+                let (dir, slot) = tree.pde0_of(peer_va + w * PAGE_2M).unwrap();
+                let want = mmu_v2::make_pte_sys_non_coherent_4k_kind(
+                    peer_bus + w * PAGE_2M,
+                    prot,
+                    false,
+                    mmu_v2::PTE_KIND_PITCH,
+                );
+                assert_eq!(tree.read64(dir, u32::from(slot) * 16).unwrap(), want);
+                assert_eq!(tree.read64(dir, u32::from(slot) * 16 + 8).unwrap(), 0);
+            }
+            locked(|| {
+                assert!(tree.unmap_range(peer_va, 20 * PAGE_2M));
+            });
+            fake_vid_mem::with(|f| {
+                assert_eq!(f.batch_zeros, 1);
+            });
         }
-        locked(|| {
-            assert!(tree.unmap_range(peer_va, 20 * PAGE_2M));
-        });
-        fake_vid_mem::with(|f| {
-            assert_eq!(f.batch_zeros, 1);
-        });
 
         // 4. Peer VRAM (20 x 2 MiB = 16 + 4) -> 2 write64_batch calls with peer PTEs, as an
         //    uncached mapping. Low byte: valid [0], aperture [2:1] = 1 (peer), volatile [3], read-only

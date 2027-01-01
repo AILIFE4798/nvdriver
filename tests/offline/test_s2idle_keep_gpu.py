@@ -84,6 +84,11 @@ static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped
 static bool asleep; static int save_result, d3_error, power_error, restore_error, displays;
 static void nv_rs_modeset_notify_suspend(u32 id) { (void)id; --displays; }
 static void nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; }
+struct nv_rs_pci;
+static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { return (struct nv_rs_pci *)o; }
+static void nv_rs_pci_put(struct nv_rs_pci *p) { (void)p; }
+static void nv_rs_acpi_sync_initial(struct nv_rs_pci *p) { (void)p; }
+static void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *p) { (void)p; }
 static bool saved_for_hibernation, nv_rs_pm_image_made; static int reserved;
 static void nv_rs_ga10x_sleep_reserve(u32 id, bool reserve) { (void)id; reserved = reserve; }
 static bool outgrown; static bool nv_rs_ga10x_sleep_outgrown(u32 id) { (void)id; return outgrown; }

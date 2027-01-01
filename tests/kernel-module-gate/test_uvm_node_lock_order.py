@@ -3575,6 +3575,9 @@ int main(void) {
 #include <stdlib.h>
 #include <string.h>
 
+/* Opt-in: the mm reference counts this harness checks exist only with the GPL mm helpers. */
+#define NV_RS_GPL_MM_REF
+
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
@@ -4204,6 +4207,30 @@ int main(void) {{
 }}
 """
         run_c_harness("ioctl_fi", fi_harness)
+        # The default build (KBUILD_MODNAME, no NV_RS_GPL_MM_REF) takes and drops no mm reference and publishes none.
+        default_mm_check = """static void default_mm_references(void) {
+    for (int escalate = 0; escalate < 2; escalate++) {
+        open_files(escalate);
+        initialize_va_space();
+        assert(rm_lock_calls == escalate);
+        assert(!handle_of(&mock_target_file)->mm && !handle_of(&mock_target_file)->mm_alive);
+        assert(mock_mm.grabs == 1 && mm_gets == 0);
+        bind_mm_file();
+        assert(!handle_of(&mock_target_file)->mm_alive && mm_gets == 0);
+        close_file(&mm_file);
+        close_file(&second_mm_file);
+        close_file(&mock_target_file);
+        assert(mm_gets == 0 && mock_mm.grabs == 1);
+    }
+}
+
+"""
+        default_harness = (
+            fi_harness.replace("#define NV_RS_GPL_MM_REF\n", '#define KBUILD_MODNAME "nvidia_rs"\n', 1)
+            .replace("static void mm_references(void) {", default_mm_check + "static void mm_references(void) {", 1)
+            .replace("int main(void) {\n", "int main(void) {\n    default_mm_references();\n    return 0;\n", 1)
+        )
+        run_c_harness("ioctl_fi_default", default_harness, extra_cflags=("-Wno-unused-function",))
 
     def test_uvm_cmd_needs_rm_lock_guards_rm_and_two_phase_opcodes(self):
         uvm_c_raw = (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8")

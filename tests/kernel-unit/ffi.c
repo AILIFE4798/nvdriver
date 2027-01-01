@@ -2088,9 +2088,6 @@ int nv_rs_irq_close_lost(void *irq)
 }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_get, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_map, void *, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
 /* A failing BAR1 window read (`fixture_bar1_read_fails`): `nv_rs_pci_bar1_wc_read64` returns the code while set. */
@@ -2101,7 +2098,6 @@ void fixture_bar1_read_fails(int rc)
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 256u
@@ -2809,6 +2805,9 @@ u32 nv_rs_gp100_events(void) { return fixture_gp100_events_mask; }
 static bool fixture_gp100_signed_gr;
 void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
 bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
+static u32 fixture_gv100_cg;
+void fixture_gv100_cg_set(u32 value) { fixture_gv100_cg = value; }
+u32 nv_rs_gv100_cg(void) { return fixture_gv100_cg; }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }

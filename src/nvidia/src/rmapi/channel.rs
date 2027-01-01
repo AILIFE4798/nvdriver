@@ -3874,20 +3874,16 @@ impl<A: RmAlloc> Table<A> {
             if userd_memory == 0 {
                 if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                    let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
-                        match engine.pascal_userd_slot(request.gpu, id) {
-                            Ok(Some(slot)) => {
-                                pascal_bar1_userd = true;
-                                slot
-                            }
-                            Ok(None) => (slot_off, slot_off),
-                            Err(error) => {
-                                cleanup_rm_group(self, engine);
-                                return error;
-                            }
+                    let (base, userd) = match engine.pascal_userd_slot(request.gpu, id) {
+                        Ok(Some(slot)) => {
+                            pascal_bar1_userd = true;
+                            slot
                         }
-                    } else {
-                        (slot_off, slot_off)
+                        Ok(None) => (slot_off, slot_off),
+                        Err(error) => {
+                            cleanup_rm_group(self, engine);
+                            return error;
+                        }
                     };
                     (base, userd, Aperture::Video, 0, 0, None)
                 } else {
@@ -4705,15 +4701,14 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GM107 and the Pascal chips advertise these classes, but have no supported video constructor.
+        // Stock _nv046354rm requires a 12-byte parameter block for 0xc2b7 (param_bytes == 0x0c).
+        if request.class == CLASS_NVENC_GP104 && request.params.len() != 12 {
+            return status::INVALID_ARGUMENT;
+        }
+        // GM107 and GP100 advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
-            CLASS_NVDEC_GM107
-                | CLASS_NVENC_GM107
-                | CLASS_NVDEC_GP100
-                | CLASS_NVENC_GP100
-                | CLASS_NVDEC_GP104
-                | CLASS_NVENC_GP104
+            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVENC_GP100
         ) {
             return status::NOT_SUPPORTED;
         }
@@ -4820,7 +4815,10 @@ impl<A: RmAlloc> Table<A> {
                     return sibling_st;
                 }
             }
-        } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
+        } else if matches!(
+            request.class,
+            CLASS_NVDEC_GP104 | CLASS_NVENC_GP104 | CLASS_NVDEC | CLASS_NVENC
+        ) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {

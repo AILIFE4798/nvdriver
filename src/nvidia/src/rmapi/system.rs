@@ -73,6 +73,12 @@ pub struct GpuTable {
     translating_iommu: [bool; MAX_GPUS],
     /// Probe-time root port for each GPU, indexed by slot.
     root_ports: [PciePort; MAX_GPUS],
+    /// Per-GPU flag set when PCIe AtomicOp requester/completer and intervening switch routing
+    /// (without egress block) are enabled for this device.
+    atomic_requester: [bool; MAX_GPUS],
+    /// Per-GPU flag set when the GPU's root port also advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE`
+    /// for cross-root-port peer-to-peer AtomicOp routing.
+    atomic_root_route: [bool; MAX_GPUS],
     /// Board id per slot (`pGpu->boardId`): the GPU id until [`Self::set_board_id`].
     board_ids: [u32; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
@@ -124,6 +130,8 @@ impl GpuTable {
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
             root_ports: [PciePort::ABSENT; MAX_GPUS],
+            atomic_requester: [false; MAX_GPUS],
+            atomic_root_route: [false; MAX_GPUS],
             board_ids: [0; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
@@ -162,6 +170,8 @@ impl GpuTable {
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
         self.root_ports[slot] = PciePort::ABSENT;
+        self.atomic_requester[slot] = false;
+        self.atomic_root_route[slot] = false;
         let instance_gen = if self.next_instance_gen == 0 {
             1
         } else {
@@ -199,6 +209,8 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.atomic_requester[slot] = false;
+        self.atomic_root_route[slot] = false;
         self.instance_gens[slot] = 0;
         self.kernel_clients[slot] = 0;
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
@@ -278,6 +290,18 @@ impl GpuTable {
             self.root_ports[slot] = port;
         }
     }
+    /// Records whether the PCIe AtomicOp requester/completer & path are enabled on `gpu_id`.
+    pub fn set_atomic_requester(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.atomic_requester[slot] = flag;
+        }
+    }
+    /// Records whether `gpu_id`'s root port advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE`.
+    pub fn set_atomic_root_route(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.atomic_root_route[slot] = flag;
+        }
+    }
     /// Returns the non-zero instance generation of the live GPU `gpu_id`, if present.
     pub fn instance_gen(&self, gpu_id: u32) -> Option<u32> {
         let slot = self
@@ -319,6 +343,28 @@ impl GpuTable {
     /// Whether raw physical BAR0/BAR1 PCIe P2P is permitted for this pair.
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
+    }
+
+    /// Whether PCIe P2P hardware atomics (`force_p2p=0x211`) are opted in and permitted
+    /// between `gpu_a` and `gpu_b`: both peers must have AtomicOp requester/completer &
+    /// switch-path support enabled, and peers under different (or unknown) root ports also
+    /// require `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` on both root ports.
+    pub fn pcie_p2p_atomics_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        if !self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+            || (self.force_p2p & crate::rmapi::client::FORCE_P2P_ATOMICS_BIT) == 0
+        {
+            return false;
+        }
+        let Some((a, b)) = self.slot_of_gpu(gpu_a).zip(self.slot_of_gpu(gpu_b)) else {
+            return false;
+        };
+        if !self.atomic_requester[a] || !self.atomic_requester[b] {
+            return false;
+        }
+        let same_root_port = self.root_ports[a].vendor != 0
+            && self.root_ports[b].vendor != 0
+            && self.root_ports[a].bdf == self.root_ports[b].bdf;
+        same_root_port || (self.atomic_root_route[a] && self.atomic_root_route[b])
     }
 }
 
@@ -985,6 +1031,9 @@ impl SystemView for GpuTable {
         } else {
             PcieP2pStatus::Allowed
         }
+    }
+    fn pcie_p2p_atomics_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_atomics_allowed_pair(gpu_a, gpu_b)
     }
     fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
         self.gpus

@@ -281,8 +281,6 @@ static struct task_struct *kthread_create(int (*fn)(void *), void *data, const c
     return &fake_task;
 }
 
-static void get_task_struct(struct task_struct *t) { t->refs++; }
-static void put_task_struct(struct task_struct *t) { assert(t->refs > 0); t->refs--; }
 static void wake_up_process(struct task_struct *t) { (void)t; }
 static void wait_for_completion(struct completion *c)
 {

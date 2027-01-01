@@ -83,7 +83,7 @@ use nv_rs_core::rmapi::node::nvos46;
 pub(crate) mod ga102_boot;
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "gsp_bringup/vf_session.rs"]
-mod vf_session;
+pub(crate) mod vf_session;
 
 const GSP_RING_PAGES: u32 = 4;
 const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;

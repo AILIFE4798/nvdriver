@@ -3559,6 +3559,23 @@ pub const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
     Some(rm as usize)
 }
 
+/// Inverse of [`nv2080_to_rm_engine_type`]: converts GSP-RM's internal `RM_ENGINE_TYPE_*`
+/// into the client/guest `NV2080_ENGINE_TYPE_*` (`cl2080_notification.h`), mapping
+/// `RM_ENGINE_TYPE_COPY0..19` (`0x09..=0x1c`) to plain `NV2080_ENGINE_TYPE_COPY*`.
+pub const fn rm_to_nv2080_engine_type(rm: u32) -> Option<u32> {
+    let nv2080 = match rm {
+        0x00..=0x12 => rm,        // NULL, GR0..7, COPY0..9
+        0x13..=0x1c => rm + 0x21, // COPY10..19 -> 0x34..0x3d
+        0x1d..=0x27 => rm - 0x0a, // NVDEC0..7, NVENC0..2 -> 0x13..0x1d
+        0x28 => 0x3f,             // NVENC3
+        0x29..=0x3d => rm - 0x0b, // VP..FBFLCN, NVJPEG0..7 -> 0x1e..0x32
+        0x3e => 0x33,             // OFA0
+        0x3f => 0x3e,             // OFA1
+        _ => return None,
+    };
+    Some(nv2080)
+}
+
 /// Maps `NV2080_ENGINE_TYPE_*` for video/media Falcons to `ENGDESCRIPTOR`
 /// (`MKENGDESC(classId(OBJ*), inst)` from `g_eng_desc_nvoc.h`, 580.126.09).
 pub const fn media_eng_desc(nv2080_engine: u32) -> Option<u32> {
@@ -11411,6 +11428,29 @@ mod tests {
         assert_eq!(
             rd_calls, 1,
             "readback failure after aligned writes must propagate"
+        );
+    }
+
+    #[test]
+    fn rm_to_nv2080_engine_type_inverts_nv2080_to_rm_on_canonical_range() {
+        for rm in 0u32..=0x3f {
+            let nv = rm_to_nv2080_engine_type(rm).unwrap();
+            assert_eq!(nv2080_to_rm_engine_type(nv), Some(rm as usize));
+            assert!(nv <= 0x3f, "RM {rm:#x} mapped to alias {nv:#x}");
+        }
+        assert_eq!(
+            (
+                rm_to_nv2080_engine_type(0x1d),
+                rm_to_nv2080_engine_type(0x13)
+            ),
+            (Some(0x13), Some(0x34))
+        );
+        assert_eq!(
+            (
+                rm_to_nv2080_engine_type(0x40),
+                rm_to_nv2080_engine_type(300)
+            ),
+            (None, None)
         );
     }
 }

@@ -812,6 +812,12 @@ pub trait SystemView {
             PcieP2pStatus::Unsupported
         }
     }
+    /// Whether PCIe P2P hardware atomics are opted in (`FORCE_P2P_ATOMICS_BIT`) and permitted between
+    /// `gpu_a` and `gpu_b`, with the AtomicOp requester enabled on both.
+    fn pcie_p2p_atomics_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
+            && (self.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0
+    }
     /// Whether `gpu_a` and `gpu_b` have active NVLink links in both directions.
     fn has_reciprocal_nvlink(&self, gpu_a: u32, gpu_b: u32) -> bool {
         gpu_a != gpu_b
@@ -1141,6 +1147,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     } else {
         let mut all_nvlink = true;
         let mut pcie_status = PcieP2pStatus::Allowed;
+        let mut all_atomics = true;
         for a in 0..raw_count {
             let id_a = get(params, 4 * a);
             for b in 0..raw_count {
@@ -1154,6 +1161,9 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                             || pair_status == PcieP2pStatus::RootPortErratum
                         {
                             pcie_status = pair_status;
+                        }
+                        if !system.pcie_p2p_atomics_allowed(id_a, id_b) {
+                            all_atomics = false;
                         }
                     }
                 }
@@ -1180,7 +1190,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
-            let atomics = (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0;
+            let atomics = all_atomics;
             let peer_caps = 0x47
                 | if atomics {
                     P2P_CAPS_ATOMICS_SUPPORTED
@@ -1188,8 +1198,11 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                     0
                 };
             put(params, 0x84, peer_caps);
-            const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &PEER_STATUS);
+            let mut peer_status: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
+            if atomics {
+                peer_status[3] = 0; // NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_INDEX
+            }
+            crate::le::idx::copy(&mut params[0x90..0x9c], &peer_status);
         } else {
             // Report the reason in read/write status, as _nv000117rm does.
             put(params, 0x84, 0);
@@ -1681,7 +1694,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                     optimal_nvlink_ce_mask(system, id_b, id_a),
                 )
             } else if system.pcie_p2p_status(id_a, id_b) == PcieP2pStatus::Allowed {
-                let atomics = if system.force_p2p() & FORCE_P2P_ATOMICS_BIT != 0 {
+                let atomics = if system.pcie_p2p_atomics_allowed(id_a, id_b) {
                     P2P_CAPS_ATOMICS_SUPPORTED
                 } else {
                     0
@@ -2753,7 +2766,9 @@ pub(crate) mod tests {
 
     #[test]
     fn p2p_get_caps_v2_and_matrix_force_p2p_atomics_opt_in() {
-        struct TwoGpusAtomics;
+        struct TwoGpusAtomics {
+            requester: bool,
+        }
         impl SystemView for TwoGpusAtomics {
             fn probed(&self, _: usize) -> Option<ProbedGpu> {
                 None
@@ -2777,24 +2792,54 @@ pub(crate) mod tests {
             fn force_p2p(&self) -> u32 {
                 0x211
             }
+            fn pcie_p2p_atomics_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+                self.requester
+            }
         }
         let mut buf = [0u8; 176];
         put(&mut buf, 0, 0x0100);
         put(&mut buf, 4, 0x0200);
         put(&mut buf, 0x80, 2);
-        assert_eq!(p2p_get_caps_v2(&TwoGpusAtomics, &mut buf), status::OK);
+        assert_eq!(
+            p2p_get_caps_v2(&TwoGpusAtomics { requester: true }, &mut buf),
+            status::OK
+        );
         assert_eq!(get(&buf, 0x84), 0x57); // 0x47 | ATOMICS (0x10)
+        assert_eq!(buf[0x93], 0); // ATOMICS status OK
 
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
         put(&mut mat, 4, 0);
         put(&mut mat, 8, 0x0100);
         put(&mut mat, 12, 0x0200);
-        assert_eq!(p2p_caps_matrix(&TwoGpusAtomics, &mut mat), status::OK);
+        assert_eq!(
+            p2p_caps_matrix(&TwoGpusAtomics { requester: true }, &mut mat),
+            status::OK
+        );
         assert_eq!(get(&mat, 72), 0x67);
         assert_eq!(get(&mat, 72 + 4), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 8), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+
+        // With the AtomicOp requester not enabled on the device (a refused enable), ATOMICS is
+        // neither reported in the caps nor in the matrix, and its status stays NOT_SUPPORTED.
+        let no_requester = TwoGpusAtomics { requester: false };
+        let mut buf = [0u8; 176];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&no_requester, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0x47);
+        assert_eq!(buf[0x93], 5);
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(p2p_caps_matrix(&no_requester, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72 + 4), 0x47);
+        assert_eq!(get(&mat, 72 + 4 * 8), 0x47);
     }
 
     #[test]

@@ -153,30 +153,99 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
     return attempt;
 }
 
+static inline u32 nv_rs_rotr32(u32 x, unsigned int n)
+{
+    return (x >> n) | (x << (32 - n));
+}
+
+static void nv_rs_sha256_transform(u32 state[8], const u8 block[64])
+{
+    static const u32 k[64] = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+        0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+        0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+        0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+        0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+        0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+        0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+        0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
+    };
+    u32 w[16];
+    u32 a = state[0], b = state[1], c = state[2], d = state[3];
+    u32 e = state[4], f = state[5], g = state[6], h = state[7];
+    unsigned int i;
+
+    for (i = 0; i < 16; i++) {
+        w[i] = ((u32)block[i * 4] << 24) | ((u32)block[i * 4 + 1] << 16) |
+               ((u32)block[i * 4 + 2] << 8) | (u32)block[i * 4 + 3];
+    }
+    for (i = 0; i < 64; i++) {
+        u32 wi, s1, ch, temp1, s0, maj, temp2;
+        if (i < 16) {
+            wi = w[i];
+        } else {
+            u32 w15 = w[(i - 15) & 15], w2 = w[(i - 2) & 15];
+            u32 ss0 = nv_rs_rotr32(w15, 7) ^ nv_rs_rotr32(w15, 18) ^ (w15 >> 3);
+            u32 ss1 = nv_rs_rotr32(w2, 17) ^ nv_rs_rotr32(w2, 19) ^ (w2 >> 10);
+            wi = w[i & 15] = w[i & 15] + ss0 + w[(i - 7) & 15] + ss1;
+        }
+        s1 = nv_rs_rotr32(e, 6) ^ nv_rs_rotr32(e, 11) ^ nv_rs_rotr32(e, 25);
+        ch = (e & f) ^ (~e & g);
+        temp1 = h + s1 + ch + k[i] + wi;
+        s0 = nv_rs_rotr32(a, 2) ^ nv_rs_rotr32(a, 13) ^ nv_rs_rotr32(a, 22);
+        maj = (a & b) ^ (a & c) ^ (b & c);
+        temp2 = s0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+/* Self-contained FIPS 180-4 SHA-256 (non-GPL: avoids crypto_alloc_shash). */
 static int provenance_hash(const u8 *data, size_t size, u8 *digest)
 {
-    int error = -EOPNOTSUPP;
-#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
-    if (size <= UINT_MAX) {
-        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
-        if (IS_ERR(tfm)) {
-            error = PTR_ERR(tfm);
-        } else {
-            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
-            if (!desc) {
-                error = -ENOMEM;
-            } else {
-                desc->tfm = tfm;
-                error = crypto_shash_digest(desc, data, (unsigned int)size, digest);
-                kfree(desc);
-            }
-            crypto_free_shash(tfm);
-        }
-    } else {
-        error = -EOVERFLOW;
+    u32 state[8] = {
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
+    };
+    u8 tail[64];
+    u64 bit_len = (u64)size * 8ULL;
+    size_t offset = 0, rem;
+    unsigned int i;
+
+    while (size - offset >= 64) {
+        nv_rs_sha256_transform(state, data + offset);
+        offset += 64;
     }
-#endif
-    return error;
+    rem = size - offset;
+    memset(tail, 0, sizeof(tail));
+    if (rem)
+        memcpy(tail, data + offset, rem);
+    tail[rem] = 0x80;
+    if (rem >= 56) {
+        nv_rs_sha256_transform(state, tail);
+        memset(tail, 0, sizeof(tail));
+    }
+    for (i = 0; i < 8; i++)
+        tail[56 + i] = (u8)(bit_len >> (56 - i * 8));
+    nv_rs_sha256_transform(state, tail);
+
+    for (i = 0; i < 8; i++) {
+        digest[i * 4]     = (u8)(state[i] >> 24);
+        digest[i * 4 + 1] = (u8)(state[i] >> 16);
+        digest[i * 4 + 2] = (u8)(state[i] >> 8);
+        digest[i * 4 + 3] = (u8)(state[i]);
+    }
+    return 0;
 }
 
 /* The caller owns immutable CPU bytes through return; this does not read a
@@ -302,6 +371,10 @@ bool nv_rs_uvm_pma_window_enabled(void)
     }
     return uvm_pma_window;
 }
+static unsigned int gv100_cg = 0;
+module_param(gv100_cg, uint, 0444);
+MODULE_PARM_DESC(gv100_cg, "Opt-in GV100 BLCG/SLCG clock gating from 580.178.04 _nv030976rm/_nv030977rm (0=off default, 1=OBJBUS region 0x1000 loaded in the StateLoad order of the original first open, 2=OBJBIF BLCG tables 0x0 and 0x8b000; saved baselines restored on teardown) (#1803)");
+u32 nv_rs_gv100_cg(void) { return gv100_cg; }
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
@@ -1209,8 +1282,10 @@ static void nv_rs_gsp_clk_override_bump(void)
     smp_wmb();
     atomic_inc(&gsp_clk_override_gen);
     atomic_set(&gsp_clk_retry_count, 0);
-    if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting))
-        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting)) {
+        cancel_delayed_work(&gsp_clk_override_work);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
+    }
 }
 
 static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
@@ -1647,7 +1722,8 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
         if (reset_budget) {
             /* Only invalidate an in-flight worker when a replacement run is guaranteed to be queued. */
             atomic_inc(&laptop_tgp_request_seq);
-            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+            cancel_delayed_work(&laptop_tgp_override_work);
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
         } else {
             if (force_rollback)
                 atomic_inc(&laptop_tgp_request_seq);
@@ -1704,15 +1780,17 @@ static int laptop_tgp_target_mw_set(const char *val, const struct kernel_param *
     atomic_inc(&laptop_tgp_request_seq);
     atomic_set(&laptop_tgp_psr_err_active, 0);
     atomic_set(&laptop_tgp_retry_count, 0);
-    if (nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting))
-        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
+        cancel_delayed_work(&laptop_tgp_override_work);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+    }
     return 0;
 }
 
 static int laptop_tgp_target_mw_get(char *buffer, const struct kernel_param *kp)
 {
     unsigned int eff = allow_laptop_tgp_override ? READ_ONCE(*(unsigned int *)kp->arg) : 0u;
-    return sysfs_emit(buffer, "%u\n", eff);
+    return scnprintf(buffer, PAGE_SIZE, "%u\n", eff);
 }
 
 static const struct kernel_param_ops laptop_tgp_target_mw_ops = {
@@ -1871,6 +1949,14 @@ static int runtime_kthread_fn(void *data)
     }
     mutex_unlock(&runtime_owner_lock);
     complete_all(&owner->runtime_stopped);
+    /* Park until kthread_stop() joins us so task_struct stays valid without
+     * get_task_struct()/put_task_struct() (__put_task_struct is EXPORT_SYMBOL_GPL). */
+    while (!kthread_should_stop()) {
+        set_current_state(TASK_INTERRUPTIBLE);
+        if (!kthread_should_stop())
+            schedule();
+        __set_current_state(TASK_RUNNING);
+    }
     return err;
 }
 
@@ -2263,7 +2349,6 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
         return false;
     if (task) {
         int krc = kthread_stop(task);
-        put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
         if (krc < 0 && !READ_ONCE(owner->runtime_error))
             WRITE_ONCE(owner->runtime_error, krc);
@@ -2455,7 +2540,6 @@ retry_runtime_start:
         err = PTR_ERR(task);
         goto out_starting;
     }
-    get_task_struct(task);
     mutex_lock(&runtime_owner_lock);
     WRITE_ONCE(nv_rs_runtime_tasks[slot], task);
     mutex_unlock(&runtime_owner_lock);
@@ -2468,7 +2552,6 @@ retry_runtime_start:
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
         kthread_stop(task);
-        put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
     } else {
         restore_gpu_id = nv_rs_pci_gpu_id(pci);
@@ -2638,7 +2721,6 @@ static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
         if (retired) {
             if (task) {
                 int krc = kthread_stop(task);
-                put_task_struct(task);
                 WRITE_ONCE(owner->runtime_task, NULL);
                 stop_err = READ_ONCE(owner->runtime_error);
                 if (!stop_err && krc < 0)
@@ -2939,8 +3021,9 @@ static void retry_worker(struct work_struct *work)
 }
 int nv_rs_gpu_owner_queue_init(void)
 {
-    cleanup_queue = alloc_ordered_workqueue("nvidia_rs_cleanup", WQ_MEM_RECLAIM);
-    return cleanup_queue ? 0 : -ENOMEM;
+    /* Non-GPL: flush_workqueue is EXPORT_SYMBOL, so the shared system queue is used. */
+    cleanup_queue = NV_RS_SYSTEM_PERCPU_WQ;
+    return 0;
 }
 void nv_rs_gpu_owner_queue_destroy(void)
 {
@@ -2948,7 +3031,7 @@ void nv_rs_gpu_owner_queue_destroy(void)
      * finishing after their final put, including delayed Rust cleanup. */
     if (cleanup_queue) {
         wait_event(owner_wait, atomic_read(&pending_owners) == 0);
-        destroy_workqueue(cleanup_queue);
+        flush_workqueue(cleanup_queue);
         cleanup_queue = NULL;
     }
 }

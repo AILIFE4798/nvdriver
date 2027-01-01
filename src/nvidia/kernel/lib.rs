@@ -17,8 +17,13 @@ mod codegen_audit;
 mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
+#[allow(dead_code)]
+mod gp104_bar1_dynamic;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp104_pmu_i2c;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod gp104_video_fw;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
@@ -87,6 +92,8 @@ mod gsp_quarantine;
 mod gsp_retire;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
+#[cfg(not(nv_rs_edu_guest))]
+mod gv100_objbus_load;
 #[allow(dead_code)]
 mod gv11b_platform;
 #[allow(dead_code)]
@@ -528,6 +535,37 @@ pub extern "C" fn nv_rs_ga10x_nvpcf_event() {
     // SAFETY: Caller holds `nv_rs_rmapi_node_lock` per the C FFI contract above.
     unsafe {
         rmapi_node::ga10x_nvpcf_event();
+    }
+}
+
+/// Reads the GSP-RM LibOS log stream of a GA10x+ GPU for debugfs (`gsp_log_adapter.c`).
+/// After GSP-RM teardown the retained host mirrors are served until the GPU is removed or a new boot is attempted.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize, layout: *mut u32) -> isize {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::gsp_log_read(gpu_id, off, dst, len, layout)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, off, dst, len, layout);
+        -19
+    }
+}
+
+/// Ends the GPU work of every program on `gpu_id` without a reset (`ga10x_objects::end_clients`): 0, or an errno when some
+/// may go on. Caller must be inside the entry gate and hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_end_programs(gpu_id: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        gsp_route::end_programs(gpu_id).map_or_else(|e| e, |_| 0)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        -19
     }
 }
 

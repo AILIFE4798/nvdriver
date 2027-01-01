@@ -679,6 +679,66 @@ fn mixed_irq_invalid_pending_words_never_dispatch() {
 }
 
 #[test]
+fn mixed_irq_invalid_dispatch_and_queue_words_fail_closed() {
+    for bad in [u32::MAX, 0xbad0_0050, 0xbadf_0070] {
+        // EXTERNAL_ERROR fault must not write back a masked fault word or ack IRQSCLR.
+        let (mut model, mut transport) = Model::started(1, 1);
+        model.reads.insert(IRQSTAT, vec![BIT_EXTERNAL_ERROR]);
+        model.reads.insert(EXTERNAL_ERROR, vec![bad]);
+        assert_eq!(
+            runtime_pass(&mut model, &mut transport),
+            Err(crate::gpu::stage::GPU_IS_LOST)
+        );
+        assert!(
+            !model
+                .trace
+                .iter()
+                .any(|s| s.starts_with(&format!("w:{EXTERNAL_ERROR:x}:"))
+                    || s.starts_with(&format!("w:{IRQSCLR:x}:"))),
+            "trace={:?}",
+            model.trace
+        );
+
+        // MAILBOX0 fault must not clear the mailbox, dispatch, or ack IRQSCLR.
+        let (mut model, mut transport) = Model::started(1, 1);
+        model.reads.insert(IRQSTAT, vec![BIT_MESSAGE]);
+        model.reads.insert(MAILBOX0, vec![bad]);
+        assert_eq!(
+            runtime_pass(&mut model, &mut transport),
+            Err(crate::gpu::stage::GPU_IS_LOST)
+        );
+        assert!(
+            !model
+                .trace
+                .iter()
+                .any(|s| s.starts_with(&format!("w:{MAILBOX0:x}:"))
+                    || s.starts_with(&format!("w:{IRQSCLR:x}:"))),
+            "trace={:?}",
+            model.trace
+        );
+
+        // MSGQ_HEAD / MSGQ_TAIL fault on post-service re-check must not re-raise BIT_MESSAGE.
+        for reg in [MSGQ_HEAD, MSGQ_TAIL] {
+            let (mut model, mut transport) = Model::started(1, 1);
+            model.reads.insert(IRQSTAT, vec![BIT_MESSAGE]);
+            model.reads.insert(reg, vec![1, bad]);
+            assert_eq!(
+                runtime_pass(&mut model, &mut transport),
+                Err(crate::gpu::stage::GPU_IS_LOST)
+            );
+            assert!(
+                !model
+                    .trace
+                    .iter()
+                    .any(|s| s.starts_with(&format!("w:{IRQSSET:x}:"))),
+                "trace={:?}",
+                model.trace
+            );
+        }
+    }
+}
+
+#[test]
 fn mixed_irq_init_firmware_failure_is_distinct_from_io_failure() {
     for (status, fail_read, expected, failed) in [
         (0, None, Ok(Some(NvStatus::OK)), false),

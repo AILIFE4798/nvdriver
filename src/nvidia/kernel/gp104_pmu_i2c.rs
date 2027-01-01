@@ -25,8 +25,9 @@ use nv_rs_core::{
         gp104_gr_boot, gp106_acr, gp106_acr_verify, gp106_gr_init, gp106_sec2_boot,
         gp106_sec2_control, gp106_sec2_inputs, gp106_sec2_run, gp106_upload, gp106_wpr,
         gr_golden, gr_level, legacy_hal,
-        lsf_entry::AllocationRequest, nvdec_hs_run as flcn, pmu_bar2,
-        pmu_events, pmu_fbq,
+        lsf_entry::AllocationRequest, nvdec_hs_run as flcn,
+        pmgr_i2c::Ina3221Reading,
+        pmu_bar2, pmu_events, pmu_fbq,
         pmu_i2c::{self, CarveLayout, PMU_PT_PAGES, WPR_BYTES},
         pmu_irq_service, pmu_level, pmu_ls_start, pmu_reset, pmu_unload,
         registers::RegisterIo,
@@ -1494,9 +1495,9 @@ impl Session {
         Ok(())
     }
 
-    /// Reads INA3221 board power in milliwatts through the active LS PMU session.
+    /// Reads the INA3221 through the active LS PMU session.
     #[inline(never)]
-    pub fn poll_power_mw(&mut self, lease: &GpuLease, cfg: VbiosIna3221) -> Option<u32> {
+    pub fn poll_ina3221(&mut self, lease: &GpuLease, cfg: VbiosIna3221) -> Option<Ina3221Reading> {
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }.ok()?;
         let pci = lease.pci_token();
@@ -1555,8 +1556,7 @@ impl Session {
                     }
                     return None;
                 }
-                nv_rs_core::gpu::thermal_power::is_valid_power_mw(reading.total_mw)
-                    .then_some(reading.total_mw)
+                Some(reading)
             }
             Err(err) => {
                 // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -5201,7 +5201,7 @@ mod tests {
                 session.inner_mut().transport = make_ready_transport();
                 session.inner_mut().pmu_started = true;
                 // Cache old PRAMIN base `0x0001_0000`, then simulate another owner moving
-                // `0x1700` to `0x0002_0000`: `poll_power_mw` must refresh and restore `0x0002_0000`.
+                // `0x1700` to `0x0002_0000`: `poll_ina3221` must refresh and restore `0x0002_0000`.
                 assert_eq!(
                     session.inner_mut().pramin.observe_window(0x0001_0000),
                     Ok(())
@@ -5209,11 +5209,12 @@ mod tests {
                 fixture_gp104_set_pramin_window(0x0002_0000, false, 0);
                 fixture_gp104_reset_counters();
                 let cfg = VbiosIna3221 {
+                    device: 0,
                     port: 1,
                     addr_7bit: 0x40,
                     shunts_fxp8_8: [0x0500, 0, 0],
                 };
-                let _ = session.poll_power_mw(&lease, cfg);
+                let _ = session.poll_ina3221(&lease, cfg);
                 assert!(fixture_gp104_pramin_writes_count() >= 2);
                 assert!(fixture_gp104_carve_writes_count() > 0);
                 assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0002_0000);
@@ -5222,7 +5223,7 @@ mod tests {
                 session.inner_mut().transport = make_ready_transport();
                 fixture_gp104_set_pramin_window(0x0100_0005, false, 0);
                 fixture_gp104_reset_counters();
-                assert_eq!(session.poll_power_mw(&lease, cfg), None);
+                assert_eq!(session.poll_ina3221(&lease, cfg), None);
                 assert_eq!(fixture_gp104_pramin_writes_count(), 0);
                 assert_eq!(fixture_gp104_carve_writes_count(), 0);
                 assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);

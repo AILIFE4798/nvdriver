@@ -2,6 +2,7 @@
 #ifndef NV_RS_DMABUF_P2P_H
 #define NV_RS_DMABUF_P2P_H
 
+#include <linux/list.h>
 #include <linux/mm_types.h>
 #include <linux/types.h>
 

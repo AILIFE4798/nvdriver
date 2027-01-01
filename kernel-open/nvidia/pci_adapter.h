@@ -21,6 +21,14 @@ bool nv_rs_pci_resizable_bar_enabled(void);
 u32 nv_rs_pci_relaxed_ordering_mode(void);
 /* Per-device authorization: true iff Relaxed Ordering is enabled and active on this PCI lease. */
 bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *pci);
+/* Per-device authorization: true iff pci_enable_atomic_ops_to_root(32|64) succeeded, the
+ * endpoint itself advertises 32/64-bit AtomicOp completer support in PCI_EXP_DEVCAP2,
+ * every intervening bridge supports AtomicOp routing without blocking egress, and the root
+ * port does not block AtomicOp egress. */
+bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *pci);
+/* True iff nv_rs_pci_atomic_ops_enabled(pci) is true and the root port also advertises
+ * PCI_EXP_DEVCAP2_ATOMIC_ROUTE for cross-root-port peer-to-peer AtomicOp routing. */
+bool nv_rs_pci_atomic_ops_root_route(struct nv_rs_pci *pci);
 /* Drain deferred Relaxed Ordering restore entries and drop their pci_dev references on module exit. */
 void nv_rs_pci_ro_exit(void);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);

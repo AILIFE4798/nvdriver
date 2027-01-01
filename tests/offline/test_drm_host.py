@@ -899,6 +899,7 @@ MOCK_HEADERS: dict[str, str] = {
             int min_width, min_height, max_width, max_height;
             int cursor_width, cursor_height;
             int preferred_depth;
+            int prefer_shadow;
             bool async_page_flip;
             bool allow_fb_modifiers;
             bool poll_enabled;
@@ -2709,6 +2710,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (owner) module_put(owner);
         return 0;
     }
+    static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
+        (void)dev;
+        return mem->bar1_phys ? 0 : -ENOMEM; /* the allocation sets it */
+    }
+
     static void kms_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
         (void)dev;
         M.free_mem_calls++;
@@ -2862,6 +2868,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         out->export_memory_fd = kms_export_memory_fd;
         out->export_dmabuf_sgt_fd = kms_export_dmabuf_sgt_fd;
         out->free_memory = kms_free_memory;
+        out->map_bar1 = kms_map_bar1;
         out->disown_memory = kms_disown_memory;
         out->commit_head = kms_commit_head;
         out->move_cursor = kms_move_cursor;
@@ -3737,7 +3744,8 @@ TEST_HARNESS_C = textwrap.dedent(
 
         /* Hotplug passive DP++ adapter on TMDS sibling 0x200:
          * - get_modes() sees 0x200
-         * - format-only flip (allow_modeset=false) validates AND commits programmed route 0x100
+         * - format-only flip (allow_modeset=false) commits programmed route 0x100; it validates no mode, because
+         *   the link depth stays (stock divergence SD-1964c)
          * - legacy SETPLANE and cursor updates (allow_modeset=true, no connector in state)
          *   keep programmed route 0x100
          * - identical-mode modeset (allow_modeset=true, connector in state) marks mode_changed,
@@ -3807,7 +3815,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_validate_dpy_id = 0u;
         assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
-        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        assert(M.validate_mode_calls == 0);
         M.commit_head_calls = 0;
         M.last_commit_dpy_id = 0u;
         crtc->helper_private->atomic_flush(crtc, &st);
@@ -3824,7 +3832,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_validate_dpy_id = 0u;
         assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
-        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        assert(M.validate_mode_calls == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 2 && M.last_commit_dpy_id == 0x100u);
         assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
@@ -3840,7 +3848,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_validate_dpy_id = 0u;
         assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
-        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        assert(M.validate_mode_calls == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 3 && M.last_commit_dpy_id == 0x100u);
         assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);

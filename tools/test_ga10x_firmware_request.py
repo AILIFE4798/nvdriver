@@ -691,6 +691,7 @@ mod attach {
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, suspend_gen: u64,
         parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
+        answered: Option<u32>,
     }
     @OWED_REPLY@
     fn alloc_zeroed(bytes: usize) -> *mut u8 {

@@ -801,6 +801,10 @@ MOCK_HEADERS: dict[str, str] = {
         bool cancel_work_sync(struct work_struct *work);
         bool cancel_delayed_work_sync(struct delayed_work *dwork);
         bool flush_work(struct work_struct *work);
+        static inline bool flush_delayed_work(struct delayed_work *dwork)
+        {
+            return flush_work(&dwork->work);
+        }
 
         size_t copy_from_user(void *to, const void __user *from, size_t n);
         size_t copy_to_user(void __user *to, const void *from, size_t n);
@@ -1392,9 +1396,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay)
     {
-        (void)wq; (void)delay;
+        (void)wq;
         M.queue_delayed_calls++;
         M.last_delayed_work = dwork;
+        if (delay == 0 && dwork)
+            M.last_queued_work = &dwork->work;
         return true;
     }
     bool cancel_work_sync(struct work_struct *work)
@@ -3583,6 +3589,10 @@ class UvmNodeHostTests(unittest.TestCase):
             "-Wextra",
             "-Werror",
             "-Wno-unused-parameter",
+            "-DNV_RS_GPL_CLASS_DEVICE=1",
+            "-DNV_RS_GPL_SYSFS=1",
+            "-DNV_RS_GPL_MM_REF=1",
+            "-DNV_RS_GPL_MEMCG=1",
             f"-I{inc}",
             f"-I{REPO_ROOT / 'kernel-open' / 'nvidia'}",
             str(REPO_ROOT / "kernel-open" / "nvidia" / "uvm_node.c"),

@@ -777,6 +777,8 @@ int nv_rs_acpi_power_register(struct pci_dev *p) { (void)p; mock_acpi_reg_calls+
 void nv_rs_acpi_power_unregister(struct pci_dev *p) { (void)p; mock_acpi_unreg_calls++; }
 
 static int mock_hwmon_reg_calls = 0, mock_hwmon_unreg_calls = 0;
+void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id) { (void)pdev; (void)gpu_id; }
+void nv_rs_gsp_log_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_hwmon_register(struct pci_dev *p) { (void)p; mock_hwmon_reg_calls++; return 0; }
 void nv_rs_hwmon_unregister(struct pci_dev *p) { (void)p; mock_hwmon_unreg_calls++; }
 

@@ -58,6 +58,12 @@ struct nv_rs_rmapi_gpu_desc {
     /* PDB_PROP_GPU_PRIMARY_DEVICE: the boot VGA device or the GPU of a firmware framebuffer console
      * (bit 0 of nv_rs_rmapi_gpu.reserved, the BOOT_MASTER bit of the GPU id info). */
     u8 primary;
+    /* True iff nv_rs_pci_open() enabled 32/64-bit PCIe AtomicOps to root, confirmed endpoint
+     * AtomicOp completer support, and found no bridge/root-port egress block (bit 2 of reserved). */
+    bool atomic_ops_enabled;
+    /* True iff atomic_ops_enabled and the root port advertises PCI_EXP_DEVCAP2_ATOMIC_ROUTE
+     * for cross-root-port peer-to-peer AtomicOp routing (bit 3 of reserved). */
+    bool atomic_ops_root_route;
     /* The port above the GPU and the port above that one. */
     struct nv_rs_pcie_port ports[2];
     struct nv_rs_pcie_port root_port;

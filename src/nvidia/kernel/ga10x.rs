@@ -1240,7 +1240,56 @@ impl nvlink_gsp::ProbeLog for NvlinkLog {
     }
 }
 
-/// One GA10x GPU. Valid all-zero.
+/// Allocates a heap-backed [`Ga10xGpu`] without staging it on the stack, initializing all
+/// non-zero-valid fields of [`Ga10xGpu::vf`] via raw pointer writes before constructing `Heap`.
+#[inline(never)]
+fn alloc_ga10x_gpu() -> Option<Heap<Ga10xGpu>> {
+    use crate::gsp_bringup::vf_session::{
+        RmObjectLifetime, UserdHold, UserdUpdate, VfChannel, VfChannelPhase, VfClient, VfVmmuSlot,
+        VF_CHANNELS_PER_GFID, VF_CLIENTS_PER_GFID,
+    };
+    use nv_rs_core::gpu::sriov_vgpu::{Gfid, MAX_VF_VMMU_GFIDS};
+    let p = crate::ga10x_gsp::alloc_zeroed(core::mem::size_of::<Ga10xGpu>()).cast::<Ga10xGpu>();
+    if p.is_null() {
+        return None;
+    }
+    let g1 = Gfid::new(1).unwrap();
+    // SAFETY: `p` is a zeroed heap allocation for `Ga10xGpu`. Every field outside `vf` is valid
+    // all-zero; inside `vf`, every field with non-zero-valid or Rust-repr enum/Option layout is
+    // initialized via raw `ptr::addr_of_mut!` + `.write` before `Heap::from_raw(p)` creates any
+    // `Ga10xGpu` value. `PerGfid` and `VfChannels` are `#[repr(transparent)]` over their arrays.
+    unsafe {
+        let vf = ptr::addr_of_mut!((*p).vf);
+        let slots = ptr::addr_of_mut!((*vf).slots).cast::<VfVmmuSlot>();
+        for i in 0..MAX_VF_VMMU_GFIDS {
+            let s = slots.add(i);
+            ptr::addr_of_mut!((*s).reservation).write(None);
+            ptr::addr_of_mut!((*s).control_publication).write(None);
+            ptr::addr_of_mut!((*s).page_directory_hold).write(None);
+        }
+        let clients = ptr::addr_of_mut!((*vf).clients).cast::<VfClient>();
+        for i in 0..VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1) {
+            let c = clients.add(i);
+            ptr::addr_of_mut!((*c).gfid).write(g1);
+            ptr::addr_of_mut!((*c).root_lifetime).write(RmObjectLifetime::Live);
+            ptr::addr_of_mut!((*c).device_lifetime).write(RmObjectLifetime::Live);
+            ptr::addr_of_mut!((*c).pending_device.lifetime).write(RmObjectLifetime::Live);
+            ptr::addr_of_mut!((*c).temporary_vas.lifetime).write(RmObjectLifetime::Live);
+        }
+        let channels = ptr::addr_of_mut!((*vf).channels).cast::<VfChannel>();
+        for i in 0..VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1) {
+            let ch = channels.add(i);
+            ptr::addr_of_mut!((*ch).gfid).write(g1);
+            ptr::addr_of_mut!((*ch).userd_update).write(UserdUpdate::Followed);
+            ptr::addr_of_mut!((*ch).userd_hold).write(UserdHold::Open);
+            ptr::addr_of_mut!((*ch).phase).write(VfChannelPhase::Allocated);
+            ptr::addr_of_mut!((*ch).lifetime).write(RmObjectLifetime::Live);
+        }
+        Heap::from_raw(p)
+    }
+}
+
+/// One GA10x GPU. Allocated on the heap via [`alloc_ga10x_gpu`] (zeroed plus in-place `vf` init).
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
     /// Linux PAGE_SIZE used by nv_rs_rmapi_os_page_dma, independent of GPU pages.
@@ -1253,6 +1302,7 @@ pub(crate) struct Ga10xGpu {
     pub bar2_tables: u64,
     pub sys: SysPool,
     pub objs: Objects,
+    pub(crate) vf: crate::gsp_bringup::vf_session::VfSession,
     pub scrub: crate::ga10x_scrub::CeScrubber,
     /// The UVM kernel channel (`uvm_kchan`): replays and cancels of the replayable fault servicer.
     pub uvm_kchan: crate::uvm_kchan::UvmKchan,
@@ -1281,6 +1331,9 @@ pub(crate) struct Ga10xGpu {
     gr_global_dma: [crate::ga10x_gsp::DmaBuf; 6],
     pub gr_global_init: bool,
     pub golden_done: bool,
+    /// True when the captured golden context promoted `GR_GLOBALCTX_BUFFER_FECS_EVENT` (id 9).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) golden_fecs_promoted: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
     pub golden_held: GoldenTemps,
     /// The TU10x GR scrubber channel is up in GSP-RM (`ga10x_objects::gr_scrubber_start`).
@@ -2816,6 +2869,38 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
     }
 
+    pub(crate) fn vgpu_host(&self) -> bool {
+        self.vf.has_reservations()
+    }
+
+    /// Whether golden promotion includes `FECS_EVENT` (id 9): kept on ordinary PF, omitted on vGPU host.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn golden_promotes_fecs_event(&self) -> bool {
+        !self.vgpu_host() && self.gr_global_pa[9] != 0
+    }
+
+    /// Whether the PF's `FECS_EVENT` golden state allows hosting VFs (not promoted, and no
+    /// incomplete golden attempt held in `golden_held`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn fecs_event_allows_vgpu_host(&self) -> bool {
+        !self.golden_fecs_promoted && (!self.golden_held.held || self.golden_done)
+    }
+
+    /// Enforces the `FECS_EVENT` policy for vGPU-host mode, dropping an unused boot buffer before
+    /// golden promotion runs or returning `false` when already promoted / incomplete golden held.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn prepare_fecs_event_for_vgpu_host(&mut self) -> bool {
+        if !self.fecs_event_allows_vgpu_host() {
+            return false;
+        }
+        if !self.golden_done && !self.golden_held.held && self.gr_global_pa[9] != 0 {
+            let (pa, sz) = (self.gr_global_pa[9], self.gr_global_size[9]);
+            (self.gr_global_pa[9], self.gr_global_size[9]) = (0, 0);
+            self.sys.free(pa, sz);
+        }
+        true
+    }
+
     /// The reserved regions of GSP-RM's region table (615+); all zero without one.
     pub(crate) fn reserved_regions(&self) -> nv_rs_core::gpu::fb_heap_gmc::ReservedRegions {
         if self.gsp.is_null() {
@@ -2834,6 +2919,12 @@ impl Ga10xGpu {
         // `abandon_dma`) frees only after it set the pointer to null; this shared read holds it only for the call.
         let family = unsafe { (*self.gsp).fw_family };
         family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
+    }
+
+    /// The PCI device sleeps: no register of it answers, nor does GSP-RM.
+    pub(crate) fn pci_suspended(&self) -> bool {
+        // SAFETY: `pci` is this GPU's adapter, which lives as long as the GPU is published.
+        unsafe { nv_rs_pci_is_suspended(self.pci) }
     }
 
     pub(crate) fn turing(&self) -> bool {
@@ -2905,19 +2996,38 @@ impl Ga10xGpu {
         Self::link_caps_for_pci(self.pci)
     }
 
-    fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
-        if len > SCRATCH_BYTES {
+    pub(crate) fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
+        self.scratch_with_vf(len).map(|(s, _)| s)
+    }
+
+    /// The zeroed scratch request next to the VF session, for requests built from VF state.
+    pub(crate) fn scratch_with_vf(
+        &mut self,
+        len: usize,
+    ) -> Result<(&mut [u8], &crate::gsp_bringup::vf_session::VfSession), i32> {
+        if len > SCRATCH_BYTES || self.scratch.is_null() {
             return Err(EINVAL);
         }
+        // SAFETY: `self.scratch` is non-null and exclusively owned for `SCRATCH_BYTES` bytes while
+        // `&mut self` is borrowed, and is disjoint from `self.vf`.
         let s = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
         fw::zero(&mut s[..len]);
-        Ok(&mut s[..len])
+        Ok((&mut s[..len], &self.vf))
     }
 
     /// The RPC with the payload in `scratch[..tx_len]`; the reply replaces it. `(rpc_result, reply bytes)`.
-    fn rpc_scratch(&mut self, function: u32, tx_len: usize) -> Result<(u32, usize), i32> {
+    pub(crate) fn rpc_scratch(&mut self, function: u32, tx_len: usize) -> Result<(u32, usize), i32> {
         self.rpc_scratch_staged(function, tx_len)
             .map_err(|(e, _)| e)
+    }
+
+    /// The reply slice written into `self.scratch` by the last RPC, clamped to `SCRATCH_BYTES`.
+    pub(crate) fn rpc_reply(&self, len: usize) -> &[u8] {
+        if self.scratch.is_null() {
+            return &[];
+        }
+        // SAFETY: `self.scratch` is non-null and owns `SCRATCH_BYTES` initialized bytes for `&self`.
+        unsafe { core::slice::from_raw_parts(self.scratch, len.min(SCRATCH_BYTES)) }
     }
 
     /// Staged variant of [`Self::rpc_scratch`] returning `Err((errno, published))`.
@@ -2962,8 +3072,7 @@ impl Ga10xGpu {
         if res == 0 && n < h {
             return Err((EIO, true));
         }
-        // SAFETY: `self.scratch` is exclusively owned for `SCRATCH_BYTES` bytes.
-        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        let b = self.rpc_reply(SCRATCH_BYTES);
         let st = if res != 0 {
             res
         } else {
@@ -3087,8 +3196,8 @@ impl Ga10xGpu {
     ) -> Result<(u32, bool), (i32, bool)> {
         let len = self.rm_control_request(client, object, cmd, params)?;
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, len)?;
-        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
+        let b = self.rpc_reply(n);
+        rm_control_reply(res, b, cmd, params, header)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
@@ -4742,6 +4851,16 @@ impl Ga10xGpu {
         Ok(())
     }
 
+    /// Size of the boot-time `FECS_EVENT` (id 9) global buffer: ordinary PF mode aligns the
+    /// GSP-reported size to 4 KiB, while a vGPU host omits it so VF GR objects skip FECS_EVENT.
+    fn fecs_event_buffer_size(raw_size: u32, vgpu_host: bool) -> u64 {
+        if vgpu_host {
+            0
+        } else {
+            fw::align_up(u64::from(raw_size), 0x1000)
+        }
+    }
+
     /// Allocates the 6 VRAM-resident GR0 global buffers in descending `(alignment, size)` order so
     /// large-alignment buffers (such as GB205's 50 MiB Attribute CB) land at `int_floor + 0` with
     /// zero alignment waste, plus the sysmem FECS event buffer (`kgraphicsAllocGrGlobalCtxBuffers`).
@@ -4760,7 +4879,7 @@ impl Ga10xGpu {
                 }
             }
         }
-        let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
+        let fecs = Self::fecs_event_buffer_size(self.gr_size[0x17], self.vgpu_host());
         self.gr_global_size[9] = fecs;
         ga10x_gsp::note(
             self.pci,
@@ -5530,12 +5649,16 @@ impl Ga10xGpu {
                 Some(map) => map,
                 None => self.user_register_access_map(&info)?,
             };
-            self.mem.pma_extra_context =
-                if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2) {
-                    nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
-                } else {
-                    0
-                };
+            use nv_rs_core::gpu::{chip_arch::ArchFamily, fb_heap_gmc};
+            self.mem.pma_extra_context = match arch {
+                Some(ArchFamily::Blackwell2) => fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE,
+                Some(ArchFamily::Turing) => fb_heap_gmc::TURING_CONTEXT_RESERVE,
+                _ => 0,
+            };
+            if arch == Some(ArchFamily::Turing) {
+                // The context reserve makes stock's reserved heap larger than the kernel-side pool of `init`.
+                self.mem.cap_client_to_stock_total();
+            }
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
@@ -5596,8 +5719,16 @@ impl Ga10xGpu {
                 let mut p = [0u8; 24];
                 let _ = fw::wr64(&mut p, 0x00, pa);
                 let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                let _ = fw::wr32(&mut p, 0x10, if self.mem.zero_fb { 1 } else { 2 }); // ADDR_SYSMEM (1) / ADDR_FBMEM (2)
-                let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+                let _ = fw::wr32(
+                    &mut p,
+                    0x10,
+                    if self.mem.zero_fb {
+                        nv_rs_core::gpu::kchan::ADDR_SYSMEM
+                    } else {
+                        nv_rs_core::gpu::kchan::ADDR_FBMEM
+                    },
+                );
+                let _ = fw::wr32(&mut p, 0x14, nv_rs_core::gpu::kchan::MEMORY_UNCACHED);
                 let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
                 let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
                 let note_rc = match rc {
@@ -5779,7 +5910,7 @@ impl Ga10xGpu {
             let _ = fw::wr32(b, 20, 1);
             let _ = fw::wr32(b, 24 + 8, 0x1500);
             match self.rm_control(c, s, 0x2080_0513, b) {
-                Ok(0) => temp_c = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(b),
+                Ok(0) => temp_c = nvml_ctrl::parse_thermal_system_execute_v2_raw_temp_c(b),
                 Ok(_) => {}
                 Err(_) => transport_ok = false,
             }
@@ -7881,6 +8012,31 @@ pub(crate) fn hwmon_poll(
     0
 }
 
+/// Copies part of GPU `gpu_id`'s GSP log stream (`Ga10xGsp::log_read_layout`) into `dst[..len]`.
+/// After GSP-RM teardown the live GPU is unpublished; the host mirrors retained from that session are served
+/// until the GPU is removed or a new boot is attempted.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+pub(crate) fn gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize, layout: *mut u32) -> isize {
+    if dst.is_null() || layout.is_null() {
+        return EINVAL as isize;
+    }
+    // SAFETY: `dst` is non-null and the caller (`gsp_log_adapter.c`) allocated `len` writable bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    let mut current = 0;
+    let n = if let Some(g) = get(gpu_id).filter(|g| !g.gsp.is_null()) {
+        // SAFETY: `g.gsp` is this published GPU's live `Ga10xGsp`; the caller holds the RM API node lock.
+        unsafe { (*g.gsp).log_read_layout(off, dst, &mut current) }
+    } else {
+        let Some(n) = ga10x_gsp::retained_log_read(gpu_id, off, dst, &mut current) else {
+            return -19; // -ENODEV
+        };
+        n
+    };
+    // SAFETY: the adapter passes a separate writable per-file layout under its mutex.
+    let layout = unsafe { &mut *layout };
+    ga10x_gsp::check_log_layout(off, layout, current, n)
+}
+
 #[inline(never)]
 fn finish_power_control(
     res: Result<(u32, Option<u32>), i32>,
@@ -8027,7 +8183,7 @@ pub(crate) fn gsp_enabled() -> bool {
 pub extern "C" fn nv_rs_sample_channels() -> bool {
     let mut any = false;
     each_active(|g| {
-        let asleep = unsafe { nv_rs_pci_is_suspended(g.pci) };
+        let asleep = g.pci_suspended();
         any |= crate::ga10x_objects::sample_channels(g, asleep);
     });
     any
@@ -8039,7 +8195,7 @@ pub(crate) fn for_each_awake(f: impl Fn(u32)) {
     // A free slot keeps the id of its last GPU, which may be in another one now.
     for s in SLOTS.iter().filter(|s| s.state.load(Ordering::Acquire) == ACTIVE) {
         let gpu = s.gpu_id.load(Ordering::Relaxed);
-        if get(gpu).is_some_and(|g| !unsafe { nv_rs_pci_is_suspended(g.pci) }) {
+        if get(gpu).is_some_and(|g| !g.pci_suspended()) {
             f(gpu);
         }
     }
@@ -8191,8 +8347,7 @@ fn boot(
             )
             .map_err(|e| (e, false, 0))?;
         }
-        // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
-        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
+        let mut h = alloc_ga10x_gpu().ok_or((ENOMEM, false, 0))?;
         // SAFETY: `Events` is valid all-zero (atomics, null pointers, integer primitives).
         let ev = unsafe { Heap::<Events>::zeroed() }.ok_or((ENOMEM, false, 0))?;
         let g = h.get();
@@ -8842,6 +8997,11 @@ fn end_with_restore(
             result = Err(EIO);
         }
     }
+    if removing {
+        // No later boot can retain another capture: `nv_rs_remove` refuses new opens and joins the runtime worker
+        // (`nv_rs_gpu_owner_runtime_stop`), so a boot that lost its GPU has retired before this last `end`.
+        ga10x_gsp::drop_retained_logs(gpu_id);
+    }
     result
 }
 
@@ -8979,6 +9139,8 @@ pub(crate) fn end_all() {
             _ => {}
         }
     }
+    // Suspend leaves the GPU unpublished with its capture retained; unload must still free it.
+    ga10x_gsp::drop_all_retained_logs();
 }
 
 pub(crate) fn status_to_errno(st: u32) -> i32 {
@@ -9060,8 +9222,7 @@ unsafe fn with_test_control_gpu_in_slot_raw<T>(
     gsp: *mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
-    // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
-    let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+    let mut device = alloc_ga10x_gpu().unwrap();
     // SAFETY: `Events` is valid all-zero (atomics, null pointers, integer primitives).
     let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
     let mut scratch = std::vec![0; SCRATCH_BYTES];
@@ -10591,8 +10752,7 @@ mod tests {
 
         // Verify `end_with_restore` clears `Slot::ev`, drains active IRQ readers, and only then
         // drops `Ga10xGpu` + `Heap<Events>`.
-        // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
-        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let mut device = alloc_ga10x_gpu().unwrap();
         // SAFETY: `Events` is valid all-zero.
         let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
         let ev_raw = ev.into_raw();
@@ -10916,4 +11076,37 @@ mod tests {
         });
     }
 
+    #[test]
+    fn vf_session_fecs_policy_and_scratch_helpers() {
+        use crate::gsp_bringup::vf_session::{UserdUpdate, VfReservation, VF_RESERVATION_OWNED};
+        use nv_rs_core::gpu::sriov_vgpu::Gfid;
+        static RES: VfReservation = VfReservation::new_for_test(VF_RESERVATION_OWNED);
+        assert_eq!((Ga10xGpu::fecs_event_buffer_size(0x1001, false), Ga10xGpu::fecs_event_buffer_size(0x20000, true)), (0x2000, 0));
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(0x7108, gsp, || {
+                let (gpu, g1) = (get(0x7108).unwrap(), Gfid::new(1).unwrap());
+                assert!(gpu.vf.slots[g1].control_publication.is_none() && gpu.vf.slots[g1].page_directory_hold.is_none());
+                assert_eq!(gpu.vf.channels.of(g1)[0].userd_update, UserdUpdate::Followed);
+                (gpu.gr_global_pa[9], gpu.gr_global_size[9]) = (0x4000_0000, 0x20000);
+                assert!(!gpu.vgpu_host() && gpu.golden_promotes_fecs_event() && gpu.prepare_fecs_event_for_vgpu_host());
+                assert!((gpu.gr_global_pa[9], gpu.gr_global_size[9]) == (0, 0) && !gpu.golden_promotes_fecs_event());
+                (gpu.gr_global_pa[9], gpu.gr_global_size[9], gpu.golden_held.held) = (0x4000_0000, 0x20000, true);
+                assert!(!gpu.fecs_event_allows_vgpu_host() && !gpu.prepare_fecs_event_for_vgpu_host() && gpu.gr_global_pa[9] == 0x4000_0000);
+                (gpu.golden_held.held, gpu.golden_fecs_promoted) = (false, true);
+                assert!(!gpu.fecs_event_allows_vgpu_host() && !gpu.prepare_fecs_event_for_vgpu_host());
+                (gpu.golden_done, gpu.golden_fecs_promoted, gpu.golden_held.held) = (true, false, true);
+                gpu.vf.slots[g1].reservation = Some(&RES);
+                assert!(gpu.vgpu_host() && !gpu.golden_promotes_fecs_event() && gpu.prepare_fecs_event_for_vgpu_host() && gpu.gr_global_pa[9] == 0x4000_0000);
+                assert_eq!(gpu.scratch_with_vf(SCRATCH_BYTES + 1).err(), Some(EINVAL));
+                let (buf, vf) = gpu.scratch_with_vf(8).unwrap();
+                assert!(vf.has_reservations());
+                buf.copy_from_slice(b"vf_reply");
+                assert!(gpu.rpc_reply(8) == b"vf_reply" && gpu.rpc_reply(SCRATCH_BYTES + 64).len() == SCRATCH_BYTES);
+                assert!(gpu.scratch_with_vf(3).unwrap().0 == [0, 0, 0] && &gpu.rpc_reply(8)[3..] == b"reply");
+                let saved = core::mem::replace(&mut gpu.scratch, ptr::null_mut());
+                assert!(gpu.scratch_with_vf(4).err() == Some(EINVAL) && gpu.rpc_reply(8).is_empty());
+                gpu.scratch = saved;
+            });
+        });
+    }
 }

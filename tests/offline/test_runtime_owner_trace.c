@@ -278,10 +278,19 @@ static int kthread_stop(struct task_struct *task)
     return test->injected_join ? test->injected_join : task->result;
 }
 
-static void put_task_struct(struct task_struct *task)
+/* The worker reaches its park loop only after kthread_stop() was requested, so the
+ * loop exits at once here. The blocking park is covered by gpu_owner_host with threads. */
+static bool kthread_should_stop(void)
 {
-    check_task_ref(task);
-    ++task->puts;
+    return true;
+}
+#define TASK_RUNNING 0
+#define TASK_INTERRUPTIBLE 1
+#define set_current_state(state) do { (void)(state); } while (0)
+#define __set_current_state(state) do { (void)(state); } while (0)
+static void schedule(void)
+{
+    assert(!"the park loop must not block in the single-thread schedule");
 }
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
@@ -453,7 +462,7 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
         check_stop_counts(1);
     }
     assert(!owner->runtime_lock && !owner->runtime_task && !owner->runtime_stopping);
-    assert(!owner->runtime_parked && current->puts == 1);
+    assert(!owner->runtime_parked && !current->puts);
     assert(owner->runtime_error == test->expected_error);
 }
 

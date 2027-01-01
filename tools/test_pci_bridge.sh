@@ -32,7 +32,7 @@ cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tes
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
 # hwmon_adapter.c freshness and source-dating semantics, with and without CONFIG_HWMON
-cc -std=gnu11 -Wall -Wextra -Werror -I tests/hwmon-mock tests/hwmon-mock/fixture.c -o "$TASK_OUT/hwmon-fixture"
+cc -std=gnu11 -Wall -Wextra -Werror -DNV_RS_GPL_HWMON -I tests/hwmon-mock tests/hwmon-mock/fixture.c -o "$TASK_OUT/hwmon-fixture"
 "$TASK_OUT/hwmon-fixture"
 cc -std=gnu11 -Wall -Wextra -Werror -DCONFIG_HWMON=0 -I tests/hwmon-mock tests/hwmon-mock/fixture.c -o "$TASK_OUT/hwmon-fixture-off"
 "$TASK_OUT/hwmon-fixture-off"

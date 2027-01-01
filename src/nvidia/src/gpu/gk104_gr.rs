@@ -7,26 +7,27 @@
 //! context-switch microcode (`gk104_gr_data.rs`; GK104 FECS/GPCCS are unsecured
 //! Falcons requiring no ACR/WPR) and programs GK104 PGRAPH non-context and
 //! golden-context state. Reuses [`super::gr_golden::Io`], register constants,
-//! and [`super::gr_golden::is_pri_error`] so detached-device / PRI-fault reads
+//! and [`super::bar0_poll`] so detached-device / PRI-fault reads
 //! fail closed instead of misinterpreting `0xffff_ffff` or `0xbadf_xxxx`.
 
 use nv_rs_abi::NvStatus;
 
 use crate::rmapi::status::INVALID_STATE;
 
+use super::bar0_poll::{checked, is_pri_fault_word, Wait, WaitError};
 use super::gk104_gr_data::{
     GrInitEntry, GrMthdEntry, GK104_FECS_CODE, GK104_FECS_DATA, GK104_GPCCS_CODE, GK104_GPCCS_DATA,
     GK104_GRCTX_GPC_0, GK104_GRCTX_GPC_1, GK104_GRCTX_HUB, GK104_GRCTX_ICMD, GK104_GRCTX_MTHD,
     GK104_GRCTX_PPC, GK104_GRCTX_TPC, GK104_GRCTX_ZCULL, GK104_GR_MMIO,
 };
 use super::gr_golden::{
-    inst_block_word_vidmem, is_pri_error, Io, CWD_FS, CWD_GPC_TPC_ID_BASE, FECS_CTXSW_RESET_CTL,
-    FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH, FE_BUNDLE_ADDR,
-    FE_BUNDLE_CONFIG, FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_CTXSW_USER_STATE, FE_METHOD_ADDR,
-    FE_METHOD_DATA, GPCS_GCC_RM_PAGEPOOL, GPCS_GCC_RM_PAGEPOOL_BASE, GPC_STRIDE, GPC_UNICAST_BASE,
-    GR_CUR_CTX, GR_STATUS, PD_GPC_TPC_ID_BASE, PMC_ENABLE, PMC_ENABLE_GR, PPC_IN_GPC_BASE,
-    PPC_STRIDE, SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL,
-    SCC_RM_PAGEPOOL_BASE, TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
+    inst_block_word_vidmem, Io, CWD_FS, CWD_GPC_TPC_ID_BASE, FECS_CTXSW_RESET_CTL, FECS_MAILBOX0,
+    FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH, FE_BUNDLE_ADDR, FE_BUNDLE_CONFIG,
+    FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_CTXSW_USER_STATE, FE_METHOD_ADDR, FE_METHOD_DATA,
+    GPCS_GCC_RM_PAGEPOOL, GPCS_GCC_RM_PAGEPOOL_BASE, GPC_STRIDE, GPC_UNICAST_BASE, GR_CUR_CTX,
+    GR_STATUS, PD_GPC_TPC_ID_BASE, PMC_ENABLE, PMC_ENABLE_GR, PPC_IN_GPC_BASE, PPC_STRIDE,
+    SCC_RM_BUNDLE_CB_BASE, SCC_RM_BUNDLE_CB_SIZE, SCC_RM_PAGEPOOL, SCC_RM_PAGEPOOL_BASE, TIMEOUT,
+    TPC_IN_GPC_BASE, TPC_STRIDE,
 };
 use super::legacy_hal::pre_gsp_boot::{FECS_FALCON_BASE, GPCCS_FALCON_BASE};
 
@@ -49,11 +50,7 @@ pub const SM_ESR_REPORT_MASK: u32 = 0x41_9eac;
 
 /// Reads `reg` and refuses PRI/bus-error words with `INVALID_STATE`.
 fn read_checked<I: Io>(io: &mut I, reg: u32) -> Result<u32, NvStatus> {
-    let val = io.read32(reg);
-    if is_pri_error(val) {
-        return Err(INVALID_STATE);
-    }
-    Ok(val)
+    checked(io.read32(reg)).map_err(|_| INVALID_STATE)
 }
 
 #[inline]
@@ -70,17 +67,25 @@ fn poll_mask_eq<I: Io>(
     expect: u32,
     iters: u32,
 ) -> Result<(), NvStatus> {
-    for _ in 0..iters {
-        let val = io.read32(reg);
-        if is_pri_error(val) {
-            return Err(INVALID_STATE);
-        }
-        if (val & mask) == expect {
-            return Ok(());
-        }
-        io.delay_us(10);
+    if iters == 0 {
+        return Err(TIMEOUT);
     }
-    Err(TIMEOUT)
+    Wait {
+        tries: iters,
+        step_us: 10,
+    }
+    .until(
+        io,
+        |io| checked(io.read32(reg)),
+        |io, us| io.delay_us(us),
+        |val| (val & mask) == expect,
+    )
+    .map(|_| ())
+    .map_err(|err| match err {
+        WaitError::TimeOver(_) => TIMEOUT,
+        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
+        WaitError::Status(status) => status,
+    })
 }
 
 #[inline]
@@ -153,10 +158,7 @@ impl Gk104GrTopology {
 
     /// Probes GK104 GPC/TPC/PPC/ROP counts from BAR0 in-place and computes tile + SM tables.
     pub fn probe_into<I: Io>(&mut self, io: &mut I) -> Result<(), NvStatus> {
-        let cfg = io.read32(0x40_9604);
-        if is_pri_error(cfg) {
-            return Err(INVALID_STATE);
-        }
+        let cfg = read_checked(io, 0x40_9604)?;
         let rop_nr = (((cfg & 0x001f_0000) >> 16) as usize).min(MAX_GPC);
         let gpc_nr = (cfg & 0x0000_001f) as usize;
         if gpc_nr == 0 || gpc_nr > MAX_GPC {
@@ -168,10 +170,7 @@ impl Gk104GrTopology {
         probed.rop_nr = rop_nr;
 
         for gpc in 0..gpc_nr {
-            let tpc_reg = io.read32(gpc_unit(gpc, 0x2608));
-            if is_pri_error(tpc_reg) {
-                return Err(INVALID_STATE);
-            }
+            let tpc_reg = read_checked(io, gpc_unit(gpc, 0x2608))?;
             let tpc = (tpc_reg & 0x1f) as usize;
             if tpc > 8 {
                 return Err(INVALID_STATE);
@@ -185,10 +184,7 @@ impl Gk104GrTopology {
             // GK104 has ppc_nr = 1 per GPC. Refuse registers whose PPC TPC mask
             // disagrees with the GPC TPC count so attrib_cb_size() and alpha/beta
             // allocation stay consistent.
-            let ppc_reg = io.read32(gpc_unit(gpc, 0x0c30));
-            if is_pri_error(ppc_reg) {
-                return Err(INVALID_STATE);
-            }
+            let ppc_reg = read_checked(io, gpc_unit(gpc, 0x0c30))?;
             let mask = (ppc_reg & 0xff) as u8;
             let mask_tpcs = mask.count_ones() as usize;
             if mask_tpcs != tpc {
@@ -397,7 +393,7 @@ fn init_csdata<I: Io>(
     io.write32(falcon + 0x1c0, 0x0200_0000 + starstar);
     let mut star = io.read32(falcon + 0x1c4);
     let temp = io.read32(falcon + 0x1c4);
-    if is_pri_error(star) || is_pri_error(temp) {
+    if is_pri_fault_word(star) || is_pri_fault_word(temp) {
         return Err(INVALID_STATE);
     }
     if temp > star {
@@ -571,8 +567,8 @@ pub fn init_pgraph_and_fecs<I: Io>(
     io.write32(0x40_9100, 2);
     poll_mask_eq(io, FECS_MAILBOX0, 0x8000_0000, 0x8000_0000, 200_000)?;
 
-    let ctx_size = io.read32(0x40_9804);
-    if is_pri_error(ctx_size) || !(0x1000..=0x40_0000).contains(&ctx_size) {
+    let ctx_size = read_checked(io, 0x40_9804)?;
+    if !(0x1000..=0x40_0000).contains(&ctx_size) {
         return Err(INVALID_STATE);
     }
 
@@ -666,7 +662,7 @@ fn retire_scratch_context<I: Io>(io: &mut I) -> bool {
     io.write32(FECS_FALCON_BASE, 0x100);
     let poll_ok = poll_mask_eq(io, GR_CUR_CTX, 0x8000_0000, 0, 200_000).is_ok();
     let cur = io.read32(GR_CUR_CTX);
-    let retired = !is_pri_error(cur) && (cur & 0x8000_0000) == 0;
+    let retired = !is_pri_fault_word(cur) && (cur & 0x8000_0000) == 0;
     let idle_ok = wait_gr_idle(io).is_ok();
     poll_ok && retired && idle_ok
 }
