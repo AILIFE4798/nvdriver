@@ -2149,12 +2149,18 @@ pub(crate) unsafe fn alloc_channel(
             let mut events = 0u32;
             while tries < max_tries {
                 let st = (rd32(pci, info.chnctl_reg) >> 16) & 0x1f;
-                // GP102+ Base channels settle in state 0x03 after connect (stock 580.196.07
-                // on a Quadro P400 reads CHNCTL_BASE 0x4003009b and continues), GM200 in 0x05.
-                if (0x0a..=0x0d).contains(&st)
-                    || (!info.is_core && st == 0x05)
-                    || (slot.rt.pascal && !info.is_core && st == 0x03)
-                {
+                // Stock 580.178.04 `_nv022648rm` (.text+0x34bd60) writes `CHNCTL` = 0x13 for a Base
+                // channel and then waits in `_nv024055rm` (+0x34e790) -> `_nv024059rm` (+0x34d9a0)
+                // until bit `CHNCTL[19:16]` of a per-class mask is set; the mask for Base, at
+                // .rodata+0x4c51290 [2], is 0x8: state 0x03 and no other. GP10x uses these functions
+                // (table bits 7 and 8, the ones that get the 0x611494 registers of `_nv023499rm`).
+                // Seen on a Quadro P400 under stock 580.196.07: CHNCTL_BASE = 0x4003009b.
+                let connected = if slot.rt.pascal && !info.is_core {
+                    st == 0x03
+                } else {
+                    (0x0a..=0x0d).contains(&st) || (!info.is_core && st == 0x05)
+                };
+                if connected {
                     ready = true;
                     break;
                 }
