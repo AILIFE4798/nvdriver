@@ -6020,7 +6020,7 @@ impl KernelUvmBackend {
                                 && (seg_phys & (PAGE_2M - 1)) == 0
                             {
                                 let bar1_ok = if is_peer_vram {
-                                    crate::gsp_route::ga10x_peer_bar1(
+                                    crate::gsp_route::pcie_peer_bar1(
                                         tree_gpu_id,
                                         mem_gpu_id,
                                         seg_phys,
@@ -6403,7 +6403,7 @@ impl Backend for KernelUvmBackend {
                         }
                         if is_peer_vram {
                             #[cfg(not(nv_rs_edu_guest))]
-                            if crate::gsp_route::ga10x_peer_bar1(
+                            if crate::gsp_route::pcie_peer_bar1(
                                 tree.gpu_id,
                                 mem_gpu_id,
                                 seg_phys,
@@ -6447,7 +6447,7 @@ impl Backend for KernelUvmBackend {
                         // system-memory PTEs (uncached, no atomics): a PCIe write to the peer's BAR; no mailbox
                         #[cfg(not(nv_rs_edu_guest))]
                         if is_peer_vram {
-                            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
+                            if let Some(bus) = crate::gsp_route::pcie_peer_bar1(
                                 tree.gpu_id,
                                 mem_gpu_id,
                                 seg_phys,

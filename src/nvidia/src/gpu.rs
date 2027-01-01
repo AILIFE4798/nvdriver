@@ -127,6 +127,7 @@ pub mod gp100_inforom;
 pub mod gp100_nonstall;
 pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
+pub mod gp100_power_sensor;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
 pub mod gp100_secure_boot;
@@ -225,6 +226,7 @@ pub mod intr_init;
 pub mod intr_routing;
 pub mod intr_table;
 pub mod kchan;
+pub mod kepler_bar1;
 pub mod kepler_clk_1371c0;
 pub mod kepler_flag_bits;
 pub mod kepler_gr_bundle;

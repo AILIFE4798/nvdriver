@@ -248,6 +248,7 @@ extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_inf
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern int nv_rs_rmapi_set_v100_cilp(void *node, u32 enabled);
+extern int nv_rs_rmapi_set_v100_bar1_p2p(void *node, u32 enabled);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -1143,6 +1144,10 @@ struct nv_rs_rmapi_file {
 #define NV_RS_LAPTOP_TGP_STATUS_PENDING 8
 #define NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING 9
 struct nv_rs_rmapi_gpu_node {
+    /* /dev/nvidia-rs-rmapi-gpu<minor> when no class device can be made (nv_rs_rmapi_gpu_devnode_create). */
+    struct miscdevice misc;
+    char misc_name[32];
+    bool misc_registered;
     char bdf[32];
     bool live;
     bool gsp_rm_gpu;
@@ -1225,6 +1230,7 @@ static unsigned long nv_rs_rmapi_userd_last_pgoff;
 static const struct file_operations nv_rs_rmapi_operations;
 static const struct file_operations nv_rs_rmapi_gpu_operations;
 static const struct file_operations nv_rs_rmapi_gpu_cdev_operations;
+static const struct file_operations nv_rs_rmapi_gpu_misc_operations;
 
 #define NV_RS_NV_MAJOR 195
 #define NV_RS_NV_CTL_MINOR 255
@@ -1240,7 +1246,8 @@ static bool nv_rs_sysfs_nvidia_linked;
 static inline bool nv_rs_is_gpu_file(const struct file *file)
 {
     return file && (file->f_op == &nv_rs_rmapi_gpu_operations ||
-                    file->f_op == &nv_rs_rmapi_gpu_cdev_operations);
+                    file->f_op == &nv_rs_rmapi_gpu_cdev_operations ||
+                    file->f_op == &nv_rs_rmapi_gpu_misc_operations);
 }
 
 static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
@@ -1683,6 +1690,18 @@ module_param_named(force_p2p, nv_rs_force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
                  "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
 module_param_named(NVreg_ForceP2P, nv_rs_force_p2p, uint, 0444);
+
+/*
+ * Opt-in GV100 PCIe P2P through the peer's BAR1 identity window (stock divergence SD-5488).
+ * 0 (default, stock): peer video memory of a GV100 pair is mapped with the peer aperture through
+ * the P2P mailbox. 1: system-memory PTEs to the owner's BAR1 bus address, for a PCIe pair of two
+ * GV100s that force_p2p allows and that has no NVLink; memory outside the window keeps the mailbox.
+ * Read when the RM API node is initialized; it changes no register, so unload has nothing to restore.
+ */
+static unsigned int nv_rs_v100_bar1_p2p;
+module_param_named(v100_bar1_p2p, nv_rs_v100_bar1_p2p, uint, 0444);
+MODULE_PARM_DESC(v100_bar1_p2p,
+                 "Opt-in GV100 PCIe P2P through the peer's BAR1 window instead of the P2P mailbox (default 0 = stock mailbox; 1 = BAR1)");
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
@@ -17206,6 +17225,21 @@ static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *fil
     nv_rs_gate_exit();
     return result;
 }
+/* The same node as a misc device (nv_rs_rmapi_gpu_devnode_create): misc_open() holds misc_mtx around this call, so it
+ * must not sleep on the gate and gets -EAGAIN while the gate is closed, as the node did before it had a major number of
+ * its own (stock divergence SD-5243). misc_open() left the miscdevice in private_data. */
+static int nv_rs_rmapi_gpu_misc_open_entry(struct inode *inode, struct file *file)
+{
+    struct nv_rs_rmapi_gpu_node *node = container_of(file->private_data, struct nv_rs_rmapi_gpu_node, misc);
+    int result = nv_rs_gate_try_enter();
+
+    if (result)
+        return result;
+    file->private_data = NULL;
+    result = nv_rs_rmapi_gpu_open_index((int)(node - nv_rs_rmapi_gpu_nodes), inode, file);
+    nv_rs_gate_exit();
+    return result;
+}
 static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *file)
 {
     int result = nv_rs_gate_enter();
@@ -17252,6 +17286,14 @@ static const struct file_operations nv_rs_rmapi_gpu_cdev_operations = {
 #endif
     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
 };
+static const struct file_operations nv_rs_rmapi_gpu_misc_operations = {
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_misc_open_entry, .release = nv_rs_rmapi_release_entry,
+    .unlocked_ioctl = nv_rs_rmapi_ioctl_entry,
+#ifdef CONFIG_COMPAT
+    .compat_ioctl = nv_rs_rmapi_compat_ioctl,
+#endif
+    .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
+};
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
     .fops = &nv_rs_rmapi_operations,
@@ -17275,6 +17317,55 @@ static void nv_rs_rmapi_own_gpu_nodes_exit(void)
 {
     cdev_del(&nv_rs_rmapi_own_gpu_cdev);
     unregister_chrdev_region(nv_rs_rmapi_own_gpu_devno, NV_RS_RMAPI_MAX_GPUS);
+}
+
+/* Makes /dev/nvidia-rs-rmapi-gpu<minor>: a device of the class with the node's own major number, or, when no class
+ * device can be made (a default KBUILD build without -DNV_RS_GPL_CLASS_DEVICE=1, or device_create failing), a misc
+ * device with the same name, file mode and PCI parent (stock divergence SD-5243). Without either, no node appears, and
+ * the VFIO guest init, tools/bind_dev_nodes.sh and the installer's rules bind no /dev/nvidia<minor>: libcuda sees no
+ * GPU (cuInit 100). */
+static int nv_rs_rmapi_gpu_devnode_create(struct nv_rs_rmapi_gpu_node *node, struct device *parent, int minor)
+{
+    int result;
+
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_CLASS_DEVICE)
+    if (nv_rs_compat_class) {
+        struct device *chardev = device_create(nv_rs_compat_class, parent,
+                                               nv_rs_rmapi_own_gpu_devno + (unsigned int)minor, NULL,
+                                               "nvidia-rs-rmapi-gpu%d", minor);
+
+        if (!IS_ERR(chardev))
+            return 0;
+        pr_warn("nvidia_rs: no class device for /dev/nvidia-rs-rmapi-gpu%d (%ld); it becomes a misc device\n",
+                minor, PTR_ERR(chardev));
+    }
+#endif
+    memset(&node->misc, 0, sizeof(node->misc));
+    snprintf(node->misc_name, sizeof(node->misc_name), "nvidia-rs-rmapi-gpu%d", minor);
+    node->misc.minor = MISC_DYNAMIC_MINOR;
+    node->misc.name = node->misc_name;
+    node->misc.fops = &nv_rs_rmapi_gpu_misc_operations;
+    node->misc.mode = nv_rs_device_file_initial_mode();
+    node->misc.parent = parent;
+    result = misc_register(&node->misc);
+    node->misc_registered = !result;
+    return result;
+}
+
+/* Removes the node nv_rs_rmapi_gpu_devnode_create made. */
+static void nv_rs_rmapi_gpu_devnode_destroy(struct nv_rs_rmapi_gpu_node *node, int minor)
+{
+    if (node->misc_registered) {
+        misc_deregister(&node->misc);
+        node->misc_registered = false;
+        return;
+    }
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_CLASS_DEVICE)
+    if (nv_rs_compat_class)
+        device_destroy(nv_rs_compat_class, nv_rs_rmapi_own_gpu_devno + (unsigned int)minor);
+#else
+    (void)minor;
+#endif
 }
 
 static void nv_rs_devnode_class_destroy(void)
@@ -17365,7 +17456,6 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
 {
     struct nv_rs_rmapi_gpu gpu;
     struct nv_rs_rmapi_gpu_node *node;
-    struct device *chardev;
     u32 gpu_id;
     int minor, result;
     if (!nv_rs_rmapi_state)
@@ -17486,13 +17576,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
          * GPU on a mixed host serializes with pool locks and trims auto retention. */
         nv_rs_wb_ho_note_gpu_change(added_gsp_gpu, 1);
     }
-#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_CLASS_DEVICE)
-    chardev = device_create(nv_rs_compat_class, desc->dev, nv_rs_rmapi_own_gpu_devno + (unsigned int)minor, NULL,
-                            "nvidia-rs-rmapi-gpu%d", minor);
-#else
-    chardev = NULL;
-#endif
-    result = IS_ERR(chardev) ? (int)PTR_ERR(chardev) : 0;
+    result = nv_rs_rmapi_gpu_devnode_create(node, desc->dev, minor);
     if (result) {
         unsigned long flags;
         bool dropped_wb_ho = false;
@@ -17979,9 +18063,8 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
 #if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_CLASS_DEVICE)
         if (nv_rs_compat_gpu_registered && nv_rs_compat_class)
             device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)minor));
-        if (nv_rs_compat_class)
-            device_destroy(nv_rs_compat_class, nv_rs_rmapi_own_gpu_devno + (unsigned int)minor);
 #endif
+        nv_rs_rmapi_gpu_devnode_destroy(&nv_rs_rmapi_gpu_nodes[minor], minor);
         nv_rs_rmapi_release_minor(minor);
     }
     if (release)
@@ -19221,6 +19304,10 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, nv_rs_force_p2p);
         nv_rs_rmapi_set_v100_cilp(state, nv_rs_v100_cilp());
+        nv_rs_rmapi_set_v100_bar1_p2p(state, nv_rs_v100_bar1_p2p);
+        if (nv_rs_v100_bar1_p2p)
+            pr_info("nvidia_rs: v100_bar1_p2p=%u: GV100 PCIe peer memory maps through the owner's BAR1 window, not the P2P mailbox (stock divergence)\n",
+                    nv_rs_v100_bar1_p2p);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
@@ -19490,9 +19577,8 @@ void nv_rs_rmapi_node_exit(void)
 #if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_CLASS_DEVICE)
                 if (nv_rs_compat_gpu_registered && nv_rs_compat_class)
                     device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)gpu));
-                if (nv_rs_compat_class)
-                    device_destroy(nv_rs_compat_class, nv_rs_rmapi_own_gpu_devno + (unsigned int)gpu);
 #endif
+                nv_rs_rmapi_gpu_devnode_destroy(&nv_rs_rmapi_gpu_nodes[gpu], gpu);
                 if (nv_rs_rmapi_gpu_nodes[gpu].release)
                     nv_rs_rmapi_gpu_nodes[gpu].release(nv_rs_rmapi_gpu_nodes[gpu].cookie);
                 nv_rs_rmapi_gpu_nodes[gpu].read32 = NULL;

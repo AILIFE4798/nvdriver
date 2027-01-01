@@ -766,3 +766,30 @@ fn mixed_irq_init_firmware_failure_is_distinct_from_io_failure() {
         }
     }
 }
+
+#[test]
+fn faulted_msgq_tail_during_init_fails_closed_without_acking_irq() {
+    for fault in [u32::MAX, 0xbad0_0001] {
+        let mut model = Model::queued_init(0);
+        model.reads.insert(IRQSTAT, vec![BIT_MESSAGE]);
+        model.reads.insert(MSGQ_TAIL, vec![fault]);
+        let mut transport = Transport::default();
+        let result = service(
+            &mut model,
+            &mut transport,
+            &Gate::running(STATE_STARTED),
+            &mut [],
+        );
+        assert_eq!(result.map(|pass| pass.init), Err(INVALID_STATE));
+        assert!(!transport.is_ready());
+        assert!(!transport.has_failed());
+        assert!(
+            !model
+                .trace
+                .iter()
+                .any(|s| s.starts_with(&format!("w:{IRQSCLR:x}:"))),
+            "trace={:?}",
+            model.trace
+        );
+    }
+}

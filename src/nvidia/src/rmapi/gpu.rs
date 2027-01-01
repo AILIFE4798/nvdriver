@@ -4999,7 +4999,60 @@ impl GpuFacts {
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) for this GPU.
     pub fn current_pstate_index(&self) -> u32 {
-        Self::pstate_index_for(self.live_pstate_low_power, self.live_gpc_khz, self.boot0)
+        self.pstate_index_at(self.live_pstate_low_power, self.live_gpc_khz)
+    }
+
+    /// [`Self::pstate_index_for`] for this board at the live GPC clock `live_gpc_khz`. On a Tesla
+    /// P4 whose VBIOS P-state table was read ([`Self::tesla_clocks`]) the clocks are compared with
+    /// that table's P8 level instead ([`Self::tesla_p4_pstate_index`]).
+    pub fn pstate_index_at(&self, low_power: bool, live_gpc_khz: u32) -> u32 {
+        if low_power {
+            return Self::pstate_index_for(true, live_gpc_khz, self.boot0);
+        }
+        self.tesla_p4_pstate_index(live_gpc_khz)
+            .unwrap_or_else(|| Self::pstate_index_for(false, live_gpc_khz, self.boot0))
+    }
+
+    /// Tesla P4: P8 while the live clocks are those of the VBIOS P8 level, else P0 (stock divergence
+    /// SD-5487). `None` without the P-state table or a GPC reading.
+    ///
+    /// The P4's P0 level starts at the P8 graphics clock (P-state table 5.0: GPC2CLK 911 MHz in P8,
+    /// 911..3062 MHz in P0 [D], equal to stock's `0x2080a0a7` [O]), so the GPC clock alone cannot
+    /// tell the two apart, and the NDIV-74 cutoff of [`Self::p8_ceiling_khz`] (936 MHz) called a P0
+    /// at the 885 MHz base clock P8. The memory clock is the one that differs: 405 MHz in P8,
+    /// 3003 MHz in P0 [D][O]. So the board is in P8 only when its graphics clock is at most the P8
+    /// maximum and its memory clock, when one was read, is nearer the P8 than the P0 memory clock.
+    /// The graphics clock is the NAFLL request word, which can read one NDIV step above the clock
+    /// stock shows ([`crate::gpu::nafll_clock`]); two steps of margin allow for that.
+    fn tesla_p4_pstate_index(&self, live_gpc_khz: u32) -> Option<u32> {
+        /// Two NDIV steps of the GP10x NAFLL (`405 MHz / 32` each), in kHz.
+        const GPC_MARGIN_KHZ: u32 = 2 * 405_000 / 32;
+        const GPC2CLK: usize = 0;
+        const MCLK: usize = 2;
+        if !self.is_tesla_p4() || live_gpc_khz == 0 {
+            return None;
+        }
+        let [p8, p0] = &self.tesla_clocks()?.pstates;
+        // GPC2CLK MHz is twice the GPC clock: MHz * 1000 / 2 kHz.
+        let p8_gpc_max_khz = u32::from(p8[GPC2CLK][1]) * 500;
+        let (p8_mclk_max, p0_mclk_min) = (u32::from(p8[MCLK][1]), u32::from(p0[MCLK][0]));
+        if p8_gpc_max_khz == 0 || p8_mclk_max == 0 || p0_mclk_min <= p8_mclk_max {
+            return None;
+        }
+        let mclk_split_khz = (p8_mclk_max + p0_mclk_min) * 500;
+        let gpc_is_p8 = live_gpc_khz <= p8_gpc_max_khz + GPC_MARGIN_KHZ;
+        let mclk_is_p8 = self
+            .live_mclk_sample_khz()
+            .is_none_or(|khz| khz <= mclk_split_khz);
+        Some(if gpc_is_p8 && mclk_is_p8 { 8 } else { 0 })
+    }
+
+    /// The memory clock of the last successful live reading (kHz); `None` before one, or when the
+    /// last reading failed. The architecture seed is never one.
+    pub fn live_mclk_sample_khz(&self) -> Option<u32> {
+        (self.live_mclk_observed && self.mclk_state == crate::gpu::telemetry_validity::State::Valid)
+            .then_some(self.live_mclk_khz)
+            .filter(|&khz| khz != 0)
     }
 }
 
@@ -5023,6 +5076,9 @@ pub struct SystemProps {
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
     /// Enable the GV100-only 0x20801210 compute-mode context-image write.
     pub v100_cilp: bool,
+    /// Opt-in `v100_bar1_p2p`: PCIe peer video memory of a GV100 pair maps through the owner's BAR1
+    /// identity window instead of the P2P mailbox (stock divergence SD-5488).
+    pub v100_bar1_p2p: bool,
     /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
     pub rm_instance_id: u64,
 }
@@ -5038,6 +5094,7 @@ impl SystemProps {
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
             v100_cilp: false,
+            v100_bar1_p2p: false,
             rm_instance_id: 0,
         }
     }

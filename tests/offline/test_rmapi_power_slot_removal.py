@@ -61,7 +61,7 @@ class PowerSlotRemovalTests(unittest.TestCase):
         call = "nv_rs_rmapi_gpu_rollback_add_locked(&gpu, gpu_id, desc->owner);"
         self.assertEqual(body.count(call), 2)
         self.assertLess(body.index(call), body.index("node->live = true;"))
-        _, late_failure = body.split("result = IS_ERR(chardev) ? (int)PTR_ERR(chardev) : 0;\n    if (result) {", 1)
+        _, late_failure = body.split("result = nv_rs_rmapi_gpu_devnode_create(node, desc->dev, minor);\n    if (result) {", 1)
         late_failure = late_failure.split("\n    }", 1)[0]
         parts = ("node->live = false;", call, "nv_rs_rmapi_node_unlock();",
                  "nv_rs_rmapi_drain_starts(minor);", "return result;")
@@ -116,7 +116,7 @@ class PowerSlotRemovalTests(unittest.TestCase):
             "nv_rs_gpu_owner_runtime_stop_detail(owner,",
             "proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);",
             "device_destroy(nv_rs_compat_class,",
-            "device_destroy(nv_rs_compat_class, nv_rs_rmapi_own_gpu_devno + (unsigned int)minor);",
+            "nv_rs_rmapi_gpu_devnode_destroy(&nv_rs_rmapi_gpu_nodes[minor], minor);",
         ):
             self.assertLess(remove.index(step), remove.index(release))
 
@@ -131,7 +131,7 @@ class PowerSlotRemovalTests(unittest.TestCase):
             sample,
             body.index("minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);"),
         )
-        _, late_failure = body.split("result = IS_ERR(chardev) ? (int)PTR_ERR(chardev) : 0;\n    if (result) {", 1)
+        _, late_failure = body.split("result = nv_rs_rmapi_gpu_devnode_create(node, desc->dev, minor);\n    if (result) {", 1)
         late_failure = late_failure.split("\n    }", 1)[0]
         parts = (
             reserve,

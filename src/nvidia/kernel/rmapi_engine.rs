@@ -2122,8 +2122,8 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
 /// Default Maxwell and Pascal group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10
-/// stops compute only when the running grid has ended, Pascal without CILP when its thread blocks
-/// have. A teardown releases the group's memory next.
+/// and Pascal without CILP stop compute only when the running thread blocks have ended. A teardown
+/// releases the group's memory next.
 const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
 /// Limit for a group that has already used up [`MAXWELL_PREEMPT_LIMIT_US`]: a teardown waits about
 /// a dozen times for the same group, under the RM node lock.
@@ -8943,10 +8943,19 @@ impl LiveEngine {
         // nvidia-uvm drops the mappings of the channel after this call, so a grid that did not end
         // has to leave the engine here. `0x2640`: the group on the graphics engine. A group that is
         // not on the engine is left alone, so runlist 0 is not paused for nothing. Stock divergence SD-5450.
-        if preempted == status::TIMEOUT && self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107) {
+        // After an MMU fault the preempt completes at once, but the engine stays stopped with this group.
+        if self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107)
+            && (preempted == status::TIMEOUT
+                || (preempted == status::OK && self.gm107_gr_fault_blocked()))
+        {
             let resident = self.rd32(0x2640) & 0x1fff == 0x1000 | (group & 0xfff);
-            if resident && self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
-                preempted = self.preempt_group_checked(gpu, group);
+            if resident {
+                preempted = if self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
+                    self.preempt_group_checked(gpu, group)
+                } else {
+                    // The group is still on the engine: not stopped, so the WFI pointer stays.
+                    status::TIMEOUT
+                };
             }
         }
         if disabled == status::OK && preempted == status::OK {
@@ -10392,6 +10401,11 @@ impl LiveEngine {
         cleared
     }
 
+    /// GM107: an MMU fault stopped the graphics engine and blocked runlist 0, and nothing recovered it.
+    fn gm107_gr_fault_blocked(&self) -> bool {
+        self.read_pri_register(0x262c).is_some_and(|blocked| blocked & 1 != 0)
+    }
+
     /// GM107: takes a group whose preempt ran out off the graphics engine, while its memory is
     /// still mapped. `true` once the preempt is done. Stock divergence SD-5450 (see
     /// `docs/STOCK_DIVERGENCES.md`). The order is that of nouveau's
@@ -10413,7 +10427,7 @@ impl LiveEngine {
         // The reset would erase a PGRAPH exception that is not captured yet.
         if intr_en == u32::MAX
             || self.rc_shared_gr_capture_vetoed
-            || self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0
+            || (self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0 && !self.gm107_gr_fault_blocked())
             || !nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
                 sole,
                 self.rd32(0x40_9b00),
@@ -40154,6 +40168,21 @@ mod tests {
             assert_eq!(eng.evict_ctx_checked(0x100, group, 0x10, instance), evicted);
             assert_eq!((calls(), acked()), (resets, (resets, 0)), "{group}");
         }
+        // After an MMU fault the preempt is done at once. Only the group on the engine needs the reset.
+        for (group, resets) in [(6, 1), (7, 0)] {
+            arm(0);
+            pending_for(0);
+            set_reg(0x262c, 1);
+            assert_eq!(eng.evict_ctx_checked(0x100, group, 0x10, instance), status::OK);
+            assert_eq!(calls(), resets, "{group}");
+        }
+        // A failed reset leaves the group on the engine: the stop is not done, whatever the preempt said.
+        arm(-5);
+        pending_for(0);
+        set_reg(0x262c, 1);
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::TIMEOUT);
+        assert_eq!(calls(), 1);
+        set_reg(0x262c, 0);
 
         // A failed reset is no recovery.
         arm(-5);

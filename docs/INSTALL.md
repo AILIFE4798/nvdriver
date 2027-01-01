@@ -664,6 +664,8 @@ not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns maj
   `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
   match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`. The same holds for the per-GPU nodes
   `/dev/nvidia-rs-rmapi-gpu<N>`; with older rules a set `NVreg_DeviceFileUID`, `GID` or `Mode` is not applied to them.
+  A module built without `-DNV_RS_GPL_CLASS_DEVICE=1` (the default `make modules`) cannot make class devices, and its
+  per-GPU nodes stay misc devices (`/sys/class/misc/nvidia-rs-rmapi-gpu<N>`).
 - The number can change when the module is loaded again. Recreate containers that were started with
   `--device /dev/nvidia-uvm` before the update or the reload.
 

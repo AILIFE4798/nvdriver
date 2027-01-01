@@ -44691,6 +44691,136 @@ fn tesla_p4_shows_the_clocks_stock_shows() {
     assert_eq!(tesla_tables(&edge).rail_mask, 1);
 }
 
+/// A Tesla P4 whose memory clock reading was `khz` (`None`: none yet).
+fn set_p4_live_mclk(sub: &mut Gp100Subdevice, khz: Option<u32>) {
+    use crate::gpu::telemetry_validity::State;
+    let f = sub.facts();
+    f.live_mclk_observed = khz.is_some();
+    f.mclk_state = if khz.is_some() {
+        State::Valid
+    } else {
+        State::Unread
+    };
+    f.live_mclk_khz = khz.unwrap_or(1_251_000);
+}
+
+fn current_pstate(sub: &mut Gp100Subdevice) -> u32 {
+    let mut p = std::vec![0u8; 4];
+    assert_eq!(sub.control(CMD_PERF_GET_CURRENT_PSTATE, &mut p), 0);
+    word(&p, 0)
+}
+
+/// `0x20802068` on a Tesla P4 follows the live clocks against the VBIOS P8 level (SD-5487): P0
+/// starts at the P8 graphics clock, so the memory clock decides, and a P0 at the 885 MHz base
+/// clock is P0, not P8 as the NDIV-74 cutoff had it.
+#[test]
+fn tesla_p4_pstate_follows_the_live_clocks() {
+    use crate::gpu::nafll_clock::decode_nafll_khz;
+    const P8: u32 = 0x100;
+    const P0: u32 = 0x1;
+    let mut sub = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    let gpc = |ndiv: u32| decode_nafll_khz(P4_IDS.0, 0x1020_0005 | (ndiv << 4)).unwrap();
+    // [O] stock P8 idle: 455 MHz graphics (NDIV 36), 405 MHz memory (reference route). NDIV 37 is
+    // the request word one step above; NDIV 38 is past the margin.
+    for (ndiv, mclk, expected) in [
+        (36, Some(405_000), P8),
+        (37, Some(405_000), P8),
+        (36, None, P8),
+        // [O] stock P0 under load: 1113 MHz boost (NDIV 88), 2999.7 MHz memory (cascaded route).
+        (88, Some(2_999_700), P0),
+        // P0 at the 885 MHz base (NDIV 70): the NDIV-74 cutoff said P8.
+        (70, Some(2_999_700), P0),
+        (70, None, P0),
+        // P0's lowest graphics clock is the P8 one; the P0 memory clock makes it P0.
+        (36, Some(2_999_700), P0),
+        // A graphics clock above P8 with the memory clock still at P8's: not P8's clocks.
+        (85, Some(405_000), P0),
+        (38, Some(405_000), P0),
+    ] {
+        sub.facts().live_gpc_khz = gpc(ndiv);
+        set_p4_live_mclk(&mut sub, mclk);
+        assert_eq!(
+            current_pstate(&mut sub),
+            expected,
+            "ndiv {ndiv} mclk {mclk:?}"
+        );
+        let khz = sub.facts().live_gpc_khz;
+        assert_eq!(1 << sub.facts().pstate_index_at(false, khz), expected);
+    }
+    // A failed memory clock reading counts as none, and the idle governor's flag still means P8.
+    sub.facts().live_gpc_khz = gpc(88);
+    set_p4_live_mclk(&mut sub, Some(405_000));
+    sub.facts().mclk_state = crate::gpu::telemetry_validity::State::Failed;
+    assert_eq!(current_pstate(&mut sub), P0);
+    sub.facts().live_pstate_low_power = true;
+    assert_eq!(current_pstate(&mut sub), P8);
+
+    // Without the P-state table the NDIV-74 cutoff stays, as on other GP10x boards.
+    let mut bare = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    bare.facts().vbios_tesla_clocks = None;
+    set_p4_live_mclk(&mut bare, Some(2_999_700));
+    bare.facts().live_gpc_khz = gpc(70);
+    assert_eq!(current_pstate(&mut bare), P8);
+    // A P40 keeps it too.
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
+    set_p4_live_mclk(&mut p40, Some(3_615_000));
+    p40.facts().live_gpc_khz = gpc(70);
+    assert_eq!(current_pstate(&mut p40), P8);
+}
+
+/// `0x20809004` and the bus-info entries NVML reads for `clocks.gr`, `clocks.mem`,
+/// `clocks.video` and `pcie.link.gen/width.current` on a Tesla P4, from register words: the NAFLL
+/// requests (`0x132a58`, `0x136e58`), the memory clock and the BAR0 `NV_PCFG` link mirror.
+#[test]
+fn tesla_p4_reports_the_clocks_and_link_of_its_registers() {
+    use crate::gpu::cpu_rm_info::{LinkCaps, NV_PCFG_LINK_CAPS, NV_PCFG_LINK_CONTROL_STATUS};
+    use crate::gpu::nafll_clock::decode_nafll_khz;
+    let mut sub = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    // NDIV 85 GPC (1075.8 MHz, #897's measured stock load clock), NDIV 76 SYS.
+    sub.facts().live_gpc_khz = decode_nafll_khz(P4_IDS.0, 0x1020_0555).unwrap();
+    sub.facts().live_sys_khz = decode_nafll_khz(P4_IDS.0, 0x1020_04c5).unwrap();
+    set_p4_live_mclk(&mut sub, Some(2_999_700));
+    let replies = tesla_clock_replies(&mut sub);
+    let info = &replies[2].1;
+    // GPC2CLK, MCLK and SYS2CLK targetFreq: NVML prints half of the 2x ones (50 %).
+    assert_eq!(
+        [word(info, 20), word(info, 68), word(info, 116)],
+        [2 * 1_075_781, 2_999_700, 2 * 961_875]
+    );
+
+    // Config space that says Gen3 x16 while the card's link runs at Gen1 x16 (#897).
+    let config = LinkCaps {
+        gpu: 0x0445_4103,
+        gpu_ctrl_status: 0x1103_0040,
+        ..LinkCaps::default()
+    };
+    let mirror = [
+        (NV_PCFG_LINK_CAPS, 0x0445_4103u32),
+        (NV_PCFG_LINK_CONTROL_STATUS, 0x1101_0040),
+    ];
+    let caps =
+        config.with_pcfg_mirror(|off| mirror.iter().find(|(o, _)| *o == off).map(|(_, v)| *v));
+    sub.facts().pcie_link_caps = Some(caps);
+    let mut p = std::vec![0u8; 420];
+    p[0..4].copy_from_slice(&2u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0x07u32.to_le_bytes());
+    p[12..16].copy_from_slice(&0x2du32.to_le_bytes());
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut p), 0);
+    let status_word = word(&p, 8);
+    assert_eq!(
+        ((status_word >> 16) & 0xf, (status_word >> 20) & 0x3f),
+        (1, 16)
+    );
+    // PCIE_GEN_INFO: current speed code 0 (Gen1).
+    assert_eq!((word(&p, 16) >> 16) & 0xf, 0);
+    // PCIEGENCLK in 0x20809004.
+    let mut pcie = std::vec![0u8; 1544];
+    pcie[4] = 1;
+    pcie[12..16].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut pcie), 0);
+    assert_eq!(word(&pcie, 20), 1);
+}
+
 #[test]
 fn tesla_clock_controls_switch_together_or_not_at_all() {
     let rom = P40_ROM.prom();

@@ -343,10 +343,18 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertEqual(source.count("volt_raised = true;"), 1)
         # A live 0 asks for the boot clock once the driver has raised the clock, so the power cap keeps a target.
         self.assertIn(
-            "let raw_new_req_gpc = gpc_lock.live_request( effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf), "
+            "let asked_new_req_gpc = gpc_lock.live_request( effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf), "
             "p0_state.restore.is_some(), );",
             source,
         )
+        # Without the curve of the die the request is not above the VBIOS boost clock (SD-5479), and neither is a
+        # clock that a lock floor, a wake or the power governor raises before the write.
+        self.assertIn("let raw_new_req_gpc = asked_new_req_gpc.min(p0_state.gpc_limit);", source)
+        self.assertEqual(source.count("p0_state.pmu_volt_loaded, tick_aux.live_volt_uv, p0_state.gpc_limit, );"), 3)
+        self.assertIn("if st.card.is_some() { st.gpc_limit = u16::MAX; }", source)
+        self.assertIn("st.max_gpc_ndiv = safe_max.min(p0_state.gpc_limit);", source)
+        self.assertIn("tick_aux.last_target_gpc } .min(p0_state.gpc_limit);", source)
+        self.assertIn("eff_max = eff_max.min(p0_state.gpc_limit); // A failed power read while idle", source)
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         # The log says which limited input nobody watches.

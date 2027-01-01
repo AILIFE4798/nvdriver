@@ -33,14 +33,21 @@ pub const fn is_pri_fault_word(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
-/// Reads a BAR0 register via `io` and fails closed with `INVALID_STATE` on
-/// PCIe bus-loss or NVIDIA PRI-error words ([`is_pri_fault_word`]).
-pub fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
-    let val = io.read32(offset)?;
+/// Runs `read` and fails closed with `INVALID_STATE` on PCIe bus-loss or
+/// NVIDIA PRI-error words ([`is_pri_fault_word`]). For callers whose `Io`
+/// trait is not [`RegisterIo`].
+pub fn checked_read(read: impl FnOnce() -> Result<u32, NvStatus>) -> Result<u32, NvStatus> {
+    let val = read()?;
     if is_pri_fault_word(val) {
         return Err(INVALID_STATE);
     }
     Ok(val)
+}
+
+/// Reads a BAR0 register via `io` and fails closed with `INVALID_STATE` on
+/// PCIe bus-loss or NVIDIA PRI-error words ([`is_pri_fault_word`]).
+pub fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
+    checked_read(|| io.read32(offset))
 }
 
 /// Reads a BAR0 register via `io`, failing closed with `GPU_IS_LOST` (`0x0f`) on
