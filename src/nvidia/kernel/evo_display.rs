@@ -1539,6 +1539,12 @@ unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
         let needs_channel_quiesce =
             slot.rt.active || slot.rt.has_any_channel() || slot.quiesce_pending;
         let needs_hw_quiesce = needs_channel_quiesce || slot.rt.bar1_bound;
+        if pci.is_null() && (slot.quiesce_pending || slot.rt.bar1_bound) {
+            // An earlier call released the removed device's lease with the stop unconfirmed, and a
+            // GPU's removal comes here twice. Only `configure_pre_gsp_display` has a device to
+            // confirm the stop with, when the GPU is probed again.
+            return;
+        }
         let mut all_quiesced = true;
         if needs_hw_quiesce && !pci.is_null() {
             if nv_rs_pci_is_removed(pci) {
@@ -2148,7 +2154,8 @@ pub(crate) unsafe fn alloc_channel(
             let mut tries = 0u32;
             let mut events = 0u32;
             while tries < max_tries {
-                let st = (rd32(pci, info.chnctl_reg) >> 16) & 0x1f;
+                let ctl = rd32(pci, info.chnctl_reg);
+                let st = (ctl >> 16) & 0x1f;
                 // Stock 580.178.04 `_nv022648rm` (.text+0x34bd60) writes `CHNCTL` = 0x13 for a Base
                 // channel and then waits in `_nv024055rm` (+0x34e790) -> `_nv024059rm` (+0x34d9a0)
                 // until bit `CHNCTL[19:16]` of a per-class mask is set; the mask for Base, at
@@ -2156,7 +2163,7 @@ pub(crate) unsafe fn alloc_channel(
                 // (table bits 7 and 8, the ones that get the 0x611494 registers of `_nv023499rm`).
                 // Seen on a Quadro P400 under stock 580.196.07: CHNCTL_BASE = 0x4003009b.
                 let connected = if slot.rt.pascal && !info.is_core {
-                    st == 0x03
+                    ctl != u32::MAX && st & 0xf == 0x03
                 } else {
                     (0x0a..=0x0d).contains(&st) || (!info.is_core && st == 0x05)
                 };
@@ -3358,6 +3365,11 @@ mod gop_takeover_tests {
             // A retry changes nothing, and the record is still there for the next teardown.
             assert_eq!(free_client(CLIENT), result(true, true));
             assert!(slot_for_gpu_mut(GPU).expect("slot").rt.has_any_channel());
+            // Neither does another teardown without a device to confirm the stop with.
+            unregister_pre_gsp_display(GPU);
+            unregister_pre_gsp_display(GPU);
+            assert!(retry_retained_pci_lease(GPU));
+            assert_eq!(free_client(CLIENT), result(true, true));
             // Other clients, and objects the display does not know, are not held back.
             assert_eq!(free_client(CLIENT + 1), result(false, false));
             assert_eq!(free_object(CLIENT, DEVICE), result(false, false));
