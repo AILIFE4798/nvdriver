@@ -3666,6 +3666,22 @@ impl LiveEngine {
         (servicer, drained)
     }
 
+    /// The end of a recovery on a GPU whose MSI handler (`gp102_events`) owns the PMC enables.
+    /// Masking would turn its non-stall bits off for good, and every later wait would end only on
+    /// its timeout. This only serves what waits into `faults` and asks the worker for the rest.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn serve_for_msi_owner(&mut self, faults: Option<&mut FatalFaultBatch>) {
+        let Some(faults) = faults else { return };
+        faults.set_gpu_id(self.gpu_id);
+        let delay = match self.service_interrupts_outcome(Some(faults)) {
+            PfifoPollOutcome::Complete => return,
+            PfifoPollOutcome::BudgetExhausted => Some(1),
+            PfifoPollOutcome::Deferred => None,
+            PfifoPollOutcome::RetryableIoError => Some(5),
+        };
+        request_pgraph_rc_poll(self.gpu_id, delay);
+    }
+
     /// Variant of [`Self::arm_pgraph_irq`] that forwards any fatal PGRAPH/PFIFO/HUB faults
     /// cleared during initial servicer probing into `follow_up`. Returns `false` on
     /// transient capture/disarm/mask/bind/arm/HUB failures so callers can schedule a
@@ -3696,6 +3712,11 @@ impl LiveEngine {
             return true;
         }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
+            return true;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gp102_events::owns_enables(self.pci) {
+            self.serve_for_msi_owner(follow_up);
             return true;
         }
         if !self.disarm_pgraph_irq_inner(false) {
@@ -4000,6 +4021,11 @@ impl LiveEngine {
         }
         if only_if_stuck && self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0
         {
+            return true;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gp102_events::owns_enables(self.pci) {
+            self.serve_for_msi_owner(Some(batch));
             return true;
         }
         if !self.mask_all_or_fail_close_cold_owner(self.irq_handle) {
@@ -22356,6 +22382,38 @@ mod tests {
         assert_eq!(irq.pfifo(|p| p.pending), 0x8000_0000);
         assert_eq!(irq.top().1, [2, 2, 0]);
         eng.pci = core::ptr::null_mut();
+    }
+
+    /// The end of a recovery leaves the PMC enables of a parked Pascal to its MSI handler, on both
+    /// paths. Without the handler it still masks them.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_recovery_leaves_the_interrupt_enables_of_the_msi_handler_alone() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for owned in [true, false] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            (eng.pci, eng.active, eng.gpu_id) = (mock.pci(), true, 0x0b00);
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+            crate::gp102_events::own_enables_for_test(mock.pci(), owned);
+            LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
+            for refresh in [false, true] {
+                mock.with(|m| {
+                    m.plain_regs.extend([(0, 0x1370_00a1), (0x2100, 0), (0x40_0100, 0)]);
+                    m.reg_writes.clear();
+                });
+                let mut batch = FatalFaultBatch::new(0x0b00);
+                assert!(match refresh {
+                    true => eng.refresh_pgraph_irq_servicer(false, &mut batch),
+                    false => eng.arm_pgraph_irq_capturing(Some(&mut batch)),
+                });
+                let masked = [0x180, 0x184].map(|reg| !mock_writes_to(reg).is_empty());
+                assert_eq!(masked, [!owned; 2], "refresh {refresh}");
+            }
+            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
+            crate::gp102_events::own_enables_for_test(mock.pci(), false);
+            eng.pci = core::ptr::null_mut();
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]

@@ -1122,6 +1122,24 @@ pub(crate) fn awaits_release(pci: *mut c_void) -> bool {
     unsafe { entry_mut(&lock, idx) }.closed
 }
 
+/// Whether the PMC interrupt enables of this GPU belong to this module: from `start` until
+/// `release_stopped`. A recovery then leaves them alone.
+pub(crate) fn owns_enables(pci: *mut c_void) -> bool {
+    !pci.is_null() && find_idx_locked(&EventsLock::acquire(), pci).is_some()
+}
+
+/// Claims or frees the slot of `pci` for a test of the recovery, without an interrupt.
+#[cfg(test)]
+pub(crate) fn own_enables_for_test(pci: *mut c_void, own: bool) {
+    let lock = EventsLock::acquire();
+    if own {
+        assert!(matches!(claim_idx_locked(&lock, pci), ClaimResult::Claimed(_)));
+    } else if let Some(idx) = find_idx_locked(&lock, pci) {
+        // SAFETY: `lock` is held and `idx < MAX_GP102`.
+        unsafe { entry_mut(&lock, idx) }.release_locked();
+    }
+}
+
 /// Rate-limited recheck of a parked GR stall source, called from the runtime kthread wake loop
 /// (`adapter_start.rs`). In stall-only mode no unrelated interrupt wakes `gp102_thread`, so a
 /// source parked after exhausted deferred retries would otherwise stay masked after clearing.
