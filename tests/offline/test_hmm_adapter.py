@@ -1066,6 +1066,21 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
     mock_uvm_invalidate_end = end;
 }
 
+static int mock_uvm_unmapped_calls = 0;
+static u64 mock_uvm_unmapped_cookie = 0;
+static u64 mock_uvm_unmapped_start = 0;
+static u64 mock_uvm_unmapped_end = 0;
+
+void nv_rs_uvm_hmm_vma_unmapped(u64 cookie, u64 start, u64 end)
+{
+    /* Must be invoked while holding nv_rs_hmm_mutex. */
+    assert(mock_hmm_mutex_depth > 0);
+    mock_uvm_unmapped_calls++;
+    mock_uvm_unmapped_cookie = cookie;
+    mock_uvm_unmapped_start = start;
+    mock_uvm_unmapped_end = end;
+}
+
 /* ---------------- Devmem / memremap / migrate mocks ---------------- */
 
 static struct resource mock_res_pool[4];
@@ -1307,6 +1322,7 @@ static void test_notifier_and_invalidate(void)
 
     /* SOFT_DIRTY and RELEASE: fast return true without seq update or UVM callback. */
     mock_uvm_invalidate_calls = 0;
+    mock_uvm_unmapped_calls = 0;
     struct mmu_notifier_range r = {
         .start = 0x1000, .end = 0x2000, .event = MMU_NOTIFY_SOFT_DIRTY, .blockable = false,
     };
@@ -1333,21 +1349,26 @@ static void test_notifier_and_invalidate(void)
     r.blockable = false;
     assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 15) == false);
     assert(mock_last_mni->invalidate_seq == 14 && mock_uvm_invalidate_calls == 0);
+    assert(mock_uvm_unmapped_calls == 0);
 
-    /* Blockable UNMAP advances seq and calls nv_rs_uvm_hmm_invalidate with exact cookie/range. */
+    /* Blockable UNMAP advances seq, reports the unmap and calls nv_rs_uvm_hmm_invalidate with exact cookie/range. */
     r.blockable = true;
     assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 16) == true);
     assert(mock_last_mni->invalidate_seq == 16);
     assert(mock_uvm_invalidate_calls == 1);
     assert(mock_uvm_invalidate_cookie == 0xdeadbeefULL);
     assert(mock_uvm_invalidate_start == 0x1000 && mock_uvm_invalidate_end == 0x2000);
+    assert(mock_uvm_unmapped_calls == 1);
+    assert(mock_uvm_unmapped_cookie == 0xdeadbeefULL);
+    assert(mock_uvm_unmapped_start == 0x1000 && mock_uvm_unmapped_end == 0x2000);
 
-    /* Foreign-owner MIGRATE still invalidates GPU PTEs. */
+    /* Foreign-owner MIGRATE still invalidates GPU PTEs, and reports no unmap. */
     int other_owner = 0;
     r.event = MMU_NOTIFY_MIGRATE;
     r.owner = &other_owner;
     assert(mock_last_mni->ops->invalidate(mock_last_mni, &r, 17) == true);
     assert(mock_last_mni->invalidate_seq == 17 && mock_uvm_invalidate_calls == 2);
+    assert(mock_uvm_unmapped_calls == 1);
 
     nv_rs_hmm_notifier_remove(NULL);
     mock_mni_remove_calls = 0;

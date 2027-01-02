@@ -542,7 +542,7 @@ MOCK_HEADERS: dict[str, str] = {
             bool rc_recover_retry;
             int requeue_cancelled_calls;
             int r620_calls;
-            bool r620_last_uvm_held;
+            bool r620_saw_mutex_locked;
             bool r620_saw_rmapi_locked;
             u32 r620_return_raw;
             int drain_deferred_frees_calls;
@@ -696,6 +696,15 @@ MOCK_HEADERS: dict[str, str] = {
             u64 hmm_next_addr;
             bool hmm_next_write;
             bool hmm_next_migrations;
+            int hmm_unmapped_calls;
+            u64 hmm_unmapped_last_addr;
+            int hmm_mapping_gone_calls;
+            u64 hmm_mapping_gone_start;
+            u64 hmm_mapping_gone_end;
+            int hmm_denied_remaining;
+            int hmm_recheck_calls;
+            bool hmm_recheck_last_page_ok;
+            int hmm_cancel_denied_calls;
             int hmm_dma_map_calls;
             int hmm_dma_unmap_calls;
             int hmm_pfn_get_calls;
@@ -1901,10 +1910,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)retry;
         M.queue_backing_reclaim_calls++;
     }
-    u32 nv_rs_uvm_service_r620(bool uvm_held)
+    u32 nv_rs_uvm_service_r620(void)
     {
         M.r620_calls++;
-        M.r620_last_uvm_held = uvm_held;
+        M.r620_saw_mutex_locked = (M.active_mutex_locks != 0);
         M.r620_saw_rmapi_locked = (M.rmapi_node_locked != 0);
         return M.r620_return_raw;
     }
@@ -2222,9 +2231,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return true;
     }
     u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma,
-                               bool video, bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot)
+                               bool video, bool writable, bool requeue, bool page_ok,
+                               struct nv_rs_hmm_pte_slot *slot)
     {
-        (void)gpu_id; (void)va_space; (void)address; (void)write; (void)video; (void)writable;
+        (void)gpu_id; (void)va_space; (void)address; (void)write; (void)video; (void)writable; (void)page_ok;
         M.hmm_resolved_calls++;
         M.hmm_resolved_last_requeue = requeue;
         M.hmm_resolved_last_dma = dma;
@@ -2233,6 +2243,52 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return M.hmm_resolved_ret;
     }
     void nv_rs_uvm_hmm_requeue_resolving(void) {}
+    void nv_rs_uvm_hmm_unmapped(u32 gpu_id, u64 va_space, u64 address, u64 size)
+    {
+        (void)gpu_id; (void)va_space;
+        assert(M.hmm_locked == 1 && size == PAGE_SIZE);
+        M.hmm_unmapped_calls++;
+        M.hmm_unmapped_last_addr = address;
+    }
+    void nv_rs_uvm_hmm_mapping_gone(u32 gpu_id, u64 va_space, u64 start, u64 end)
+    {
+        (void)gpu_id; (void)va_space;
+        assert(M.hmm_locked == 1);
+        M.hmm_mapping_gone_calls++;
+        M.hmm_mapping_gone_start = start;
+        M.hmm_mapping_gone_end = end;
+    }
+    /* A failed page to confirm: the one of hmm_next_* */
+    bool nv_rs_uvm_hmm_next_denied(void **state, u32 *gpu_id, u64 *va_space, u64 *address,
+                                   bool *write, bool *pageable)
+    {
+        assert(M.active_mutex_locks == 1);
+        if (M.hmm_denied_remaining <= 0)
+            return false;
+        M.hmm_denied_remaining--;
+        *state = M.hmm_next_state;
+        *gpu_id = M.hmm_next_gpu_id;
+        *va_space = M.hmm_next_va_space;
+        *address = M.hmm_next_addr;
+        *write = M.hmm_next_write;
+        *pageable = true;
+        return true;
+    }
+    /* A page the process can access is resolved again, any other one is confirmed as failed */
+    bool nv_rs_uvm_hmm_recheck(u32 gpu_id, u64 va_space, u64 address, bool page_ok)
+    {
+        (void)gpu_id; (void)va_space; (void)address;
+        assert(M.active_mmap_read_locks == 1 && M.rmapi_node_locked == 1 && M.active_mutex_locks == 1);
+        M.hmm_recheck_calls++;
+        M.hmm_recheck_last_page_ok = page_ok;
+        return !page_ok;
+    }
+    void nv_rs_uvm_hmm_cancel_denied(u32 gpu_id)
+    {
+        assert(gpu_id == M.hmm_next_gpu_id);
+        assert(M.active_mmap_read_locks == 1 && M.rmapi_node_locked == 1 && M.active_mutex_locks == 1);
+        M.hmm_cancel_denied_calls++;
+    }
     bool nv_rs_uvm_hmm_pending(void) { return M.hmm_pending_ret; }
     bool nv_rs_rmapi_has_ready_cancelled(void) { return false; }
     bool nv_rs_rmapi_owes_take_backfill(void) { return false; }
@@ -2487,12 +2543,12 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_uvm_fault_poll_stop();
         assert(M.cancel_delayed_calls == 0);
 
-        /* Worker tick with R620 only: runs R620 pass without RM lock and requeues */
+        /* Worker tick with R620 only: runs R620 pass without the RM or the UVM lock and requeues */
         M.r620_return_raw = 3;
         int q_before = M.queue_delayed_calls;
         M.last_delayed_work->work.func(&M.last_delayed_work->work);
         assert(M.r620_calls == 1);
-        assert(M.r620_last_uvm_held == true);
+        assert(M.r620_saw_mutex_locked == false);
         assert(M.r620_saw_rmapi_locked == false);
         assert(M.queue_delayed_calls == q_before + 1);
 
@@ -3402,9 +3458,37 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_uvm_hmm_invalidate(M.last_hmm_cookie, 0x20001000ULL, 0x20002000ULL);
         nv_rs_hmm_unlock();
         assert(M.hmm_clear_pte_calls == 1);
+        assert(M.hmm_unmapped_calls == 1 && M.hmm_unmapped_last_addr == 0x20001000ULL);
         assert(M.hmm_tlb_inv_calls == 1);
         assert(M.hmm_dma_unmap_calls == 1);
         assert(M.hmm_pfn_get_calls == 1 && M.hmm_pfn_put_calls == 1);
+
+        /* An unmap reports the part of its range the block covers */
+        nv_rs_hmm_lock();
+        nv_rs_uvm_hmm_vma_unmapped(M.last_hmm_cookie, 0x20001000ULL, ~0ULL);
+        nv_rs_hmm_unlock();
+        assert(M.hmm_mapping_gone_calls == 1 && M.hmm_mapping_gone_start == 0x20001000ULL);
+        assert(M.hmm_mapping_gone_end == 0x20200000ULL);
+
+        /* A failed page is cancelled only while it still fails under the locks its failure depends on */
+        M.hmm_denied_remaining = 1;
+        M.hmm_range_fault_rc = -EFAULT;
+        M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        assert(M.hmm_recheck_calls == 1 && M.hmm_recheck_last_page_ok == false);
+        assert(M.hmm_cancel_denied_calls == 1);
+        /* one the process can access by now is not */
+        M.hmm_denied_remaining = 1;
+        M.hmm_range_fault_rc = 0;
+        M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        assert(M.hmm_recheck_calls == 2 && M.hmm_recheck_last_page_ok == true);
+        assert(M.hmm_cancel_denied_calls == 1);
+        /* with the RM API node lock busy it stays unconfirmed */
+        M.hmm_denied_remaining = 1;
+        M.fail_rmapi_trylock = true;
+        M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        M.fail_rmapi_trylock = false;
+        assert(M.hmm_denied_remaining == 0 && M.hmm_recheck_calls == 2);
+        mock_assert_clean_locks();
 
         /* Remap and verify range_taken retires the page */
         M.hmm_pending_ret = true;

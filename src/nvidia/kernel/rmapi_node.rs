@@ -16895,7 +16895,7 @@ unsafe fn rc_recover_fault_inner(
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
             } else {
-                crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
+                let _ = crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
             }
         } else if !refresh_ok {
             // Initial/recovery binding or arming failed transiently while no live IRQ
@@ -17187,15 +17187,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
     let mut faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
-    let (outcome, runtime_gen) = {
+    let (poll_schedule, runtime_gen) = {
         // SAFETY: the caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`; the borrow ends here.
         let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
         let outcome = engines.service_interrupts_for_gpu_outcome(gpu_id, &mut faults);
-        (outcome, engines.by_gpu(gpu_id).map_or(0, |engine| engine.runtime_gen))
+        let schedule = engines.plan_poll_for_gpu(gpu_id, outcome);
+        (schedule, engines.by_gpu(gpu_id).map_or(0, |engine| engine.runtime_gen))
     };
     // SAFETY: no engine is borrowed any more, and the lock is still held.
     unsafe { crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut faults) };
-    crate::rmapi_engine::poll_for_outcome(gpu_id, outcome);
+    crate::rmapi_engine::apply_poll_schedule(gpu_id, poll_schedule);
 }
 
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
@@ -17283,8 +17284,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        crate::rmapi_engine::poll_for_outcome(gpu_id, poll_outcome);
-        if !refresh_ok {
+        // When IRQ refresh or quiesced rearm fails, `defer_irq_refresh_retry` owns the single
+        // bounded delayed retry schedule (`10 ms` -> `1000 ms`, pausing during GR reset and
+        // stopping on PCI removal). Only plan and apply `poll_outcome` when both succeed so no
+        // competing immediate/`1 ms`/`5 ms` RC poll can override `defer_irq_refresh_retry`'s
+        // deadline via `time_before`, and unissued plans never advance `io_error_poll_retries`.
+        let rearm_ok = if !refresh_ok {
             if irq_quiesced {
                 // `live_irq_mask` only masks managed PFIFO/PGRAPH bits; when refresh fails
                 // before all-bank PMC masking (including Pascal `PMC_BIT_HUB`) is verified,
@@ -17295,8 +17300,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             // Requeue the deferred rebuild, schedule a bounded delayed retry if no GR reset
             // will provide a wakeup, and skip rearming until PMC mask verification succeeds.
             crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
+            false
         } else if irq_quiesced {
-            crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
+            crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note)
+        } else {
+            true
+        };
+        if rearm_ok || poll_outcome.is_complete() {
+            // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES` access;
+            // IRQ callbacks never borrow `LIVE_ENGINES`.
+            let schedule = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .plan_poll_for_gpu(gpu_id, poll_outcome);
+            crate::rmapi_engine::apply_poll_schedule(gpu_id, schedule);
         }
     }
 }

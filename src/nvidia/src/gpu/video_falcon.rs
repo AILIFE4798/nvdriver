@@ -4,7 +4,7 @@
 //! on runlists `1..=5` after ACR WPR authentication, enabling hardware video decode/encode
 //! (`NVDEC` `0xc3b0`, `NVENC` `0xc3b7`) and `SEC2` (`0xb6b9`) channel execution.
 
-use super::bar0_poll::{is_bus_loss_word, is_pri_error_word, read32_checked};
+use super::bar0_poll::{is_bus_loss_word, is_pri_error_word, poll_register, read32_checked};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -17,6 +17,8 @@ pub const FALCON_IRQMASK: u32 = 0x18;
 pub const FALCON_IRQDEST: u32 = 0x1c;
 pub const FALCON_MAILBOX0: u32 = 0x040;
 pub const FALCON_MAILBOX1: u32 = 0x044;
+/// Falcon interface-enable register (`CTXEN | MTHDEN`) offset relative to engine base.
+pub const FALCON_ITFEN: u32 = 0x048;
 pub const FALCON_IDLESTATE: u32 = 0x04c;
 pub const FALCON_CPUCTL: u32 = 0x100;
 pub const FALCON_BOOTVEC: u32 = 0x104;
@@ -31,6 +33,9 @@ pub const FALCON_IRQ_SWGEN0: u32 = 1 << 6;
 pub const FALCON_IRQ_SWGEN1: u32 = 1 << 7;
 /// Error interrupt bits triggering `ROBUST_CHANNEL_*_ERROR` reporting.
 pub const FALCON_IRQ_ERROR_MASK: u32 = FALCON_IRQ_HALT | FALCON_IRQ_EXTERR;
+
+/// `FALCON_ITFEN` bits enabling host context and method interfaces (`CTXEN | MTHDEN`).
+pub const FALCON_ITFEN_READY_MASK: u32 = 0x03;
 
 pub const FALCON_CPUCTL_STARTCPU: u32 = 1 << 1;
 pub const FALCON_CPUCTL_HALTED: u32 = 1 << 4;
@@ -427,6 +432,73 @@ pub fn service_host_interrupt<R: RegisterIo>(
     outcome.remaining_pending =
         Some(read_host_pending(io, falcon_base).map_err(|s| fail(s, outcome))?);
     Ok(outcome)
+}
+
+/// Polls `FALCON_IDLESTATE` (`falcon_base + 0x4c`) until zero, failing closed on PRI faults.
+pub fn wait_idle<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    falcon_base: u32,
+    max_polls: u32,
+    delay_us: u32,
+    delay: D,
+) -> Result<u32, NvStatus> {
+    poll_register(
+        io,
+        falcon_base + FALCON_IDLESTATE,
+        max_polls,
+        delay_us,
+        delay,
+        |w| w == 0,
+    )
+}
+
+/// Polls `FALCON_CPUCTL` (`falcon_base + 0x100`) until `HALTED` (bit 4) sets (`_nv028782rm`).
+pub fn wait_for_halt<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    falcon_base: u32,
+    max_polls: u32,
+    delay_us: u32,
+    delay: D,
+) -> Result<u32, NvStatus> {
+    poll_register(
+        io,
+        falcon_base + FALCON_CPUCTL,
+        max_polls,
+        delay_us,
+        delay,
+        |w| (w & FALCON_CPUCTL_HALTED) != 0,
+    )
+}
+
+/// Writes `FALCON_ITFEN` (`falcon_base + 0x48`) updated from an `old` word the caller already
+/// read, setting or clearing `FALCON_ITFEN_READY_MASK` (`0x03`) and suppressing no-op writes.
+pub fn write_interface_enable<R: RegisterIo>(
+    io: &mut R,
+    falcon_base: u32,
+    old: u32,
+    enable: bool,
+) -> Result<(), NvStatus> {
+    let next = if enable {
+        old | FALCON_ITFEN_READY_MASK
+    } else {
+        old & !FALCON_ITFEN_READY_MASK
+    };
+    if next != old {
+        io.write32(falcon_base + FALCON_ITFEN, next)?;
+    }
+    Ok(())
+}
+
+/// Enables or disables `FALCON_ITFEN` (`CTXEN | MTHDEN`) at `falcon_base` via
+/// [`read32_checked`], suppressing no-op writes and returning the previous register word.
+pub fn set_interface_enable<R: RegisterIo>(
+    io: &mut R,
+    falcon_base: u32,
+    enable: bool,
+) -> Result<u32, NvStatus> {
+    let prev = read32_checked(io, falcon_base + FALCON_ITFEN)?;
+    write_interface_enable(io, falcon_base, prev, enable)?;
+    Ok(prev)
 }
 
 #[cfg(test)]
@@ -839,5 +911,119 @@ mod tests {
             start_ls_falcon_for_arch(&mut pri, VideoEngine::Nvdec0, 0x132, 0),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn shared_wait_halt_and_itfen_helpers_cover_noop_and_pri_faults() {
+        extern crate std;
+        use crate::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE, TIMEOUT};
+        use std::vec::Vec;
+
+        struct HelperIo {
+            idle: Vec<u32>,
+            cpuctl: Vec<u32>,
+            itfen: u32,
+            writes: Vec<(u32, u32)>,
+        }
+        impl RegisterIo for HelperIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset.checked_sub(0x8_4000) {
+                    Some(FALCON_IDLESTATE) => Ok(if self.idle.len() > 1 {
+                        self.idle.remove(0)
+                    } else {
+                        self.idle[0]
+                    }),
+                    Some(FALCON_CPUCTL) => Ok(if self.cpuctl.len() > 1 {
+                        self.cpuctl.remove(0)
+                    } else {
+                        self.cpuctl[0]
+                    }),
+                    Some(FALCON_ITFEN) => Ok(self.itfen),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                if offset == 0x8_4000 + FALCON_ITFEN {
+                    self.itfen = value;
+                }
+                Ok(())
+            }
+        }
+
+        let mut io = HelperIo {
+            idle: std::vec![1, 0],
+            cpuctl: std::vec![0, FALCON_CPUCTL_HALTED],
+            itfen: 0x10,
+            writes: Vec::new(),
+        };
+        let mut delays = Vec::new();
+        assert_eq!(
+            wait_idle(&mut io, 0x8_4000, 0, 5, |u| delays.push(u)),
+            Err(INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            wait_for_halt(&mut io, 0x8_4000, 0, 7, |u| delays.push(u)),
+            Err(INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            wait_idle(&mut io, 0x8_4000, 3, 5, |u| delays.push(u)),
+            Ok(0)
+        );
+        assert_eq!(
+            wait_for_halt(&mut io, 0x8_4000, 3, 7, |u| delays.push(u)),
+            Ok(FALCON_CPUCTL_HALTED)
+        );
+        assert_eq!(delays, [5, 7]);
+        io.idle = std::vec![1];
+        io.cpuctl = std::vec![0];
+        assert_eq!(wait_idle(&mut io, 0x8_4000, 2, 5, |_| {}), Err(TIMEOUT));
+        assert_eq!(wait_for_halt(&mut io, 0x8_4000, 2, 7, |_| {}), Err(TIMEOUT));
+
+        assert_eq!(set_interface_enable(&mut io, 0x8_4000, true), Ok(0x10));
+        assert_eq!(set_interface_enable(&mut io, 0x8_4000, true), Ok(0x13));
+        assert_eq!(
+            write_interface_enable(&mut io, 0x8_4000, 0x13, true),
+            Ok(())
+        );
+        assert_eq!(io.writes, [(0x8_4000 + FALCON_ITFEN, 0x13)]);
+        assert_eq!(
+            write_interface_enable(&mut io, 0x8_4000, 0x13, false),
+            Ok(())
+        );
+        assert_eq!(
+            write_interface_enable(&mut io, 0x8_4000, 0x10, false),
+            Ok(())
+        );
+        assert_eq!(
+            io.writes,
+            [
+                (0x8_4000 + FALCON_ITFEN, 0x13),
+                (0x8_4000 + FALCON_ITFEN, 0x10),
+            ]
+        );
+        assert_eq!(set_interface_enable(&mut io, 0x8_4000, false), Ok(0x10));
+        assert_eq!(io.writes.len(), 2);
+
+        for bad in [0xbadf_5000, u32::MAX] {
+            io.idle = std::vec![bad];
+            io.cpuctl = std::vec![bad];
+            io.itfen = bad;
+            assert_eq!(
+                wait_idle(&mut io, 0x8_4000, 2, 5, |_| {}),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(
+                wait_for_halt(&mut io, 0x8_4000, 2, 7, |_| {}),
+                Err(INVALID_STATE)
+            );
+            for enable in [false, true] {
+                assert_eq!(
+                    set_interface_enable(&mut io, 0x8_4000, enable),
+                    Err(INVALID_STATE)
+                );
+            }
+            assert_eq!(io.writes.len(), 2);
+        }
     }
 }

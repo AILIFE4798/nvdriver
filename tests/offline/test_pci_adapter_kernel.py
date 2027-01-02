@@ -235,6 +235,9 @@ static inline void mutex_unlock(struct mutex *m) {
     m->locked = 0;
     mock_active_mutex_locks--;
 }
+static inline void lockdep_assert_held(const struct mutex *m) {
+    assert(m->locked == 1);
+}
 #endif
 """
 
@@ -671,6 +674,7 @@ static struct {
     bool retry_dma_leases_ok;
     struct nv_rs_pci *retire_race_pci;
     struct nv_rs_pci *bar1_zero_aer;
+    volatile void __iomem *drop_writel_addr;
 } M;
 
 static void assert_bar1_zero_holds_access(void)
@@ -952,7 +956,12 @@ u32 readl(const volatile void __iomem *addr)
     M.readl_calls++;
     return *(const volatile u32 *)addr;
 }
-void writel(u32 val, volatile void __iomem *addr) { M.writel_calls++; *(volatile u32 *)addr = val; }
+void writel(u32 val, volatile void __iomem *addr) {
+    M.writel_calls++;
+    if (M.drop_writel_addr && addr == M.drop_writel_addr)
+        return;
+    *(volatile u32 *)addr = val;
+}
 void writel_relaxed(u32 val, volatile void __iomem *addr) { M.writel_relaxed_calls++; *(volatile u32 *)addr = val; }
 u64 readq(const volatile void __iomem *addr) { M.readq_calls++; return *(const volatile u64 *)addr; }
 void writeq(u64 val, volatile void __iomem *addr) { M.writeq_calls++; *(volatile u64 *)addr = val; }
@@ -1515,6 +1524,75 @@ static void test_bar_mmio_and_config_access(void)
     nv_rs_pci_put(p);
 }
 
+static void test_pramin_lock_and_zero(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+    u32 sel = 0x1700u, off = 0x2000u;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, false);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+    nv_rs_pci_pramin_lock(NULL);
+    nv_rs_pci_pramin_unlock(NULL);
+    assert(mock_active_mutex_locks == 0 && nv_rs_pci_pramin_zero(NULL, sel, 1, off, 1) == -EINVAL);
+
+    nv_rs_pci_pramin_lock(p);
+    assert(mock_active_mutex_locks == 1);
+    assert(nv_rs_pci_pramin_zero(p, sel + 1, 1, off, 1) == -EINVAL);
+    assert(nv_rs_pci_pramin_zero(p, sel, 1, off + 2, 1) == -EINVAL);
+    assert(nv_rs_pci_pramin_zero(p, sizeof(g_bar0_mem), 1, off, 1) == -ERANGE);
+    assert(nv_rs_pci_pramin_zero(p, sel, 1, off, (sizeof(g_bar0_mem) - off) / 4 + 1) == -ERANGE);
+
+    /* Destination overlapping [selector, selector + 4) is rejected before any MMIO. */
+    *(u32 *)(g_bar0_mem + sel - 4) = 0x66666666u;
+    *(u32 *)(g_bar0_mem + sel) = 0x55555555u;
+    *(u32 *)(g_bar0_mem + sel + 4) = 0x77777777u;
+    reset_mmio_counts();
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, sel, 2) == -EINVAL);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, sel - 4, 2) == -EINVAL);
+    assert(M.readl_calls == 0 && M.writel_calls == 0);
+    assert(*(u32 *)(g_bar0_mem + sel - 4) == 0x66666666u &&
+           *(u32 *)(g_bar0_mem + sel) == 0x55555555u &&
+           *(u32 *)(g_bar0_mem + sel + 4) == 0x77777777u);
+
+    *(u32 *)(g_bar0_mem + off - 4) = 0x11111111u;
+    *(u32 *)(g_bar0_mem + off) = 0xdeadbeefu;
+    *(u32 *)(g_bar0_mem + off + 4) = 0xcafebabeu;
+    *(u32 *)(g_bar0_mem + off + 8) = 0x22222222u;
+    reset_mmio_counts();
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 2) == 0 && M.writel_calls == 3 && M.readl_calls == 3);
+    assert(*(u32 *)(g_bar0_mem + sel) == 0x42u && *(u32 *)(g_bar0_mem + off - 4) == 0x11111111u);
+    assert(*(u32 *)(g_bar0_mem + off) == 0u && *(u32 *)(g_bar0_mem + off + 4) == 0u && *(u32 *)(g_bar0_mem + off + 8) == 0x22222222u);
+
+    /* Matching selector skips selector write; non-sticking selector returns -EIO without zeroing. */
+    *(u32 *)(g_bar0_mem + off) = 0x33333333u;
+    reset_mmio_counts();
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == 0 && *(u32 *)(g_bar0_mem + off) == 0u &&
+           M.writel_calls == 1 && M.readl_calls == 2);
+    *(u32 *)(g_bar0_mem + off) = 0x44444444u;
+    M.drop_writel_addr = g_bar0_mem + sel;
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x99u, off, 1) == -EIO && *(u32 *)(g_bar0_mem + off) == 0x44444444u);
+    M.drop_writel_addr = NULL;
+
+    nv_rs_pci_set_aer_mmio_blocked(p, true);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == -ENODEV);
+    nv_rs_pci_set_aer_mmio_blocked(p, false);
+    pdev.disconnected = true;
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == -ENODEV);
+    pdev.disconnected = false;
+    nv_rs_pci_pramin_unlock(p);
+
+    nv_rs_pci_revoke_bus_master_for_suspend(p);
+    nv_rs_pci_pramin_lock(p);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == -EIO);
+    nv_rs_pci_pramin_unlock(p);
+    nv_rs_pci_clear_suspend_dma_revoked(p);
+    assert(mock_active_mutex_locks == 0);
+    nv_rs_pci_put(p);
+}
+
 static void test_aer_drains_bar1_zero(void)
 {
     struct pci_dev pdev;
@@ -1634,6 +1712,8 @@ int main(void)
     test_dma_bus_master_suspend_gen_and_flr();
     assert(mock_active_mutex_locks == 0);
     test_bar_mmio_and_config_access();
+    assert(mock_active_mutex_locks == 0);
+    test_pramin_lock_and_zero();
     assert(mock_active_mutex_locks == 0);
     test_aer_drains_bar1_zero();
     assert(mock_active_mutex_locks == 0);

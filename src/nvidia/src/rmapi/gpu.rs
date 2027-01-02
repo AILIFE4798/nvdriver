@@ -4081,13 +4081,17 @@ impl GpuFacts {
     /// After attach, PRI-faulting brand/fuse reads intentionally leave `QUADRO` clear (stock
     /// divergence SD-165), matching `0x00800294` and `gpuFlags` bit 4 until a later open succeeds.
     pub(super) fn gr_max_clips(&self) -> u32 {
-        if self.brand_caps & super::brand_caps::QUADRO != 0
-            || (self.is_gv100() && !self.attach_regs_attempted)
-        {
+        if self.has_quadro_graphics() {
             8
         } else {
             1
         }
+    }
+
+    /// `OBJGPU+0x541b` as `_nv033663rm` reads it for `MAXCLIPS` and the GR caps.
+    fn has_quadro_graphics(&self) -> bool {
+        self.brand_caps & super::brand_caps::QUADRO != 0
+            || (self.is_gv100() && !self.attach_regs_attempted)
     }
 
     /// The status of `0x90e70113`, the last flush of the InfoROM's BBX object. Stock 580.196.07 answers `NOT_SUPPORTED`
@@ -7230,8 +7234,8 @@ const GR_CAPS_PRE_GSP: [u8; GR_CAPS_TBL_SIZE] = [
 /// - chip bits [A]: Graphics properties that the NVOC initializer `_nv005781rm` sets per ChipHal
 ///   index (`0x158f`: byte 12 bit 0; `0x15a1`/`0x15aa`/`0x15a9`/`0x15b7`/`0x15be`/`0x15bf`: byte
 ///   20; `0x15b8`/`0x15b9`: byte 21), read by emulating the initializer for every index;
-/// - platform bits: `_nv033663rm` sets `0x158b` (byte 1 bit 6) unless the GPU platform property
-///   used by that builder is set, then `0x1589`/`0x158a` (byte 1 bits 2, 3; one 16-bit store).
+/// - platform bits: 580.178.04 `_nv033663rm` sets `0x158b` (byte 1 bit 6) when `OBJGPU+0x541b`
+///   (`brand_caps::QUADRO`) is clear, else `0x1589`/`0x158a` (byte 1 bits 2, 3; one 16-bit store) [D].
 ///   The `0x542b` and
 ///   `0x542d` branding offsets below are from 580.196.07; they are not the 580.178.04 fields.
 ///   In 580.178.04, `_nv032908rm`
@@ -7241,26 +7245,35 @@ const GR_CAPS_PRE_GSP: [u8; GR_CAPS_TBL_SIZE] = [
 /// [O] Stock tables match on a GTX 850M (GM107, 580.196.11) and a GTX 1060 3GB (GP106, 580.196.07;
 /// both with the later-version platform properties clear), and on GV100, whose bytes 1 and 18 are
 /// what that later-version builder gives with its `0x542b`/`0x542d` branding properties set
-/// (reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json).
+/// (reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json). A Tesla M10 (GM107, 580.196.11), which has
+/// the Quadro bit and the VGX fuse, matches too [O].
 /// The other chips are derived only; runtime writers of `0x15a0` (`_nv041978rm`) and `0x18e0`
 /// (`_nv031721rm`) were not traced.
 fn pre_gsp_gr_caps(
     chip: Option<&crate::gpu::legacy_hal::chip::ChipProfile>,
     is_vgx: bool,
+    quadro: bool,
 ) -> [u8; GR_CAPS_TBL_SIZE] {
     use crate::gpu::legacy_hal::chip::ChipId;
     // (byte, bits) pairs.
     let bits: &[(usize, u8)] = match chip.map(|profile| profile.id) {
-        Some(ChipId::Gm107 | ChipId::Gm108) => &[(1, 0x40), (20, 0x18)],
-        Some(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206) => &[(1, 0x40), (12, 0x01), (20, 0x01)],
-        Some(ChipId::Gp100) => &[(1, 0x40), (12, 0x01), (20, 0xe0)],
-        Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(1, 0x40), (12, 0x01), (21, 0x03)],
-        Some(ChipId::Gp107 | ChipId::Gp108) => &[(1, 0x40), (12, 0x01), (21, 0x02)],
+        Some(ChipId::Gm107 | ChipId::Gm108) => &[(20, 0x18)],
+        Some(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206) => &[(12, 0x01), (20, 0x01)],
+        Some(ChipId::Gp100) => &[(12, 0x01), (20, 0xe0)],
+        Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(12, 0x01), (21, 0x03)],
+        Some(ChipId::Gp107 | ChipId::Gp108) => &[(12, 0x01), (21, 0x02)],
         // Kepler caps are 470-derived and not ported; never borrow Maxwell/Pascal bits.
         Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107) => &[],
-        None => &[(1, 0x0c), (12, 0x01), (18, 0x80)],
+        None => &[(12, 0x01), (18, 0x80)],
     };
     let mut caps = GR_CAPS_PRE_GSP;
+    // Kepler keeps its empty set, see above.
+    if !matches!(
+        chip.map(|p| p.id),
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107)
+    ) {
+        caps[1] |= if quadro { 0x0c } else { 0x40 };
+    }
     for &(byte, mask) in bits {
         caps[byte] |= mask;
     }
@@ -21868,7 +21881,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     status::INVALID_STATE
                 },
-                &pre_gsp_gr_caps(None, false),
+                &pre_gsp_gr_caps(None, false, gpu.has_quadro_graphics()),
             ),
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
                 // Device V2 (_nv022236rm) skips the copy if a prior subdevice supplied the table.
@@ -21879,14 +21892,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else if populated {
                     status::OK
                 } else {
-                    gr_caps_v2(&pre_gsp_gr_caps(None, false), params)
+                    gr_caps_v2(
+                        &pre_gsp_gr_caps(None, false, gpu.has_quadro_graphics()),
+                        params,
+                    )
                 }
             }
             // Maxwell/Pascal (580.196.07 `_nv022239rm`, `_nv022238rm`, `_nv058167rm` [A]).
             ctrl_ext3::CMD_DEV_GR_1102 | ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
                 if gpu.maxwell_pascal_chip().is_some() =>
             {
-                let caps = pre_gsp_gr_caps(gpu.maxwell_pascal_chip(), gpu.is_vgx);
+                let caps = pre_gsp_gr_caps(
+                    gpu.maxwell_pascal_chip(),
+                    gpu.is_vgx,
+                    gpu.has_quadro_graphics(),
+                );
                 let ready = if gpu.gr_fs.is_some() {
                     status::OK
                 } else {
@@ -21900,9 +21920,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gr_caps_v2_pre_gsp(&caps, params)
                 }
             }
-            // Any other GPU keeps the GV100 table it answered before.
+            // Any other GPU keeps the GV100 table it answered before: byte 1 stays `0x2e` for any brand.
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false), params),
+                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false, true), params),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {

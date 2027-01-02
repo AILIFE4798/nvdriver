@@ -33,6 +33,51 @@ impl<'a> VirtualFields<'a> {
         self.records.get(off..)?.get(..width)
     }
 }
+fn check_fuse_jtag(io: &mut impl RegisterIo, addr: u32) -> Result<(), NvStatus> {
+    // Exact _nv029027rm predicate (sub 0x21001; cmp 0xffe; setbe): read JTAG before FUSE.
+    if (0x21001..0x22000).contains(&addr) {
+        read32_checked(io, REG_PDISP_FUSE_1373A0)?;
+    }
+    Ok(())
+}
+fn read_direct_bar0(
+    io: &mut impl RegisterIo,
+    addr: u32,
+    access_width: u8,
+) -> Result<u32, NvStatus> {
+    check_fuse_jtag(io, addr)?;
+    let aligned = addr & !3;
+    match access_width {
+        // _nv053905rm / _nv049610rm: byte read via enclosing aligned dword.
+        0 => Ok((read32_checked(io, aligned)? >> ((addr & 3) * 8)) & 0xff),
+        // _nv053906rm / _nv049611rm: halfword read (bit 0 ignored) via aligned dword.
+        1 => Ok((read32_checked(io, aligned)? >> ((addr & 2) * 8)) & 0xffff),
+        // _nv053907rm / _nv049612rm: dword read (shr $2; bits [1:0] ignored).
+        _ => read32_checked(io, aligned),
+    }
+}
+fn read_indexed_bar0_32(
+    io: &mut impl RegisterIo,
+    data_addr: u32,
+    index_addr: u32,
+    index_val: u32,
+) -> Result<u32, NvStatus> {
+    // _nv000919rm (2, 2): _nv053912rm writes index then _nv053907rm reads data (both shr $2).
+    // Unlike stock, save/restore index_addr (fail closed before writing if unreadable) and
+    // check JTAG status before any FUSE-aperture address.
+    if (0x21001..0x22000).contains(&data_addr) || (0x21001..0x22000).contains(&index_addr) {
+        read32_checked(io, REG_PDISP_FUSE_1373A0)?;
+    }
+    let (aligned_idx, aligned_data) = (index_addr & !3, data_addr & !3);
+    let saved = read32_checked(io, aligned_idx)?;
+    io.write32(aligned_idx, index_val)?;
+    let read = read32_checked(io, aligned_data);
+    let restore = io.write32(aligned_idx, saved);
+    match (read, restore) {
+        (Ok(word), Ok(())) => Ok(word),
+        (Err(err), _) | (Ok(_), Err(err)) => Err(err),
+    }
+}
 // _nv000354rm reads the V1 Virtual Fields token. With no decoded selector 5,
 // the GP104 HAL _nv060177rm returns the low five bits of the memory strap.
 fn read_strap(
@@ -74,17 +119,16 @@ fn read_strap(
             continue;
         }
         let word = match (reg[0] >> 5, (reg[0] >> 3) & 3) {
-            (1, 2) => {
-                let addr = le::idx::u32(reg, 1);
-                // _nv029027rm / _nv029045rm: check JTAG status before reading FUSE aperture.
-                if (0x21001..0x22000).contains(&addr) {
-                    read32_checked(io, REG_PDISP_FUSE_1373A0)?;
-                }
-                read32_checked(io, addr)?
-            }
+            (1, width @ 0..=2) => read_direct_bar0(io, le::idx::u32(reg, 1), width)?,
+            (2, 2) => read_indexed_bar0_32(
+                io,
+                le::idx::u32(reg, 1),
+                le::idx::u32(reg, 5),
+                le::idx::u32(reg, 9),
+            )?,
             // Selectors that return 0 in _nv000919rm.
             (0 | 3 | 6 | 7, _) | (_, 3) | (4 | 5, 1 | 2) => 0,
-            // stock divergence SD-3222: narrow, indexed, and VGA virtual-register descriptors unimplemented.
+            // stock divergence SD-3222: narrow indexed (2, 0|1) and VGA (4|5, 0) require byte/halfword writes and OBJDISP.
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
         let width = high - low + 1;
@@ -165,26 +209,51 @@ fn group_zero_ram_type(entries: &[u8], stride: usize, strap: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::rmapi::status::INVALID_STATE;
-    struct MockIo<'a>(&'a [(u32, u32)]);
+    #[derive(Clone, Copy)]
+    enum Op {
+        R(u32, Result<u32, NvStatus>),
+        W(u32, u32, Result<(), NvStatus>),
+    }
+    struct MockIo<'a>(&'a [Op]);
     impl RegisterIo for MockIo<'_> {
         fn read32(&mut self, addr: u32) -> Result<u32, NvStatus> {
-            let (&(want, val), rest) = self.0.split_first().expect("unexpected read");
+            let (&op, rest) = self.0.split_first().expect("unexpected read");
+            let Op::R(want, res) = op else {
+                panic!("expected write, got read {addr:#x}");
+            };
             assert_eq!(addr, want, "read order mismatch");
             self.0 = rest;
-            Ok(val)
+            res
         }
-        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
-            panic!("unexpected write");
+        fn write32(&mut self, addr: u32, val: u32) -> Result<(), NvStatus> {
+            let (&op, rest) = self.0.split_first().expect("unexpected write");
+            let Op::W(want_addr, want_val, res) = op else {
+                panic!("expected read, got write {addr:#x}={val:#x}");
+            };
+            assert_eq!((addr, val), (want_addr, want_val), "write order mismatch");
+            self.0 = rest;
+            res
         }
+    }
+    fn run_ops(
+        ops: &[Op],
+        f: impl FnOnce(&mut MockIo<'_>) -> Result<u32, NvStatus>,
+    ) -> Result<u32, NvStatus> {
+        let mut io = MockIo(ops);
+        let res = f(&mut io);
+        assert!(io.0.is_empty(), "unconsumed ops: {}", io.0.len());
+        res
     }
     fn run_io(
         reads: &[(u32, u32)],
         f: impl FnOnce(&mut MockIo<'_>) -> Result<u32, NvStatus>,
     ) -> Result<u32, NvStatus> {
-        let mut io = MockIo(reads);
-        let res = f(&mut io);
-        assert!(io.0.is_empty(), "unconsumed reads: {:?}", io.0);
-        res
+        let ops: [Op; 4] = core::array::from_fn(|i| {
+            reads
+                .get(i)
+                .map_or(Op::R(0, Ok(0)), |&(a, v)| Op::R(a, Ok(v)))
+        });
+        run_ops(&ops[..reads.len()], f)
     }
     fn build_rom(tokens: &[(BitTokenId, u8, u16, u16)]) -> [u8; 256] {
         let mut rom = [0u8; 256];
@@ -289,5 +358,169 @@ mod tests {
             assert_eq!(ram(&rom, &[(fbio, mode)]), Ok(want));
         }
         assert_eq!(ram(&build_rom(&[]), &[(fbio, 8)]), Ok(16));
+    }
+    #[test]
+    fn narrow_direct_and_indexed_32_descriptors() {
+        let (jtag, tok) = (REG_PDISP_FUSE_1373A0, vtok(1, 6, 1));
+        let set_desc = |rom: &mut [u8], flags: u8, addr: u32, idx_addr: u32, idx_val: u32| {
+            le::idx::copy(&mut rom[1..5], &[8, 0, 24, 0]);
+            le::idx::copy(&mut rom[8..14], &[1, 3, 1, 5, 0xe0, 0x01]); // selector 5, bits [15:0]
+            le::idx::copy(&mut rom[24..28], &[1, 13, 1, flags]);
+            le::set::u32(rom, 28, addr);
+            le::set::u32(rom, 32, idx_addr);
+            le::set::u32(rom, 36, idx_val);
+        };
+        let mut rom = [0u8; 64];
+        // Direct 8-bit (1, 0): byte lanes 0..3 of aligned dword + PRI fault + FUSE JTAG guard.
+        for lane in 0u32..4 {
+            set_desc(&mut rom, 0x20, 0x1234 + lane, 0, 0);
+            let word = 0xddcc_bbaa;
+            assert_eq!(
+                run_io(&[(0x1234, word)], |m| read_strap(&rom, tok, m)),
+                Ok((word >> (lane * 8)) & 0xff)
+            );
+        }
+        assert_eq!(
+            run_io(&[(0x1234, 0xbad0_0103)], |m| read_strap(&rom, tok, m)),
+            Err(INVALID_STATE)
+        );
+        set_desc(&mut rom, 0x20, 0x21001, 0, 0);
+        assert_eq!(
+            run_io(&[(jtag, 0), (0x21000, 0xdead_5a00)], |m| read_strap(
+                &rom, tok, m
+            )),
+            Ok(0x5a)
+        );
+        assert_eq!(
+            run_io(&[(jtag, u32::MAX)], |m| read_strap(&rom, tok, m)),
+            Err(INVALID_STATE)
+        );
+        // Direct 16-bit (1, 1): bit 0 ignored (shr $1), both halfwords, FUSE JTAG guard.
+        for (addr, want) in [
+            (0x1234, 0xbbaa),
+            (0x1235, 0xbbaa),
+            (0x1236, 0xddcc),
+            (0x1237, 0xddcc),
+        ] {
+            set_desc(&mut rom, 0x28, addr, 0, 0);
+            let val = run_io(&[(0x1234, 0xddcc_bbaa)], |m| read_strap(&rom, tok, m));
+            assert_eq!(val, Ok(want));
+        }
+        set_desc(&mut rom, 0x28, 0x21002, 0, 0);
+        assert_eq!(
+            run_io(&[(jtag, 0), (0x21000, 0x123c_0000)], |m| read_strap(
+                &rom, tok, m
+            )),
+            Ok(0x123c)
+        );
+        // Direct 32-bit (1, 2) ignores low 2 bits (shr $2).
+        set_desc(&mut rom, 0x30, 0x1237, 0, 0);
+        assert_eq!(
+            run_io(&[(0x1234, 0x0000_cafe)], |m| read_strap(&rom, tok, m)),
+            Ok(0xcafe)
+        );
+        // Indexed 32-bit (2, 2): strict interleaved save -> write -> read -> restore order.
+        let (r, w) = (|a, v| Op::R(a, Ok(v)), |a, v| Op::W(a, v, Ok(())));
+        set_desc(&mut rom, 0x50, 0x2006, 0x2001, 0x17);
+        assert_eq!(
+            run_ops(
+                &[
+                    r(0x2000, 0x99),
+                    w(0x2000, 0x17),
+                    r(0x2004, 0x42),
+                    w(0x2000, 0x99)
+                ],
+                |m| read_strap(&rom, tok, m),
+            ),
+            Ok(0x42)
+        );
+        // Unreadable index register fails closed before any write.
+        assert_eq!(
+            run_ops(&[r(0x2000, 0xbad0_0002)], |m| read_strap(&rom, tok, m)),
+            Err(INVALID_STATE)
+        );
+        // Index write failure does not attempt restore.
+        assert_eq!(
+            run_ops(
+                &[r(0x2000, 0x99), Op::W(0x2000, 0x17, Err(INVALID_STATE))],
+                |m| read_strap(&rom, tok, m),
+            ),
+            Err(INVALID_STATE)
+        );
+        // Data read PRI fault still restores index register; read error wins over restore error.
+        let (err_r, err_w) = (NvStatus(0x31), NvStatus(0x32));
+        assert_eq!(
+            run_ops(
+                &[
+                    r(0x2000, 0x99),
+                    w(0x2000, 0x17),
+                    r(0x2004, u32::MAX),
+                    w(0x2000, 0x99)
+                ],
+                |m| read_strap(&rom, tok, m),
+            ),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(
+            run_ops(
+                &[
+                    r(0x2000, 0x99),
+                    w(0x2000, 0x17),
+                    Op::R(0x2004, Err(err_r)),
+                    Op::W(0x2000, 0x99, Err(err_w)),
+                ],
+                |m| read_strap(&rom, tok, m),
+            ),
+            Err(err_r)
+        );
+        // Restore write failure propagates fail-closed.
+        assert_eq!(
+            run_ops(
+                &[
+                    r(0x2000, 0x99),
+                    w(0x2000, 0x17),
+                    r(0x2004, 0x42),
+                    Op::W(0x2000, 0x99, Err(err_w))
+                ],
+                |m| read_strap(&rom, tok, m),
+            ),
+            Err(err_w)
+        );
+        // Indexed 32-bit FUSE data or index address checks JTAG once before touching index.
+        for (data, idx, d_al, i_al) in [
+            (0x21004, 0x2000, 0x21004, 0x2000),
+            (0x2000, 0x21004, 0x2000, 0x21004),
+        ] {
+            set_desc(&mut rom, 0x50, data, idx, 0x05);
+            assert_eq!(
+                run_ops(&[r(jtag, 0xbad0_0001)], |m| read_strap(&rom, tok, m)),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(
+                run_ops(
+                    &[
+                        r(jtag, 0),
+                        r(i_al, 0x01),
+                        w(i_al, 0x05),
+                        r(d_al, 0x67),
+                        w(i_al, 0x01)
+                    ],
+                    |m| read_strap(&rom, tok, m),
+                ),
+                Ok(0x67)
+            );
+        }
+        // Zero-returning selectors stay 0; (2, 0|1) and VGA (4|5, 0) return NOT_SUPPORTED.
+        for flags in [0x00, 0x60, 0xc0, 0xe0, 0x38, 0x88, 0x90, 0xa8, 0xb0] {
+            set_desc(&mut rom, flags, 0x1234, 0x2000, 1);
+            assert_eq!(run_io(&[], |m| read_strap(&rom, tok, m)), Ok(0));
+        }
+        for flags in [0x40, 0x48, 0x80, 0xa0] {
+            set_desc(&mut rom, flags, 0x3d5, 0x3d4, 0x10);
+            assert_eq!(
+                run_io(&[], |m| read_strap(&rom, tok, m)),
+                Err(NvStatus::NOT_SUPPORTED)
+            );
+        }
     }
 }

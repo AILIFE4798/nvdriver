@@ -537,17 +537,26 @@ def run_checks(h: OracleHarness) -> int:
         h.state["regs"][("bc", 0x8B0)] = 0xA5060123
         h.call("_nv033559rm", GPU, GR, size)
         exp = (0xA5060123 & 0xFFF9FFFF) | (code << 17)
-        ok(f"033559_size_{size:#x}", h.state["regs"][("bc", 0x8B0)] == exp and not h.state["logs"])
+        ok(f"033559_size_{size:#x}", h.state["events"] == [
+            ("gr_c78",), ("lookup", ((1, 0xFFFFFFFF),), 0),
+            ("rd", "bc", 0x8B0, 0xA5060123), ("wr", "bc", 0x8B0, exp),
+        ] and h.state["regs"][("bc", 0x8B0)] == exp and not h.state["logs"],
+           f"ev={h.state['events']}")
 
     h.reset()
     h.state["regs"][("bc", 0x8B0)] = 0x12360456
     h.call("_nv033559rm", GPU, GR, 0x100010000)
     ok("033559_full_64bit_unexpected_size",
-       h.state["regs"][("bc", 0x8B0)] == 0x12300456
+       h.state["events"] == [
+           ("gr_c78",), ("lookup", ((1, 0xFFFFFFFF),), 0),
+           ("rd", "bc", 0x8B0, 0x12360456), ("wr", "bc", 0x8B0, 0x12300456),
+       ]
+       and h.state["regs"][("bc", 0x8B0)] == 0x12300456
        and h.state["logs"] == [
            ("_nv047869rm", 0x0E9B4B89, 0x7B0000),
            ("_nv046745rm", 0x7B),
-       ])
+       ],
+       f"ev={h.state['events']}")
 
     h.reset()
     h.state["lookup_results"] = [STATUS_ERR_GENERIC]
@@ -560,13 +569,16 @@ def run_checks(h: OracleHarness) -> int:
        ])
 
     # _nv033396rm: GPC present, GPC absent filtering, null skip ctx, empty list.
+    def setup_netlist(items: tuple[tuple[int, int], ...]) -> None:
+        h.wq(NETLIST_LIST + 0x1F0, NETLIST_ENTRIES)
+        h.wd(NETLIST_LIST + 0x1F8, len(items))
+        for i, (addr, val) in enumerate(items):
+            h.wd(NETLIST_ENTRIES + 8 * i, addr)
+            h.wd(NETLIST_ENTRIES + 8 * i + 4, val)
+
     entries = ((0x404000, 0x11223344), (0x404004, 0x55667788), (0x404008, 0xAABBCCDD))
     h.reset()
-    h.wq(NETLIST_LIST + 0x1F0, NETLIST_ENTRIES)
-    h.wd(NETLIST_LIST + 0x1F8, len(entries))
-    for i, (addr, val) in enumerate(entries):
-        h.wd(NETLIST_ENTRIES + 8 * i, addr)
-        h.wd(NETLIST_ENTRIES + 8 * i + 4, val)
+    setup_netlist(entries)
     h.call("_nv033396rm", GPU, GR)
     ok("033396_gpc_present_writes_all", h.state["events"] == [
         ("netlist_lookup", NETLIST_OBJ, 0x18), ("gr_c78",), ("wr", "gr", 0x404000, 0x11223344),
@@ -575,11 +587,7 @@ def run_checks(h: OracleHarness) -> int:
     ] and not h.state["logs"], f"ev={h.state['events']}")
 
     h.reset()
-    h.wq(NETLIST_LIST + 0x1F0, NETLIST_ENTRIES)
-    h.wd(NETLIST_LIST + 0x1F8, len(entries))
-    for i, (addr, val) in enumerate(entries):
-        h.wd(NETLIST_ENTRIES + 8 * i, addr)
-        h.wd(NETLIST_ENTRIES + 8 * i + 4, val)
+    setup_netlist(entries)
     h.state.update(c78=0, skip_map={0x404000: 0, 0x404004: 1, 0x404008: 0})
     h.call("_nv033396rm", GPU, GR)
     ok("033396_gpc_absent_filters",
@@ -592,11 +600,7 @@ def run_checks(h: OracleHarness) -> int:
        ] and not h.state["logs"])
 
     h.reset()
-    h.wq(NETLIST_LIST + 0x1F0, NETLIST_ENTRIES)
-    h.wd(NETLIST_LIST + 0x1F8, len(entries))
-    for i, (addr, val) in enumerate(entries):
-        h.wd(NETLIST_ENTRIES + 8 * i, addr)
-        h.wd(NETLIST_ENTRIES + 8 * i + 4, val)
+    setup_netlist(entries)
     h.wq(GRMGR_REC + 0x250, 0)
     h.call("_nv033396rm", GPU, GR)
     ok("033396_null_skip_ctx_bails",
@@ -828,11 +832,13 @@ def run_checks(h: OracleHarness) -> int:
     rc = h.call("_nv033075rm", GPU, GR, OUT_BUF)
     ok("033075_lookup_fail_preserves_out",
        rc == STATUS_ERR_ALT
+       and h.state["events"] == [("lookup", ((1, 0xFFFFFFFF), (2, 0xFFFFFFFF)), STATUS_ERR_ALT)]
        and [h.rd(OUT_BUF + off) for off in range(0, 0x28, 4)] == [0xA5A5A5A5] * 10
        and h.state["logs"] == [
            ("_nv047869rm", 0x0E1B159B, 0xA381000, STATUS_ERR_ALT),
            ("_nv046747rm", STATUS_ERR_ALT, 0xA38),
-       ])
+       ],
+       f"ev={h.state['events']}")
 
     h.reset()
     h.state.update(ef8=3, ec8=0xCAFE0042)
@@ -857,12 +863,12 @@ def main() -> int:
     parser.add_argument("--binary", type=Path, default=None,
                         help="Path to stock 580.178.04 nv-kernel.o_binary.")
     parser.add_argument("--skip-if-missing", action="store_true",
-                        help="Exit 0 if nv-kernel.o_binary is absent.")
+                        help="Exit 0 if nv-kernel.o_binary (explicit or resolved) is absent.")
     args = parser.parse_args()
     binary = args.binary if args.binary is not None else resolve_580_binary()
     if not binary.is_file():
         msg = f"reference 580.178.04 binary not found: {binary}"
-        if args.skip_if_missing and args.binary is None:
+        if args.skip_if_missing:
             print(f"SKIP: {msg}")
             return 0
         print(f"ERROR: {msg}", file=sys.stderr)

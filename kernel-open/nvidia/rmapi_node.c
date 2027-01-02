@@ -3086,9 +3086,13 @@ static inline void nv_rs_pool_claim_release_locked(enum nv_rs_pool_kind kind, u6
 /* The Dual MIT/GPL EDU guest checks WC in the linear map, vmap and user mappings (SD-5243). */
 static inline bool nv_rs_pat_wc_supported(void)
 {
-#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL) && \
-    (!defined(KBUILD_MODNAME) || defined(NV_RS_PCI_TEST_EDU))
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
+#ifdef KBUILD_MODNAME
+    /* pat_enabled() is EXPORT_SYMBOL_GPL. Without PAT the kernel encodes WC as UC-. */
+    return cachemode2protval(_PAGE_CACHE_MODE_WC) != cachemode2protval(_PAGE_CACHE_MODE_UC_MINUS);
+#else
     return pat_enabled();
+#endif
 #else
     return false;
 #endif
@@ -4384,7 +4388,7 @@ bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
 }
 bool nv_rs_rmapi_os_pages_wc(struct page **pages, u64 count)
 {
-#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL) && defined(NV_RS_PCI_TEST_EDU)
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
     return nv_rs_pat_wc_supported() && count <= INT_MAX && set_pages_array_wc(pages, (int)count) == 0;
 #else
     (void)pages;
@@ -7576,13 +7580,13 @@ void nv_rs_rmapi_os_release_retained(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
-/* Write-combined protection for `prot`. Production x86 uses pgprot_noncached() because pgprot_writecombine() is
- * EXPORT_SYMBOL_GPL there; other architectures keep true write-combining (on arm64 pgprot_noncached()
- * selects Device-nGnRnE, which disables write merging and requires strict alignment). */
+/* Write-combined protection for `prot`. On x86 pgprot_writecombine() is EXPORT_SYMBOL_GPL, so a module build
+ * makes the same value from cachemode2protval(), as nvidia-drm does (SD-5246). Uncached is no substitute: the
+ * CPU fills the copy buffers of libcuda through these mappings. */
 static pgprot_t nv_rs_rmapi_wc_prot(pgprot_t prot)
 {
-#if defined(CONFIG_X86) && !defined(NV_RS_PCI_TEST_EDU)
-    return pgprot_noncached(prot);
+#if defined(CONFIG_X86) && defined(KBUILD_MODNAME)
+    return __pgprot((pgprot_val(prot) & ~_PAGE_CACHE_MASK) | cachemode2protval(_PAGE_CACHE_MODE_WC));
 #else
     return pgprot_writecombine(prot);
 #endif

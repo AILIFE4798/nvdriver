@@ -523,7 +523,24 @@ impl PowerPolicyState {
         Ok(())
     }
 
+    /// Applies the type-1 (`mW cap`) state transition (`policy_type = 1`, `target_flag = 0`,
+    /// `limit_mw = limit_mw`).
+    ///
+    /// Callers retain their own `disabled` checks, range validation/clamping, `limit_words`
+    /// updates, and PMU RPC encoding.
+    pub fn set_type1_state(&mut self, limit_mw: u32) {
+        self.policy_type = 1;
+        self.target_flag = 0;
+        self.limit_mw = limit_mw;
+    }
+
     /// Applies a `0x20802620` (`_nv058606rm`) update and returns the exact 16-byte PMU RPC payload.
+    ///
+    /// Matches `_nv058606rm` (`0x9ca2b0`) -> `_nv060790rm` (`0x9c9ea0`) field clearing on
+    /// `policy_type` transitions by deriving the normalized state fields from the encoded PMU RPC
+    /// packet (`0` zeroes both `target_flag` and `limit_mw`; `1` zeroes `target_flag`; `2` zeroes
+    /// `limit_mw`), retaining pre-mutation `policy_type` validation and `[min_limit_mw,
+    /// max_limit_mw]` clamping on `limit_mw` for `policy_type == 1`.
     pub fn apply_control_0x38(&mut self, inp: &[u8; 0x38]) -> Result<[u8; 16], u32> {
         if self.disabled {
             return Err(pmgr_status::NV_ERR_NOT_SUPPORTED);
@@ -532,6 +549,7 @@ impl PowerPolicyState {
         let target_flag = inp[0x31];
         let limit_mw = crate::le::idx::u32(inp, 0x34);
         let rpc = PmuRpcPacket::encode_pwr_policy(policy_type, target_flag, limit_mw)?;
+        let decoded = PmuRpcPacket::decode_pwr_policy(&rpc)?;
 
         self.policy_mask = crate::le::idx::u32(inp, 0);
         let mut i = 0usize;
@@ -540,12 +558,14 @@ impl PowerPolicyState {
             self.limit_words[i] = crate::le::idx::u32(inp, off);
             i += 1;
         }
-        self.policy_type = policy_type;
-        self.target_flag = target_flag;
-        if policy_type == 1 {
+        if decoded.policy_type == 1 {
             let lo = self.min_limit_mw.min(self.max_limit_mw);
             let hi = self.min_limit_mw.max(self.max_limit_mw);
-            self.limit_mw = limit_mw.clamp(lo, hi);
+            self.set_type1_state(decoded.limit_value.clamp(lo, hi));
+        } else {
+            self.policy_type = decoded.policy_type;
+            self.target_flag = decoded.target_flag;
+            self.limit_mw = decoded.limit_value;
         }
         Ok(rpc)
     }
@@ -558,10 +578,9 @@ impl PowerPolicyState {
         if limit_mw < self.min_limit_mw || limit_mw > self.max_limit_mw {
             return Err(pmgr_status::NV_ERR_INVALID_ARGUMENT);
         }
-        self.policy_type = 1;
-        self.limit_mw = limit_mw;
+        self.set_type1_state(limit_mw);
         self.limit_words[0] = limit_mw;
-        PmuRpcPacket::encode_pwr_policy(1, self.target_flag, limit_mw)
+        PmuRpcPacket::encode_pwr_policy(1, 0, limit_mw)
     }
 }
 
@@ -1728,6 +1747,71 @@ mod tests {
         assert_eq!(FanPolicyState::decode_mode_0x20802608(1, 0, 0), Ok(1));
         assert_eq!(FanPolicyState::decode_mode_0x20802608(2, 0, 1), Ok(0));
         assert_eq!(FanPolicyState::decode_mode_0x20802608(0, 0x56, 0), Ok(2));
+    }
+
+    #[test]
+    fn power_policy_transitions_clear_stale_target_flag_and_limit_mw() {
+        let make_inp = |mask: u32, w0: u32, ptype: u8, flag: u8, limit: u32| {
+            let mut inp = [0u8; 0x38];
+            crate::le::idx::put_u32(&mut inp, 0, mask);
+            crate::le::idx::put_u32(&mut inp, 4, w0);
+            inp[0x2c] = ptype;
+            inp[0x31] = flag;
+            crate::le::idx::put_u32(&mut inp, 0x34, limit);
+            inp
+        };
+        let status = |pwr: &PowerPolicyState| {
+            let mut out = [0xaa_u8; 0x38];
+            pwr.serialize_status_0x38(&mut out).unwrap();
+            let lim = crate::le::idx::u32(&out, 0x34);
+            (out[0x2c], out[0x31], lim, crate::le::idx::u32(&out, 4))
+        };
+
+        let mut pwr = PowerPolicyState::gv100_default();
+        // (policy_type, inp_flag, inp_limit, exp_flags, exp_flag, exp_rpc_lim, exp_state_lim)
+        let cases = [
+            (0, 0x55, 250_000, 0, 0, 0, 0),
+            (1, 0xaa, 215_000, 1, 0, 215_000, 215_000),
+            (2, 0x42, 215_000, 1, 0x42, 0, 0),
+            (0, 0x99, 199_000, 0, 0, 0, 0),
+            (2, 0x33, 210_000, 1, 0x33, 0, 0),
+            (1, 0x77, 50_000, 1, 0, 50_000, 100_000),
+        ];
+        for (i, (pt, flag, lim, exp_fl, exp_tf, exp_rpc, exp_lim)) in cases.into_iter().enumerate()
+        {
+            let w0 = 0x2000 + i as u32;
+            let rpc = pwr
+                .apply_control_0x38(&make_inp(0x99 + i as u32, w0, pt, flag, lim))
+                .unwrap();
+            let dec = PmuRpcPacket::decode_pwr_policy(&rpc).unwrap();
+            assert_eq!(
+                (dec.flags, dec.policy_type, dec.target_flag, dec.limit_value),
+                (exp_fl, pt, exp_tf, exp_rpc)
+            );
+            assert_eq!(status(&pwr), (pt, exp_tf, exp_lim, w0));
+        }
+
+        // Invalid policy_type (> 2) leaves full state unchanged.
+        let saved = pwr;
+        assert_eq!(
+            pwr.apply_control_0x38(&make_inp(0x7777, 0x3000, 3, 0xfe, 180_000)),
+            Err(0x56)
+        );
+        assert_eq!(pwr, saved);
+
+        // 2 -> set_power_limit_mw: invalid limit preserves state; valid clears target_flag.
+        pwr.apply_control_0x38(&make_inp(0x9d, 0x2009, 2, 0x33, 210_000))
+            .unwrap();
+        let saved = pwr;
+        assert_eq!(pwr.set_power_limit_mw(50_000), Err(0x1f));
+        assert_eq!(pwr, saved);
+        let rpc = pwr.set_power_limit_mw(225_000).unwrap();
+        let dec = PmuRpcPacket::decode_pwr_policy(&rpc).unwrap();
+        assert_eq!(
+            (dec.policy_type, dec.target_flag, dec.limit_value),
+            (1, 0, 225_000)
+        );
+        assert_eq!(status(&pwr), (1, 0, 225_000, 225_000));
     }
 
     #[test]

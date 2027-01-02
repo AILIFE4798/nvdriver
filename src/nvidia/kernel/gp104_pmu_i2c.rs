@@ -1097,8 +1097,10 @@ fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
 fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.read32(pmu_unload::REG_1221FC)?;
     let allowed = io.read32(pmu_unload::ENGINE_RESET_STATUS)?;
+    // Preserve the all-ones fail-closed guard (`u32::MAX >> 4 & 1 == 1`) and
+    // match stock `_nv052194rm` (`0xa1cae2`) / `pmu_unload::engine_reset` (`0x1b`).
     if allowed == u32::MAX || (allowed >> 4) & 1 == 0 {
-        return Err(pmu_unload::NOT_SUPPORTED);
+        return Err(pmu_unload::RESET_NOT_ALLOWED);
     }
     pmu_reset::set_hold(io, true).map_err(|e| e.status)?;
     pmu_reset::set_hold(io, false).map_err(|e| e.status)?;
@@ -3286,6 +3288,46 @@ mod tests {
                 io.writes,
                 [(pmu_unload::ENGINE_RESET, 1), (pmu_unload::ENGINE_RESET, 0)]
             );
+        }
+    }
+
+    #[test]
+    fn pmu_reset_refuses_disallowed_or_all_ones_status_with_0x1b() {
+        extern crate std;
+        struct Io {
+            status: u32,
+            reads: std::vec::Vec<u32>,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.reads.push(offset);
+                Ok(match offset {
+                    pmu_unload::ENGINE_RESET_STATUS => self.status,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+        for status in [0u32, 0xef, u32::MAX] {
+            let mut io = Io {
+                status,
+                reads: std::vec![],
+                writes: std::vec![],
+            };
+            assert_eq!(
+                pmu_reset_hold_release(&mut io),
+                Err(pmu_unload::RESET_NOT_ALLOWED)
+            );
+            assert_eq!(pmu_unload::RESET_NOT_ALLOWED, NvStatus(0x1b));
+            assert_eq!(
+                io.reads,
+                [pmu_unload::REG_1221FC, pmu_unload::ENGINE_RESET_STATUS]
+            );
+            assert!(io.writes.is_empty());
         }
     }
 

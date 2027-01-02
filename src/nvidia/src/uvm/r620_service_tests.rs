@@ -3,6 +3,7 @@
 //! the locks it takes tracked.
 extern crate std;
 
+use super::hmm_faults::{DeferredPages, PageKey, State};
 use super::r620_faults::{
     self as rf, decode, Aperture, DecodeCtx, FaultHw, FaultType, GmmuStaticInfo, InstanceEntry,
     Lookup, ProbeIo, Unfit, ENTRY_BYTES, GMMU_REGISTER_FAULT_BUFFER_CMD,
@@ -532,6 +533,8 @@ struct Gpu {
     fail_pushes: bool,
     /// Only the cancels by VA fail (-110).
     fail_cancel_va: bool,
+    /// Only this many cancels by VA succeed; the later ones fail (-110).
+    cancel_va_left: Option<u32>,
     // ---- mode 3 (managed plan S4a): the driver's block service ----
     /// The live managed blocks (2 MiB windows) of each tree's owner, by the tree's PDB; a tree not here is gone.
     managed: Vec<(u64, BTreeSet<u64>)>,
@@ -556,6 +559,9 @@ struct Gpu {
     block_live_masks: Vec<(u64, u64, BlockPageMask)>,
     /// `(pdb, page)`s whose faults the driver defers ([`Serviced::Deferred`]), as HMM does for a pageable address.
     deferred_pages: BTreeSet<(u64, u64)>,
+    /// HMM's deferred pages, answered and released as the kernel's mode 3 does (`uvm_node::r620_hmm_fault`, and a
+    /// completed precise cancel in `uvm_r620`'s `event`), with the PDB as the VA space.
+    hmm: Option<DeferredPages>,
     /// Recorded calls to `service_fault_block`: `(pdb, window, faulted, access_mask)`.
     block_calls: Vec<(u64, u64, BlockPageMask, u32)>,
     /// Recorded `Event::Serviced` emissions: `(pdb, fault_address)`.
@@ -598,6 +604,7 @@ impl Gpu {
             taken: BTreeSet::new(),
             fail_pushes: false,
             fail_cancel_va: false,
+            cancel_va_left: None,
             managed: Vec::new(),
             ptes_written: BTreeSet::new(),
             mapped: BTreeSet::new(),
@@ -610,6 +617,7 @@ impl Gpu {
             block_coalesce: false,
             block_live_masks: Vec::new(),
             deferred_pages: BTreeSet::new(),
+            hmm: None,
             block_calls: Vec::new(),
             serviced_events: Vec::new(),
             read_put_calls: 0,
@@ -786,6 +794,16 @@ impl ServiceIo for Gpu {
         {
             return Serviced::Deferred;
         }
+        if let Some(hmm) = self.hmm.as_mut() {
+            if f.access == rf::Access::Prefetch {
+                return Serviced::NotManaged;
+            }
+            let write = matches!(
+                f.access,
+                rf::Access::Write | rf::Access::AtomicWeak | rf::Access::AtomicStrong
+            );
+            return hmm.on_fault(hmm_key(pdb, f.fault_address), write);
+        }
         self.take(Lock::ManagedRead);
         self.take(Lock::Pt);
         assert_eq!(self.held.pop(), Some(Lock::Pt));
@@ -926,8 +944,11 @@ impl ServiceIo for Gpu {
         self.producer(|g| {
             g.pushes
                 .push(Push::Va(pdb, fault_address, mmu_engine_id, mode));
-            if g.fail_pushes || g.fail_cancel_va {
+            if g.fail_pushes || g.fail_cancel_va || g.cancel_va_left == Some(0) {
                 return Err(-110);
+            }
+            if let Some(left) = g.cancel_va_left.as_mut() {
+                *left -= 1;
             }
             assert_eq!(pdb.aperture, PhysAperture::Sys);
             let table = g.table.clone();
@@ -940,7 +961,14 @@ impl ServiceIo for Gpu {
             let (gone, keep): (Vec<Pending>, Vec<Pending>) = g
                 .pending
                 .iter()
-                .partition(|p| pdb_of(p.inst) == Some(pdb.address) && p.addr == fault_address);
+                // CANCEL_TARGETED_VA covers the faults of the one engine it names, and with
+                // UVM_FAULT_CANCEL_VA_MODE_WRITE_AND_ATOMIC only its writes and atomics
+                .partition(|p| {
+                    pdb_of(p.inst) == Some(pdb.address)
+                        && p.addr == fault_address
+                        && 64 + p.veid == mmu_engine_id
+                        && (mode == CancelVaMode::All || (p.access != READ && p.access != PREFETCH))
+                });
             for p in gone {
                 g.cancelled.push((p, Cancel::Va(pdb.address)));
             }
@@ -995,9 +1023,24 @@ impl ServiceIo for Gpu {
     }
 
     fn event(&mut self, e: Event<'_>) {
-        if let Event::Serviced(f, pdb) = e {
-            self.serviced_events.push((pdb, f.fault_address));
+        match e {
+            Event::Serviced(f, pdb) => self.serviced_events.push((pdb, f.fault_address)),
+            Event::Cancelled(f, Cancel::Va(pdb)) => {
+                if let Some(hmm) = self.hmm.as_mut() {
+                    hmm.cancelled(hmm_key(pdb, f.fault_address));
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+/// The deferred-pages key of a fault at `address` in the VA space `pdb`, as `uvm_node::r620_hmm_fault` builds it.
+fn hmm_key(pdb: u64, address: u64) -> PageKey {
+    PageKey {
+        gpu: 0,
+        va_space: pdb,
+        page: address & !0xfff,
     }
 }
 
@@ -1037,7 +1080,14 @@ impl Harness {
     fn pass(&mut self) -> Pass {
         let (st, w) = (&mut self.st, &mut *self.w);
         let table = self.gpu.table.clone();
-        self.gpu.locked(|g, l| service_pass(g, l, st, w, &table))
+        let pass = self.gpu.locked(|g, l| service_pass(g, l, st, w, &table));
+        // `uvm_r620::poll` after each complete pass (`uvm_node::r620_hmm_pass_ended`)
+        if let Some(hmm) = self.gpu.hmm.as_mut()
+            && pass.complete()
+        {
+            hmm.pass_ended(0);
+        }
+        pass
     }
 }
 
@@ -2305,6 +2355,7 @@ fn poller_safe_accepts_only_poller_locks() {
         Lock::Pt,
         Lock::Producer,
         Lock::VramPool,
+        Lock::HmmDeferred,
     ]));
     for l in [
         Lock::ManagedWrite,
@@ -2337,4 +2388,292 @@ fn a_va_space_key_names_its_pdb_with_the_aperture() {
     assert_ne!(at(PhysAperture::Vid), at(PhysAperture::Sys));
     // a system-memory root keeps its address as its name, as the table's callers had it
     assert_eq!(at(PhysAperture::Sys), 0x1000);
+}
+
+/// A pageable page HMM failed on (no VMA there) is cancelled precisely: the refetched fault the precise cancel services
+/// again still finds it failed and reaches `cancel_va`, and only that completed cancel releases the page's answer.
+#[test]
+fn a_failed_hmm_page_reaches_its_precise_cancel() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![]);
+    let addr = 0x7f12_3456_7000;
+    let mut hmm = DeferredPages::EMPTY;
+    let key = hmm_key(PDB, addr);
+    assert_eq!(hmm.on_fault(key, false), Serviced::Deferred);
+    assert_eq!(hmm.next_queued(), Some((key, false)));
+    hmm.resolved(key, false, false);
+    assert_eq!(hmm.state(&key), Some(State::Failed));
+    assert!(
+        hmm.recheck(key, false),
+        "confirmed under the locks it depends on"
+    );
+    h.gpu.hmm = Some(hmm);
+    h.gpu.fault(pending(1, KNOWN, addr, READ), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert_eq!(h.gpu.cancelled.len(), 1, "{:?}", h.gpu.cancelled);
+    assert_eq!(h.gpu.cancelled[0].0.addr, addr);
+    assert_eq!(h.gpu.cancelled[0].1, Cancel::Va(PDB));
+    assert!(h.gpu.pending.is_empty());
+    assert_eq!(h.gpu.hmm.unwrap().state(&key), None);
+}
+
+/// A failed HMM page answered for one fault, its failure confirmed: the setup of the tests below.
+fn failed_hmm_page(addr: u64) -> (DeferredPages, PageKey) {
+    let mut hmm = DeferredPages::EMPTY;
+    let key = hmm_key(PDB, addr);
+    assert_eq!(hmm.on_fault(key, false), Serviced::Deferred);
+    assert_eq!(hmm.next_queued(), Some((key, false)));
+    hmm.resolved(key, false, false);
+    assert!(hmm.recheck(key, false));
+    (hmm, key)
+}
+
+/// #2975 review: a failure the driver has not confirmed under the locks it depends on (it dropped them after the
+/// failure) cancels nothing: the fault is replayed, the page wanted for confirmation; a mapping made meanwhile then
+/// gets the page resolved again, and the next pass maps it instead of cancelling it.
+#[test]
+fn an_unconfirmed_hmm_failure_cancels_no_fault() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![]);
+    let addr = 0x7f12_3456_7000;
+    let mut hmm = DeferredPages::EMPTY;
+    let key = hmm_key(PDB, addr);
+    assert_eq!(hmm.on_fault(key, false), Serviced::Deferred);
+    assert_eq!(hmm.next_queued(), Some((key, false)));
+    hmm.resolved(key, false, false);
+    // what the new failure asked for is taken; the fault below asks again
+    assert_eq!(hmm.next_denied(), Some((key, false)));
+    h.gpu.hmm = Some(hmm);
+    h.gpu.fault(pending(1, KNOWN, addr, READ), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(p.deferred);
+    assert!(h.gpu.cancelled.is_empty(), "{:?}", h.gpu.cancelled);
+    assert!(h.gpu.pushes.contains(&Push::Replay(Replay::Start)));
+    let mut hmm = h.gpu.hmm.take().unwrap();
+    assert_eq!(hmm.state(&key), Some(State::Failed));
+    assert_eq!(hmm.next_denied(), Some((key, false)));
+    // the process mapped the page: the confirmation finds it serviceable and HMM maps it
+    assert!(!hmm.recheck(key, true));
+    assert_eq!(hmm.next_queued(), Some((key, false)));
+    hmm.resolved(key, false, true);
+    h.gpu.hmm = Some(hmm);
+    let serviced = h.st.stats.serviced;
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(h.gpu.cancelled.is_empty(), "{:?}", h.gpu.cancelled);
+    assert!(h.st.stats.serviced > serviced, "answered Mapped");
+    assert_ne!(h.gpu.hmm.unwrap().state(&key), Some(State::Failed));
+}
+
+/// Two engines fault on one failed HMM page: a precise cancel names one engine, so the other's fault, refetched after
+/// it, must find the same answer and be cancelled in the same pass, not deferred and resolved again.
+#[test]
+fn every_engines_fault_on_a_failed_hmm_page_is_cancelled_in_one_pass() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![]);
+    let addr = 0x7f12_3456_7000;
+    let (hmm, key) = failed_hmm_page(addr);
+    h.gpu.hmm = Some(hmm);
+    h.gpu.fault(pending(1, KNOWN, addr, READ), 0);
+    h.gpu.fault(
+        Pending {
+            veid: 1,
+            ..pending(2, KNOWN, addr, READ)
+        },
+        0,
+    );
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    let ids: BTreeSet<u32> = h.gpu.cancelled.iter().map(|(p, _)| p.id).collect();
+    assert_eq!(ids, BTreeSet::from([1, 2]), "{:?}", h.gpu.cancelled);
+    assert!(h.gpu.cancelled.iter().all(|(_, c)| *c == Cancel::Va(PDB)));
+    assert!(h.gpu.pending.is_empty());
+    assert_eq!(
+        h.gpu.hmm.unwrap().state(&key),
+        None,
+        "released once the pass ended"
+    );
+}
+
+/// A precise cancel that fails leaves the failed answer, so the next attempt cancels the fault too.
+#[test]
+fn a_failed_hmm_page_keeps_its_answer_when_its_cancel_fails() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![]);
+    let addr = 0x7f12_3456_7000;
+    let (hmm, key) = failed_hmm_page(addr);
+    h.gpu.hmm = Some(hmm);
+    h.gpu.fault(pending(1, KNOWN, addr, READ), 0);
+    h.gpu.fail_cancel_va = true;
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    assert!(h.gpu.cancelled.is_empty());
+    assert_eq!(h.gpu.hmm.unwrap().state(&key), Some(State::Failed));
+}
+
+/// A write fault on a page HMM failed to resolve for a write (a read-only mapping) is cancelled with
+/// `UVM_FAULT_CANCEL_VA_MODE_WRITE_AND_ATOMIC`, so a read of the page on the same engine is not cancelled with it: the
+/// read stays pending, to be decided by HMM on its own.
+#[test]
+fn a_denied_hmm_write_cancels_only_writes_and_atomics() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![]);
+    let addr = 0x7f12_3456_7000;
+    let mut hmm = DeferredPages::EMPTY;
+    let key = hmm_key(PDB, addr);
+    assert_eq!(hmm.on_fault(key, true), Serviced::Deferred);
+    assert_eq!(hmm.next_queued(), Some((key, true)));
+    hmm.resolved(key, true, false);
+    assert!(hmm.recheck(key, false));
+    h.gpu.hmm = Some(hmm);
+    h.gpu.fault(pending(1, KNOWN, addr, WRITE), 0);
+    h.gpu.fault(pending(2, KNOWN, addr, READ), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert_eq!(h.gpu.cancelled.len(), 1, "{:?}", h.gpu.cancelled);
+    assert_eq!(h.gpu.cancelled[0].0.id, 1, "only the write is cancelled");
+    assert!(
+        h.gpu.pending.iter().any(|p| p.id == 2 && p.access == READ),
+        "the read stays pending: {:?}",
+        h.gpu.pending
+    );
+    let modes: Vec<CancelVaMode> = h
+        .gpu
+        .pushes
+        .iter()
+        .filter_map(|p| match *p {
+            Push::Va(_, _, _, mode) => Some(mode),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(modes, vec![CancelVaMode::WriteAndAtomic]);
+}
+
+/// One engine's precise cancel completes and the other's fails in the same pass: the failed answer stays after that
+/// pass, so the remaining fault is cancelled in a later one rather than deferred and resolved again.
+#[test]
+fn a_cancelled_failed_page_stays_failed_after_a_pass_that_ended_early() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![]);
+    let addr = 0x7f12_3456_7000;
+    let (hmm, key) = failed_hmm_page(addr);
+    h.gpu.hmm = Some(hmm);
+    h.gpu.fault(pending(1, KNOWN, addr, READ), 0);
+    h.gpu.fault(
+        Pending {
+            veid: 1,
+            ..pending(2, KNOWN, addr, READ)
+        },
+        0,
+    );
+    h.gpu.cancel_va_left = Some(1);
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    assert_eq!(h.gpu.cancelled.len(), 1, "{:?}", h.gpu.cancelled);
+    assert_eq!(h.gpu.hmm.unwrap().state(&key), Some(State::Failed));
+}
+
+/// A pass that stops at its batch limit keeps the failed answers whose cancel completed in it: another engine's fault
+/// on such a page may still be in the ring, and the next pass cancels it rather than having HMM resolve the page again.
+/// The first complete pass releases them.
+#[test]
+fn a_pass_at_its_batch_limit_keeps_the_failed_answers() {
+    pass_at_its_batch_limit(false);
+}
+
+/// The driver dropped the locks of the confirmation after that pass: the next one only defers the other engine's fault,
+/// is complete, and must not release the failed answer the fault waits for. Confirmed again, it is cancelled without
+/// another resolution.
+#[test]
+fn a_fault_deferred_after_the_batch_limit_keeps_the_failed_answer() {
+    pass_at_its_batch_limit(true);
+}
+
+fn pass_at_its_batch_limit(disarm: bool) {
+    // one failed page and one fault in each of 25 VA spaces: a batch each, 20 of them in the first pass
+    const TOTAL: u64 = 25;
+    let at = |i: u64| {
+        (
+            KNOWN + (i << 16),
+            PDB + (i << 16),
+            0x7f12_0000_0000 + (i << 12),
+        )
+    };
+    let table = (0..TOTAL).map(|i| entry(at(i).0, at(i).1)).collect();
+    let mut h = harness3(64, table, vec![]);
+    let mut hmm = DeferredPages::EMPTY;
+    for i in 0..TOTAL {
+        let (inst, pdb, addr) = at(i);
+        let key = hmm_key(pdb, addr);
+        assert_eq!(hmm.on_fault(key, false), Serviced::Deferred);
+        assert_eq!(hmm.next_queued(), Some((key, false)));
+        hmm.resolved(key, false, false);
+        assert!(hmm.recheck(key, false));
+        h.gpu.fault(pending(i as u32 + 1, inst, addr, READ), 0);
+    }
+    h.gpu.hmm = Some(hmm);
+    let failed = |h: &Harness| {
+        let hmm = h.gpu.hmm.unwrap();
+        (0..TOTAL)
+            .filter(|&i| hmm.state(&hmm_key(at(i).1, at(i).2)) == Some(State::Failed))
+            .count() as u64
+    };
+
+    let p1 = h.pass();
+    assert_eq!((p1.result, p1.batches, p1.limited), (Ok(()), 20, true));
+    assert!(!p1.complete());
+    assert_eq!(h.gpu.cancelled.len(), 20);
+    assert_eq!(failed(&h), TOTAL);
+
+    // the second engine's fault on a page the first pass cancelled a fault on
+    let first = h.gpu.cancelled[0].0;
+    let second = Pending {
+        id: 100,
+        veid: 1,
+        ..first
+    };
+    h.gpu.fault(second, 0);
+    if disarm {
+        h.gpu.hmm.as_mut().unwrap().disarm();
+        let p = h.pass();
+        assert!(p.complete() && p.deferred);
+        assert_eq!(h.gpu.cancelled.len(), 20, "cancelled while unconfirmed");
+        let hmm = h.gpu.hmm.as_mut().unwrap();
+        let key = hmm_key(at(u64::from(first.id) - 1).1, first.addr);
+        assert_eq!(hmm.state(&key), Some(State::Failed));
+        while let Some((key, _)) = hmm.next_denied() {
+            assert!(hmm.recheck(key, false));
+        }
+    }
+    let p2 = h.pass();
+    assert!(p2.complete() && !p2.deferred);
+    assert!(h.gpu.cancelled.iter().any(|(p, _)| p.id == 100));
+    assert!(h.gpu.pending.is_empty());
+    assert_eq!(failed(&h), 0, "released once a pass was complete");
+}
+
+/// Mode 3 services no prefetch fault: one that duplicates a deferred fault (it sorts after the read on its address)
+/// counts as invalid, as one offered alone, so enough of them filter prefetch faults.
+#[test]
+fn a_duplicate_prefetch_of_a_deferred_fault_counts_as_invalid() {
+    // a ring of 8 holds all four packets (one slot tells a full ring from an empty one); the filter's threshold is
+    // that of a batch of 4
+    let mut h = harness3(8, vec![entry(KNOWN, PDB)], vec![]);
+    h.st.max_batch_size = 4;
+    h.gpu.hmm = Some(DeferredPages::EMPTY);
+    let addr = 0x7f12_3456_7000;
+    // one prefetch of three instances, then the read on another uTLB: a prefetch fetched after the read would be
+    // merged into it (`fetch_fault_buffer_try_merge_entry`), the read is not merged into a less intrusive fault; it
+    // sorts first, so the prefetch is its duplicate. 3 * 3 > 2 * 4
+    for id in 1..4 {
+        h.gpu.fault(
+            Pending {
+                gpc: 1,
+                ..pending(id, KNOWN, addr, PREFETCH)
+            },
+            0,
+        );
+    }
+    h.gpu.fault(pending(4, KNOWN, addr, READ), 0);
+    assert_eq!(h.gpu.dropped, 0, "the read reaches the pass");
+    assert!(h.pass().result.is_ok());
+    assert!(h.gpu.hmm.unwrap().has_queued(), "the read was deferred");
+    assert_eq!(h.st.stats.prefetch_disables, 1);
+    assert!(!h.st.prefetch_enabled);
 }

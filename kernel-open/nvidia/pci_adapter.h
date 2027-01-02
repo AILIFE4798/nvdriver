@@ -189,6 +189,9 @@ int nv_rs_pci_store_u32_release_for_gen(struct nv_rs_pci *pci, u32 *dst,
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *pci, u64 offset, u64 *value);
 int nv_rs_pci_bar0_write64(struct nv_rs_pci *pci, u64 offset, u64 value);
 int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *pci, u64 offset, u32 count, bool *all_zero);
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p);
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p);
+int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count);
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);
 int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *pci, u64 offset, u64 phys_start,
                                    u64 step_bytes, u64 flags, u32 count);

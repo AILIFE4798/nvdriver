@@ -1834,6 +1834,84 @@ fn locate_expansion_roms(
     }
 }
 
+/// `NV_PBUS_SW_GLOBAL_EROT_GRANT` (`NV_PBUS_SW_SCRATCH(0)`, 580 `ad102/dev_bus_addendum.h`).
+pub const NV_PBUS_SW_GLOBAL_EROT_GRANT: u32 = 0x0000_1400;
+/// `NV_PBUS_SW_GLOBAL_EROT_GRANT_VALID` (bit 3): 0 means no eRoT EEPROM arbitrator is present.
+pub const EROT_GRANT_VALID: u32 = 1 << 3;
+/// `NV_PBUS_SW_GLOBAL_EROT_GRANT_REQUEST` (bit 4): set by the driver to request EEPROM access.
+pub const EROT_GRANT_REQUEST: u32 = 1 << 4;
+/// `NV_PBUS_SW_GLOBAL_EROT_GRANT_ALLOW` (bit 5): set by preOs/eRoT when EEPROM access is granted.
+pub const EROT_GRANT_ALLOW: u32 = 1 << 5;
+/// Stock `gpuTimeoutCondWait` default timeout (4 s) used by `kbifPreOsGlobalErotGrantRequest_AD102`.
+pub const EROT_GRANT_TIMEOUT_US: u64 = 4_000_000;
+
+/// Whether stock RM wires the eRoT grant request for this `PMC_BOOT_42` chip id (`g_kernel_bif_nvoc.c:996`):
+/// AD102 (`0x192`), AD103 (`0x193`), AD104 (`0x194`), AD106 (`0x196`) and AD107 (`0x197`). AD105 and other chips are not.
+pub const fn ad10x_erot_grant_wired(chip_id: u32) -> bool {
+    matches!(chip_id, 0x192 | 0x193 | 0x194 | 0x196 | 0x197)
+}
+
+/// Outcome of `kbifPreOsGlobalErotGrantRequest_AD102` (`NV_PBUS_SW_GLOBAL_EROT_GRANT`, `0x1400`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErotGrantOutcome {
+    /// `VALID == 0`: board has no eRoT EEPROM arbitrator; proceed directly.
+    NoErot,
+    /// `VALID == 1` and `ALLOW == 1` already set before requesting.
+    AlreadyAllowed,
+    /// `REQUEST` was written and `ALLOW` became set within the timeout.
+    Granted,
+}
+
+/// Failure of [`request_ad10x_erot_grant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErotGrantError {
+    /// BAR0 read returned PCIe bus-loss (`0xffff_ffff`) or PRI error (`0xbad0_0000..=0xbadf_ffff`).
+    PriFault(u32),
+    /// `ALLOW` did not become set before the timeout expired (carries the last register value).
+    Timeout(u32),
+}
+
+/// `kbifPreOsGlobalErotGrantRequest_AD102` (580 `kernel_bif_ad102.c`):
+/// asks preOs/eRoT to hand over EEPROM access before reading the PROM VBIOS window (`0x30_0000`).
+/// Wired in stock RM (`g_kernel_bif_nvoc.c`) only for AD102/AD103/AD104/AD106/AD107.
+pub fn request_ad10x_erot_grant(
+    mut rd: impl FnMut(u32) -> u32,
+    mut wr: impl FnMut(u32, u32),
+    poll: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+) -> core::result::Result<ErotGrantOutcome, ErotGrantError> {
+    let reg = rd(NV_PBUS_SW_GLOBAL_EROT_GRANT);
+    if super::bar0_poll::is_pri_fault_word(reg) {
+        return Err(ErotGrantError::PriFault(reg));
+    }
+    if reg & EROT_GRANT_VALID == 0 {
+        return Ok(ErotGrantOutcome::NoErot);
+    }
+    if reg & EROT_GRANT_ALLOW != 0 {
+        return Ok(ErotGrantOutcome::AlreadyAllowed);
+    }
+    wr(NV_PBUS_SW_GLOBAL_EROT_GRANT, reg | EROT_GRANT_REQUEST);
+    let mut last = reg | EROT_GRANT_REQUEST;
+    let mut fault = None;
+    let mut cond = || {
+        let v = rd(NV_PBUS_SW_GLOBAL_EROT_GRANT);
+        last = v;
+        if super::bar0_poll::is_pri_fault_word(v) {
+            fault = Some(v);
+            return true;
+        }
+        v & EROT_GRANT_ALLOW != 0
+    };
+    let ok = poll(&mut cond);
+    if let Some(bad) = fault {
+        return Err(ErotGrantError::PriFault(bad));
+    }
+    if ok {
+        Ok(ErotGrantOutcome::Granted)
+    } else {
+        Err(ErotGrantError::Timeout(last))
+    }
+}
+
 /// `kgspExtractVbiosFromRom_TU102` up to the copy: the PCI ROM signature at 0, else at the offset the IFR header
 /// names (`s_romImgFindPciHeader_TU102`, the same decode as `_nv059939rm`), then the image chain's length, refused
 /// above [`VBIOS_MAX_BYTES`]. `rd32` reads the word at a 4-byte-aligned PROM offset below [`VBIOS_MAX_BYTES`].
@@ -7417,6 +7495,107 @@ mod tests {
         assert!(is_gsp_media_class(0xc4d1)); // Ampere NVJPG
         assert!(is_gsp_media_class(0xc6fa)); // Ampere OFA
         assert!(!is_gsp_media_class(0xc7c0)); // Compute, not media
+    }
+
+    #[test]
+    fn ad10x_erot_grant_protocol_matches_stock_ad102_hal() {
+        // 1. VALID == 0 -> NoErot, no write performed.
+        let mut writes = Vec::new();
+        let res = request_ad10x_erot_grant(
+            |off| {
+                assert_eq!(off, NV_PBUS_SW_GLOBAL_EROT_GRANT);
+                0x0000_0004
+            },
+            |off, v| writes.push((off, v)),
+            |_| panic!("poll must not run when VALID == 0"),
+        );
+        assert_eq!(res, Ok(ErotGrantOutcome::NoErot));
+        assert!(writes.is_empty());
+
+        // 2. VALID == 1 and ALLOW == 1 -> AlreadyAllowed, no write performed.
+        let mut writes = Vec::new();
+        let res = request_ad10x_erot_grant(
+            |_| 0x0000_003c,
+            |off, v| writes.push((off, v)),
+            |_| panic!("poll must not run when ALLOW == 1"),
+        );
+        assert_eq!(res, Ok(ErotGrantOutcome::AlreadyAllowed));
+        assert!(writes.is_empty());
+
+        // 3. L4 (#3765): starts at 0x0c (VALID, no REQUEST, no ALLOW), writes 0x1c,
+        // polls until preOs sets ALLOW (0x3c).
+        let mut writes = Vec::new();
+        let mut seq = [0x0cu32, 0x1cu32, 0x1cu32, 0x3cu32].into_iter();
+        let res = request_ad10x_erot_grant(
+            |off| {
+                assert_eq!(off, NV_PBUS_SW_GLOBAL_EROT_GRANT);
+                seq.next().unwrap()
+            },
+            |off, v| writes.push((off, v)),
+            |cond| {
+                while !cond() {}
+                true
+            },
+        );
+        assert_eq!(res, Ok(ErotGrantOutcome::Granted));
+        assert_eq!(writes, vec![(NV_PBUS_SW_GLOBAL_EROT_GRANT, 0x1c)]);
+
+        // 4. Timeout waiting for ALLOW -> Timeout(last_value).
+        let mut writes = Vec::new();
+        let mut reads = 0u32;
+        let res = request_ad10x_erot_grant(
+            |_| {
+                let v = if reads == 0 { 0x0c } else { 0x1c };
+                reads += 1;
+                v
+            },
+            |off, v| writes.push((off, v)),
+            |cond| {
+                let _ = cond();
+                false
+            },
+        );
+        assert_eq!(res, Err(ErotGrantError::Timeout(0x1c)));
+        assert_eq!(writes, vec![(NV_PBUS_SW_GLOBAL_EROT_GRANT, 0x1c)]);
+
+        // 5. Initial bus loss (0xffff_ffff) or PRI error (0xbadf_0001) fails closed.
+        for bad in [u32::MAX, 0xbadf_0001] {
+            let mut writes = Vec::new();
+            let res = request_ad10x_erot_grant(
+                |_| bad,
+                |off, v| writes.push((off, v)),
+                |_| panic!("poll must not run on initial PRI fault"),
+            );
+            assert_eq!(res, Err(ErotGrantError::PriFault(bad)));
+            assert!(writes.is_empty());
+        }
+
+        // 6. Bus loss during poll fails closed (must not interpret 0xffff_ffff as ALLOW=1).
+        let mut first = true;
+        let res = request_ad10x_erot_grant(
+            |_| {
+                if first {
+                    first = false;
+                    0x0c
+                } else {
+                    u32::MAX
+                }
+            },
+            |_, _| {},
+            |cond| cond(),
+        );
+        assert_eq!(res, Err(ErotGrantError::PriFault(u32::MAX)));
+    }
+
+    #[test]
+    fn ad10x_erot_grant_wired_chips_are_the_stock_ad102_set() {
+        for chip_id in [0x192, 0x193, 0x194, 0x196, 0x197] {
+            assert!(ad10x_erot_grant_wired(chip_id), "{chip_id:#x}");
+        }
+        // AD105 and the other chips are not wired in stock `g_kernel_bif_nvoc.c:996`.
+        for chip_id in [0x195, 0x198, 0x172, 0x177, 0x1a0] {
+            assert!(!ad10x_erot_grant_wired(chip_id), "{chip_id:#x}");
+        }
     }
 
     #[test]

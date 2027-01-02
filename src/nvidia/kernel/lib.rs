@@ -23,6 +23,9 @@ mod gp104_bar1_dynamic;
 mod gp104_pmu_i2c;
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
+mod gp104_video;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
 mod gp104_video_fw;
 #[allow(dead_code)]
 mod dma;

@@ -8,12 +8,11 @@
 //! A fuse variable without an input in [`Inputs`] is refused. The default of the VBIOS is accepted as an
 //! explicit choice ([`FuseInput::Default`]): stock uses it where the fuse reads zero.
 
-use super::gp100_perf_tables::{
-    Equation, Variable, Vfe, EQU_QUADRATIC_FXP, MAX_VARIABLES, VAR_SENSED_FUSE,
-};
+use super::gp100_perf_tables::{Vfe, MAX_VARIABLES};
 use super::gp100_voltage::VoltageTables;
 pub use super::vfe_eval::Refusal;
-use super::vfe_eval::{self, Point, Rows, NO_EQUATION};
+use super::vfe_eval::{self, Point, Rows};
+use super::vfe_table::{Equation, Variable, EQU_QUADRATIC_FXP, NO_EQUATION, VAR_SENSED_FUSE};
 
 /// The value of one `VAR_SENSED_FUSE` variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,16 +151,14 @@ mod tests {
     extern crate std;
 
     use super::super::gp100_perf_tables::Thermal;
-    use super::super::gp100_perf_tables::{
-        EQU_COMPARE, EQU_MINMAX, EQU_QUADRATIC, VAR_PRODUCT, VAR_SENSED_TEMP, VAR_VOLTAGE,
-    };
     use super::super::gp100_vbios_tables::fixture::{table, Image};
     use super::super::gp100_vbios_tables::Gp100Rom;
     use super::super::gp100_voltage as volt;
+    use super::super::vfe_table::{
+        EQUATION_BYTES, EQU_COMPARE, EQU_MINMAX, EQU_QUADRATIC, VARIABLE_BYTES, VAR_PRODUCT,
+        VAR_SENSED_TEMP, VAR_VOLTAGE,
+    };
     use super::*;
-
-    const VARIABLE_BYTES: usize = 0x19;
-    const EQUATION_BYTES: usize = 0x18;
 
     fn variable(
         kind: u8,
@@ -491,6 +488,11 @@ mod tests {
         let mut image = fixture_image();
         let at = equation_at(&image, 2);
         image.rom[at..at + 2].copy_from_slice(&[EQU_QUADRATIC_FXP, 1]);
+        // The start program takes the range of the fuse in whole numbers.
+        let range = variable_at(&image, 1) + 1;
+        for (i, end) in [0.0, 4095.0f32].iter().enumerate() {
+            image.rom[range + 4 * i..range + 4 * i + 4].copy_from_slice(&end.to_le_bytes());
+        }
         for (i, word) in [10_000_000, 12_000_000, 19_000_000, -4300i32, 0]
             .iter()
             .enumerate()

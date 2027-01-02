@@ -19,7 +19,7 @@ fn every_path_keeps_the_order_and_the_rules() {
 fn the_paths_make_no_cycle() {
     let mut e = [[false; NUM_RANKS]; NUM_RANKS];
     edges(&mut e);
-    assert_eq!(NUM_RANKS, 13);
+    assert_eq!(NUM_RANKS, 14);
     // an edge always goes up in rank, so a cycle is impossible; check it outright, and that no lock is taken under
     // itself (a second block mutex under one, a recursive rwsem)
     for (a, row) in e.iter().enumerate() {
@@ -43,12 +43,20 @@ fn the_paths_make_no_cycle() {
     assert!(e[Lock::Producer.rank() as usize][Lock::VramPool.rank() as usize]);
     assert!(e[Lock::FaultService.rank() as usize][Lock::ManagedRead.rank() as usize]);
     assert!(e[Lock::FaultService.rank() as usize][Lock::FaultIntr.rank() as usize]);
+    // #2071 step 2c: the pass answers pageable faults under the fault service mutex and the deferred-pages mutex only
+    assert!(e[Lock::FaultService.rank() as usize][Lock::HmmDeferred.rank() as usize]);
+    assert!(e[Lock::Uvm.rank() as usize][Lock::HmmDeferred.rank() as usize]);
     for (b, &on) in e[Lock::Pt.rank() as usize].iter().enumerate() {
         if on {
             assert_eq!(b, Lock::CpuDma.rank() as usize);
         }
     }
-    for leaf in [Lock::VramPool, Lock::NrWork, Lock::FaultIntr] {
+    for leaf in [
+        Lock::VramPool,
+        Lock::NrWork,
+        Lock::FaultIntr,
+        Lock::HmmDeferred,
+    ] {
         assert!(
             e[leaf.rank() as usize].iter().all(|&on| !on),
             "{leaf:?} must be a strict leaf lock (zero nested locks)"
@@ -61,7 +69,10 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
     for p in PATHS.iter().filter(|p| p.servicer) {
         for s in p.steps {
             match *s {
-                Step::Take(l) | Step::TryTake(l) | Step::TryTakeContended(l) => assert!(
+                Step::Take(l)
+                | Step::TryTake(l)
+                | Step::TryTakeContended(l)
+                | Step::TryTakeBelow(l) => assert!(
                     matches!(
                         l,
                         Lock::FaultService
@@ -74,6 +85,7 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
                             | Lock::VramPool
                             | Lock::NrWork
                             | Lock::FaultIntr
+                            | Lock::HmmDeferred
                     ),
                     "{}: {l:?}",
                     p.name
@@ -108,6 +120,38 @@ fn the_checker_catches_each_violation() {
     assert_eq!(
         bad(&[Take(Block), Take(Block)], false),
         Some(Violation::OutOfOrder { at: 1 })
+    );
+    // Only a try may go against the order, never under a leaf or for a lock that is held, and a wait under the lock it
+    // got is checked as ever.
+    assert_eq!(
+        bad(
+            &[
+                Take(MmapLock),
+                TryTakeBelow(RmapiNode),
+                Drop(RmapiNode),
+                Drop(MmapLock)
+            ],
+            false
+        ),
+        None
+    );
+    for steps in [
+        &[Take(MmapLock), Take(RmapiNode)],
+        &[Take(MmapLock), TryTake(RmapiNode)],
+        &[Take(HmmDeferred), TryTakeBelow(RmapiNode)],
+        &[Take(RmapiNode), TryTakeBelow(RmapiNode)],
+        &[Take(ManagedRead), TryTakeBelow(ManagedWrite)],
+        &[Take(ManagedWrite), TryTakeBelow(ManagedRead)],
+    ] {
+        assert_eq!(
+            bad(steps, false),
+            Some(Violation::OutOfOrder { at: 1 }),
+            "{steps:?}"
+        );
+    }
+    assert_eq!(
+        bad(&[Take(FaultService), TryTakeBelow(Uvm)], true),
+        Some(Violation::ServicerTakes { at: 1 })
     );
     assert_eq!(
         bad(&[Take(ManagedWrite), Rpc, Drop(ManagedWrite)], false),

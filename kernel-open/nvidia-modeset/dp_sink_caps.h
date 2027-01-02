@@ -74,6 +74,19 @@ struct nv_rs_kms_dp_sink {
 	uint32_t unplug_seq;
 };
 
+/* Last logged DPCD capability snapshot per display (protected by nv_rs_dp_sink_lock). */
+struct nv_rs_kms_dp_caps_log {
+	uint8_t valid;
+	uint8_t aux_rd;
+	uint8_t base_bw;
+	uint8_t base_lanes;
+	uint8_t ext_bw;
+	uint8_t ext_lanes;
+	uint8_t flags; /* bit0=ext_block, bit1=base_ok, bit2=ext_ok, bit3=live */
+	uint32_t bw;
+	uint32_t lanes;
+};
+
 static inline bool kms_dp_ext_block_present(uint8_t aux_rd)
 {
 	return (aux_rd & 0x80U) != 0U;

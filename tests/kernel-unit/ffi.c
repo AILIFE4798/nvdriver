@@ -574,6 +574,17 @@ void nv_rs_uvm_r620_fault_unlock(void)
     if (pthread_mutex_unlock(&uvm_r620_fault_lock))
         abort();
 }
+static pthread_mutex_t uvm_hmm_deferred_lock = PTHREAD_MUTEX_INITIALIZER;
+void nv_rs_uvm_hmm_deferred_lock(void)
+{
+    if (pthread_mutex_lock(&uvm_hmm_deferred_lock))
+        abort();
+}
+void nv_rs_uvm_hmm_deferred_unlock(void)
+{
+    if (pthread_mutex_unlock(&uvm_hmm_deferred_lock))
+        abort();
+}
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */
@@ -2404,6 +2415,51 @@ void nv_rs_pci_mmu_invalidate_lock(void *pci)
 void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 {
     (void)pci;
+}
+/* The PRAMIN window lock (pci_adapter.c): single-threaded host fixture checks lock balance & owner. */
+static unsigned int fixture_pramin_lock_depth;
+static void *fixture_pramin_lock_pci;
+void nv_rs_pci_pramin_lock(void *pci)
+{
+    if (!pci)
+        return;
+    if (fixture_pramin_lock_depth++)
+        abort();
+    fixture_pramin_lock_pci = pci;
+}
+void nv_rs_pci_pramin_unlock(void *pci)
+{
+    if (!pci)
+        return;
+    if (!fixture_pramin_lock_depth-- || fixture_pramin_lock_pci != pci)
+        abort();
+    fixture_pramin_lock_pci = NULL;
+}
+int nv_rs_pci_pramin_zero(void *pci, u32 selector, u32 window, u32 offset, u32 count)
+{
+    if (!pci || (selector & 3u) || (offset & 3u) ||
+        (count > 0 && offset < (u64)selector + 4u && (u64)offset + (u64)count * 4u > selector))
+        return -EINVAL;
+    if (!fixture_pramin_lock_depth || fixture_pramin_lock_pci != pci)
+        abort();
+    if (gsp_regs_refuse(pci) || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_pramin_zero\n", stderr);
+        abort();
+    }
+    if (gsp_regs_removed(pci))
+        return -ENODEV;
+    if ((u64)selector + 4u > 0x10000000ull || (u64)offset + (u64)count * 4u > 0x10000000ull)
+        return -ERANGE;
+    if (*gsp_reg(selector) != window) {
+        *gsp_reg(selector) = window;
+        log_access('w', selector, window);
+    }
+    u64 end = (u64)offset + (u64)count * 4u;
+    for (unsigned i = 0; i < gsp_reg_count; i++) {
+        if (gsp_reg_offsets[i] >= offset && gsp_reg_offsets[i] < end)
+            gsp_reg_values[i] = 0;
+    }
+    return 0;
 }
 int nv_rs_pci_check_bar0_write32(void *pci, u64 offset)
 {

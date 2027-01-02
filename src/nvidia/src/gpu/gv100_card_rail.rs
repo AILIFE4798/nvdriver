@@ -10,11 +10,11 @@
 //! value for each card. Anything that the evaluator refuses gives `None`.
 
 use super::{parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
-use crate::gpu::gp100_perf_tables::{Equation, Variable};
 use crate::gpu::gv100_p0_boost::{AUTO_OPEN_LOOP_MAX_GPC_NDIV, TEMP_HOT_ENTER_C};
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV};
 use crate::gpu::vfe_eval::{self, Point, Refusal, Rows};
+use crate::gpu::vfe_table::{Equation, Variable};
 use crate::le::idx::u32 as word;
 
 /// Added to the curve: stock lowers the clock in hardware when the rail droops, and a fixed clock can't.

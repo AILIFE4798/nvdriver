@@ -44,6 +44,9 @@ mod rmapi_node {
 fn nv_rs_pci_gpu_id(_: u32) -> u32 {
     0
 }
+unsafe fn nv_rs_v100_disable_dbi<T>(_: T) -> bool {
+    false
+}
 fn nv_rs_os_busy_us(_: u32) {}
 fn nv_rs_rmapi_node_trylock() -> i32 {
     panic!("no scheduler hold to release")

@@ -10,9 +10,9 @@
 extern crate std;
 
 use super::{
-    gp100_perf_tables::{self as perf, Vfe},
+    gp100_perf_tables::Vfe,
     gp100_vbios_tables::{Gp100Rom, Gp100Tables},
-    gp100_vfe as vfe, gp100_voltage as volt,
+    gp100_vfe as vfe, gp100_voltage as volt, vfe_table,
 };
 use std::{format, string::String, vec::Vec};
 
@@ -34,7 +34,7 @@ fn f32_at(bytes: &[u8], at: usize) -> f64 {
     f64::from(f32::from_bits(word(bytes, at)))
 }
 
-fn kind(e: &perf::Equation) -> &'static str {
+fn kind(e: &vfe_table::Equation) -> &'static str {
     match e[0] {
         1 => "quad",
         2 => "minmax",
@@ -122,7 +122,7 @@ fn variables(vfe: &Vfe<'_>) -> String {
             f32_at(v, 5),
             word(v, 9)
         );
-        if v[0] == perf::VAR_SENSED_FUSE {
+        if v[0] == vfe_table::VAR_SENSED_FUSE {
             let field = vfe.field(v[9]).unwrap();
             out += &format!(
                 " field reg{} bits {}..{} at {:#x} default {} scale {}/4096 offset {}",

@@ -69,11 +69,16 @@ struct nv_rs_hmm_notifier {
  * hmm_invalidate (uvm_hmm.c:416-517): soft-dirty and release events need nothing (a full-range MMU_NOTIFY_UNMAP
  * follows the release in exit_mmap); a non-blockable range (only the OOM reaper) is refused; otherwise the sequence is
  * advanced under the mutex the mapping side holds, so a pending nv_rs_hmm_range_fault result is retried, and the GPU's
- * PTEs in the range are cleared and its TLB invalidated (nv_rs_uvm_hmm_invalidate, uvm_node.c).
+ * PTEs in the range are cleared and its TLB invalidated (nv_rs_uvm_hmm_invalidate, uvm_node.c). MMU_NOTIFY_UNMAP, a
+ * munmap or mremap (a MAP_FIXED mapping unmaps what it replaces first), also tells the deferred faults that the
+ * mapping they were looked at under is gone (nv_rs_uvm_hmm_vma_unmapped); reclaim, migration and copy-on-write come as
+ * other events and leave it.
  */
 static bool nv_rs_hmm_invalidate(struct mmu_interval_notifier *mni, const struct mmu_notifier_range *range,
                                  unsigned long cur_seq)
 {
+    u64 cookie = container_of(mni, struct nv_rs_hmm_notifier, mni)->cookie;
+
     if (range->event == MMU_NOTIFY_SOFT_DIRTY || range->event == MMU_NOTIFY_RELEASE)
         return true;
     /* The driver's own migrations do not invalidate its mappings (stock hmm_invalidate, uvm_hmm.c:447-449, 615.71.09):
@@ -93,9 +98,11 @@ static bool nv_rs_hmm_invalidate(struct mmu_interval_notifier *mni, const struct
         return false;
     mutex_lock(&nv_rs_hmm_mutex);
     mmu_interval_set_seq(mni, cur_seq);
+    if (range->event == MMU_NOTIFY_UNMAP)
+        nv_rs_uvm_hmm_vma_unmapped(cookie, range->start, range->end);
     /* the GPU stops mapping the range before the callback returns (H3c), except a GPU that stopped confirming TLB
      * invalidates during its end, whose pages in the range stay held (stock divergence SD-269) */
-    nv_rs_uvm_hmm_invalidate(container_of(mni, struct nv_rs_hmm_notifier, mni)->cookie, range->start, range->end);
+    nv_rs_uvm_hmm_invalidate(cookie, range->start, range->end);
     mutex_unlock(&nv_rs_hmm_mutex);
     return true;
 }

@@ -219,6 +219,11 @@ fn provenance_voltage_at_halt_detected_after_publication() {
         let mut run = started(io, PROVENANCE_CONFIRMED_UV);
         seconds(io, &mut run, 1);
         assert!(run.p0_state.pmu_volt_loaded);
+        for non_halt in [0u32, u32::MAX, 0xbad0_0010, 0xbadf_5050, 0xbadf_ffff] {
+            assert!(!pmu_handle_halted_cpuctl(io, 0, non_halt));
+            assert!(!io.state.transport.borrow().is_falcon_halted());
+            assert_eq!(PROVENANCE_VOLTAGE_INVALIDATED.take(), None);
+        }
         io.halt_on_fan_status = true;
         for _ in 0..8 {
             let before_detection = provenance_capture_tick(io, &mut run);

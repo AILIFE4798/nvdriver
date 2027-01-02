@@ -199,6 +199,28 @@ fn boot_voltage_is_the_one_of_the_start_program() {
 }
 
 #[test]
+fn a_variable_range_outside_i32_is_no_whole_number_range() {
+    let limit = 2_147_483_648.0_f32;
+    for (range, good) in [
+        ([-limit, 2_147_483_520.0], true),
+        ([0.0, limit], false),
+        ([(-limit).next_down(), 0.0], false),
+        ([-limit * 2.0, 0.0], false),
+        ([f32::NEG_INFINITY, 0.0], false),
+        ([0.0, f32::INFINITY], false),
+    ] {
+        let mut table = table();
+        table.variables[0] = fuse(range, false, [0, 1, 0]);
+        table.equations[0] = equation(EQU_QUADRATIC_FXP, 0, END, [0.0; 2]);
+        let refused = |equation| (!good).then_some(Refusal::Range(equation));
+        let used = fuse_in_range(&table.variables[0], 0);
+        assert_eq!(used.err(), refused(END), "{range:?}");
+        let boot = boot_uv(&table, 0, |_, _| Ok(0));
+        assert_eq!(boot.err(), refused(0), "{range:?}");
+    }
+}
+
+#[test]
 fn a_fuse_has_a_sign_a_scale_and_an_offset() {
     let signed = fuse(ANY, true, [-100, 6000, -40]);
     let plain = fuse(ANY, false, [1716, 2048, 7]);

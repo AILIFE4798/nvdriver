@@ -1174,6 +1174,7 @@ struct nv_rs_kms_device {
 	/* Per-display sink caps. Refreshed on probe and hotplug; atomic_check
 	 * and link training read this and do not issue AUX. */
 	struct nv_rs_kms_dp_sink dp_sink[32];
+	struct nv_rs_kms_dp_caps_log dp_caps_log[32];
 	struct nv_rs_kms_hdmi_sink hdmi_sink[32];
 	/* Observation generation from the connection sample. A later sample
 	 * bumps this under conn_probe_lock; a store with an older gen is dropped.
@@ -7612,36 +7613,6 @@ static void kms_dp_log_connect_state(struct nv_rs_kms_device *dev, u32 dpy_id,
 		(mask & dpy_id) ? 1U : 0U, retry_ms);
 }
 
-/* Same display and same bytes inside one second: keep the first line. */
-static void kms_dp_log_caps(u32 dpy_id, u8 aux_rd, bool ext_block,
-			    u8 base_bw, u8 base_lanes, bool base_ok,
-			    u8 ext_bw, u8 ext_lanes, bool ext_ok,
-			    u32 bw, u32 lanes, bool live)
-{
-	static u32 last_dpy, last_sig;
-	static u64 last_ns;
-	u32 sig;
-	u64 now = ktime_get_boottime_ns();
-
-	sig = (u32)aux_rd |
-	      ((u32)base_bw << 8) | ((u32)base_lanes << 16) |
-	      ((u32)ext_bw << 20) | ((u32)ext_lanes << 28) |
-	      (base_ok ? 0x2U : 0U) | (ext_ok ? 0x4U : 0U) |
-	      (ext_block ? 0x8U : 0U) | (live ? 0x10U : 0U) |
-	      (bw << 1);
-	if (last_dpy == dpy_id && last_sig == sig && last_ns != 0ULL &&
-	    now - last_ns < 1000000000ULL)
-		return;
-	last_dpy = dpy_id;
-	last_sig = sig;
-	last_ns = now ? now : 1ULL;
-	pr_info("nvidia_rs_modeset: dpy 0x%x DPCD caps: 0x000e=0x%02x ext_block=%s base 0x%02x/0x%02x%s ext 0x%02x/0x%02x%s -> bw 0x%02x lanes %u %s\n",
-		dpy_id, aux_rd, ext_block ? "read" : "skipped",
-		base_bw, base_lanes, base_ok ? "" : (ext_block ? " (skipped)" : " (read failed)"),
-		ext_bw, ext_lanes, ext_ok ? "" : (ext_block ? " (read failed)" : " (skipped)"),
-		bw, lanes, live ? "live" : "fake");
-}
-
 static int kms_dp_sink_index(u32 dpy_id)
 {
 	u32 bit;
@@ -7653,6 +7624,57 @@ static int kms_dp_sink_index(u32 dpy_id)
 			return (int)bit;
 	}
 	return -1;
+}
+
+/* Log DPCD caps per (device, display) only on first read or when any reported
+ * field changes (serialized under nv_rs_dp_sink_lock with sink publication). */
+static void kms_dp_log_caps(struct nv_rs_kms_device *dev, u32 dpy_id,
+			    u8 aux_rd, bool ext_block,
+			    u8 base_bw, u8 base_lanes, bool base_ok,
+			    u8 ext_bw, u8 ext_lanes, bool ext_ok,
+			    u32 bw, u32 lanes, bool live)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+	struct nv_rs_kms_dp_caps_log cur = {
+		.valid = 1U,
+		.aux_rd = aux_rd,
+		.base_bw = base_bw,
+		.base_lanes = base_lanes,
+		.ext_bw = ext_bw,
+		.ext_lanes = ext_lanes,
+		.flags = (ext_block ? 0x1U : 0U) |
+			 (base_ok ? 0x2U : 0U) |
+			 (ext_ok ? 0x4U : 0U) |
+			 (live ? 0x8U : 0U),
+		.bw = bw,
+		.lanes = lanes,
+	};
+
+	if (dev && idx >= 0) {
+		struct nv_rs_kms_dp_caps_log *prev = &dev->dp_caps_log[idx];
+		bool same;
+
+		mutex_lock(&nv_rs_dp_sink_lock);
+		same = prev->valid &&
+		       prev->aux_rd == cur.aux_rd &&
+		       prev->base_bw == cur.base_bw &&
+		       prev->base_lanes == cur.base_lanes &&
+		       prev->ext_bw == cur.ext_bw &&
+		       prev->ext_lanes == cur.ext_lanes &&
+		       prev->flags == cur.flags &&
+		       prev->lanes == cur.lanes &&
+		       prev->bw == cur.bw;
+		if (!same)
+			*prev = cur;
+		mutex_unlock(&nv_rs_dp_sink_lock);
+		if (same)
+			return;
+	}
+	pr_info("nvidia_rs_modeset: dpy 0x%x DPCD caps: 0x000e=0x%02x ext_block=%s base 0x%02x/0x%02x%s ext 0x%02x/0x%02x%s -> bw 0x%02x lanes %u %s\n",
+		dpy_id, aux_rd, ext_block ? "read" : "skipped",
+		base_bw, base_lanes, base_ok ? "" : (ext_block ? " (skipped)" : " (read failed)"),
+		ext_bw, ext_lanes, ext_ok ? "" : (ext_block ? " (read failed)" : " (skipped)"),
+		bw, lanes, live ? "live" : "fake");
 }
 
 static void kms_dp_sink_make_fake(struct nv_rs_kms_dp_sink *slot)
@@ -7739,9 +7761,11 @@ static bool kms_dp_sink_store_checked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return false;
 	}
 	dev->dp_sink[idx] = *slot;
-	/* Clear dp_link_down_mask on disconnect ONLY when this observation is current. */
-	if (!slot->connected)
+	/* Clear dp_link_down_mask and dp_caps_log on disconnect ONLY when this observation is current. */
+	if (!slot->connected) {
 		dev->dp_link_down_mask &= ~dpy_id;
+		dev->dp_caps_log[idx].valid = 0U;
+	}
 	mutex_unlock(&nv_rs_dp_sink_lock);
 	mutex_unlock(&dev->conn_probe_lock);
 	return true;
@@ -10175,18 +10199,19 @@ static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev,
  * LTTPR read leaves the DPCD count at 0. A failed DFP_GET_INFO leaves the RM count
  * unknown, so training will not set TRAIN_PHY_REPEATER. A store whose generation
  * is older than the latest connection observation is dropped.
- * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
- * dpcdOffline, and notifyHPD(false) reads REV before faking. */
+ * stock divergence SD-22: notifyHPD(true) now retries primary DPCD reads up to
+ * 3 times (4 total attempts, matching stock dp_configcaps.cpp faultyRetries=3),
+ * while notifyHPD(false) still stores fake DPCD without probing REV. */
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					    bool connected, u32 gen)
 {
 	struct nv_rs_kms_dp_sink slot, prev;
 	bool keep_asleep = false;
 	int idx = kms_dp_sink_index(dpy_id);
-	u32 unplug_seq;
+	u32 unplug_seq, attempt;
 	u8 aux_rd = 0U, block[16];
 	u8 lttpr[3];
-	bool base_ok = false, ext_ok = false, block_ok = false, ext_block = false;
+	bool aux_rd_ok = false, base_ok = false, ext_ok = false, block_ok = false, ext_block = false;
 	u32 bw, lanes;
 
 	kms_dp_sink_make_fake(&slot);
@@ -10197,37 +10222,39 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 	unplug_seq = (u32)atomic_read(&dev->dp_unplug_seq[idx]);
 	slot.connected = 1U;
 
-	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
-				     &aux_rd, 1U, false)) {
+	/* Stock DPCDHALImpl::notifyHPD(true) (580/620 dp_configcaps.cpp): initial
+	 * parseAndReadCaps() plus up to 3 retries while dpcdOffline so eDP/LG panels
+	 * whose AUX link settles slowly after HPD are not demoted to fake DPCD. */
+	for (attempt = 0U; attempt < 4U; attempt++) {
+		aux_rd = 0U;
+		ext_block = false;
+		base_ok = false;
+		ext_ok = false;
+		block_ok = false;
+		memset(block, 0, sizeof(block));
+		aux_rd_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
+						    &aux_rd, 1U, false);
+		if (aux_rd_ok) {
+			ext_block = kms_dp_ext_block_present(aux_rd);
+			block_ok = kms_dp_aux_transfer_gsp(dev, dpy_id,
+							   ext_block ? NV_DPCD14_EXTENDED_REV : NV_DPCD_REV,
+							   block, sizeof(block), false);
+			if (block_ok)
+				break;
+		}
 		if (kms_dp_keep_live_caps_while_asleep(dev, dpy_id, gen))
 			return;
-		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
+	}
+	if (!aux_rd_ok) {
+		kms_dp_log_caps(dev, dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
 	slot.aux_rd = aux_rd;
-	ext_block = kms_dp_ext_block_present(aux_rd);
-	memset(block, 0, sizeof(block));
-	block_ok = kms_dp_aux_transfer_gsp(dev, dpy_id,
-					   ext_block ? NV_DPCD14_EXTENDED_REV : NV_DPCD_REV,
-					   block, sizeof(block), false);
-	if (block_ok && ext_block) {
-		slot.ext_bw = block[1];
-		slot.ext_lanes = block[2];
-		slot.ext_ok = 1U;
-		ext_ok = true;
-	} else if (block_ok) {
-		slot.base_bw = block[1];
-		slot.base_lanes = block[2];
-		slot.base_ok = 1U;
-		base_ok = true;
-	}
 	slot.ext_block = ext_block ? 1U : 0U;
 	if (!block_ok) {
-		if (kms_dp_keep_live_caps_while_asleep(dev, dpy_id, gen))
-			return;
-		kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
+		kms_dp_log_caps(dev, dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
 				base_ok, slot.ext_bw, slot.ext_lanes, ext_ok,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
 		kms_dp_sink_make_fake(&slot);
@@ -10236,6 +10263,17 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		slot.ext_block = ext_block ? 1U : 0U;
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
+	}
+	if (ext_block) {
+		slot.ext_bw = block[1];
+		slot.ext_lanes = block[2];
+		slot.ext_ok = 1U;
+		ext_ok = true;
+	} else {
+		slot.base_bw = block[1];
+		slot.base_lanes = block[2];
+		slot.base_ok = 1U;
+		base_ok = true;
 	}
 
 	memcpy(slot.cap_block, block, sizeof(slot.cap_block));
@@ -10332,7 +10370,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 				slot.phy_rm_ok = 1U;
 			}
 		}
-		kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
+		kms_dp_log_caps(dev, dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
 				base_ok, slot.ext_bw, slot.ext_lanes, ext_ok, bw, lanes, true);
 		/* Recheck dp_unplug_seq at publication so an unplug IRQ arriving mid-refresh
 		 * invalidates any fields preserved from the previous sleeping sink. */
@@ -16328,11 +16366,12 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		smp_mb__after_atomic();
 		/* On physical displays, real HW vblank IRQs wake vblank_work via kms_vblank_irq_trampoline;
 		 * re-check hw_vblank_seq after publishing the waiter so an IRQ racing between arm_seq
-		 * and vblank_waiters_count still delivers promptly. */
+		 * and vblank_waiters_count still delivers promptly. As in the IRQ path, bring
+		 * forward any watchdog still pending after the last semaphore control was freed. */
 		if (kms_dev->has_physical_connectors) {
 			if ((u64)atomic64_read(&hs->hw_vblank_seq) > waiter->arm_seq &&
 			    nv_rs_kms_wq)
-				queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
+				mod_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
 		} else if (nv_rs_kms_wq) {
 			kms_start_vblank_locked(hs);
 		}

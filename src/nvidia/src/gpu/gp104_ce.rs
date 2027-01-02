@@ -7,7 +7,10 @@
 //! `[A]` Derived from `nv-kernel.o_binary` (`580.178.04`, GP104 HAL `0x1f`):
 //! - `_nv018987rm` (`+0x318`): `NV_PCE` register aperture `0x10_4000`, size `0x1000`.
 //! - `_nv018880rm`/`_nv018886rm`/`_nv019053rm`: GP104 PCE map `read(0x10_4028) & 0xffff`
-//!   (Ampere+ `0x10_40d0`/`0x10_4460` do not exist on GP104; `+0x2e0 = _nv018894rm`,
+//!   plus `NV_PCE_PCE2LCE_CONFIG0` (`0x10_402c`, 3-bit LCE field per nibble with stock
+//!   `& 0x1c` shift wrap for PCEs `>= 8`), GRCE peer fallback (`gpu+0x2130`, slots `0..=19`),
+//!   and `0x10_4034 = 0 -> 0x10_402c -> 0x10_4034` write order (Ampere+
+//!   `0x10_40d0`/`0x10_4460` do not exist on GP104; `+0x2e0 = _nv018894rm`,
 //!   `+0x2e8 = _nv018937rm`).
 //! - `_nv019004rm` (`+0x2a0`): GP104 dual-GRCE sharing check on `0x10_4034`
 //!   (GRCE0 bits `3:0`, GRCE1 bits `11:8`).
@@ -40,6 +43,11 @@ pub const GP104_CE_ENGINE_DESC: u32 = 0x793c_eb00;
 pub const GP104_MAX_LCES: u32 = 6;
 /// Number of GRCE slots in `NV_PCE_GRCE_CONFIG` (`GRCE0` and `GRCE1`, `_nv019004rm`).
 pub const GP104_GRCE_SLOTS: u32 = 2;
+/// Maximum `OBJCE` peer table slots (`gpu+0x2130`, slots `0..=19`) scanned by
+/// `_nv018886rm` and `_nv019053rm`.
+pub const GP104_GRCE_PEER_SLOTS: usize = 20;
+/// Number of per-PCE override entries (`OBJCE+0x48c`) indexed by `NV_PCE_PCE_MAP & 0xffff`.
+pub const GP104_PCE2LCE_OVERRIDES: usize = 16;
 
 /// `NV_PCE` BAR0 register base and aperture size (`_nv018987rm`).
 pub const NV_PCE_BASE: u32 = 0x0010_4000;
@@ -48,8 +56,18 @@ pub const NV_PCE_APERTURE_SIZE: u32 = 0x0000_1000;
 /// `NV_PCE_PCE_MAP` (`0x10_4028`, low 16 bits active PCE bitmask on GP104).
 pub const NV_PCE_PCE_MAP: u32 = NV_PCE_BASE + 0x0028;
 pub const PCE_MAP_MASK: u32 = 0x0000_ffff;
+/// `NV_PCE_PCE2LCE_CONFIG0` (`0x10_402c`, 3-bit assigned LCE per 4-bit nibble;
+/// `_nv018886rm` and `_nv019053rm` mask the nibble shift by `0x1c`).
+pub const NV_PCE_PCE2LCE_CONFIG0: u32 = NV_PCE_BASE + 0x002c;
+/// 3-bit assigned LCE mask inside each nibble of `NV_PCE_PCE2LCE_CONFIG0` (`0x10_402c`).
+pub const PCE2LCE_LCE_MASK: u32 = 0x7;
+/// Override nibble sentinel in `OBJCE+0x50c` that clears `SHARED` without updating
+/// the GRCE slot's peer LCE index (`_nv019053rm`).
+pub const PCE2LCE_LCE_NONE: u32 = 0xf;
 /// `NV_PCE_GRCE_CONFIG` (`0x10_4034`, `_nv019004rm`: GRCE0 bits `3:0`, GRCE1 bits `11:8`).
 pub const NV_PCE_GRCE_CONFIG: u32 = NV_PCE_BASE + 0x0034;
+/// 3-bit peer LCE selector mask inside each 8-bit slot of `NV_PCE_GRCE_CONFIG` (`0x10_4034`).
+pub const GRCE_CONFIG_LCE_MASK: u32 = 0x7;
 
 /// Per-LCE register block base and stride (`_nv019080rm`, `_nv019098rm`, `_nv019128rm`).
 pub const NV_PCE_LCE_BASE: u32 = NV_PCE_BASE + 0x0400;
@@ -155,6 +173,162 @@ pub fn is_shared_with_gr(
         return Ok(true);
     }
     Ok((cfg & 0x7) == lce || ((cfg >> 8) & 0x7) == lce)
+}
+
+/// Peer descriptor in `gpu+0x2130` (slots `0..=19`) consulted by `_nv019053rm`
+/// when GRCE overrides (`OBJCE+0x511`) are enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrcePeerEntry {
+    /// Peer `OBJCE+0x468` group ID compared against the calling engine's `group_id`.
+    pub group_id: u32,
+    /// Whether `_nv018998rm(gpu, peer.public_id + 9)` reports this peer as a GRCE.
+    pub is_grce: bool,
+}
+
+/// GRCE override word (`OBJCE+0x50c`) and peer table (`gpu+0x2130`, bounded by
+/// `gpu+0xdf4` and capped at [`GP104_GRCE_PEER_SLOTS`]) for
+/// [`program_pce2lce_and_grce_config`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrceOverrideConfig<'a> {
+    /// Packed 4-bit override nibbles (`OBJCE+0x50c`); [`PCE2LCE_LCE_NONE`] (`0xf`)
+    /// clears the slot's `SHARED` bit without rewriting its LCE selector.
+    pub grce_config_override: u32,
+    /// Peer table entries (`gpu+0x2130`); only slots `0..=19` are inspected.
+    pub peers: &'a [Option<GrcePeerEntry>],
+}
+
+/// Yields ascending active `(pce, shift)` pairs from `NV_PCE_PCE_MAP & 0xffff`.
+///
+/// Ascending order matches stock `_nv018886rm` / `_nv019053rm`: because the
+/// nibble shift is masked by `0x1c`, PCEs `8..=15` alias nibbles `0..=7` and a
+/// later override wins.
+fn active_pce_nibbles(pce_map: u32) -> impl Iterator<Item = (u32, u32)> {
+    let mut remaining = pce_map & PCE_MAP_MASK;
+    core::iter::from_fn(move || {
+        if remaining == 0 {
+            return None;
+        }
+        let pce = remaining.trailing_zeros();
+        remaining &= remaining - 1;
+        let shift = (pce * 4) & 0x1c;
+        Some((pce, shift))
+    })
+}
+
+/// GP104 `_nv018886rm` (`0x16c5f0`, 392 B): resolves the active PCE bitmask mapped
+/// to `lce` from `NV_PCE_PCE_MAP` (`0x10_4028`) and `NV_PCE_PCE2LCE_CONFIG0`
+/// (`0x10_402c`), falling back to the shared GRCE peer (`[peer+0x300]`) when no PCE
+/// maps directly.
+///
+/// Follows stock read ordering and bit-masking quirks (with upfront GP104 ID bounds
+/// checks and fail-closed PRI-fault rejection via [`read32_checked`]):
+/// - Always reads `0x10_4028` then `0x10_402c` via [`read32_checked`] (PRI faults
+///   fail closed).
+/// - Masks the PCE nibble shift by `0x1c` so PCEs `8..=15` alias nibbles `0..=7`
+///   and compares only the low 3 bits ([`PCE2LCE_LCE_MASK`]).
+/// - When no PCE matches and `is_grce` is `false`, returns `Ok(0)` without reading
+///   `0x10_4034`.
+/// - When `is_grce` is `true`, reads `0x10_4034`, checks `SHARED` at
+///   `(public_id * 8 + 3) & 0x1f`, extracts peer slot at `(public_id * 8) & 0x18`
+///   masked by [`GRCE_CONFIG_LCE_MASK`], bounds-checks against
+///   [`GP104_GRCE_PEER_SLOTS`], and invokes `peer_pce_mask(io, peer_id)`.
+pub fn pce_mask_for_lce<I: RegisterIo>(
+    io: &mut I,
+    public_id: u32,
+    lce: u32,
+    is_grce: bool,
+    mut peer_pce_mask: impl FnMut(&mut I, u32) -> Result<Option<u32>, NvStatus>,
+) -> Result<u32, NvStatus> {
+    if public_id >= GP104_MAX_LCES || lce >= GP104_MAX_LCES {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let pce_map = read32_checked(io, NV_PCE_PCE_MAP)? & PCE_MAP_MASK;
+    let pce2lce = read32_checked(io, NV_PCE_PCE2LCE_CONFIG0)?;
+
+    let mut mask = 0u32;
+    for (pce, shift) in active_pce_nibbles(pce_map) {
+        if ((pce2lce >> shift) & PCE2LCE_LCE_MASK) == lce {
+            mask |= 1 << pce;
+        }
+    }
+    if mask != 0 {
+        return Ok(mask);
+    }
+    if !is_grce {
+        return Ok(0);
+    }
+
+    let grce_cfg = read32_checked(io, NV_PCE_GRCE_CONFIG)?;
+    let shared_shift = (public_id * 8 + 3) & 0x1f;
+    if ((grce_cfg >> shared_shift) & 1) == 0 {
+        return Ok(0);
+    }
+    let peer_shift = (public_id * 8) & 0x18;
+    let peer_id = (grce_cfg >> peer_shift) & GRCE_CONFIG_LCE_MASK;
+    // Mirrors stock `cmp $0x13, %edx; ja` before indexing `gpu+0x2130` (already <= 7 here).
+    if peer_id as usize >= GP104_GRCE_PEER_SLOTS {
+        return Ok(0);
+    }
+    Ok(peer_pce_mask(io, peer_id)?.unwrap_or(0))
+}
+
+/// GP104 `_nv019053rm` (`0x16a380`, 682 B): reads `NV_PCE_PCE2LCE_CONFIG0`
+/// (`0x10_402c`), `NV_PCE_GRCE_CONFIG` (`0x10_4034`), and `NV_PCE_PCE_MAP`
+/// (`0x10_4028`) in exact stock order, applies optional PCE2LCE (`+0x510`) and GRCE
+/// (`+0x511`) overrides, and programs `0x10_4034 = 0 -> 0x10_402c -> 0x10_4034`.
+///
+/// Returns the final `(pce2lce, grce_cfg)` words written to hardware. All three
+/// reads use [`read32_checked`] and finish before any BAR0 write occurs. If writing
+/// `0x10_402c` fails after `0x10_4034` was cleared to `0`, or if the final
+/// `0x10_4034` write fails, returns `Err(status)` immediately without extra
+/// recovery writes; the caller owns handling the partial register state.
+pub fn program_pce2lce_and_grce_config(
+    io: &mut impl RegisterIo,
+    group_id: u32,
+    pce2lce_overrides: Option<&[u32; GP104_PCE2LCE_OVERRIDES]>,
+    grce_overrides: Option<GrceOverrideConfig<'_>>,
+) -> Result<(u32, u32), NvStatus> {
+    let mut pce2lce = read32_checked(io, NV_PCE_PCE2LCE_CONFIG0)?;
+    let mut grce_cfg = read32_checked(io, NV_PCE_GRCE_CONFIG)?;
+    let pce_map = read32_checked(io, NV_PCE_PCE_MAP)? & PCE_MAP_MASK;
+
+    if let Some(overrides) = pce2lce_overrides {
+        for (pce, shift) in active_pce_nibbles(pce_map) {
+            if let Some(&override_val) = overrides.get(pce as usize) {
+                // Stock masks the nibble shift by `0x1c` and replaces only bits 2:0.
+                let field_mask = PCE2LCE_LCE_MASK << shift;
+                pce2lce = (pce2lce & !field_mask) | ((override_val & PCE2LCE_LCE_MASK) << shift);
+            }
+        }
+    }
+
+    if let Some(grce) = grce_overrides {
+        let mut grce_count = 0u32;
+        for entry in grce.peers.iter().take(GP104_GRCE_PEER_SLOTS).flatten() {
+            if entry.group_id == group_id && entry.is_grce {
+                grce_count += 1;
+            }
+        }
+        for i in 0..grce_count {
+            let nibble_shift = (i * 4) & 0x1c;
+            let nibble = (grce.grce_config_override >> nibble_shift) & 0xf;
+            let shared_shift = (3 + i * 8) & 0x1f;
+            grce_cfg &= !(1 << shared_shift);
+            if nibble != PCE2LCE_LCE_NONE {
+                let byte_shift = (i * 8) & 0x18;
+                grce_cfg |= 1 << shared_shift;
+                grce_cfg &= !(GRCE_CONFIG_LCE_MASK << byte_shift);
+                grce_cfg |= (nibble & GRCE_CONFIG_LCE_MASK) << byte_shift;
+            }
+        }
+    }
+
+    io.write32(NV_PCE_GRCE_CONFIG, 0)?;
+    io.write32(NV_PCE_PCE2LCE_CONFIG0, pce2lce)?;
+    io.write32(NV_PCE_GRCE_CONFIG, grce_cfg)?;
+    // stock divergence SD-5610: omits stock's `_nv047869rm` diagnostic tail-call at `0x16a625`
+    // (tag `0x01841100` with `pce2lce`/`grce_cfg`); returns both programmed words directly.
+    Ok((pce2lce, grce_cfg))
 }
 
 /// Bounded `_nv019128rm` idle wait on `NV_PCE_LCE_STATUS(lce)` bit 0 (`BUSY`).
@@ -496,6 +670,7 @@ mod tests {
 
     struct MockCeBus {
         regs: Vec<(u32, u32)>,
+        reads: Vec<u32>,
         writes: Vec<(u32, u32)>,
         pmc_enables: Vec<u32>,
         mc_irqs: Vec<(u32, bool)>,
@@ -517,6 +692,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 regs: Vec::new(),
+                reads: Vec::new(),
                 writes: Vec::new(),
                 pmc_enables: Vec::new(),
                 mc_irqs: Vec::new(),
@@ -553,6 +729,7 @@ mod tests {
 
     impl RegisterIo for MockCeBus {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.reads.push(offset);
             let count =
                 if let Some((_, c)) = self.read_counts.iter_mut().find(|(r, _)| *r == offset) {
                     *c += 1;
@@ -729,6 +906,376 @@ mod tests {
         assert!(active_pce_map(&mut bus).is_err());
         bus.set(NV_PCE_GRCE_CONFIG, 0xffff_ffff);
         assert!(is_shared_with_gr(&mut bus, 0, true).is_err());
+    }
+
+    #[test]
+    fn gp104_ce_pce_mask_for_lce_matches_nv018886rm() {
+        // Multi-PCE direct lookup from 0x10_4028 and 0x10_402c (exact read order [0x28, 0x2c]);
+        // even with is_grce=true, a direct hit skips 0x10_4034 and never invokes the peer callback.
+        let mut bus = MockCeBus::new();
+        bus.set(NV_PCE_PCE_MAP, 0xffff_0025);
+        bus.set(NV_PCE_PCE2LCE_CONFIG0, 0x0021_000a);
+        let got = pce_mask_for_lce(&mut bus, 2, 2, true, |_, _| {
+            panic!("unexpected peer lookup")
+        });
+        assert_eq!(got, Ok(0x21));
+        assert_eq!(bus.reads, std::vec![NV_PCE_PCE_MAP, NV_PCE_PCE2LCE_CONFIG0]);
+
+        // PCE bit 8 aliases nibble 0 because stock masks shift by 0x1c.
+        let mut wrap = MockCeBus::new();
+        wrap.set(NV_PCE_PCE_MAP, 0x0101);
+        wrap.set(NV_PCE_PCE2LCE_CONFIG0, 0x0000_0002);
+        let got = pce_mask_for_lce(&mut wrap, 2, 2, false, |_, _| {
+            panic!("unexpected peer lookup")
+        });
+        assert_eq!(got, Ok(0x0101));
+        assert_eq!(
+            wrap.reads,
+            std::vec![NV_PCE_PCE_MAP, NV_PCE_PCE2LCE_CONFIG0]
+        );
+
+        // Non-GRCE empty lookup still reads 0x28 then 0x2c and skips 0x34.
+        let mut non_grce = MockCeBus::new();
+        non_grce.set(NV_PCE_PCE_MAP, 0);
+        non_grce.set(NV_PCE_GRCE_CONFIG, 0x0b00);
+        let got = pce_mask_for_lce(&mut non_grce, 1, 5, false, |_, _| {
+            panic!("unexpected peer lookup")
+        });
+        assert_eq!(got, Ok(0));
+        assert_eq!(
+            non_grce.reads,
+            std::vec![NV_PCE_PCE_MAP, NV_PCE_PCE2LCE_CONFIG0]
+        );
+
+        // GRCE with SHARED=0 reads 0x34 and returns 0 without consulting peers.
+        let mut unshared = MockCeBus::new();
+        unshared.set(NV_PCE_PCE_MAP, 0);
+        unshared.set(NV_PCE_GRCE_CONFIG, 0x0300);
+        let got = pce_mask_for_lce(&mut unshared, 1, 5, true, |_, _| {
+            panic!("unexpected peer lookup")
+        });
+        assert_eq!(got, Ok(0));
+        assert_eq!(
+            unshared.reads,
+            std::vec![NV_PCE_PCE_MAP, NV_PCE_PCE2LCE_CONFIG0, NV_PCE_GRCE_CONFIG]
+        );
+
+        // GRCE1 with SHARED=1 delegates to peer slot 3 (returning 0 when peer is absent).
+        let mut peer_hit = MockCeBus::new();
+        peer_hit.set(NV_PCE_PCE_MAP, 0);
+        peer_hit.set(NV_PCE_GRCE_CONFIG, 0x0b00);
+        let mut seen_peer = None;
+        let got = pce_mask_for_lce(&mut peer_hit, 1, 5, true, |_, slot| {
+            seen_peer = Some(slot);
+            Ok(Some(0xc))
+        });
+        assert_eq!((got, seen_peer), (Ok(0xc), Some(3)));
+        assert_eq!(
+            peer_hit.reads,
+            std::vec![NV_PCE_PCE_MAP, NV_PCE_PCE2LCE_CONFIG0, NV_PCE_GRCE_CONFIG]
+        );
+
+        let mut peer_null = MockCeBus::new();
+        peer_null.set(NV_PCE_PCE_MAP, 0);
+        peer_null.set(NV_PCE_GRCE_CONFIG, 0x0b00);
+        assert_eq!(
+            pce_mask_for_lce(&mut peer_null, 1, 5, true, |_, _| Ok(None)),
+            Ok(0)
+        );
+
+        // public_id >= 4 wraps GRCE slot bit position mod 32 per `_nv018886rm` (`0x16c701..0x16c73a`:
+        // `(id*8 + 3) & 0x1f`, `(id*8) & 0x18`), aliasing public_id=5 to GRCE1 (bit 11, bits 10:8).
+        let mut id_wrap = MockCeBus::new();
+        id_wrap.set(NV_PCE_PCE_MAP, 0);
+        id_wrap.set(NV_PCE_GRCE_CONFIG, 0x0b00);
+        assert_eq!(
+            pce_mask_for_lce(&mut id_wrap, 5, 5, true, |_, slot| Ok(Some(slot + 0x10))),
+            Ok(0x13)
+        );
+
+        // Invalid IDs reject before touching BAR0; peer callback errors and PRI faults fail closed.
+        bus.reads.clear();
+        assert_eq!(
+            pce_mask_for_lce(&mut bus, 6, 0, false, |_, _| Ok(None)),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            pce_mask_for_lce(&mut bus, 0, 6, false, |_, _| Ok(None)),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(bus.reads.is_empty());
+        assert_eq!(
+            pce_mask_for_lce(&mut peer_null, 1, 5, true, |_, _| Err(INVALID_STATE)),
+            Err(INVALID_STATE)
+        );
+        for (reg, bad, exp_reads) in [
+            (NV_PCE_PCE_MAP, 0xbadf_0001, std::vec![NV_PCE_PCE_MAP]),
+            (
+                NV_PCE_PCE2LCE_CONFIG0,
+                0xffff_ffff,
+                std::vec![NV_PCE_PCE_MAP, NV_PCE_PCE2LCE_CONFIG0],
+            ),
+            (
+                NV_PCE_GRCE_CONFIG,
+                0xbadf_5040,
+                std::vec![NV_PCE_PCE_MAP, NV_PCE_PCE2LCE_CONFIG0, NV_PCE_GRCE_CONFIG],
+            ),
+        ] {
+            let mut fault = MockCeBus::new();
+            fault.set(NV_PCE_PCE_MAP, 0);
+            fault.set(NV_PCE_PCE2LCE_CONFIG0, 0);
+            fault.set(NV_PCE_GRCE_CONFIG, 0x0b00);
+            fault.set(reg, bad);
+            let res = pce_mask_for_lce(&mut fault, 1, 5, true, |_, _| {
+                panic!("unexpected peer lookup")
+            });
+            assert_eq!(res, Err(INVALID_STATE));
+            assert_eq!(fault.reads, exp_reads);
+        }
+    }
+
+    #[test]
+    fn gp104_ce_program_pce2lce_and_grce_config_matches_nv019053rm() {
+        // No overrides: exact read order [0x2c, 0x34, 0x28] and write order 0x34=0 -> 0x2c -> 0x34.
+        let mut plain = MockCeBus::new();
+        plain.set(NV_PCE_PCE_MAP, 0x000f);
+        plain.set(NV_PCE_PCE2LCE_CONFIG0, 0x0000_3210);
+        plain.set(NV_PCE_GRCE_CONFIG, 0x0a0b);
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut plain, 0, None, None),
+            Ok((0x0000_3210, 0x0a0b))
+        );
+        assert_eq!(
+            plain.reads,
+            std::vec![NV_PCE_PCE2LCE_CONFIG0, NV_PCE_GRCE_CONFIG, NV_PCE_PCE_MAP]
+        );
+        assert_eq!(
+            plain.writes,
+            std::vec![
+                (NV_PCE_GRCE_CONFIG, 0),
+                (NV_PCE_PCE2LCE_CONFIG0, 0x0000_3210),
+                (NV_PCE_GRCE_CONFIG, 0x0a0b),
+            ]
+        );
+
+        // +0x510 PCE2LCE override masks values to 3 bits (0xd -> 5) and preserves bit 3.
+        let mut pce_ovr = MockCeBus::new();
+        pce_ovr.set(NV_PCE_PCE_MAP, 0x0005);
+        pce_ovr.set(NV_PCE_PCE2LCE_CONFIG0, 0x0000_3218);
+        pce_ovr.set(NV_PCE_GRCE_CONFIG, 0x0a0b);
+        let mut overrides = [0u32; GP104_PCE2LCE_OVERRIDES];
+        overrides[0] = 0xd;
+        overrides[2] = 0x6;
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut pce_ovr, 0, Some(&overrides), None),
+            Ok((0x0000_361d, 0x0a0b))
+        );
+        assert_eq!(
+            pce_ovr.writes,
+            std::vec![
+                (NV_PCE_GRCE_CONFIG, 0),
+                (NV_PCE_PCE2LCE_CONFIG0, 0x0000_361d),
+                (NV_PCE_GRCE_CONFIG, 0x0a0b),
+            ]
+        );
+
+        // +0x510 nibble wrap quirk: PCE bit 8 overrides nibble 0 (bits 2:0).
+        let mut pce_wrap = MockCeBus::new();
+        pce_wrap.set(NV_PCE_PCE_MAP, 0x0100);
+        pce_wrap.set(NV_PCE_PCE2LCE_CONFIG0, 0x0000_3210);
+        pce_wrap.set(NV_PCE_GRCE_CONFIG, 0x0a0b);
+        let mut wrap_ovr = [0u32; GP104_PCE2LCE_OVERRIDES];
+        wrap_ovr[8] = 0x5;
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut pce_wrap, 0, Some(&wrap_ovr), None),
+            Ok((0x0000_3215, 0x0a0b))
+        );
+
+        // +0x510 ascending traversal precedence on nibble wrap: with both PCE 0 and PCE 8
+        // active and conflicting overrides, PCE 8 is applied last and wins on nibble 0.
+        let mut pce_wrap_conflict = MockCeBus::new();
+        pce_wrap_conflict.set(NV_PCE_PCE_MAP, 0x0101);
+        pce_wrap_conflict.set(NV_PCE_PCE2LCE_CONFIG0, 0x0000_3210);
+        pce_wrap_conflict.set(NV_PCE_GRCE_CONFIG, 0x0a0b);
+        let mut conflict_ovr = [0u32; GP104_PCE2LCE_OVERRIDES];
+        conflict_ovr[0] = 0x2;
+        conflict_ovr[8] = 0x5;
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut pce_wrap_conflict, 0, Some(&conflict_ovr), None),
+            Ok((0x0000_3215, 0x0a0b))
+        );
+
+        // +0x511 GRCE override: only peer slots 0..=19 count (20/21 ignored); nibble 0xf clears SHARED only.
+        let mut grce_ovr = MockCeBus::new();
+        grce_ovr.set(NV_PCE_PCE_MAP, 0);
+        grce_ovr.set(NV_PCE_PCE2LCE_CONFIG0, 0x1111);
+        grce_ovr.set(NV_PCE_GRCE_CONFIG, 0x0902);
+        let mut peers = [None; 22];
+        peers[0] = Some(GrcePeerEntry {
+            group_id: 0,
+            is_grce: true,
+        });
+        peers[2] = Some(GrcePeerEntry {
+            group_id: 9,
+            is_grce: true,
+        });
+        peers[3] = Some(GrcePeerEntry {
+            group_id: 0,
+            is_grce: false,
+        });
+        peers[4] = Some(GrcePeerEntry {
+            group_id: 0,
+            is_grce: true,
+        });
+        peers[20] = Some(GrcePeerEntry {
+            group_id: 0,
+            is_grce: true,
+        });
+        peers[21] = Some(GrcePeerEntry {
+            group_id: 0,
+            is_grce: true,
+        });
+        let grce_cfg = GrceOverrideConfig {
+            grce_config_override: 0x0000_05f4,
+            peers: &peers,
+        };
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut grce_ovr, 0, Some(&overrides), Some(grce_cfg)),
+            Ok((0x1111, 0x010c))
+        );
+        assert_eq!(
+            grce_ovr.reads,
+            std::vec![NV_PCE_PCE2LCE_CONFIG0, NV_PCE_GRCE_CONFIG, NV_PCE_PCE_MAP]
+        );
+        assert_eq!(
+            grce_ovr.writes,
+            std::vec![
+                (NV_PCE_GRCE_CONFIG, 0),
+                (NV_PCE_PCE2LCE_CONFIG0, 0x1111),
+                (NV_PCE_GRCE_CONFIG, 0x010c),
+            ]
+        );
+
+        // Both +0x510 and +0x511 active with a nonzero PCE map: both register words change in one call.
+        let mut both_ovr = MockCeBus::new();
+        both_ovr.set(NV_PCE_PCE_MAP, 0x0005);
+        both_ovr.set(NV_PCE_PCE2LCE_CONFIG0, 0x1111);
+        both_ovr.set(NV_PCE_GRCE_CONFIG, 0x0902);
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut both_ovr, 0, Some(&overrides), Some(grce_cfg)),
+            Ok((0x1615, 0x010c))
+        );
+        assert_eq!(
+            both_ovr.reads,
+            std::vec![NV_PCE_PCE2LCE_CONFIG0, NV_PCE_GRCE_CONFIG, NV_PCE_PCE_MAP]
+        );
+        assert_eq!(
+            both_ovr.writes,
+            std::vec![
+                (NV_PCE_GRCE_CONFIG, 0),
+                (NV_PCE_PCE2LCE_CONFIG0, 0x1615),
+                (NV_PCE_GRCE_CONFIG, 0x010c),
+            ]
+        );
+
+        // +0x511 independent of +0x510: grce_count=0 leaves 0x10_4034 unchanged; nibble 0xb
+        // (!= 0xf) still sets SHARED and masks peer LCE to 0x3.
+        let mut grce_empty = MockCeBus::new();
+        grce_empty.set(NV_PCE_PCE_MAP, 0x0001);
+        grce_empty.set(NV_PCE_PCE2LCE_CONFIG0, 0x2222);
+        grce_empty.set(NV_PCE_GRCE_CONFIG, 0x0a02);
+        let empty_cfg = GrceOverrideConfig {
+            grce_config_override: 0x0000_000b,
+            peers: &[],
+        };
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut grce_empty, 0, None, Some(empty_cfg)),
+            Ok((0x2222, 0x0a02))
+        );
+        let mut grce_b = MockCeBus::new();
+        grce_b.set(NV_PCE_PCE_MAP, 0x0001);
+        grce_b.set(NV_PCE_PCE2LCE_CONFIG0, 0x2222);
+        grce_b.set(NV_PCE_GRCE_CONFIG, 0x0a02);
+        let one_peer = [Some(GrcePeerEntry {
+            group_id: 0,
+            is_grce: true,
+        })];
+        let b_cfg = GrceOverrideConfig {
+            grce_config_override: 0x0000_000b,
+            peers: &one_peer,
+        };
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut grce_b, 0, None, Some(b_cfg)),
+            Ok((0x2222, 0x0a0b))
+        );
+
+        // PRI / bus-loss fault on any of the three reads fails closed with zero BAR0 writes.
+        for (reg, bad, exp_reads) in [
+            (
+                NV_PCE_PCE2LCE_CONFIG0,
+                0xbadf_0000,
+                std::vec![NV_PCE_PCE2LCE_CONFIG0],
+            ),
+            (
+                NV_PCE_GRCE_CONFIG,
+                0xffff_ffff,
+                std::vec![NV_PCE_PCE2LCE_CONFIG0, NV_PCE_GRCE_CONFIG],
+            ),
+            (
+                NV_PCE_PCE_MAP,
+                0xbadf_5040,
+                std::vec![NV_PCE_PCE2LCE_CONFIG0, NV_PCE_GRCE_CONFIG, NV_PCE_PCE_MAP],
+            ),
+        ] {
+            let mut fault = MockCeBus::new();
+            fault.set(reg, bad);
+            assert_eq!(
+                program_pce2lce_and_grce_config(&mut fault, 0, Some(&overrides), Some(grce_cfg)),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(fault.reads, exp_reads);
+            assert!(fault.writes.is_empty());
+        }
+
+        // Write failure on each step of 0x34=0 -> 0x2c -> 0x34 stops immediately with no extra writes.
+        let mut wr_fail_0 = MockCeBus::new();
+        wr_fail_0.set(NV_PCE_PCE_MAP, 0x000f);
+        wr_fail_0.set(NV_PCE_PCE2LCE_CONFIG0, 0x0000_3210);
+        wr_fail_0.set(NV_PCE_GRCE_CONFIG, 0x0a0b);
+        wr_fail_0.fail_write_values = std::vec![(NV_PCE_GRCE_CONFIG, 0)];
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut wr_fail_0, 0, None, None),
+            Err(INVALID_STATE)
+        );
+        assert!(wr_fail_0.writes.is_empty());
+
+        let mut wr_fail = MockCeBus::new();
+        wr_fail.set(NV_PCE_PCE_MAP, 0x000f);
+        wr_fail.set(NV_PCE_PCE2LCE_CONFIG0, 0x0000_3210);
+        wr_fail.set(NV_PCE_GRCE_CONFIG, 0x0a0b);
+        wr_fail.fail_write_at = Some(NV_PCE_PCE2LCE_CONFIG0);
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut wr_fail, 0, None, None),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(wr_fail.writes, std::vec![(NV_PCE_GRCE_CONFIG, 0)]);
+
+        let mut wr_fail_tail = MockCeBus::new();
+        wr_fail_tail.set(NV_PCE_PCE_MAP, 0x000f);
+        wr_fail_tail.set(NV_PCE_PCE2LCE_CONFIG0, 0x0000_3210);
+        wr_fail_tail.set(NV_PCE_GRCE_CONFIG, 0x0a0b);
+        wr_fail_tail.fail_write_values = std::vec![(NV_PCE_GRCE_CONFIG, 0x0a0b)];
+        assert_eq!(
+            program_pce2lce_and_grce_config(&mut wr_fail_tail, 0, None, None),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(
+            wr_fail_tail.writes,
+            std::vec![
+                (NV_PCE_GRCE_CONFIG, 0),
+                (NV_PCE_PCE2LCE_CONFIG0, 0x0000_3210),
+            ]
+        );
     }
 
     #[test]

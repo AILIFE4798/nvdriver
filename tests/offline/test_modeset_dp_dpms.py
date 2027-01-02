@@ -272,6 +272,7 @@ struct nv_rs_kms_device {
     bool dp_uhbr_capable;
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_dp_caps_log dp_caps_log[32];
     u32 dp_sink_gen[32];
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
@@ -549,9 +550,9 @@ static int nv_rs_modeset_calc_dp_sst_watermark(const u8 *dp_caps_raw, u32 dp_cap
 static void kms_dp_log_connect_state(struct nv_rs_kms_device *d, u32 dpy, u32 c, u32 st) {
     (void)d; (void)dpy; (void)c; (void)st;
 }
-static void kms_dp_log_caps(u32 dpy, u8 a, bool eb, u8 bb, u8 bl, bool bo,
-                            u8 xbw, u8 xl, bool xo, u32 bw, u32 ln, bool live) {
-    (void)dpy; (void)a; (void)eb; (void)bb; (void)bl; (void)bo;
+static void kms_dp_log_caps(struct nv_rs_kms_device *d, u32 dpy, u8 a, bool eb, u8 bb, u8 bl,
+                            bool bo, u8 xbw, u8 xl, bool xo, u32 bw, u32 ln, bool live) {
+    (void)d; (void)dpy; (void)a; (void)eb; (void)bb; (void)bl; (void)bo;
     (void)xbw; (void)xl; (void)xo; (void)bw; (void)ln; (void)live;
 }
 static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 *out) {

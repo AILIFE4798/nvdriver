@@ -359,7 +359,7 @@ pub(super) fn table_v10<'a>(
 }
 
 // 24-bit little-endian VBIOS field; shift-or avoids raw from_le_bytes in kernel code.
-fn le24(field: &[u8]) -> u32 {
+pub(super) fn le24(field: &[u8]) -> u32 {
     u32::from(field[0]) | (u32::from(field[1]) << 8) | (u32::from(field[2]) << 16)
 }
 

@@ -517,6 +517,8 @@ struct pci_dev {
     int cfg_size;
     u16 vendor;
     u16 device;
+    u16 subsystem_vendor;
+    u16 subsystem_device;
     u32 lnkcap;
     u16 lnkctl2;
     unsigned int lnkctl2_writes;
@@ -531,6 +533,7 @@ struct pci_dev {
 #define PCI_HEADER_TYPE_BRIDGE 1
 #define to_pci_dev(d) container_of((d), struct pci_dev, dev)
 static inline const char *dev_name(const struct device *dev) { return dev->init_name; }
+static inline const char *pci_name(const struct pci_dev *pdev) { return dev_name(&pdev->dev); }
 static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain : 0; }
 static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev) { return dev->upstream_bridge; }
 static inline bool pci_is_pcie(const struct pci_dev *dev) { return dev->is_pcie; }
@@ -670,6 +673,7 @@ HARNESS_C = r"""
 /* Parameter accessors emitted by our mock module_param / module_param_cb macros */
 extern void *mock_param_allow_laptop_tgp_override(void);
 extern void *mock_param_v100_p0_volt_uv(void);
+extern void *mock_param_v100_disable_dbi(void);
 extern void *mock_param_runtime_engines(void);
 extern void *mock_param_firmware_provenance(void);
 extern const struct kernel_param_ops *mock_cb_ops_gpc_clk_offset_mhz(void);
@@ -2161,8 +2165,34 @@ static void test_runtime_kthread_and_requests(void)
     nv_rs_gpu_owner_queue_destroy();
 }
 
+static void test_v100_dbi_admission(void)
+{
+    struct pci_dev pdev = {
+        .dev = { .init_name = "0000:61:00.0" },
+        .vendor = 0x10de, .device = 0x1db1,
+        .subsystem_vendor = 0x10de, .subsystem_device = 0x1212,
+    };
+    struct nv_rs_pci pci = { .dev = &pdev.dev };
+    char **selector = mock_param_v100_disable_dbi();
+    char *saved = *selector;
+
+    assert(!nv_rs_v100_disable_dbi(&pci));
+    *selector = "0000:61:00.0";
+    assert(nv_rs_v100_disable_dbi(&pci));
+    u16 *fields[] = { &pdev.vendor, &pdev.device, &pdev.subsystem_vendor, &pdev.subsystem_device };
+    for (size_t i = 0; i < ARRAY_SIZE(fields); ++i) {
+        *fields[i] ^= 1;
+        assert(!nv_rs_v100_disable_dbi(&pci));
+        *fields[i] ^= 1;
+    }
+    *selector = "0000:61:00.1";
+    assert(!nv_rs_v100_disable_dbi(&pci));
+    *selector = saved;
+}
+
 int main(void)
 {
+    test_v100_dbi_admission();
     test_gsp_clk_overrides();
     test_laptop_tgp_overrides();
     test_metadata_clamps_and_sha256();

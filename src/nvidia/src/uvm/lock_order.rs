@@ -1,19 +1,20 @@
-//! The UVM node's 13-lock hierarchy model after the stage S4a lock split, as data: every lock of
-//! the node and the R620 fault service with its rank, and reference multi-lock paths modeled step by
-//! step in [`PATHS`]. The offline unit tests verify this modeled table: each reference path takes its
-//! locks in rank order, respects leaf-lock nesting constraints, never lets servicer paths take the RM
-//! API node's lock, `mmap_lock`, `nv_rs_uvm_lock`, `ManagedWrite`, or the runtime worker, never makes
-//! an RPC under `managed_sem`, a block mutex, the page-tree lock, the fault service mutex, or the UVM
-//! channel's producer, and never waits for the poller to stop while holding a lock the poller (or a
-//! conflicting `ManagedWrite`) holds. Live kernel enforcement of these paths is separate from this
-//! pure core model.
+//! The UVM node's 14-lock hierarchy model after the stage S4a lock split, as data: every lock of the node and the R620
+//! fault service with its rank, and reference multi-lock paths modeled step by step in [`PATHS`]. The offline unit
+//! tests verify this modeled table: each reference path takes its locks in rank order (but for a marked try,
+//! [`Step::TryTakeBelow`]), respects leaf-lock nesting constraints, never lets servicer paths take the RM API node's
+//! lock, `mmap_lock`, `nv_rs_uvm_lock`, `ManagedWrite`, or the runtime worker, never makes an RPC under `managed_sem`,
+//! a block mutex, the page-tree lock, the fault service mutex, or the UVM channel's producer, and never waits for the
+//! poller to stop while holding a lock the poller (or a conflicting `ManagedWrite`) holds. Live kernel enforcement of
+//! these paths is separate from this pure core model.
 //!
 //! The order (plan: "RM API, mmap_lock, nv_rs_uvm_lock, managed_sem, block mutex, then pt_lock, the UvmCh ring mutex and
 //! the pool spinlock"), with the S3 fault service mutex where S3b put it (after `nv_rs_uvm_lock`), S5's leaf
-//! `VramPool` spinlock, and S7's leaf `NrWork` and `FaultIntr` spinlocks:
+//! `VramPool` spinlock, S7's leaf `NrWork` and `FaultIntr` spinlocks, and #2071 step 2c's leaf HMM deferred-pages
+//! mutex:
 //! RM API node lock -> `mmap_lock` -> `nv_rs_uvm_lock` -> fault service mutex -> `managed_sem` -> block mutex ->
 //! `pt_lock` -> UVM channel producer -> DMA adapter `ctx->lock` -> CPU DMA table spinlock -> VRAM pool spinlock ->
-//! NR work spinlock -> fault IRQ raw spinlock (13 ranks).
+//! NR work spinlock -> fault IRQ raw spinlock, and the deferred-pages mutex, taken under none of the spinlocks
+//! (14 ranks).
 //!
 //! Stock's order for the same objects (uvm_lock.h:30-470): `mmap_lock` (UVM_LOCK_ORDER_MMAP_LOCK) before the VA space
 //! lock (UVM_LOCK_ORDER_VA_SPACE, `managed_sem` here), before a VA block's lock (UVM_LOCK_ORDER_VA_BLOCK), before the
@@ -23,7 +24,7 @@
 #![forbid(unsafe_code)]
 
 /// Number of distinct lock ranks in [`Lock`] (`0..NUM_RANKS`).
-pub const NUM_RANKS: usize = 13;
+pub const NUM_RANKS: usize = 14;
 
 /// A lock of the UVM node, in rank order (`Lock::rank` is the rank).
 #[repr(u8)]
@@ -64,6 +65,11 @@ pub enum Lock {
     /// `nv_rs_uvm_r620_intr_lock` (`raw_spin_lock_irqsave`, hardirq + process/IRQ thread): strict leaf lock
     /// protecting R620 fault IRQ state and lock-free VF BAR0 interrupt accesses (managed plan S7).
     FaultIntr,
+    /// `nv_rs_uvm_hmm_deferred_mutex` (#2071 step 2c): HMM's deferred pages, a strict leaf mutex. The replayable pass
+    /// answers a pageable fault from them under the fault service mutex alone; the HMM pass and a page tree's creation
+    /// and end take it under `nv_rs_uvm_lock`, a PTE retirement under `nv_rs_hmm_lock` (not modeled). Ranked last only
+    /// so that every lock of the node may be held when it is taken; it is never taken under a spinlock.
+    HmmDeferred,
 }
 
 impl Lock {
@@ -83,6 +89,7 @@ impl Lock {
             Lock::VramPool => 10,
             Lock::NrWork => 11,
             Lock::FaultIntr => 12,
+            Lock::HmmDeferred => 13,
         }
     }
 }
@@ -97,6 +104,10 @@ pub enum Step {
     /// Nonblocking try-lock attempt that observes contention and does NOT acquire the lock
     /// (e.g., S6 victim `BlockGuard::try_lock` busy path that aborts eviction back to LRU).
     TryTakeContended(Lock),
+    /// Nonblocking try-lock acquisition of a lock that ranks below one that is held: `HMM denials` tries the RM API
+    /// node lock under the `mmap_lock` it needs before it. It never waits, so it makes no edge of the order graph; the
+    /// leaf rules still hold, and what the path waits for afterwards is an edge from this lock as from any other.
+    TryTakeBelow(Lock),
     Drop(Lock),
     /// An RPC to GSP-RM through the runtime worker (a control, an alloc, a free, the page-directory SET/UNSET).
     Rpc,
@@ -133,6 +144,80 @@ use Step::*;
 /// Reference multi-lock paths checked by the offline lock-order model tests, in acquisition order.
 /// These are modeled reference traces rather than automatically extracted kernel acquisitions.
 pub const PATHS: &[Path] = &[
+    Path {
+        name: "replayable pass, mode 3 pageable faults (uvm_r620::poll -> Hw::service_fault -> uvm_node::r620_hmm_fault, \
+               #2071 step 2c: no nv_rs_uvm_lock)",
+        servicer: true,
+        steps: &[
+            Take(FaultService),
+            Push,
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Push,
+            Drop(FaultService),
+        ],
+    },
+    Path {
+        name: "HMM pass (nv_rs_uvm_hmm_pass: collect under nv_rs_uvm_lock, answer under the RM API node lock and \
+               nv_rs_uvm_lock, nv_rs_hmm_lock not modeled)",
+        servicer: false,
+        steps: &[
+            Take(Uvm),
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Drop(Uvm),
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Push,
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "HMM denials (nv_rs_uvm_hmm_deny: a failed page checked again and its faults cancelled under the locks \
+               the failure depends on, all only tried, as stock's service_fault_batch_for_cancel holds mmap_lock and \
+               the VA space lock; the R620 passes run inside)",
+        servicer: false,
+        steps: &[
+            TryTake(Uvm),
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Drop(Uvm),
+            TryTake(MmapLock),
+            // the page's block and hmm_range_fault, under the mmap_lock alone
+            TryTakeBelow(RmapiNode),
+            TryTake(Uvm),
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Take(FaultService),
+            Push,
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Push,
+            Drop(FaultService),
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Drop(Uvm),
+            Drop(RmapiNode),
+            Drop(MmapLock),
+        ],
+    },
+    Path {
+        name: "page tree creation and end (SysmemPageTree::init, destroy, lose_vid_area: the tree's deferred pages go)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(HmmDeferred),
+            Drop(HmmDeferred),
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
     Path {
         name: "replayable pass, mode 3 (nv_rs_uvm_r620_fault_work -> uvm_r620::poll -> service_fault)",
         servicer: true,
@@ -571,17 +656,10 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
-        name: "fault poll worker, R620 pass without the RM API node lock (nv_rs_uvm_service_r620: nv_rs_uvm_lock only \
-               tried, then uvm_r620::poll_without_rm_lock under the fault service mutex, #2071 step 2b)",
+        name: "fault poll worker, R620 pass without the RM API node lock or nv_rs_uvm_lock (nv_rs_uvm_service_r620 -> \
+               uvm_r620::poll_without_rm_lock under the fault service mutex, #2071 step 2c)",
         servicer: false,
-        steps: &[
-            TryTake(Uvm),
-            Take(FaultService),
-            Push,
-            Push,
-            Drop(FaultService),
-            Drop(Uvm),
-        ],
+        steps: &[Take(FaultService), Push, Push, Drop(FaultService)],
     },
     // ---- managed plan S7: hardware fault-buffer interrupt delivery (`uvm_r620_fault_irq=1`) ----
     Path {
@@ -1161,6 +1239,7 @@ const fn no_rpc_under(l: Lock) -> bool {
             | VramPool
             | NrWork
             | FaultIntr
+            | HmmDeferred
     )
 }
 
@@ -1173,7 +1252,14 @@ const fn no_rpc_under(l: Lock) -> bool {
 const fn no_worker_under(l: Lock) -> bool {
     matches!(
         l,
-        Pt | FaultService | Producer | CtxLock | CpuDma | VramPool | NrWork | FaultIntr
+        Pt | FaultService
+            | Producer
+            | CtxLock
+            | CpuDma
+            | VramPool
+            | NrWork
+            | FaultIntr
+            | HmmDeferred
     )
 }
 
@@ -1193,6 +1279,7 @@ const fn poller_takes(l: Lock) -> bool {
             | VramPool
             | NrWork
             | FaultIntr
+            | HmmDeferred
     )
 }
 
@@ -1204,14 +1291,18 @@ const fn refill_takes(l: Lock) -> bool {
 /// Returns `true` if acquiring `taking` while holding `held` violates rank order or leaf-lock rules:
 /// - every acquisition must strictly increase rank (`held.rank() < taking.rank()`);
 /// - `Pt` permits ONLY `CpuDma` beneath it (never `Producer`/`Push`, `CtxLock`, `VramPool`, etc.);
-/// - `VramPool`, `NrWork`, and `FaultIntr` are strict leaves (zero locks may nest beneath them).
+/// - `VramPool`, `NrWork`, `FaultIntr` and `HmmDeferred` are strict leaves (zero locks may nest beneath them);
+/// - `HmmDeferred`, a mutex, is never taken under one of the spinlocks.
 const fn violates_order_or_leaf(held: Lock, taking: Lock) -> bool {
-    if held.rank() >= taking.rank() {
-        return true;
-    }
+    held.rank() >= taking.rank() || violates_leaf(held, taking)
+}
+
+/// The leaf-lock rules of [`violates_order_or_leaf`] alone.
+const fn violates_leaf(held: Lock, taking: Lock) -> bool {
     match held {
         Pt => !matches!(taking, CpuDma),
-        VramPool | NrWork | FaultIntr => true,
+        VramPool | NrWork | FaultIntr | HmmDeferred => true,
+        CpuDma if matches!(taking, HmmDeferred) => true,
         _ => false,
     }
 }
@@ -1222,15 +1313,19 @@ pub fn check(p: &Path) -> Option<Violation> {
     let mut n = 0usize;
     for (at, s) in p.steps.iter().enumerate() {
         match *s {
-            Take(l) | TryTake(l) => {
+            Take(l) | TryTake(l) | TryTakeBelow(l) => {
                 if p.servicer && matches!(l, RmapiNode | MmapLock | Uvm | ManagedWrite) {
                     return Some(Violation::ServicerTakes { at });
                 }
-                if held[..n]
-                    .iter()
-                    .flatten()
-                    .any(|h| violates_order_or_leaf(*h, l))
-                {
+                let below = matches!(s, TryTakeBelow(_));
+                if held[..n].iter().flatten().any(|h| {
+                    if below {
+                        // the rank, not the name: `managed_sem`'s two modes are one lock
+                        h.rank() == l.rank() || violates_leaf(*h, l)
+                    } else {
+                        violates_order_or_leaf(*h, l)
+                    }
+                }) {
                     return Some(Violation::OutOfOrder { at });
                 }
                 held[n] = Some(l);
@@ -1332,9 +1427,11 @@ pub fn edges(out: &mut [[bool; NUM_RANKS]; NUM_RANKS]) {
         let mut n = 0usize;
         for s in p.steps {
             match *s {
-                Take(l) | TryTake(l) => {
-                    for h in held[..n].iter().flatten() {
-                        out[h.rank() as usize][l.rank() as usize] = true;
+                Take(l) | TryTake(l) | TryTakeBelow(l) => {
+                    if !matches!(s, TryTakeBelow(_)) {
+                        for h in held[..n].iter().flatten() {
+                            out[h.rank() as usize][l.rank() as usize] = true;
+                        }
                     }
                     if n < held.len() {
                         held[n] = Some(l);

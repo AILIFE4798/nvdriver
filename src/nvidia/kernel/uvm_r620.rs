@@ -17,9 +17,10 @@
 //!   is unregistered, so the pass needs no GPU object and no RM API node lock: the fault poll worker (`uvm_node.c`)
 //!   runs it after dropping that lock, and its pushes take only the UVM kernel channel's producer mutex. A GPU whose
 //!   channel has USERD in video memory is the exception: its pushes write GP_PUT through the BAR0 window, so its pass
-//!   runs in the worker's part under the RM API node lock. Until HMM's own lock (#2071 step 2c), a GPU in mode 3 is
-//!   passed only with `nv_rs_uvm_lock` held as well (tried by the worker, which skips that GPU this round
-//!   otherwise). No RPC is made under the mutex: the buffer is registered before it is published and unregistered
+//!   runs in the worker's part under the RM API node lock. A GPU in mode 3 needs no other lock: its pageable faults
+//!   are answered from HMM's deferred pages under their own mutex (#2071 step 2c), and the fault worker's HMM pass
+//!   decides under `nv_rs_uvm_lock` which of them are pageable ([`crate::uvm_node::r620_hmm_fault`]). No RPC is made
+//!   under the mutex: the buffer is registered before it is published and unregistered
 //!   after it is withdrawn, both under the RM API node lock (stock divergence SD-175). Faults are polled, not taken
 //!   from the replayable-fault interrupt.
 //! - The instance table holds every channel UVM registered on a GPU with a registered buffer
@@ -465,7 +466,7 @@ impl FaultHw for Hw<'_> {
 impl ServiceIo for Hw<'_> {
     // the pass runs under the fault service mutex; inside it takes only the UVM kernel channel's producer mutex, once
     // per push (`uvm_kchan::push_on`)
-    const TAKES: &'static [Lock] = &[Lock::Producer];
+    const TAKES: &'static [Lock] = &[Lock::Producer, Lock::HmmDeferred];
 
     fn cancel_global(&mut self, instance: Phys) -> Result<(), i32> {
         self.push(|p| p.cancel_faults_global(push_phys(instance)))
@@ -505,20 +506,24 @@ impl ServiceIo for Hw<'_> {
         ga10x_gsp::now_ns()
     }
 
-    /// Mode 3 for pageable addresses only (HMM H3b): [`crate::uvm_node::r620_hmm_fault`]. Managed ranges stay mapped
-    /// eagerly, so nothing else is serviced here.
+    /// Mode 3 for pageable addresses only (HMM H3b): [`crate::uvm_node::r620_hmm_fault`], under HMM's deferred-pages
+    /// mutex. Managed ranges stay mapped eagerly, so nothing else is serviced here.
     fn service_fault(&mut self, pdb: u64, f: &rf::Fault) -> rs::Serviced {
-        // SAFETY: only a mode 3 servicer (`ServiceState::servicing`) offers a fault, and `poll` passes such a GPU only
-        // when its caller holds `nv_rs_uvm_lock` (`uvm_held`); no other entry point here services faults.
-        unsafe { crate::uvm_node::r620_hmm_fault(self.gpu_id, pdb, f.fault_address, f.access) }
+        crate::uvm_node::r620_hmm_fault(self.gpu_id, pdb, f.fault_address, f.access)
     }
 
     /// A cancel is logged only with `gsp_route_trace`, with the fault it was issued for (one line for a global cancel
     /// that covers several faults of an unknown instance block): stock nvidia-uvm prints nothing per cancel (its
     /// cancel path, uvm_gpu_replayable_faults.c, logs only a failed push or wait), and a program faulting in a loop
     /// would otherwise fill the kernel log with fault addresses at info level.
+    ///
+    /// A completed precise cancel also releases HMM's failed answer for its page at the end of the first complete pass
+    /// ([`crate::uvm_node::r620_hmm_cancelled`], [`crate::uvm_node::r620_hmm_pass_ended`]).
     fn event(&mut self, e: Event<'_>) {
         if let Event::Cancelled(f, how) = e {
+            if let rs::Cancel::Va(va_space) = how {
+                crate::uvm_node::r620_hmm_cancelled(self.gpu_id, va_space, f.fault_address);
+            }
             if !crate::gsp_route::route_trace() {
                 return;
             }
@@ -701,14 +706,16 @@ pub(crate) fn take_fault_poll(g: &mut Ga10xGpu) -> bool {
 
 /// One pass on every GPU with a published buffer whose UVM kernel channel has USERD in video memory (`vram`) or not:
 /// the first need the GPU's memory for their pushes, so their caller holds the RM API node lock
-/// ([`poll_under_rm_lock`]); the others are passed without it ([`poll_without_rm_lock`]). `uvm_held`: the caller holds
-/// `nv_rs_uvm_lock`, which a mode 3 servicer needs for its faults (`Hw::service_fault`); without it such a GPU is left
-/// for a later pass. Returns the entries fetched.
-fn poll(vram: bool, uvm_held: bool) -> u32 {
+/// ([`poll_under_rm_lock`]); the others are passed without it ([`poll_without_rm_lock`]). With `only`, that GPU's pass
+/// alone ([`poll_gpu`]). Returns the entries fetched.
+fn poll(vram: bool, only: Option<u32>) -> u32 {
     let lock = FaultService::lock();
     let mut fetched = 0u32;
     for slot in SLOTS.iter().filter(|s| s.used.load(Ordering::Acquire)) {
         let gpu_id = slot.gpu_id.load(Ordering::Relaxed);
+        if only.is_some_and(|only| only != gpu_id) {
+            continue;
+        }
         let st = state(&lock, slot);
         if !takes_pass(st, vram) {
             continue;
@@ -717,14 +724,13 @@ fn poll(vram: bool, uvm_held: bool) -> u32 {
         // advertising pageable faults
         if !crate::uvm_kchan::ready_gpu(gpu_id) {
             hmm_lost(slot);
+            // its pass does not run again: its deferred pages give their slots back to the other GPUs
+            crate::uvm_node::r620_hmm_gpu_skipped(gpu_id);
             continue;
         }
         // SAFETY: a published slot's `svc` is its live `Service`, a heap allocation of its own, reached only under the
         // fault service mutex held here; `retire` takes it out under the same mutex before it is freed.
         let svc = unsafe { &mut *st.svc };
-        if svc.st.servicing && !uvm_held {
-            continue;
-        }
         // the RM API node lock is held with `vram` (`poll_under_rm_lock`), under which the GPU is looked up
         let g = if vram {
             match crate::ga10x::get(gpu_id) {
@@ -743,6 +749,11 @@ fn poll(vram: bool, uvm_held: bool) -> u32 {
             svc.table.entries(),
         );
         fetched = fetched.saturating_add(pass.fetched);
+        // a pass that ended early or at its work limit may not have cancelled another engine's fault on a page whose
+        // cancel completed: that page's failed answer stays for the next pass
+        if pass.complete() {
+            crate::uvm_node::r620_hmm_pass_ended(gpu_id);
+        }
         if let Err(e) = pass.result {
             service_error(
                 st.pci,
@@ -777,17 +788,25 @@ pub(crate) fn close(gpu_id: u32) {
 }
 
 /// [`poll`] of the GPUs whose pushes need the GPU's memory: the fault poll worker calls it under the RM API node lock
-/// and `nv_rs_uvm_lock`.
+/// and `nv_rs_uvm_lock`, both only tried, so while a UVM ioctl holds `nv_rs_uvm_lock` these GPUs' passes
+/// wait for a later poll, in mode 3 too, fatal faults included (stock divergence SD-175).
 #[inline(never)]
 pub(crate) fn poll_under_rm_lock() -> u32 {
-    poll(true, true)
+    poll(true, None)
 }
 
-/// [`poll`] of every other GPU: the fault poll worker calls it without the RM API node lock, with `nv_rs_uvm_lock` held
-/// when it could take it (`uvm_held`).
+/// [`poll`] of every other GPU: the fault poll worker calls it without the RM API node lock or `nv_rs_uvm_lock`.
 #[inline(never)]
-pub(crate) fn poll_without_rm_lock(uvm_held: bool) -> u32 {
-    poll(false, uvm_held)
+pub(crate) fn poll_without_rm_lock() -> u32 {
+    poll(false, None)
+}
+
+/// [`poll`] of GPU `gpu_id` alone, its USERD in video memory (`vram`, under the RM API node lock) or not: the HMM pass
+/// cancels a failure it confirmed for that GPU under the locks it confirmed it under, and no other GPU's pass runs
+/// there ([`crate::uvm_node::nv_rs_uvm_hmm_cancel_denied`]).
+#[inline(never)]
+pub(crate) fn poll_gpu(gpu_id: u32, vram: bool) -> u32 {
+    poll(vram, Some(gpu_id))
 }
 
 /// At teardown, before the UVM kernel channel and GSP-RM go: prefetch faults enabled again, UNREGISTER, and the pages
@@ -919,6 +938,7 @@ pub(crate) fn channel_released(gpu_id: u32, va_space: u64, token: u64) {
         let removed = table.remove_registration(token, va_space);
         ((), matches!(removed, Some((_, true))))
     });
+    crate::uvm_node::r620_hmm_channel_released(gpu_id, va_space);
 }
 
 /// RM freed one channel whose `(client, handle)` a newer channel may since have reused (its deferred

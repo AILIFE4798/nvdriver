@@ -2325,7 +2325,48 @@ impl Ga10xGsp {
     }
 
     #[inline(never)]
+    fn request_erot_grant_with_timeout(&self, timeout_us: u64) -> Result<(), i32> {
+        // Stock wires the grant only for AD102/AD103/AD104/AD106/AD107 (`g_kernel_bif_nvoc.c:996`); other chips skip it.
+        if !fw::ad10x_erot_grant_wired(self.boot_id.chip_id) {
+            return Ok(());
+        }
+        let outcome = fw::request_ad10x_erot_grant(
+            |off| self.rd(off),
+            |off, v| self.wr(off, v),
+            |cond| poll_sleep(timeout_us, cond),
+        );
+        match outcome {
+            Ok(fw::ErotGrantOutcome::NoErot | fw::ErotGrantOutcome::AlreadyAllowed) => Ok(()),
+            Ok(fw::ErotGrantOutcome::Granted) => {
+                self.note(b"VBIOS: AD10x eRoT EEPROM grant acquired\0", 0, 0, 0, 0);
+                Ok(())
+            }
+            Err(fw::ErotGrantError::PriFault(raw)) => {
+                self.error(
+                    b"VBIOS: AD10x eRoT grant register fault (0x1400)\0",
+                    u64::from(raw),
+                    0,
+                    0,
+                    0,
+                );
+                Err(EIO)
+            }
+            Err(fw::ErotGrantError::Timeout(raw)) => {
+                self.error(
+                    b"VBIOS: timed out waiting for AD10x eRoT EEPROM grant (0x1400)\0",
+                    u64::from(raw),
+                    0,
+                    0,
+                    0,
+                );
+                Err(ETIMEDOUT)
+            }
+        }
+    }
+
+    #[inline(never)]
     fn vbios_load(&mut self) -> Result<(), i32> {
+        self.request_erot_grant_with_timeout(fw::EROT_GRANT_TIMEOUT_US)?;
         let mut c50 = 0u32;
         unsafe { nv_rs_ga10x_cfg_read32(self.pci, 0x50, &mut c50) };
         if c50 & 1 != 0 {
@@ -11550,6 +11591,68 @@ fn vbios_copy_takes_the_image_chain_the_ifr_header_names() {
     assert!(gsp.vbios.is_null());
     assert_eq!(gsp.vbios_len, 0);
     assert_eq!(unsafe { fixture_ga10x_errors() }, errors + 1);
+}
+
+#[cfg(test)]
+#[test]
+fn ad10x_erot_grant_gates_on_ada_and_fails_closed() {
+    struct RegsOff;
+    impl Drop for RegsOff {
+        fn drop(&mut self) {
+            // SAFETY: restores the process-wide test register fixture on unwind or return.
+            unsafe { fixture_gsp_regs(false) };
+        }
+    }
+    const EROT: u32 = fw::NV_PBUS_SW_GLOBAL_EROT_GRANT;
+    // SAFETY: enables the kernel unit test register map for this test-threads=1 test.
+    unsafe { fixture_gsp_regs(true) };
+    let _regs_off = RegsOff;
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+
+    // Non-Ada (GA102): must not touch 0x1400 even if VALID=1, ALLOW=0.
+    gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1720_00a1, 0x1720_00a1);
+    gsp.wr(EROT, 0x0c);
+    // SAFETY: resets the test register access log.
+    unsafe { fixture_access_reset() };
+    assert_eq!(gsp.request_erot_grant_with_timeout(100), Ok(()));
+    // SAFETY: reads the test register access log count.
+    assert_eq!(unsafe { fixture_access_count() }, 0);
+
+    // Ada outside the stock-wired set (AD105, 0x1950_00a1) with VALID=1, ALLOW=0: must not touch 0x1400.
+    gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1950_00a1, 0x1950_00a1);
+    gsp.wr(EROT, 0x0c);
+    // SAFETY: resets the test register access log.
+    unsafe { fixture_access_reset() };
+    assert_eq!(gsp.request_erot_grant_with_timeout(100), Ok(()));
+    // SAFETY: reads the test register access log count.
+    assert_eq!(unsafe { fixture_access_count() }, 0);
+
+    // Ada (L4 AD104, 0x1940_00a1) with VALID=0: reads 0x1400 once, writes nothing.
+    gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1940_00a1, 0x1940_00a1);
+    gsp.wr(EROT, 0x00);
+    // SAFETY: resets the test register access log.
+    unsafe { fixture_access_reset() };
+    assert_eq!(gsp.request_erot_grant_with_timeout(100), Ok(()));
+    // SAFETY: inspects the single logged read at 0x1400.
+    assert_eq!(unsafe { fixture_access_count() }, 1);
+
+    // Ada with VALID=1, ALLOW=1 (0x3c): succeeds without writing REQUEST.
+    gsp.wr(EROT, 0x3c);
+    // SAFETY: resets the test register access log.
+    unsafe { fixture_access_reset() };
+    assert_eq!(gsp.request_erot_grant_with_timeout(100), Ok(()));
+    // SAFETY: inspects the single logged read at 0x1400.
+    assert_eq!(unsafe { fixture_access_count() }, 1);
+
+    // Ada with PRI fault (0xffff_ffff): fails closed with EIO.
+    gsp.wr(EROT, u32::MAX);
+    assert_eq!(gsp.request_erot_grant_with_timeout(100), Err(EIO));
+
+    // Ada with L4 pre-grant state (0x0c): writes 0x1c (sets REQUEST) and times out when ALLOW stays 0.
+    gsp.wr(EROT, 0x0c);
+    assert_eq!(gsp.request_erot_grant_with_timeout(100), Err(ETIMEDOUT));
+    assert_eq!(gsp.rd(EROT), 0x1c);
 }
 
 pub(crate) struct BootFailure {

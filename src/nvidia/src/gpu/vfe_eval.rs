@@ -16,13 +16,14 @@
 //!
 //! Where the PMU stops, this refuses. Stock divergence SD-5563: it also refuses what no known table has
 //! and the PMU would calculate: a range that is upside down, a coefficient or a value that is no finite
-//! number, and an answer of `2^31` or more, or `-2^31` or less.
+//! number, and an answer of `2^31` or more, or `-2^31` or less. [`boot_uv`] and [`fuse_in_range`] also
+//! refuse a variable range that is not finite or outside `i32`.
 //!
 //! Equation type 4 has another calculator, [`boot_uv`].
 
-use super::gp100_perf_tables::{
+use super::vfe_table::{
     Equation, Variable, EQU_COMPARE, EQU_DISABLED, EQU_MINMAX, EQU_QUADRATIC, EQU_QUADRATIC_FXP,
-    VAR_PRODUCT, VAR_SENSED_FUSE, VAR_SENSED_TEMP, VAR_SUM, VAR_VOLTAGE,
+    NO_EQUATION, VAR_PRODUCT, VAR_SENSED_FUSE, VAR_SENSED_TEMP, VAR_SUM, VAR_VOLTAGE,
 };
 use crate::binary32::Scalar;
 use crate::le::idx::u32 as word;
@@ -35,8 +36,6 @@ const MAX_VARIABLE_LEVELS: u32 = 8;
 const MAX_WORK: u32 = 256;
 /// `2^31`: the whole part of an answer is an `i32`.
 const ANSWER_LIMIT: Scalar = Scalar::from_bits((127 + 31) << 23);
-/// The `next` byte of the last equation of a chain.
-pub const NO_EQUATION: u8 = 0xff;
 
 /// Why a VFE equation or variable could not be evaluated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +56,8 @@ pub enum Refusal {
     /// The operator of a compare is not 0 (equal), 1 (at least) or 2 (greater than).
     Compare(u8),
     /// A coefficient is NaN or infinite, or a range is upside down or has a NaN. The index is the one
-    /// of the equation, also if the range is the one of its variable.
+    /// of the equation, also if the range is the one of its variable. Also a variable range that is not
+    /// finite or outside `i32` where [`boot_uv`] or [`fuse_in_range`] take it in whole numbers.
     Range(u8),
     /// A value is too large for an `f32`, or the answer is too large for an `i32`.
     Overflow,
@@ -128,9 +128,20 @@ fn finite(value: Scalar) -> Result<Scalar, Refusal> {
 
 /// Whether the curve uses `value` as it is, and the whole number that it uses.
 pub fn fuse_in_range(row: &Variable, value: i64) -> Result<(bool, i32), Refusal> {
+    whole_range(row, NO_EQUATION)?;
     let value = Scalar::from(value);
     let used = within(row, 1, value, NO_EQUATION)?;
     Ok((used == value, used.trunc()))
+}
+
+/// The range of a variable in whole numbers. Both ends must be finite and fit an `i32`.
+fn whole_range(row: &Variable, equation: u8) -> Result<(i32, i32), Refusal> {
+    let (low, high) = range(row, 1, equation)?;
+    if low >= Scalar::from(i64::from(i32::MIN)) && high < ANSWER_LIMIT {
+        Ok((low.trunc(), high.trunc()))
+    } else {
+        Err(Refusal::Range(equation))
+    }
 }
 
 /// The whole part of equation `root` and its chain: MHz or uV, as the equation says.
@@ -175,10 +186,10 @@ where
     if variable[0] != VAR_SENSED_FUSE {
         return Err(Refusal::VariableType(variable[0]));
     }
-    let (low, high) = range(variable, 1, root)?;
+    let (low, high) = whole_range(variable, root)?;
     let x = fuse(index, variable)?
-        .max(i64::from(low.trunc()))
-        .min(i64::from(high.trunc()));
+        .max(i64::from(low))
+        .min(i64::from(high));
     let part = |at: usize| i64::from(word(equation, at) as i32);
     let (low, high) = (part(3), part(7));
     if low < 0 || low > high {

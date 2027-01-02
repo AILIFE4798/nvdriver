@@ -316,10 +316,10 @@ static void nv_rs_uvm_hmm_migrated_prepare(void *file, u32 gpu_id, u64 va_space,
     (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;
 }
 static u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video, bool writable,
-                                  bool requeue, struct nv_rs_hmm_pte_slot *slot)
+                                  bool requeue, bool page_ok, struct nv_rs_hmm_pte_slot *slot)
 {
     (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma; (void)video; (void)writable; (void)requeue;
-    (void)slot;
+    (void)page_ok; (void)slot;
     CHECK(0, "a UVM_MIGRATE page was answered as a fault");
     return NV_RS_HMM_NOT_MAPPED;
 }

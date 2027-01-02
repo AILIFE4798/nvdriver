@@ -1381,6 +1381,12 @@ const MAX_IRQ_REFRESH_RETRIES: u32 = 8;
 const IRQ_REFRESH_RETRY_DELAY_MS: u32 = 10;
 #[cfg(not(nv_rs_edu_guest))]
 const IRQ_REFRESH_SLOW_RETRY_DELAY_MS: u32 = 1000;
+#[cfg(not(nv_rs_edu_guest))]
+const IO_ERROR_POLL_RETRY_DELAY_MS: u32 = 5;
+#[cfg(not(nv_rs_edu_guest))]
+const MAX_IO_ERROR_POLL_FAST_RETRIES: u32 = MAX_IRQ_REFRESH_RETRIES;
+#[cfg(not(nv_rs_edu_guest))]
+const IO_ERROR_POLL_SLOW_RETRY_DELAY_MS: u32 = IRQ_REFRESH_SLOW_RETRY_DELAY_MS;
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -1735,7 +1741,7 @@ pub(crate) unsafe fn finish_quiesced_irq_rearm(
     gpu_id: u32,
     irq_handle: *mut c_void,
     pci: *mut c_void,
-) {
+) -> bool {
     // SAFETY: Caller holds `nv_rs_rmapi_lock` and `irq_handle` is a live quiesced handle.
     let rearm_err = unsafe { rearm_irq_handle(irq_handle) };
     if rearm_err != 0 {
@@ -1743,9 +1749,10 @@ pub(crate) unsafe fn finish_quiesced_irq_rearm(
         unsafe { note_irq_rearm_failure(pci, rearm_err) };
         let _ = mask_all_after_rearm_failure_pci(pci, irq_handle);
         defer_irq_refresh_retry(gpu_id, pci);
-        return;
+        return false;
     }
     reset_irq_refresh_retries(gpu_id);
+    true
 }
 
 pub(crate) unsafe fn is_irq_all_bank_fail_closed(handle: *mut c_void) -> bool {
@@ -3208,6 +3215,12 @@ pub struct LiveEngine {
     /// `CaptureRefused` pre-clear (or in-flight GR reset) so the preempt-timeout path
     /// applies the same shared-GR0 capture veto as `rc_clear_engine_faults`.
     pub(crate) rc_shared_gr_capture_vetoed: bool,
+    /// Consecutive `PfifoPollOutcome::RetryableIoError` poll count for per-GPU backoff
+    /// (`5 ms` for the first `MAX_IO_ERROR_POLL_FAST_RETRIES` attempts, then `1000 ms`).
+    /// Serialized with `LiveEngine` under `nv_rs_rmapi_lock`; reset to `0` on a clean
+    /// `PfifoPollOutcome::Complete` drain or teardown.
+    #[cfg(not(nv_rs_edu_guest))]
+    io_error_poll_retries: u32,
 }
 
 /// Outcome of polled PFIFO/PBDMA/PGRAPH servicing so callers schedule an immediate or
@@ -3253,21 +3266,25 @@ pub(crate) fn request_pgraph_rc_poll(gpu_id: u32, delay_ms: Option<u32>) {
     }
 }
 
-/// Asks the RC worker for the poll that `outcome` needs.
+/// Follow-up RC worker poll schedule returned by [`LiveEngine::plan_poll_for_outcome`].
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn poll_for_outcome(gpu_id: u32, outcome: PfifoPollOutcome) {
-    match outcome {
-        // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
-        // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
-        PfifoPollOutcome::BudgetExhausted => request_pgraph_rc_poll(gpu_id, Some(1)),
-        // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
-        // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
-        // frees while a full local 8-entry batch resumes cleanly after flushing.
-        PfifoPollOutcome::Deferred => request_pgraph_rc_poll(gpu_id, None),
-        PfifoPollOutcome::RetryableIoError => request_pgraph_rc_poll(gpu_id, Some(5)),
-        PfifoPollOutcome::Complete => {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollSchedule {
+    None,
+    Immediate,
+    Delayed(u32),
+}
+
+/// Applies a [`PollSchedule`] to the per-GPU RC poll workqueue.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn apply_poll_schedule(gpu_id: u32, schedule: PollSchedule) {
+    match schedule {
+        PollSchedule::None => {}
+        PollSchedule::Immediate => request_pgraph_rc_poll(gpu_id, None),
+        PollSchedule::Delayed(delay_ms) => request_pgraph_rc_poll(gpu_id, Some(delay_ms)),
     }
 }
+
 
 /// Whether the one attempt of a probe failed only on an unread error register. It has cleared nothing
 /// that it did not report, so a bound interrupt can be armed: its thread reads the rest again, and its
@@ -3517,6 +3534,8 @@ impl LiveEngine {
             external_pd_roots: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
             rc_shared_gr_capture_vetoed: false,
+            #[cfg(not(nv_rs_edu_guest))]
+            io_error_poll_retries: 0,
         }
     }
 
@@ -4088,6 +4107,41 @@ impl LiveEngine {
         (servicer, drained)
     }
 
+    /// Plans the RC worker follow-up poll for `outcome`, bounding consecutive
+    /// [`PfifoPollOutcome::RetryableIoError`] polls to `5 ms` for the first
+    /// `MAX_IO_ERROR_POLL_FAST_RETRIES` attempts and `1000 ms` thereafter so a persistent
+    /// PRI fault (e.g. unstarted Pascal GR0/FECS returning `0xbadf1201`) cannot spin the RC
+    /// worker at 200 Hz. Only a clean [`PfifoPollOutcome::Complete`] drain resets the streak.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn plan_poll_for_outcome(&mut self, outcome: PfifoPollOutcome) -> PollSchedule {
+        match outcome {
+            // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
+            // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
+            PfifoPollOutcome::BudgetExhausted => PollSchedule::Delayed(1),
+            // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
+            // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
+            // frees while a full local 8-entry batch resumes cleanly after flushing.
+            PfifoPollOutcome::Deferred => PollSchedule::Immediate,
+            PfifoPollOutcome::RetryableIoError => {
+                let next = self
+                    .io_error_poll_retries
+                    .saturating_add(1)
+                    .min(MAX_IO_ERROR_POLL_FAST_RETRIES.saturating_add(1));
+                self.io_error_poll_retries = next;
+                let delay_ms = if next <= MAX_IO_ERROR_POLL_FAST_RETRIES {
+                    IO_ERROR_POLL_RETRY_DELAY_MS
+                } else {
+                    IO_ERROR_POLL_SLOW_RETRY_DELAY_MS
+                };
+                PollSchedule::Delayed(delay_ms)
+            }
+            PfifoPollOutcome::Complete => {
+                self.io_error_poll_retries = 0;
+                PollSchedule::None
+            }
+        }
+    }
+
     /// The end of a recovery on a GP102 whose MSI handler owns the PMC enables. Masking would turn its
     /// non-stall bits off for good, so this only serves what waits into `faults`. The handler, or for an
     /// error without room the worker, comes back for the rest.
@@ -4096,7 +4150,8 @@ impl LiveEngine {
         if let Some(faults) = faults {
             faults.set_gpu_id(self.gpu_id);
             let outcome = self.service_interrupts_outcome(faults);
-            poll_for_outcome(self.gpu_id, outcome);
+            let schedule = self.plan_poll_for_outcome(outcome);
+            apply_poll_schedule(self.gpu_id, schedule);
         }
     }
 
@@ -13466,8 +13521,8 @@ impl LiveEngine {
             unsafe { core::ptr::write_volatile(c, 0) };
         }
         self.power_policy.disabled = false;
-        self.power_policy.policy_type = 1;
-        self.power_policy.limit_mw = self.power_policy.default_limit_mw;
+        self.power_policy
+            .set_type1_state(self.power_policy.default_limit_mw);
         self.fan_policy = if active_fan {
             FanPolicyState::active_default()
         } else {
@@ -15235,7 +15290,7 @@ impl LiveEngine {
             // valid until `disarm_pgraph_irq` under `nv_rs_rmapi_lock`; `self.pci` is
             // non-null (checked at entry) and live for this engine.
             unsafe {
-                finish_quiesced_irq_rearm(self.gpu_id, acquired_quiesce_handle, self.pci);
+                let _ = finish_quiesced_irq_rearm(self.gpu_id, acquired_quiesce_handle, self.pci);
             }
         }
         Some(result)
@@ -19842,6 +19897,19 @@ impl LiveEnginePool {
         }
     }
 
+    /// Plans the RC worker follow-up poll for `gpu_id` while `LIVE_ENGINES` is borrowed.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn plan_poll_for_gpu(
+        &mut self,
+        gpu_id: u32,
+        outcome: PfifoPollOutcome,
+    ) -> PollSchedule {
+        match self.by_gpu_mut(gpu_id) {
+            Some(eng) => eng.plan_poll_for_outcome(outcome),
+            None => PollSchedule::None,
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn service_interrupts_for_gpu_outcome(
         &mut self,
@@ -20233,6 +20301,10 @@ impl LiveEnginePool {
             if engine.irq_handle == owner {
                 register_live_irq_handle(engine.gpu_id, core::ptr::null_mut());
                 clear_gr_reset_deferred(engine.gpu_id);
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    engine.io_error_poll_retries = 0;
+                }
                 engine.irq_handle = core::ptr::null_mut();
                 engine.irq_armed = false;
                 if let Some(irq_ctx) = engine.live_irq_ctx() {
@@ -21678,6 +21750,28 @@ mod tests {
         pool.engines[0].scrub_ce.retire_pending = false;
         assert!(pool.engines[0].record_channel(1));
         assert!(!pool.eviction_ready(7));
+    }
+
+    #[test]
+    fn reset_mig_and_pmu_defaults_clears_power_policy_target_flag() {
+        let mut eng = LiveEngine::new();
+        let default_limit = eng.power_policy.default_limit_mw;
+        let mut inp = [0u8; 0x38];
+        inp[0x2c] = 2;
+        inp[0x31] = 0x5a;
+        nv_rs_core::le::idx::put_u32(&mut inp, 0x34, 180_000);
+        assert_eq!(eng.pmu_apply_power_control(&inp), NvStatus::OK);
+
+        let mut out = [0u8; 0x38];
+        assert_eq!(eng.pmu_get_power_status(&mut out), NvStatus::OK);
+        assert_eq!((out[0x2c], out[0x31]), (2, 0x5a));
+
+        eng.reset_mig_and_pmu_defaults(true);
+
+        assert_eq!(eng.pmu_get_power_status(&mut out), NvStatus::OK);
+        assert_eq!(out[0x2c], 1);
+        assert_eq!(out[0x31], 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&out, 0x34), default_limit);
     }
 
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
@@ -48041,6 +48135,327 @@ mod tests {
         unsafe {
             nv_rs_test_gr_reset_set_in_flight(false);
             nv_rs_test_gr_reset_arm(false, 0);
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn plan_poll_for_outcome_backs_off_repeated_io_errors_and_resets_on_complete() {
+        let mut pool = LiveEnginePool::new();
+        let gpu_a = 0x7791u32;
+        let gpu_b = 0x7793u32;
+        pool.engines[0].gpu_id = gpu_a;
+        pool.engines[0].active = true;
+        pool.engines[1].gpu_id = gpu_b;
+        pool.engines[1].active = true;
+
+        for attempt in 1..=(MAX_IO_ERROR_POLL_FAST_RETRIES + 2) {
+            let expected = if attempt <= MAX_IO_ERROR_POLL_FAST_RETRIES {
+                IO_ERROR_POLL_RETRY_DELAY_MS
+            } else {
+                IO_ERROR_POLL_SLOW_RETRY_DELAY_MS
+            };
+            assert_eq!(
+                pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::RetryableIoError),
+                PollSchedule::Delayed(expected)
+            );
+        }
+
+        // Per-GPU isolation: exhausting fast retries on `gpu_a` must not affect `gpu_b`.
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_b, PfifoPollOutcome::RetryableIoError),
+            PollSchedule::Delayed(IO_ERROR_POLL_RETRY_DELAY_MS)
+        );
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::RetryableIoError),
+            PollSchedule::Delayed(IO_ERROR_POLL_SLOW_RETRY_DELAY_MS)
+        );
+
+        // Interleaved BudgetExhausted / Deferred ticks must preserve their schedules (including
+        // Immediate for Deferred through LiveEnginePool::plan_poll_for_gpu) and must NOT wipe
+        // the slow backoff streak.
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::BudgetExhausted),
+            PollSchedule::Delayed(1)
+        );
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::Deferred),
+            PollSchedule::Immediate
+        );
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::RetryableIoError),
+            PollSchedule::Delayed(IO_ERROR_POLL_SLOW_RETRY_DELAY_MS)
+        );
+
+        // Teardown of `gpu_a`'s IRQ owner resets `gpu_a` back to fast retries without
+        // disturbing `gpu_b`'s retry streak.
+        let fake_owner = 0x1000usize as *mut c_void;
+        pool.engines[0].irq_handle = fake_owner;
+        pool.on_irq_owner_closed(fake_owner);
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::RetryableIoError),
+            PollSchedule::Delayed(IO_ERROR_POLL_RETRY_DELAY_MS)
+        );
+        assert_eq!(pool.engines[1].io_error_poll_retries, 1);
+
+        // Exhaust `gpu_a` again and confirm a clean Complete drain also resets backoff.
+        for _ in 0..MAX_IO_ERROR_POLL_FAST_RETRIES {
+            let _ = pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::RetryableIoError);
+        }
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::RetryableIoError),
+            PollSchedule::Delayed(IO_ERROR_POLL_SLOW_RETRY_DELAY_MS)
+        );
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::Complete),
+            PollSchedule::None
+        );
+        assert_eq!(
+            pool.plan_poll_for_gpu(gpu_a, PfifoPollOutcome::RetryableIoError),
+            PollSchedule::Delayed(IO_ERROR_POLL_RETRY_DELAY_MS)
+        );
+        // Unknown/unregistered GPU returns PollSchedule::None.
+        assert_eq!(
+            pool.plan_poll_for_gpu(0xdead, PfifoPollOutcome::Deferred),
+            PollSchedule::None
+        );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn service_interrupts_preserves_irq_refresh_backoff_on_refresh_and_rearm_failures() {
+        use crate::irq::{IrqCallbacks, NONE};
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        unsafe extern "C" fn ok_mask(_ctx: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn flaky_unmask(ctx: *mut c_void) -> i32 {
+            // SAFETY: `ctx` points to `fail_rearm: AtomicBool` on the test stack, which outlives
+            // the test IRQ handle freed before returning.
+            let fail = unsafe { &*ctx.cast::<AtomicBool>() };
+            if fail.load(Ordering::Acquire) { -5 } else { 0 }
+        }
+        unsafe extern "C" fn ok_top(_ctx: *mut c_void, _vec: u32) -> u32 {
+            NONE
+        }
+        unsafe extern "C" fn ok_thread(_ctx: *mut c_void, _vec: u32) {}
+        static FLAKY_REARM_OPS: IrqCallbacks = IrqCallbacks {
+            mask: ok_mask,
+            unmask: flaky_unmask,
+            top: ok_top,
+            thread: ok_thread,
+        };
+
+        fn assert_refresh_backoff_only(gpu_id: u32, case: &str, mut before_attempt: impl FnMut()) {
+            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+            POLL_REQUESTS.with(|v| v.borrow_mut().clear());
+            for attempt in 1..=(MAX_IRQ_REFRESH_RETRIES + 2) {
+                before_attempt();
+                // SAFETY: caller holds `lock_test_engine_pool` with no live `&mut` borrow of `LIVE_ENGINES`.
+                unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+                let expected = if attempt <= MAX_IRQ_REFRESH_RETRIES {
+                    IRQ_REFRESH_RETRY_DELAY_MS
+                } else {
+                    IRQ_REFRESH_SLOW_RETRY_DELAY_MS
+                };
+                POLL_REQUESTS.with(|v| {
+                    assert!(
+                        v.borrow().is_empty(),
+                        "{case} attempt {attempt}: must not arm a competing immediate poll"
+                    );
+                });
+                DELAYED_POLL_CALLS.with(|v| {
+                    assert_eq!(
+                        v.borrow().len(),
+                        attempt as usize,
+                        "{case} attempt {attempt}: must not arm a competing delayed poll"
+                    );
+                    assert_eq!(v.borrow().last().copied(), Some((gpu_id, expected)));
+                });
+            }
+        }
+
+        let mock = MockPraminGuard::install();
+        let _live_irq = LivePciIrqGuard::enable();
+        let _guard = crate::rmapi_node::lock_test_engine_pool();
+        let gpu_id = 0x7792u32;
+        {
+            // SAFETY: `lock_test_engine_pool` serializes access; borrow ends before any service call.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            pool.clear_test_engine();
+            let slot = &mut pool.engines[0];
+            slot.gpu_id = gpu_id;
+            slot.active = true;
+            slot.pci = mock.pci();
+            slot.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+        }
+        register_live_irq_handle(gpu_id, core::ptr::null_mut());
+        clear_gr_reset_deferred(gpu_id);
+
+        // Case A: Unstarted Pascal GR0/FECS returning PRI fault `0xbadf_1201` on `PGRAPH_INTR`
+        // (`0x40_0100`): both `service_interrupts_for_gpu_outcome` (`RetryableIoError`) and
+        // `arm_pgraph_irq_capturing` (`!refresh_ok`) fail. Must emit only `defer_irq_refresh_retry`
+        // (`10 ms` x `MAX_IRQ_REFRESH_RETRIES`, then `1000 ms`) with no competing `5 ms` poll.
+        mock.with(|m| {
+            m.plain_regs.insert(0x140, 0);
+            m.plain_regs.insert(0x144, 0);
+            m.plain_regs.insert(0x2100, 0);
+            m.plain_regs.insert(0x40_0100, 0xbadf_1201);
+        });
+        mark_irq_rearm_after_gr_reset(gpu_id, mock.pci());
+        assert_refresh_backoff_only(gpu_id, "PRI-fault !refresh_ok", || {});
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+
+        // Case B: `BudgetExhausted` (`0x40_0100` reasserting bit `0x100` across all 64 passes
+        // while `0x144 = 1` keeps `arm_pgraph_irq_capturing` failing) must not arm a competing
+        // `1 ms` poll ahead of `defer_irq_refresh_retry`'s `10 ms` / `1000 ms` backoff.
+        clear_gr_reset_deferred(gpu_id);
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0x1);
+            m.plain_regs.insert(0x40_0100, 0x100);
+        });
+        mark_irq_rearm_after_gr_reset(gpu_id, mock.pci());
+        assert_refresh_backoff_only(gpu_id, "BudgetExhausted !refresh_ok", || {});
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+
+        // Case C: `Deferred` (full RC fault ring causes `CaptureRefused` on `PGRAPH_INTR`
+        // `0x0020_0000`, while `0x144 = 1` keeps `arm_pgraph_irq_capturing` failing) must not
+        // arm a competing immediate poll while `!refresh_ok`.
+        clear_gr_reset_deferred(gpu_id);
+        RC_RING_FULL.with(|f| f.set(true));
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0x1);
+            m.plain_regs.insert(0x40_0100, 0x0020_0000);
+            m.plain_regs.insert(0x40_0108, 0x0100_0001);
+            m.plain_regs.insert(0x40_0118, 0xbadf_1300);
+            m.plain_regs.insert(0x40_0500, 0);
+            m.plain_regs.insert(0x40_9b00, 0x8000_0401);
+        });
+        mark_irq_rearm_after_gr_reset(gpu_id, mock.pci());
+        assert_refresh_backoff_only(gpu_id, "Deferred !refresh_ok", || {});
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+        // Confirm the same fixture produces an immediate poll once `refresh_ok` succeeds.
+        clear_gr_reset_deferred(gpu_id);
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0);
+        });
+        POLL_REQUESTS.with(|v| v.borrow_mut().clear());
+        // SAFETY: serialized under `lock_test_engine_pool` with no live `&mut` borrow of `LIVE_ENGINES`.
+        unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+        POLL_REQUESTS.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[gpu_id]);
+        });
+        RC_RING_FULL.with(|f| f.set(false));
+
+        // Case D: Quiesced live IRQ owner where `refresh_ok == true` (no deferred refresh) and
+        // `service_interrupts_for_gpu_outcome` returns `RetryableIoError` (`0x40_0100 = 0xbadf_1201`),
+        // but `finish_quiesced_irq_rearm` fails (`rearm_irq_handle` returns `-5`). Must skip
+        // scheduling the `5 ms` poll so `defer_irq_refresh_retry` owns the `10 ms` / `1000 ms` timer.
+        clear_gr_reset_deferred(gpu_id);
+        let fail_rearm = AtomicBool::new(false);
+        // SAFETY: host test IRQ slot simulator in `tests/kernel-unit/ffi.c`; freed before return.
+        let owner = unsafe { nv_rs_test_irq_alloc() };
+        assert!(!owner.is_null());
+        // SAFETY: `owner` is a live test IRQ slot, and `FLAKY_REARM_OPS` and `fail_rearm` outlive it.
+        unsafe {
+            assert_eq!(
+                nv_rs_irq_bind(
+                    owner,
+                    &FLAKY_REARM_OPS,
+                    (&fail_rearm as *const AtomicBool).cast::<c_void>().cast_mut(),
+                ),
+                0
+            );
+            assert_eq!(nv_rs_irq_arm(owner), 0);
+        }
+        fail_rearm.store(true, Ordering::Release);
+        mock.with(|m| {
+            m.plain_regs.insert(0x140, 0);
+            m.plain_regs.insert(0x144, 0);
+            m.plain_regs.insert(0x40_0100, 0xbadf_1201);
+        });
+        {
+            // SAFETY: serialized under `lock_test_engine_pool`; borrow ends before service calls.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            pool.engines[0].irq_handle = owner;
+            pool.engines[0].bound_irq_handle = owner;
+            pool.engines[0].bound_irq_gen = 1;
+            pool.engines[0].irq_armed = true;
+        }
+        register_live_irq_handle(gpu_id, owner);
+        assert_refresh_backoff_only(gpu_id, "rearm-fail RetryableIoError", || {
+            // Consume any deferred-rearm bit set by the previous failed rearm so each iteration
+            // tests `refresh_ok == true` followed by `finish_quiesced_irq_rearm` failure.
+            let _ = take_irq_rearm_after_gr_reset(gpu_id);
+        });
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+        {
+            // SAFETY: serialized under `lock_test_engine_pool`; borrow ends before cleanup.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            // Failed rearms must not have advanced `io_error_poll_retries` without issuing a poll.
+            assert_eq!(pool.engines[0].io_error_poll_retries, 0);
+        }
+
+        // Case E: An exhausted `io_error_poll_retries` streak is reset by a clean `Complete`
+        // drain even when `!refresh_ok`, without arming a competing poll, so a subsequent
+        // `RetryableIoError` with `rearm_ok == true` resumes at the fast `5 ms` delay.
+        register_live_irq_handle(gpu_id, core::ptr::null_mut());
+        clear_gr_reset_deferred(gpu_id);
+        {
+            // SAFETY: serialized under `lock_test_engine_pool`; borrow ends before service calls.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            pool.engines[0].irq_handle = core::ptr::null_mut();
+            pool.engines[0].bound_irq_handle = core::ptr::null_mut();
+            pool.engines[0].bound_irq_gen = 0;
+            pool.engines[0].irq_armed = false;
+            pool.engines[0].io_error_poll_retries = MAX_IO_ERROR_POLL_FAST_RETRIES + 1;
+        }
+        mock.with(|m| {
+            m.plain_regs.insert(0x140, 0);
+            m.plain_regs.insert(0x144, 0x1);
+            m.plain_regs.insert(0x2100, 0);
+            m.plain_regs.insert(0x40_0100, 0);
+        });
+        mark_irq_rearm_after_gr_reset(gpu_id, mock.pci());
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        POLL_REQUESTS.with(|v| v.borrow_mut().clear());
+        // SAFETY: serialized under `lock_test_engine_pool` with no live `&mut` borrow of `LIVE_ENGINES`.
+        unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+        POLL_REQUESTS.with(|v| assert!(v.borrow().is_empty()));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[(gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]);
+        });
+        {
+            // SAFETY: serialized under `lock_test_engine_pool`; borrow ends before service calls.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            assert_eq!(pool.engines[0].io_error_poll_retries, 0);
+        }
+        // Subsequent `RetryableIoError` with `refresh_ok && rearm_ok` starts back at `5 ms`.
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+        clear_gr_reset_deferred(gpu_id);
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0);
+            m.plain_regs.insert(0x40_0100, 0xbadf_1201);
+        });
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        POLL_REQUESTS.with(|v| v.borrow_mut().clear());
+        // SAFETY: serialized under `lock_test_engine_pool` with no live `&mut` borrow of `LIVE_ENGINES`.
+        unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+        POLL_REQUESTS.with(|v| assert!(v.borrow().is_empty()));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[(gpu_id, IO_ERROR_POLL_RETRY_DELAY_MS)]);
+        });
+
+        // Cleanup shared static test state.
+        register_live_irq_handle(gpu_id, core::ptr::null_mut());
+        clear_gr_reset_deferred(gpu_id);
+        // SAFETY: frees the raw mock IRQ slot allocated above.
+        unsafe { nv_rs_test_irq_free_raw(owner) };
+        {
+            // SAFETY: serialized under `lock_test_engine_pool`.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            pool.clear_test_engine();
         }
     }
 }
