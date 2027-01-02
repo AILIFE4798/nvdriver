@@ -68,6 +68,12 @@ struct nv_rs_pci_pm_hold {
 int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *pci, struct nv_rs_pci_pm_hold *hold);
 void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold);
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_lendable_add(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_lendable_remove(struct nv_rs_pci *pci);
+bool nv_rs_pci_pm_any_open(struct nv_rs_pci *pci);
+bool nv_rs_pci_pm_only_lendable(struct nv_rs_pci *pci, unsigned int others);
+void nv_rs_pci_pm_lend(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_unlend(struct nv_rs_pci *pci);
 #endif
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *pci);
@@ -141,6 +147,8 @@ int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *pci, u64 rel_off, u64 value);
 int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *pci, u64 rel_off,
                                     const u64 *vals, u32 count);
 int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *pci, u64 rel_off, u32 count);
+/* Copies len bytes (multiples of 4) of src to rel_off of the write-combined BAR1/BAR2 mapping. */
+int nv_rs_pci_bar1_wc_write_bytes(struct nv_rs_pci *pci, u64 rel_off, const u8 *src, u64 len);
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *pci, u64 rel_off, const u32 *words, u32 count);
 int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *pci, u64 rel_off, u32 value, u32 count);
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *pci, u64 rel_off, u64 phys_start,
@@ -149,6 +157,9 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* Byte access, for the legacy VGA registers behind BAR0. */
+int nv_rs_pci_read8(struct nv_rs_pci *pci, u64 offset, u32 *value);
+int nv_rs_pci_write8(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* Checked BAR0 write with a non-sleeping callback serialized against AER and suspend. */
 int nv_rs_pci_write32_boot(struct nv_rs_pci *pci, u64 offset, u32 value,
                            void (*before_write)(void *), void *ctx, u64 deadline_ns);

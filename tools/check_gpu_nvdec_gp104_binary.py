@@ -25,8 +25,6 @@ No hardware is touched.
 from __future__ import annotations
 
 import argparse
-import bisect
-import struct
 import sys
 from pathlib import Path
 
@@ -35,6 +33,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from _binary_path import REFERENCE_580_SHA256, resolve_580_binary, verify_580_binary  # noqa: E402
+from _stock_oracle import DATA, STOP, StockOracle  # noqa: E402
 
 GP104_NVDEC_BASE = 0x84000
 FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQMASK, FALCON_IRQDEST = 0x04, 0x08, 0x18, 0x1C
@@ -49,126 +48,28 @@ NVDEC_ENGINE_DESC = 0x8F99E100
 SCRUB_IN_PROGRESS, SCRUB_COMPLETE = 0xFEED0000, 0xFEED0001
 STATUS_OK, STATUS_INVALID_ARGUMENT, STATUS_INVALID_STATE = 0x00, 0x1F, 0x40
 
-TEXT, RODATA, DATA, STACK, STOP, OTHER = (
-    0x10000000, 0x20000000, 0x30000000, 0x40000000, 0x50000000, 0x60000000,
-)
 GPU, OBJBSP, IFACE, FLCN = DATA, DATA + 0x5000, DATA + 0x6000, DATA + 0x7000
 CHAN_OBJ, CHAN_OWNER = DATA + 0x8000, DATA + 0x9000
 ENGINE_IDX_PTR, SCRUB_OUT_PTR = DATA + 0xA000, DATA + 0xA100
-INDIRECT, OBJBSP_228, FLCN_70, FLCN_2F8, FLCN_168 = (
-    STOP + 0x100, STOP + 0x200, STOP + 0x300, STOP + 0x400, STOP + 0x500,
+OBJBSP_228, FLCN_70, FLCN_2F8, FLCN_168 = (
+    STOP + 0x200, STOP + 0x300, STOP + 0x400, STOP + 0x500,
 )
 
 ROOTS = ("_nv046983rm", "_nv028741rm", "_nv028510rm", "_nv028663rm", "_nv028543rm", "_nv046476rm")
 HOOKED = ("_nv047869rm", "_nv046745rm", "_nv052705rm", "_nv053907rm", "_nv053789rm", "_nv028672rm")
 
 
-class OracleHarness:
+class OracleHarness(StockOracle):
     def __init__(self, binary_path: Path) -> None:
-        from elftools.elf.elffile import ELFFile
-        from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc
-        from unicorn.x86_const import (
-            UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_X86_REG_RBP,
-            UC_X86_REG_RCX, UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP,
-            UC_X86_REG_RSI, UC_X86_REG_RSP,
+        super().__init__(
+            binary_path,
+            ROOTS,
+            HOOKED,
+            (
+                (OBJBSP_228, "OBJBSP_228"), (FLCN_70, "FLCN_70"),
+                (FLCN_2F8, "FLCN_2F8"), (FLCN_168, "FLCN_168"),
+            ),
         )
-
-        self._rax, self._rbp, self._rip, self._rsp = (
-            UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RIP, UC_X86_REG_RSP,
-        )
-        self.arg_regs = (
-            UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
-            UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9,
-        )
-
-        with binary_path.open("rb") as stream:
-            elf = ELFFile(stream)
-            symbols = list(elf.get_section_by_name(".symtab").iter_symbols())
-            self.by_name = {s.name: s for s in symbols if s.name}
-            text = bytearray(elf.get_section_by_name(".text").data())
-            rodata = elf.get_section_by_name(".rodata").data()
-            text_shndx = elf.get_section_index(".text")
-            rodata_shndx = elf.get_section_index(".rodata")
-            starts = sorted(
-                (s["st_value"], s["st_size"], s.name)
-                for s in symbols
-                if s["st_shndx"] == text_shndx and s["st_size"]
-            )
-            relocations = sorted(
-                (r["r_offset"], r["r_info_type"], r["r_info_sym"], r["r_addend"])
-                for r in elf.get_section_by_name(".rela.text").iter_relocations()
-            )
-
-        offsets = [r[0] for r in relocations]
-        entries = {start: name for start, _, name in starts}
-
-        def other_addr(sym) -> int:
-            sec = sym["st_shndx"]
-            return OTHER + ((sec if isinstance(sec, int) else 0xFF) << 24) + sym["st_value"]
-
-        executed: set[str] = set()
-        pending = list(ROOTS)
-        while pending:
-            name = pending.pop()
-            if name in executed or name in HOOKED:
-                continue
-            executed.add(name)
-            sym = self.by_name[name]
-            start, size = sym["st_value"], sym["st_size"]
-            for off, kind, idx, addend in relocations[
-                bisect.bisect_left(offsets, start) : bisect.bisect_left(offsets, start + size)
-            ]:
-                target = symbols[idx]
-                if target.name == "__x86_indirect_thunk_rax":
-                    address = INDIRECT
-                elif target["st_shndx"] == rodata_shndx:
-                    address = RODATA + target["st_value"]
-                elif target["st_shndx"] != text_shndx:
-                    address = other_addr(target)
-                else:
-                    address = TEXT + target["st_value"]
-                    if off > 0 and kind in (2, 4) and text[off - 1] in (0xE8, 0xE9):
-                        callee = entries.get(target["st_value"] + addend + 4)
-                        if callee and callee not in HOOKED:
-                            pending.append(callee)
-                value = address + addend
-                if kind in (2, 4):
-                    value -= TEXT + off
-                elif kind != 11:
-                    raise RuntimeError(f"unsupported relocation kind {kind} in {name}+{off - start:#x}")
-                if not (-0x80000000 <= value <= 0x7FFFFFFF):
-                    raise RuntimeError(
-                        f"relocation value {value:#x} out of int32 range in {name}+{off - start:#x} (sym={target.name})"
-                    )
-                struct.pack_into("<i", text, off, value)
-
-        self.cpu = Uc(UC_ARCH_X86, UC_MODE_64)
-        for addr, size in (
-            (TEXT, (len(text) + 4095) & ~4095),
-            (RODATA, (len(rodata) + 4095) & ~4095),
-            (DATA, 0x20000),
-            (STACK, 0x10000),
-            (STOP, 0x1000),
-        ):
-            self.cpu.mem_map(addr, size)
-        self.cpu.mem_write(TEXT, bytes(text))
-        self.cpu.mem_write(RODATA, rodata)
-        self.state: dict = {}
-        self.reset_state()
-
-        self.cpu.hook_add(
-            UC_HOOK_CODE,
-            lambda emu, _a, _s, _u: emu.reg_write(self._rip, emu.reg_read(self._rax)),
-            begin=INDIRECT, end=INDIRECT,
-        )
-        for name in HOOKED:
-            entry = TEXT + self.by_name[name]["st_value"]
-            self.cpu.hook_add(UC_HOOK_CODE, self._make_hook(name), begin=entry, end=entry)
-        for addr, label in (
-            (OBJBSP_228, "OBJBSP_228"), (FLCN_70, "FLCN_70"),
-            (FLCN_2F8, "FLCN_2F8"), (FLCN_168, "FLCN_168"),
-        ):
-            self.cpu.hook_add(UC_HOOK_CODE, self._make_hook(label), begin=addr, end=addr)
 
     def reset_state(self) -> None:
         self.state = {
@@ -194,17 +95,6 @@ class OracleHarness:
         self.d(CHAN_OBJ + 0x190, 1)
         self.d(CHAN_OWNER + 0x270, 0x0A)
         self.d(CHAN_OWNER + 0x274, 0x01)
-
-    def _leave(self, emu, value: int = 0) -> None:
-        rsp = emu.reg_read(self._rsp)
-        emu.reg_write(self._rsp, rsp + 8)
-        emu.reg_write(self._rax, value)
-        emu.reg_write(self._rip, struct.unpack("<Q", emu.mem_read(rsp, 8))[0])
-
-    def _read_bar0(self, offset: int) -> int:
-        offset &= 0xFFFFFFFF
-        self.state["bar0_reads"].append(offset)
-        return self.state["bar0"].get(offset, 0) & 0xFFFFFFFF
 
     def _make_hook(self, name: str):
         def run(emu, _address, _size, _unused) -> None:
@@ -254,32 +144,6 @@ class OracleHarness:
             self._leave(emu, ret)
 
         return run
-
-    def call(self, name: str, *arguments: int) -> int:
-        for reg, val in zip(self.arg_regs, arguments, strict=False):
-            self.cpu.reg_write(reg, val)
-        rsp = STACK + 0xFFC8
-        self.cpu.reg_write(self._rsp, rsp)
-        self.cpu.reg_write(self._rbp, STACK + 0x8000)
-        self.cpu.mem_write(rsp, struct.pack("<Q", STOP))
-        self.cpu.emu_start(TEXT + self.by_name[name]["st_value"], STOP, count=400000)
-        assert self.cpu.reg_read(self._rip) == STOP, f"{name} did not return"
-        return self.cpu.reg_read(self._rax) & 0xFFFFFFFF
-
-    def d(self, addr: int, val: int) -> None:
-        self.cpu.mem_write(addr, struct.pack("<I", val & 0xFFFFFFFF))
-
-    def q(self, addr: int, val: int) -> None:
-        self.cpu.mem_write(addr, struct.pack("<Q", val))
-
-    def h(self, addr: int, val: int) -> None:
-        self.cpu.mem_write(addr, struct.pack("<H", val & 0xFFFF))
-
-    def u32(self, addr: int) -> int:
-        return struct.unpack("<I", self.cpu.mem_read(addr, 4))[0]
-
-    def u8(self, addr: int) -> int:
-        return self.cpu.mem_read(addr, 1)[0]
 
 
 def run_checks(h: OracleHarness) -> int:

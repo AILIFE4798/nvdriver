@@ -754,6 +754,17 @@ const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     param_size: 4,
     handler: 0,
 };
+/// `NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_LIMITS` (`0x3d0e`, 1032 bytes): present in the 615/620 tables
+/// (`m(0x37a701, 0x3d0e, 0x10108, 0, 1032, 0)`). With `0x3d0f` reporting `MEMACCT_IMPL_NONE` (0), stock
+/// `cliresCtrlCmdOsUnixMemacctGetLimits_IMPL` zeroes `count` (+4) and returns `NV_ERR_NOT_SUPPORTED`.
+const SYNTH_CMD_3D0E: ControlMethod = ControlMethod {
+    class: CLIENT_CLASS_ID,
+    id: 0x0000_3d0e,
+    flags: 0x10108,
+    access_right: 0,
+    param_size: 1032,
+    handler: 0,
+};
 /// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (`0xb06`, 64 bytes): new with the 615/620 interfaces
 /// (`m(0x37a701, 0xb06, 0x10008, 0, 64, 0)` in their tables), which R620 userspace sends under the 580 one too.
 /// Admitted only at its 64 bytes, as `0x3d0f` at its 4: any other size is refused NOT_SUPPORTED as 580.178.04,
@@ -3520,6 +3531,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let internal = active_internal_class(object.class, object.internal_class);
         let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
             method
+        } else if request.cmd == 0x0000_3d0e
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 1032
+        {
+            &SYNTH_CMD_3D0E
         } else if request.cmd == 0x0000_3d0f
             && object.internal_class == CLIENT_CLASS_ID
             && request.params_size == 4
@@ -3777,6 +3793,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || left.iter().flatten().any(|c| c.handle == handle)
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
+            }
+            // R620 OS-Unix client control `NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_LIMITS` (1032 bytes):
+            // with `0x3d0f` reporting `MEMACCT_IMPL_NONE` (0), match stock
+            // `cliresCtrlCmdOsUnixMemacctGetLimits_IMPL`: zero `count` (+4) and return `NOT_SUPPORTED`.
+            0x0000_3d0e => {
+                if params.len() < 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                crate::le::idx::put_u32(params, 4, 0);
+                status::NOT_SUPPORTED
             }
             // R620 OS-Unix client control `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (4 bytes):
             // explicitly report `NV0000_CTRL_OS_UNIX_MEMACCT_IMPL_NONE` (0).

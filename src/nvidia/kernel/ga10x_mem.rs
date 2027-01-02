@@ -3332,17 +3332,6 @@ impl Ga10xMem {
         self.prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)
     }
 
-    /// The child table a directory entry points to, made (zeroed, from the kernel-side area) when absent.
-    #[inline(never)]
-    fn pde_child_v3(&mut self, root: u64, table: u64, off: u64) -> Option<u64> {
-        if let Some(child) = self.pde_target(self.rd64(table + off)) {
-            return Some(child);
-        }
-        let child = self.alloc_vas_page(root)?;
-        self.wr64(table + off, self.pde(child));
-        Some(child)
-    }
-
     /// Maps one 4 KiB page at `va` in the kernel-managed space with root `root`: the directories of `dirs`, then PT
     /// (512 x 8 B, VA 20:12). `sys`: coherent system memory. `kind`: `NV_MMU_PTE_KIND_*`. `priv_only`, `read_only`:
     /// the privilege and read-only bits (version 3: their `PCF` values).
@@ -3359,13 +3348,9 @@ impl Ga10xMem {
         read_only: bool,
     ) -> Result<(), i32> {
         if self.v3 {
-            let (dirs, n) = self.dirs(va);
-            let mut pt = root;
-            for &off in &dirs[..n] {
-                pt = self.pde_child_v3(root, pt, off).ok_or(ENOMEM)?;
-            }
             let pte = self.pte(pa, sys, kind, priv_only, read_only);
-            self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
+            let mut v3t = V3RootTables { mem: self, root };
+            fw::v3_set_4k(&mut v3t, root, va, 1, true, |_, _, _| pte).map_err(|_| ENOMEM)?;
         } else {
             let pt_idx = (va >> 12) & 0x1ff;
             let pt = self.prepare_small_pt(root, va, pt_idx, 1)?;
@@ -3412,11 +3397,17 @@ impl Ga10xMem {
         va.checked_add(last_off).ok_or(EINVAL)?;
         pa.checked_add(bytes - 1).ok_or(EINVAL)?;
         pa.checked_add(last_off).ok_or(EINVAL)?;
-        let flags = if self.v3 {
-            0
-        } else {
-            self.pte(0, sys, 0, priv_only, read_only)
-        };
+        if self.v3 {
+            let max_pa = if sys { (1u64 << 52) - 1 } else { (1u64 << 40) - 1 };
+            if pa.checked_add(last_off).is_none_or(|end| end > max_pa) {
+                return Err(EINVAL);
+            }
+            let pte = self.pte(pa, sys, 0, priv_only, read_only);
+            let mut v3t = V3RootTables { mem: self, root };
+            return fw::v3_set_4k(&mut v3t, root, va, pages_n, true, |_, i, _| pte + (i << 12))
+                .map_err(|_| ENOMEM);
+        }
+        let flags = self.pte(0, sys, 0, priv_only, read_only);
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0 = 0u64;
@@ -3425,36 +3416,24 @@ impl Ga10xMem {
             let cur_pa = pa + (done << 12);
             let pt_idx = (cur_va >> 12) & 0x1ff;
             let chunk = (pages_n - done).min(512 - pt_idx);
-            if self.v3 {
-                let (dirs, n) = self.dirs(cur_va);
-                let mut pt = root;
-                for &off in &dirs[..n] {
-                    pt = self.pde_child_v3(root, pt, off).ok_or(ENOMEM)?;
-                }
-                for j in 0..chunk {
-                    let pte = self.pte(cur_pa + (j << 12), sys, 0, priv_only, read_only);
-                    self.wr64(pt + (pt_idx + j) * 8, pte);
-                }
+            let pd0_key = cur_va >> 29;
+            let pd0 = if pd0_key == cached_pd0_key {
+                cached_pd0
             } else {
-                let pd0_key = cur_va >> 29;
-                let pd0 = if pd0_key == cached_pd0_key {
-                    cached_pd0
-                } else {
-                    let p = self.ensure_pd0(root, cur_va)?;
-                    cached_pd0_key = pd0_key;
-                    cached_pd0 = p;
-                    p
-                };
-                let pt = self.prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)?;
-                self.write_vram_ptes(pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
-            }
+                let p = self.ensure_pd0(root, cur_va)?;
+                cached_pd0_key = pd0_key;
+                cached_pd0 = p;
+                p
+            };
+            let pt = self.prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)?;
+            self.write_vram_ptes(pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
             done += chunk;
         }
         Ok(())
     }
 
-    /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using MMU v2
-    /// 2 MiB huge pages (PD0 low leaf PTE) and 64 KiB big pages (PD0 low Big-PT) wherever aligned,
+    /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using 2 MiB huge
+    /// pages (PD0 low leaf PTE) and, in MMU v2, 64 KiB big pages (PD0 low Big-PT) wherever aligned,
     /// falling back to 4 KiB Small-PT entries for unaligned head/tail regions.
     #[allow(dead_code)]
     #[inline(never)]
@@ -3512,11 +3491,18 @@ impl Ga10xMem {
         volatile: bool,
     ) -> Result<(), (i32, u64)> {
         if self.v3 {
+            if pages_n == 0 {
+                return Ok(());
+            }
+            let last_off = (pages_n - 1).checked_mul(0x1000).ok_or((EINVAL, 0))?;
+            va.checked_add(last_off).ok_or((EINVAL, 0))?;
+            if phys_start.checked_add(last_off).is_none_or(|end| end >= (1u64 << 40)) {
+                return Err((EINVAL, 0));
+            }
             let mut v3t = V3RootTables { mem: self, root };
-            return fw::v3_set_4k(&mut v3t, root, va, pages_n, true, |i, _| {
-                fw::v3_range_pte(phys_start + (i << 12), false, kind, read_only, volatile)
-            })
-            .map_err(|done| (ENOMEM, done));
+            let pte = fw::v3_range_pte(phys_start, false, kind, read_only, volatile);
+            return fw::v3_map_contiguous(&mut v3t, root, va, pages_n, pte)
+                .map_err(|done| (ENOMEM, done));
         }
         let mut flags = 1u64 | (u64::from(kind) << 56);
         if volatile {
@@ -3651,7 +3637,7 @@ impl Ga10xMem {
     ) -> Result<(), (i32, u64)> {
         if self.v3 {
             let mut v3t = V3RootTables { mem: self, root };
-            return fw::v3_set_4k(&mut v3t, root, va, dmas.len() as u64, true, |i, _| {
+            return fw::v3_set_4k(&mut v3t, root, va, dmas.len() as u64, true, |_, i, _| {
                 fw::v3_range_pte(dmas[i as usize], true, kind, read_only, volatile)
             })
             .map_err(|done| (ENOMEM, done));
@@ -4068,14 +4054,8 @@ impl Ga10xMem {
             .and_then(|bytes| va.checked_add(bytes))
             .ok_or(EINVAL)?;
         if self.v3 {
-            let fill = if restore_sparse {
-                mmu_v3::make_sparse_pte()
-            } else {
-                0
-            };
             let mut v3t = V3RootTables { mem: self, root };
-            return fw::v3_set_4k(&mut v3t, root, va, pages_n, false, |_, _| fill)
-                .map_err(|_| ENOMEM);
+            return fw::v3_clear(&mut v3t, root, va, pages_n, restore_sparse).map_err(|_| ENOMEM);
         }
         let (cut_at, end_words) = self.split_unmap_end(root, end, restore_sparse, seen)?;
         // a caller that has read a slot ([`Self::unsparsify_range`]) has judged it for the L2 too
@@ -4234,19 +4214,7 @@ impl Ga10xMem {
     #[allow(dead_code)]
     #[inline(never)]
     pub fn unmap4k(&mut self, root: u64, va: u64) {
-        if self.v3 {
-            let (dirs, n) = self.dirs(va);
-            let mut pt = root;
-            for &off in &dirs[..n] {
-                let Some(child) = self.pde_target(self.rd64(pt + off)) else {
-                    return;
-                };
-                pt = child;
-            }
-            self.wr64(pt + ((va >> 12) & 0x1ff) * 8, 0);
-        } else {
-            let _ = self.unmap4k_range(root, va, 1);
-        }
+        let _ = self.unmap4k_range(root, va, 1);
     }
 
     /// Check the raw report before exposure policy can hide its only engine.
@@ -4340,6 +4308,9 @@ impl fw::V3Tables for V3RootTables<'_> {
     }
     fn alloc_table(&mut self) -> Option<u64> {
         self.mem.alloc_vas_page(self.root)
+    }
+    fn release_table(&mut self, pa: u64) -> bool {
+        self.mem.detach_vas_page(self.root, pa)
     }
     fn tables_in_vidmem(&self) -> bool {
         !self.mem.zero_fb

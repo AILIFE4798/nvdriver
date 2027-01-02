@@ -520,6 +520,7 @@ LIFECYCLE_FIXTURE = r"""
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int atomic_t;
@@ -655,6 +656,8 @@ static int nv_rs_gpu_first_open(const int *key)
     if (!first_open_worker_lock_would_block) mutex_unlock(&aer_owner->runtime_lock);
     return 0;
 }
+static void writeb(u8 value, void *dst) { *(u8 *)dst = value; }
+static u8 readb(const void *src) { return *(const u8 *)src; }
 static void writel(u32 value, u32 *dst) { *dst = value; }
 static u32 readl(u32 *src) { return *src; }
 """

@@ -1372,6 +1372,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
             M.active_rm_gpu_opens++;
         return M.open_gpu_rc;
     }
+    static int lendable_opens;
+    void nv_rs_rmapi_kernel_open_lendable(u32 gpu_id, bool lendable) {
+        (void)gpu_id;
+        assert(M.active_rm_gpu_opens > 0);
+        lendable_opens += lendable ? 1 : -1;
+        assert(lendable_opens >= 0);
+    }
     void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp) {
         (void)gpu_id; (void)sp;
         assert(M.active_rm_gpu_opens > 0);

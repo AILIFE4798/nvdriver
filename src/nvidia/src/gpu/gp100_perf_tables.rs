@@ -208,6 +208,7 @@ pub const VAR_VOLTAGE: u8 = 2;
 pub const VAR_SENSED_TEMP: u8 = 3;
 pub const VAR_SENSED_FUSE: u8 = 4;
 pub const VAR_PRODUCT: u8 = 5;
+pub const VAR_SUM: u8 = 6;
 
 /// VFE 3.x equation types (nvgpu `VBIOS_VFE_3X_EQU_ENTRY_TYPE_*`).
 pub const EQU_DISABLED: u8 = 0;

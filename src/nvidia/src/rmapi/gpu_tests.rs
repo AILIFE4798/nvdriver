@@ -12046,6 +12046,22 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     assert_eq!(word(&p3d0f_sentinel, 0), 0);
 
+    // 1a. 0x0000_3d0e (R620 NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_LIMITS, 1032 bytes):
+    //     zeroes `count` (+4) and returns NOT_SUPPORTED, matching stock when no cgroup limits apply.
+    let mut p3d0e = std::vec![0xffu8; 1032];
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_3d0e, &mut p3d0e),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(word(&p3d0e, 4), 0);
+    let mut p3d0e_short = std::vec![0xa5u8; 16];
+    let p3d0e_short_sent = p3d0e_short.clone();
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_3d0e, &mut p3d0e_short),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(p3d0e_short, p3d0e_short_sent);
+
     // 1b. 0x0000_0b06 (NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2, 64 bytes, not in the 580 table): the
     //     attached GPU's process has no accounting entry -> OBJECT_NOT_FOUND, nothing written; an unknown GPU id ->
     //     INVALID_ARGUMENT.

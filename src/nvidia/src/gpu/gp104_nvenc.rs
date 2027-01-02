@@ -14,6 +14,9 @@
 //! - `_nv046354rm`: class `0xc2b7` (`NVC2B7_VIDEO_ENCODER`), 12-byte alloc params (`instance` at `+8`).
 //! - `_nv046443rm` (`+0x290`) & `_nv046446rm` (`+0x298`): StateLoad/StateUnload with fail-closed rollback.
 use super::bar0_poll::{is_masked_pending, is_pri_fault_word, poll_register};
+use super::clock_gating::{
+    self, ChipTable, Inputs as ClockGatingInputs, Services as ClockGatingServices,
+};
 use super::nvdec_hs_run as falcon;
 use super::registers::RegisterIo;
 use super::video_falcon::{service_host_interrupt, FalconInterruptOutcome, FALCON_IDLESTATE};
@@ -103,6 +106,19 @@ fn validate_dma_bounds(
     Ok(())
 }
 
+/// Encodes the GP104 `OBJMSENC` clock-gating table base `(instance + 0x72) << 14`
+/// (`_nv046424rm`), returning `None` if adding `0x72` or shifting left by 14 bits would
+/// overflow `u32` (stock divergence SD-5470).
+const fn encode_clock_gating_table(instance: u32) -> Option<u32> {
+    let Some(base) = instance.checked_add(0x72) else {
+        return None;
+    };
+    if base >= (1 << 18) {
+        return None;
+    }
+    Some(base << 14)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineRegisters {
     instance: u32,
@@ -161,8 +177,44 @@ impl EngineRegisters {
 
     /// Clock-gating table base `(instance + 0x72) << 14` (`_nv046424rm`).
     pub const fn clock_gating_table(self) -> u32 {
-        (self.instance + 0x72) << 14
+        match encode_clock_gating_table(self.instance) {
+            Some(table) => table,
+            None => unreachable!(),
+        }
     }
+
+    /// Loads BLCG then SLCG for this `OBJMSENC` instance (`_nv046424rm`) via `ChipTable::Gp104`.
+    pub fn load_clock_gating<S: ClockGatingServices>(
+        self,
+        services: &mut S,
+        inputs: ClockGatingInputs,
+    ) -> Result<(), NvStatus> {
+        load_clock_gating(services, inputs, self.instance)
+    }
+}
+
+/// Loads BLCG then SLCG for GP104 `OBJMSENC` `instance` (`_nv046424rm` -> `_nv030976rm`,
+/// `GPU+0x5c8` `_nv030977rm`) via `ChipTable::Gp104`, computing `table = (instance + 0x72) << 14`.
+///
+/// `NVENC0` (`0x1c_8000`) and `NVENC1` (`0x1c_c000`) apply their GP104 BLCG/SLCG tables; `NVENC2`
+/// (`0x1d_0000`) is mapped in `_nv030518rm` but has no GP104 rows so both calls are no-ops.
+///
+/// Intentional divergences from stock `_nv046424rm` (stock divergence SD-5470):
+/// - Instances that would overflow the `(instance + 0x72) << 14` table base encoding fail closed
+///   with `INVALID_ARGUMENT` instead of wrapping to alias another engine's table.
+/// - Both BLCG and SLCG are attempted (matching stock's call sequence), and the first error
+///   (BLCG if it fails, otherwise SLCG) is propagated fail-closed instead of discarding both
+///   return values (matching `nvdec_gp104::load_clock_gating`).
+pub fn load_clock_gating<S: ClockGatingServices>(
+    services: &mut S,
+    inputs: ClockGatingInputs,
+    instance: u32,
+) -> Result<(), NvStatus> {
+    let table = encode_clock_gating_table(instance).ok_or(INVALID_ARGUMENT)?;
+    // Run SLCG even if BLCG fails so a BLCG error does not skip SLCG (stock divergence SD-5470).
+    let blcg = clock_gating::load_blcg_for(services, ChipTable::Gp104, inputs, table);
+    let slcg = clock_gating::load_slcg_for(services, ChipTable::Gp104, inputs, table);
+    blcg.and(slcg)
 }
 
 /// Decoded GP104 `OBJMSENC` fuse presence (`_nv046387rm` on `0x2_1d68`).
@@ -1912,5 +1964,266 @@ mod tests {
         assert_eq!(mid_err.partial.rc_error, Some(GP104_NVENC0_RC_ERROR_ID));
         assert!(mid_err.partial.swgen0);
         assert_eq!(mid_err.partial.remaining_pending, None);
+    }
+
+    #[derive(Default)]
+    struct ClockGatingTrace {
+        writes: Vec<(u32, u32)>,
+        feature_queries: Vec<(u32, u32)>,
+        feature_records: Vec<(u32, u32, bool)>,
+        feature_state_val: u32,
+        fail_query: Option<(u32, u32)>,
+        fail_w: Option<u32>,
+        fail_w_status: Option<NvStatus>,
+    }
+
+    impl RegisterIo for ClockGatingTrace {
+        fn read32(&mut self, _register: u32) -> Result<u32, NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
+            if self.fail_w == Some(register) {
+                return Err(self.fail_w_status.unwrap_or(INVALID_STATE));
+            }
+            self.writes.push((register, value));
+            Ok(())
+        }
+    }
+
+    impl ClockGatingServices for ClockGatingTrace {
+        fn feature_state(&mut self, feature: u32, descriptor: u32) -> Result<u32, NvStatus> {
+            self.feature_queries.push((feature, descriptor));
+            if self.fail_query == Some((feature, descriptor)) {
+                return Err(INVALID_STATE);
+            }
+            Ok(self.feature_state_val)
+        }
+        fn record_feature(
+            &mut self,
+            feature: u32,
+            descriptor: u32,
+            enabled: bool,
+        ) -> Result<(), NvStatus> {
+            self.feature_records.push((feature, descriptor, enabled));
+            Ok(())
+        }
+        fn nv042890(&mut self) -> Result<bool, NvStatus> {
+            Ok(false)
+        }
+        fn nv042924(&mut self) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn nv042925(&mut self) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn child_slot_118(&mut self, _enabled: bool) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn child_slot_178(&mut self, _offset: u32) -> Result<bool, NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn graphics_select(&mut self) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn graphics_write32(&mut self, _register: u32, _value: u32) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn graphics_slot_c78(&mut self) -> Result<u32, NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn graphics_slot_1038(&mut self) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+    }
+
+    #[test]
+    fn load_clock_gating_matches_gp104_tables_and_fails_closed() {
+        let cg_in = ClockGatingInputs {
+            gpu_22c8: None,
+            gpu_6d41: false,
+        };
+        let desc = GP104_NVENC_ENGDESC_BASE;
+        let (f_blcg, f_slcg) = (clock_gating::FEATURE_BLCG, clock_gating::FEATURE_SLCG);
+
+        let enc0_blcg = [(0x1c_8f20, 0xc042)];
+        let enc0_slcg = [
+            (0x1c_8134, 0x2_0008),
+            (0x1c_8874, 0),
+            (0x1c_8f24, 0),
+            (0x1c_9200, u32::MAX),
+            (0x1c_9204, u32::MAX),
+            (0x1c_9208, u32::MAX),
+        ];
+        let enc1_blcg = [(0x1c_cf20, 0xc042)];
+        let enc1_slcg = [
+            (0x1c_c134, 0x2_0008),
+            (0x1c_c874, 0),
+            (0x1c_cf24, 0),
+            (0x1c_d200, u32::MAX),
+            (0x1c_d204, u32::MAX),
+            (0x1c_d208, u32::MAX),
+        ];
+
+        // NVENC0 and NVENC1 via EngineRegisters::load_clock_gating write BLCG then SLCG.
+        for (inst, blcg, slcg) in [
+            (0u32, enc0_blcg.as_slice(), enc0_slcg.as_slice()),
+            (1u32, enc1_blcg.as_slice(), enc1_slcg.as_slice()),
+        ] {
+            let mut cg = ClockGatingTrace::default();
+            EngineRegisters::for_instance(inst)
+                .unwrap()
+                .load_clock_gating(&mut cg, cg_in)
+                .unwrap();
+            assert_eq!(cg.writes, [blcg, slcg].concat());
+            assert_eq!(cg.feature_queries, [(f_blcg, desc), (f_slcg, desc)]);
+            assert_eq!(
+                cg.feature_records,
+                [(f_blcg, desc, true), (f_slcg, desc, true)]
+            );
+        }
+
+        // Disabled feature state (1) selects zero for BLCG and second column for SLCG.
+        let mut cg_dis = ClockGatingTrace {
+            feature_state_val: 1,
+            ..ClockGatingTrace::default()
+        };
+        load_clock_gating(&mut cg_dis, cg_in, 0).unwrap();
+        assert_eq!(
+            cg_dis.writes,
+            [
+                (0x1c_8f20, 0),
+                (0x1c_8134, 0x3_fffe),
+                (0x1c_8874, 0xf),
+                (0x1c_8f24, 0x1ffe),
+                (0x1c_9200, u32::MAX),
+                (0x1c_9204, u32::MAX),
+                (0x1c_9208, u32::MAX),
+            ]
+        );
+        assert_eq!(cg_dis.feature_records, [(f_blcg, desc, false)]);
+
+        // Suppression flags skip BLCG (byte_183) or SLCG (byte_184) independently.
+        let suppressed = |byte_183, byte_184| ClockGatingInputs {
+            gpu_22c8: Some(clock_gating::Object22c8 {
+                ptr_11c0: false,
+                byte_269: false,
+                byte_280: false,
+                child_11d8: Some(clock_gating::Child11d8 {
+                    byte_183,
+                    byte_184,
+                    byte_189: false,
+                    byte_18b: false,
+                }),
+            }),
+            gpu_6d41: false,
+        };
+        let mut cg_no_blcg = ClockGatingTrace::default();
+        load_clock_gating(&mut cg_no_blcg, suppressed(true, false), 1).unwrap();
+        assert_eq!(cg_no_blcg.writes, enc1_slcg);
+        assert_eq!(cg_no_blcg.feature_queries, [(f_slcg, desc)]);
+        assert_eq!(cg_no_blcg.feature_records, [(f_slcg, desc, true)]);
+
+        let mut cg_no_slcg = ClockGatingTrace::default();
+        load_clock_gating(&mut cg_no_slcg, suppressed(false, true), 1).unwrap();
+        assert_eq!(cg_no_slcg.writes, enc1_blcg);
+        assert_eq!(cg_no_slcg.feature_queries, [(f_blcg, desc)]);
+        assert_eq!(cg_no_slcg.feature_records, [(f_blcg, desc, true)]);
+
+        // NVENC2 (0x1d_0000) is mapped on GP104 but has no BLCG/SLCG rows: clean no-op.
+        let mut cg_enc2 = ClockGatingTrace::default();
+        load_clock_gating(&mut cg_enc2, cg_in, 2).unwrap();
+        assert!(cg_enc2.writes.is_empty());
+        assert!(cg_enc2.feature_queries.is_empty());
+        assert!(cg_enc2.feature_records.is_empty());
+
+        // Instances that would overflow `(instance + 0x72) << 14` fail closed without aliasing.
+        for bad_instance in [0x3_ff8e, 1u32 << 18, 0x4000_0000, u32::MAX] {
+            let mut cg_bad = ClockGatingTrace::default();
+            assert_eq!(
+                load_clock_gating(&mut cg_bad, cg_in, bad_instance),
+                Err(INVALID_ARGUMENT)
+            );
+            assert!(cg_bad.writes.is_empty());
+            assert!(cg_bad.feature_queries.is_empty());
+        }
+
+        // BLCG query/write errors still run SLCG, then fail closed returning the first error.
+        let mut cg_q_err = ClockGatingTrace {
+            fail_query: Some((f_blcg, desc)),
+            ..ClockGatingTrace::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_q_err, cg_in, 0),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(cg_q_err.writes, enc0_slcg);
+        assert_eq!(cg_q_err.feature_queries, [(f_blcg, desc), (f_slcg, desc)]);
+        assert_eq!(cg_q_err.feature_records, [(f_slcg, desc, true)]);
+
+        let mut cg_blcg_err = ClockGatingTrace {
+            fail_w: Some(0x1c_8f20),
+            ..ClockGatingTrace::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_blcg_err, cg_in, 0),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(cg_blcg_err.writes, enc0_slcg);
+        assert_eq!(
+            cg_blcg_err.feature_queries,
+            [(f_blcg, desc), (f_slcg, desc)]
+        );
+        assert_eq!(
+            cg_blcg_err.feature_records,
+            [(f_blcg, desc, true), (f_slcg, desc, true)]
+        );
+
+        let mut cg_slcg_err = ClockGatingTrace {
+            fail_w: Some(0x1c_c134),
+            ..ClockGatingTrace::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_slcg_err, cg_in, 1),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(cg_slcg_err.writes, enc1_blcg);
+        assert_eq!(
+            cg_slcg_err.feature_queries,
+            [(f_blcg, desc), (f_slcg, desc)]
+        );
+
+        // When both BLCG and SLCG fail with distinct statuses, both are attempted
+        // and the BLCG error is returned.
+        let mut cg_both_err = ClockGatingTrace {
+            fail_query: Some((f_blcg, desc)),
+            fail_w: Some(0x1c_8134),
+            fail_w_status: Some(NOT_SUPPORTED),
+            ..ClockGatingTrace::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_both_err, cg_in, 0),
+            Err(INVALID_STATE)
+        );
+        assert!(cg_both_err.writes.is_empty());
+        assert_eq!(
+            cg_both_err.feature_queries,
+            [(f_blcg, desc), (f_slcg, desc)]
+        );
+
+        // EngineRegisters::clock_gating_table shares encode_clock_gating_table.
+        assert_eq!(
+            EngineRegisters::for_instance(0)
+                .unwrap()
+                .clock_gating_table(),
+            encode_clock_gating_table(0).unwrap()
+        );
+        assert_eq!(
+            EngineRegisters::for_instance(1)
+                .unwrap()
+                .clock_gating_table(),
+            encode_clock_gating_table(1).unwrap()
+        );
+        assert_eq!(encode_clock_gating_table(2), Some(0x1d_0000));
+        assert_eq!(encode_clock_gating_table(0x3_ff8e), None);
     }
 }

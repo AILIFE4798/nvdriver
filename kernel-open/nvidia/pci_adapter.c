@@ -389,6 +389,9 @@ struct nv_rs_pci {
     struct list_head live_node;
     struct list_head pm_holds;
     bool pm_holds_retired;
+    /* Runtime PM references that only say "open", and how many of them are given back now (nv_rs_pci_pm_lend). */
+    unsigned int pm_lendable;
+    unsigned int pm_lent;
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
 /* stock divergence SD-5223: non-GPL PCI/PM/IOMMU/notifier fallbacks. */
@@ -1216,6 +1219,90 @@ void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)
 #endif
 
 #ifndef NV_RS_PCI_HOST_FIXTURE
+/* An open of the GPU keeps it awake with a runtime PM reference. While no program uses the GPU, an idle sleep lends these
+ * references back to the PM core, and the wake-up takes them again (idle_power.h). The caller's new reference counts as
+ * one of them from here on. */
+void nv_rs_pci_pm_lendable_add(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    p->pm_lendable++;
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+}
+
+/* The reference is an ordinary one again, for the caller to put. */
+void nv_rs_pci_pm_lendable_remove(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    if (!WARN_ON_ONCE(!p->pm_lendable)) {
+        if (p->pm_lent == p->pm_lendable) { /* the GPU did not wake: the caller's put needs the reference back */
+            p->pm_lent--;
+            nv_rs_pci_power_get_noresume(p);
+        }
+        p->pm_lendable--;
+    }
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+}
+
+/* Drops one lendable reference; true when the PM core does not have it back already. */
+static bool nv_rs_pci_pm_lendable_drop_locked(struct nv_rs_pci *p)
+{
+    p->pm_lendable--;
+    if (!p->pm_lent)
+        return true;
+    p->pm_lent--;
+    return false;
+}
+
+/* Whether anything has the GPU open. Without that, no call is for it that does not open it first. */
+bool nv_rs_pci_pm_any_open(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+    bool open;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    open = p->pm_lendable != 0;
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+    return open;
+}
+
+#ifdef CONFIG_PM
+/* Whether only lendable references and `others` more keep the GPU from a runtime suspend. */
+bool nv_rs_pci_pm_only_lendable(struct nv_rs_pci *p, unsigned int others)
+{
+    unsigned long flags;
+    bool only;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    only = atomic_read(&p->pdev->dev.power.usage_count) <= (int)(p->pm_lendable - p->pm_lent + others);
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+    return only;
+}
+#endif
+
+void nv_rs_pci_pm_lend(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    for (; p->pm_lent < p->pm_lendable; p->pm_lent++)
+        nv_rs_pci_power_put(p);
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+}
+
+void nv_rs_pci_pm_unlend(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);
+    for (; p->pm_lent; p->pm_lent--)
+        nv_rs_pci_power_get_noresume(p);
+    spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
+}
+
 /* The caller has a reference to `p` for the call. The hold takes none: the unbind retires every
  * hold before the binding gives up its own reference, so an active hold's `pci` is always valid. */
 int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *p, struct nv_rs_pci_pm_hold *hold)
@@ -1240,6 +1327,7 @@ int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *p, struct nv_rs_pci_pm_hold *hol
     hold->pci = p;
     hold->active = true;
     list_add_tail(&hold->node, &p->pm_holds);
+    p->pm_lendable++;
     spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
     return 0;
 }
@@ -1254,7 +1342,8 @@ void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold)
     if (hold->active && hold->pci) {
         /* Under the lock (it only queues the suspend): the unbind takes it to retire the holds,
          * so this reference is back before the PCI device can be bound again. */
-        nv_rs_pci_power_put_autosuspend(hold->pci);
+        if (nv_rs_pci_pm_lendable_drop_locked(hold->pci))
+            nv_rs_pci_power_put_autosuspend(hold->pci);
         hold->active = false;
         hold->pci = NULL;
         list_del_init(&hold->node);
@@ -1277,7 +1366,8 @@ void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
         hold->active = false;
         hold->pci = NULL;
         list_del_init(&hold->node);
-        nv_rs_pci_power_put(p);
+        if (nv_rs_pci_pm_lendable_drop_locked(p))
+            nv_rs_pci_power_put(p);
     }
     spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);
 }
@@ -2601,12 +2691,15 @@ unlock:
     mutex_unlock(&p->access);
     return error;
 }
-static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
+static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write,
+                            u32 width)
 {
     int error = 0;
-    if (!p || !value || (offset & 3)) return -EINVAL;
+    if (!p || !value || (offset & (width - 1))) return -EINVAL;
     if (!nv_rs_pci_lock_mmio(p)) return -ENODEV;
-    if (p->length < 4 || offset > p->length - 4) error = -ERANGE;
+    if (p->length < width || offset > p->length - width) error = -ERANGE;
+    else if (width == 1 && write) writeb((u8)*value, p->bar0 + offset);
+    else if (width == 1) *value = readb(p->bar0 + offset);
     else if (write) writel(*value, p->bar0 + offset);
     else *value = readl(p->bar0 + offset);
     mutex_unlock(&p->access);
@@ -3034,6 +3127,19 @@ int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *p, u64 rel_off, u32 count)
 {
     return nv_rs_pci_bar1_wc_write64_common(p, rel_off, NULL, count, true);
 }
+int nv_rs_pci_bar1_wc_write_bytes(struct nv_rs_pci *p, u64 rel_off, const u8 *src, u64 len)
+{
+    int error;
+    char __iomem *dst;
+    if (!p || !src || ((rel_off | len) & 3)) return -EINVAL;
+    if (len > SIZE_MAX) return -ERANGE;
+    error = nv_rs_pci_wc_at(p, rel_off, len, &dst);
+    if (error) return error;
+    if (!len) return 0;
+    memcpy_toio(dst, src, (size_t)len);
+    nv_rs_pci_context_wc_flush();
+    return 0;
+}
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
 {
     u32 i;
@@ -3095,11 +3201,20 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const 
 }
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
-    return nv_rs_pci_access(p, offset, value, false);
+    return nv_rs_pci_access(p, offset, value, false, 4);
 }
 int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
-    return nv_rs_pci_access(p, offset, &value, true);
+    return nv_rs_pci_access(p, offset, &value, true, 4);
+}
+/* Byte access, for the legacy VGA registers behind BAR0. */
+int nv_rs_pci_read8(struct nv_rs_pci *p, u64 offset, u32 *value)
+{
+    return nv_rs_pci_access(p, offset, value, false, 1);
+}
+int nv_rs_pci_write8(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    return nv_rs_pci_access(p, offset, &value, true, 1);
 }
 int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *p, u64 offset)
 {

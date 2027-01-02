@@ -3,7 +3,7 @@
 //! Standalone building block for Milestone 5 C1 (Tesla P4 256 MiB BAR1 / 8 GiB VRAM).
 //! Purely generic over [`Gp104Bar1Bus`] so all PRAMIN save/restore, `may_have_stored`
 //! tracking, PRI-fault rejection, and Pascal MMU v2 PDB/TLB invalidation logic is
-//! unit-testable with zero raw PCI pointers. Not yet wired into `rmapi_engine.rs`.
+//! unit-testable with zero raw PCI pointers. Wired into `rmapi_engine.rs` for non-HSHUB Pascal.
 
 use crate::bar1_dynamic_hw::DynBar1Io;
 use nv_rs_abi::NvStatus;

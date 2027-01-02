@@ -9723,7 +9723,7 @@ fn rpc_wait_leaves_a_post_queued_when_the_full_ring_has_no_overflow_slot() {
 
 #[cfg(test)]
 unsafe extern "C" {
-    fn fixture_gsp_regs(on: bool);
+    pub(crate) fn fixture_gsp_regs(on: bool);
     fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
     fn fixture_gsp_regs_of(pci: *mut c_void);
     fn fixture_clock_advance(ns: u64);

@@ -283,13 +283,26 @@ fn gv100_enabled_fbpa_mask_checked(io: &mut impl RegisterIo) -> Result<u16, HbmS
     // Both words are read, in stock order, before either is judged.
     let num_fbpas = read_or_raw(io, PTOP_SCAL_NUM_FBPAS);
     let fbio_fuse = read_or_raw(io, FUSE_OPT_FBIO);
-    let num_fbpas = match num_fbpas {
-        Ok(n) if n != 0 && n as usize <= FBPA_COUNT => n,
-        Ok(raw) | Err(raw) => return Err(fault(HbmSurveyFaultKind::FbpaCountUnusable, raw)),
-    };
-    let fbio_fuse = fbio_fuse.map_err(|raw| fault(HbmSurveyFaultKind::FbioFuseUnusable, raw))?;
+    let num_fbpas = num_fbpas.unwrap_or_else(|raw| raw);
+    let fbio_fuse = fbio_fuse.unwrap_or_else(|raw| raw);
+    enabled_fbpa_mask_from_words(num_fbpas, fbio_fuse).map_err(|(kind, raw)| fault(kind, raw))
+}
+
+/// Judges the FBPA count and FBIO fuse words (raw, bus-error words included) and returns the
+/// enabled-partition mask. `Err` names the refused word: its fault kind and raw value. Shared
+/// by the GV100 and GP100 mask readers so the rule is written once.
+const fn enabled_fbpa_mask_from_words(
+    num_fbpas: u32,
+    fbio_fuse: u32,
+) -> Result<u16, (HbmSurveyFaultKind, u32)> {
+    if is_bus_error(num_fbpas) || num_fbpas == 0 || (num_fbpas as usize) > FBPA_COUNT {
+        return Err((HbmSurveyFaultKind::FbpaCountUnusable, num_fbpas));
+    }
+    if is_bus_error(fbio_fuse) {
+        return Err((HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse));
+    }
     match fbio_enabled_mask(num_fbpas, fbio_fuse) {
-        0 => Err(fault(HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse)),
+        0 => Err((HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse)),
         // num_fbpas <= FBPA_COUNT, so the mask fits in FBPA_COUNT bits.
         mask => Ok(mask as u16),
     }
@@ -2483,6 +2496,8 @@ pub const GP100_HBMPLL_COEFF_BASE: u32 = 0x0090_1250;
 pub const GP100_HBMPLL_COEFF_BC: u32 = 0x009a_1250;
 /// GP100 active HBMPLL FBPA sites (4 stacks: sites 2, 6, 10, 14).
 pub const GP100_HBMPLL_SITES: [u8; 4] = [2, 6, 10, 14];
+/// [`GP100_HBMPLL_SITES`] as bits of an FBPA-indexed mask.
+const GP100_SITE_BITS: u16 = (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14);
 /// GP100 stock HBM2 NDIV (`53` -> 715.5 MHz at `MDIV=2, PLDIV=1`).
 pub const GP100_STOCK_NDIV: u8 = 53;
 /// GP100 conservative safety bounds (`45` = 607.5 MHz .. `66` = 891.0 MHz).
@@ -2761,9 +2776,57 @@ pub fn check_plm_writable(io: &mut impl RegisterIo, profile: &HbmArchProfile) ->
     }
 }
 
-/// Surveys all active HBMPLL sites for `profile`; returns `Some(coeff)` iff every site is
-/// locked (without all-ones / PRI bus errors), agrees on the same coefficient, and passes
-/// `PMC_BOOT_0` canary before and after.
+/// Mask of enabled GP100 HBMPLL sites from [`GP100_HBMPLL_SITES`] (`[2, 6, 10, 14]`),
+/// derived from `NV_PTOP_SCAL_NUM_FBPAS` (`0x2243c`) and `NV_FUSE_OPT_FBIO` (`0x21c14`),
+/// matching stock 580.178.04 `_nv020152rm`. Returns `None` when either register word is
+/// unusable or no GP100 HBMPLL site is enabled.
+pub const fn gp100_enabled_hbm_site_mask_from_words(num_fbpas: u32, fbio_fuse: u32) -> Option<u16> {
+    match enabled_fbpa_mask_from_words(num_fbpas, fbio_fuse) {
+        Ok(mask) => gp100_site_mask(mask),
+        Err(_) => None,
+    }
+}
+
+/// Keeps the GP100 HBMPLL sites of an enabled-FBPA mask; `None` when none of them is enabled.
+const fn gp100_site_mask(fbpa_mask: u16) -> Option<u16> {
+    let mask = fbpa_mask & GP100_SITE_BITS;
+    if mask == 0 {
+        None
+    } else {
+        Some(mask)
+    }
+}
+
+/// First enabled GP100 HBMPLL FBPA site in `[2, 6, 10, 14]` (580.178.04 `_nv020152rm`).
+/// On a 12 GB Tesla P100 (`10de:15f7`) with 3 active HBM2 stacks, site 2 may be floorswept off.
+pub const fn gp100_first_enabled_hbm_site_from_words(num_fbpas: u32, fbio_fuse: u32) -> Option<u8> {
+    let Some(mask) = gp100_enabled_hbm_site_mask_from_words(num_fbpas, fbio_fuse) else {
+        return None;
+    };
+    let mut idx = 0usize;
+    while idx < GP100_HBMPLL_SITES.len() {
+        let site = GP100_HBMPLL_SITES[idx];
+        if fbpa_enabled(mask, site as usize) {
+            return Some(site);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Returns the enabled FBPA site bitmask for `profile`: GP100 filters `[2, 6, 10, 14]`
+/// through `0x2243c` and `0x21c14` (returning `None` if unreadable so nothing is changed on
+/// the card, #5429); GV100/GA100 keep all sites listed in `profile.sites`.
+fn profile_enabled_site_mask(io: &mut impl RegisterIo, profile: &HbmArchProfile) -> Option<u16> {
+    match profile.arch {
+        HbmArch::Gp100 => gp100_site_mask(gv100_enabled_fbpa_mask(io)?),
+        HbmArch::Gv100 | HbmArch::Ga100 => Some(u16::MAX),
+    }
+}
+
+/// Surveys all active HBMPLL sites for `profile`; returns `Some(coeff)` iff every enabled
+/// site is locked (without all-ones / PRI bus errors), agrees on the same coefficient, and
+/// passes `PMC_BOOT_0` canary before and after.
 pub fn survey_hbm_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
@@ -2771,23 +2834,30 @@ pub fn survey_hbm_for_profile(
     if profile.sites.is_empty() || !check_profile_canary(io, profile) {
         return None;
     }
+    let site_mask = profile_enabled_site_mask(io, profile)?;
+    let mut found = false;
     let mut first = 0u32;
     let mut idx = 0usize;
     while idx < profile.sites.len() {
         let site = profile.sites[idx];
+        if !fbpa_enabled(site_mask, site as usize) {
+            idx += 1;
+            continue;
+        }
         let cfg = safe_read(io, profile.site_cfg(site))?;
         let coeff = safe_read(io, profile.site_coeff(site))?;
         if (cfg & CFG_PLL_LOCK) == 0 {
             return None;
         }
-        if idx == 0 {
+        if !found {
             first = coeff;
+            found = true;
         } else if coeff != first {
             return None;
         }
         idx += 1;
     }
-    if !check_profile_canary(io, profile) {
+    if !found || !check_profile_canary(io, profile) {
         return None;
     }
     Some(HbmCoeff(first))
@@ -2797,6 +2867,7 @@ fn program_coeff_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
     coeff: HbmCoeff,
+    site_mask: u16,
     mut delay_us: impl FnMut(u32),
 ) -> Option<u32> {
     if profile.sites.is_empty() || !check_profile_canary(io, profile) {
@@ -2805,8 +2876,13 @@ fn program_coeff_for_profile(
     if check_plm_writable(io, profile) != HbmPlmStatus::Writable {
         return None;
     }
+    let first_site = profile
+        .sites
+        .iter()
+        .copied()
+        .find(|&s| fbpa_enabled(site_mask, s as usize))?;
     io.write32(profile.coeff_write_reg, coeff.0).ok()?;
-    let _ = safe_read(io, profile.site_coeff(profile.sites[0]))?;
+    let _ = safe_read(io, profile.site_coeff(first_site))?;
     if !check_profile_canary(io, profile) {
         return None;
     }
@@ -2817,6 +2893,10 @@ fn program_coeff_for_profile(
         let mut idx = 0usize;
         while idx < profile.sites.len() {
             let site = profile.sites[idx];
+            if !fbpa_enabled(site_mask, site as usize) {
+                idx += 1;
+                continue;
+            }
             match safe_read(io, profile.site_cfg(site)) {
                 Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
                 _ => {
@@ -2849,7 +2929,8 @@ fn program_coeff_for_profile(
 /// returns [`HbmUnlockStatus::Unlocked`] on verified lock; it returns
 /// [`HbmUnlockStatus::AlreadyAtOrAbove`] only when `from.ndiv() == target` (no-op).
 /// Returns [`HbmUnlockStatus::Skipped`] when `target_ndiv == 0`, silicon does not match
-/// `profile`, or GA100 PLM is closed (`WRITE_L0 == 0`).
+/// `profile`, GA100 PLM is closed (`WRITE_L0 == 0`), or the GP100 enabled-site mask is
+/// unreadable after the survey (no write is made, so nothing is rolled back).
 pub fn set_hbm_ndiv_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
@@ -2877,10 +2958,14 @@ pub fn set_hbm_ndiv_for_profile(
         return HbmUnlockStatus::AlreadyAtOrAbove { current: from };
     }
     let to = from.with_ndiv(target);
-    match program_coeff_for_profile(io, profile, to, &mut delay_us) {
+    // Refused before any write when the mask is unreadable, so there is nothing to roll back.
+    let Some(site_mask) = profile_enabled_site_mask(io, profile) else {
+        return HbmUnlockStatus::Skipped;
+    };
+    match program_coeff_for_profile(io, profile, to, site_mask, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
-            if program_coeff_for_profile(io, profile, from, &mut delay_us).is_some() {
+            if program_coeff_for_profile(io, profile, from, site_mask, &mut delay_us).is_some() {
                 HbmUnlockStatus::FailedRolledBack
             } else {
                 HbmUnlockStatus::FailedUnverified { from }
@@ -2896,7 +2981,10 @@ pub fn restore_hbm_for_profile(
     original: HbmCoeff,
     delay_us: impl FnMut(u32),
 ) -> bool {
-    program_coeff_for_profile(io, profile, original, delay_us).is_some()
+    let Some(site_mask) = profile_enabled_site_mask(io, profile) else {
+        return false;
+    };
+    program_coeff_for_profile(io, profile, original, site_mask, delay_us).is_some()
 }
 
 /// Resolves the effective NDIV override for a PCI BDF (`map` overrides `global`, with an
@@ -4590,6 +4678,10 @@ pub(crate) mod tests {
         boot0: u32,
         profile: &'static HbmArchProfile,
         plm: u32,
+        num_fbpas: u32,
+        fbio_fuse: u32,
+        fbpa_count_reads: usize,
+        fail_fbpa_count_read_from: Option<usize>,
         coeff: [u32; 16],
         cfg: [u32; 16],
         writes: usize,
@@ -4607,6 +4699,10 @@ pub(crate) mod tests {
                 boot0,
                 profile,
                 plm,
+                num_fbpas: 16,
+                fbio_fuse: 0,
+                fbpa_count_reads: 0,
+                fail_fbpa_count_read_from: None,
                 coeff: [c; 16],
                 cfg: [CFG_PLL_LOCK; 16],
                 writes: 0,
@@ -4624,6 +4720,16 @@ pub(crate) mod tests {
             }
             if offset == PMC_BOOT_0 {
                 return Ok(self.boot0);
+            }
+            if offset == PTOP_SCAL_NUM_FBPAS {
+                self.fbpa_count_reads += 1;
+                if self.fail_fbpa_count_read_from == Some(self.fbpa_count_reads) {
+                    return Ok(0xbadf_1100);
+                }
+                return Ok(self.num_fbpas);
+            }
+            if offset == FUSE_OPT_FBIO {
+                return Ok(self.fbio_fuse);
             }
             if self.profile.plm_reg == Some(offset) {
                 return Ok(self.plm);
@@ -4653,6 +4759,73 @@ pub(crate) mod tests {
                 }
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn gp100_mask_refused_after_survey_writes_nothing_and_does_not_roll_back() {
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        // The survey reads the FBPA count first (read 1); the setter's own mask read (read 2) fails.
+        mock.fail_fbpa_count_read_from = Some(2);
+        let st = set_hbm_ndiv_for_profile(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert_eq!(mock.writes, 0);
+    }
+
+    #[test]
+    fn gp100_12gb_3_stack_fbpa_mask_filters_sites_and_fails_closed_unreadable() {
+        // First enabled site walks [2, 6, 10, 14] per 580.178.04 _nv020152rm.
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x0000), Some(2));
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x000f), Some(6));
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0x00ff),
+            Some(10)
+        );
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0x0fff),
+            Some(14)
+        );
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0xffff), None);
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(0, 0), None);
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(u32::MAX, 0), None);
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0xbadf_1100),
+            None
+        );
+
+        // 12 GB P100 with stack 0 (site 2) floorswept off and returning PRI error.
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        mock.fbio_fuse = 0x000f;
+        mock.cfg[2] = 0xbadf_1100;
+        mock.coeff[2] = 0xbadf_1100;
+        let base = survey_hbm_for_profile(&mut mock, &PROFILE_GP100).unwrap();
+        assert_eq!(base.ndiv(), GP100_STOCK_NDIV);
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
+        assert_eq!(sess.active_ndiv, 62);
+        assert!(sess.restore(&mut mock, |_| {}));
+        assert_eq!(sess.active_ndiv, GP100_STOCK_NDIV);
+        assert_eq!(mock.coeff[6] & 0xff00, (GP100_STOCK_NDIV as u32) << 8);
+
+        // 12 GB P100 with stack 3 (site 14) floorswept off.
+        let mut mock3 = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        mock3.fbio_fuse = 0xf000;
+        mock3.cfg[14] = 0;
+        mock3.coeff[14] = 0;
+        let (_, st3) = MultiGenHbmSession::begin(&mut mock3, &PROFILE_GP100, 62, |_| {});
+        assert!(matches!(st3, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
+
+        // Unreadable FBPA count or fuse changes nothing on the card.
+        for (n, fuse) in [(0, 0), (u32::MAX, 0), (16, 0xbadf_1100), (16, 0xffff)] {
+            let mut bad = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+            bad.num_fbpas = n;
+            bad.fbio_fuse = fuse;
+            let (sess_bad, st_bad) =
+                MultiGenHbmSession::begin(&mut bad, &PROFILE_GP100, 62, |_| {});
+            assert_eq!(st_bad, HbmUnlockStatus::FailedRolledBack);
+            assert_eq!(sess_bad.state, HbmSessionState::SurveyFailed);
+            assert!(!sess_bad.needs_restore);
+            assert_eq!(bad.writes, 0);
         }
     }
 

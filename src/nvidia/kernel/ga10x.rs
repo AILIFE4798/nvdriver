@@ -368,6 +368,8 @@ struct Slot {
     rusd_session: AtomicU32,
     /// See [`vid_pte_clears`].
     vid_pte_clears: AtomicU64,
+    /// Its GSP-RM can save its state. Fixed from the boot on, and read without a lock.
+    can_sleep: AtomicBool,
     /// Active lockless IRQ/modeset readers accessing `Events` via `with_active_events_irq`.
     irq_readers: AtomicU32,
     /// Active out-of-lock KCB/modeset dispatch and deferred join pins keeping `Slot::gpu` alive.
@@ -387,6 +389,7 @@ const EMPTY: Slot = Slot {
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
     vid_pte_clears: AtomicU64::new(0),
+    can_sleep: AtomicBool::new(false),
     irq_readers: AtomicU32::new(0),
     dispatch_refs: AtomicU32::new(0),
 };
@@ -1084,6 +1087,9 @@ impl Slot {
         self.dsn.store(dsn, Ordering::Relaxed);
         self.ev.store(ev, Ordering::Relaxed);
         self.gpu.store(gpu, Ordering::Relaxed);
+        // SAFETY: the caller's GPU, which nothing else refers to before the slot is published. Its GSP lives as long.
+        let can_sleep = unsafe { (*gpu).gsp.as_ref() }.is_some_and(|gsp| gsp.sleep_supported());
+        self.can_sleep.store(can_sleep, Ordering::Relaxed);
         unsafe {
             nv_rs_pci_store_u32_release_for_gen(pci, self.state.as_ptr(), ACTIVE, generation) == 0
         }
@@ -7553,6 +7559,24 @@ pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
         .any(|s| s.state.load(Ordering::Acquire) == SLEEPING && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
 }
 
+/// Whether the GSP-RM that runs on `gpu_id` can save its state. Unlike [`nv_rs_ga10x_sleep_supported`] this needs no lock
+/// and does not change until the next boot.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_can_sleep(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        matches!(s.state.load(Ordering::Acquire), ACTIVE | SLEEPING)
+            && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+            && s.can_sleep.load(Ordering::Relaxed)
+    })
+}
+
+/// Whether `gpu_id` is not back from a sleep: it still sleeps, or its restore failed and it waits for the restart that
+/// gives it new `Events`. Needs no lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_not_back(gpu_id: u32) -> bool {
+    nv_rs_ga10x_asleep(gpu_id) || with_active_events_irq(gpu_id, |ev| ev.is_sleep_quiesced()) == Some(true)
+}
+
 /// Whether GSP-RM can save its state on `gpu_id`, and nothing uses the GPU without the RM API node's lock, as the
 /// replayable fault service does (`uvm_r620_faults`, off by default).
 #[cfg(not(test))]
@@ -7572,6 +7596,43 @@ pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
     let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
+}
+
+/// What of `gpu_id` itself keeps it from an idle sleep: bits of [`idle_blocker`](nv_rs_core::gpu::rtd3_pm::idle_blocker).
+/// The engines other than GR0 are not looked at: what they still run is stopped and goes on after the sleep, as in a
+/// system sleep. `vram_limit` is the most used video memory in bytes that is saved for one, and 0 allows none.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_idle_blockers(gpu_id: u32, vram_limit: u64) -> u32 {
+    use nv_rs_core::gpu::rtd3_pm::idle_blocker;
+    if !nv_rs_ga10x_sleep_supported(gpu_id) || !nv_rs_ga10x_gsp_alive(gpu_id) {
+        return idle_blocker::UNSUPPORTED;
+    }
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
+    match get(gpu_id) {
+        Some(g) if g.user_channels_off => idle_blocker::UNSUPPORTED,
+        Some(_) if crate::ga10x_scrub::sleep_copy::another_sleeps(gpu_id) => idle_blocker::ANOTHER_SLEEPS,
+        Some(g) if g.gr0_busy(&mut 0) => idle_blocker::ENGINE,
+        Some(g) => match crate::ga10x_scrub::sleep_copy::used_bytes(g) {
+            Some(used) if vram_limit != 0 && used <= vram_limit => 0,
+            _ => idle_blocker::VRAM,
+        },
+        None => idle_blocker::UNSUPPORTED,
+    }
+}
+
+/// One look of the idle policy that the C side keeps per GPU, zeroed at first. True: the GPU may start to sleep.
+///
+/// # Safety
+/// `policy` points to an aligned, zero-initialised or earlier used `IdlePolicy` that nothing else uses meanwhile.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_idle_observe(
+    policy: *mut nv_rs_core::gpu::rtd3_pm::IdlePolicy,
+    activity: u64,
+    blockers: u32,
+) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { &mut *policy }.observe(nv_rs_core::gpu::rtd3_pm::IdleSample { activity, blockers })
 }
 
 /// The clock boosts of the programs on `gpu_id`, which stays on during a system sleep: takes them back (`asleep`), or
@@ -10666,7 +10727,7 @@ mod tests {
                     reader.join().unwrap();
                     assert_eq!(saver.join().unwrap(), 0);
                 });
-                assert!(nv_rs_ga10x_asleep(gpu_id));
+                assert!(nv_rs_ga10x_asleep(gpu_id) && nv_rs_ga10x_not_back(gpu_id));
                 assert!(with_active_events_irq(gpu_id, |_| 1u32).is_none());
 
                 // Successful sleep_restore keeps slot SLEEPING during wake_fn, then re-publishes ACTIVE.
@@ -10677,7 +10738,7 @@ mod tests {
                     0
                 });
                 assert_eq!(rc_ok, 0);
-                assert!(!nv_rs_ga10x_asleep(gpu_id));
+                assert!(!nv_rs_ga10x_asleep(gpu_id) && !nv_rs_ga10x_not_back(gpu_id));
                 assert_eq!(with_active_events_irq(gpu_id, |_| 9u32), Some(9));
 
                 // A timeout whose event pass found the slot asleep asks for another one at the restore.
@@ -10711,7 +10772,7 @@ mod tests {
                 assert_eq!(run_sleep_save(gpu_id, |_| 0), 0);
                 let rc_unpowered = run_sleep_restore(gpu_id, |_| EIO);
                 assert_eq!(rc_unpowered, EIO);
-                assert!(!nv_rs_ga10x_asleep(gpu_id));
+                assert!(!nv_rs_ga10x_asleep(gpu_id) && nv_rs_ga10x_not_back(gpu_id));
                 assert!(get(gpu_id).is_some());
                 assert_eq!(rearm_vblank_intr_irqsafe(gpu_id, 0), ENODEV);
                 let quiesced = with_active_events_irq(gpu_id, |ev| {

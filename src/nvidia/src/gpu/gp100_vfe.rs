@@ -1,94 +1,19 @@
-//! Pure evaluation of the GP100 VFE 3.x voltage/frequency equations for the
-//! split-rail voltage limits.
+//! The split-rail voltage limits of a GP100 from the VFE equations of its VBIOS.
 //!
-//! The voltage rail table names VFE equations for the reliability, over-voltage,
-//! boot, Vmin and margin limits, and the policy table names two more for the
-//! slave-minus-master delta. nvgpu hands the raw variables and equations to the
-//! PMU, which evaluates them; the CPU evaluator here is the production version
-//! of the test-only one in `gp100_rails_rom_tests`. It reads no register, writes
-//! nothing and chooses no voltage: it evaluates caller-supplied temperature and
-//! fuse inputs with integer fixed-point arithmetic, and refuses anything the
-//! evidence does not cover.
+//! The voltage rail table names equations for the reliability, over-voltage, boot, Vmin and margin
+//! limits, and the policy table names two more for the slave-minus-master delta. `vfe_eval` calculates
+//! them, with the rules of NVIDIA's PMU program. This module reads no register, writes nothing and
+//! chooses no voltage. The caller gives the temperature, the voltage and the fuses.
 //!
-//! Evaluation follows the test-only reference:
-//! - an equation is evaluated, clamped to its `[min, max]` range, and then the
-//!   `next` equation in its chain is added; `MINMAX` and `COMPARE` recurse into
-//!   their branches the same way;
-//! - `QUADRATIC` reads its three coefficients as IEEE single precision;
-//! - `VAR_SENSED_FUSE` applies the record's default or caller-supplied raw
-//!   value, its signed flag and its 20.12 fixed scale and offset;
-//! - `VAR_PRODUCT` multiplies its two earlier variables.
-//!
-//! Values are signed Q16.16 integers, the format `gv100_card_rail` uses for the
-//! same VFE layouts. Coefficients are scaled with integer shifts; there is no
-//! floating-point arithmetic in production code. The public result is whole
-//! microvolts rounded to the nearest.
-//!
-//! Refused rather than guessed:
-//! - Equation type 4 (`EQU_QUADRATIC_FXP`): each known P100 VFE table holds two
-//!   such equations, but neither nvgpu (`include/nvgpu/bios.h` only names the
-//!   type) nor the fixtures establish their coefficient format. The test-only
-//!   evaluator returns no value for them, and no rail-limit or policy-delta root
-//!   reaches them, so any root that does is refused.
-//! - `VAR_SENSED_FUSE` defaults: the VFE record stores a default raw word and
-//!   the recorded stock #41 answers (over-voltage 1_125_000 uV and the cool
-//!   reliability cap 1_068_750 uV) are reproduced from it, so
-//!   [`FuseInput::Default`] is accepted as an explicit choice; the record's
-//!   use-default flag is not required because the reference evaluator and the
-//!   recorded stock answers read the default word directly. A fuse variable
-//!   with no input in [`Inputs`] is refused. The variable range is not applied:
-//!   the reference evaluator does not apply it and the known limits match
-//!   without it.
+//! A fuse variable without an input in [`Inputs`] is refused. The default of the VBIOS is accepted as an
+//! explicit choice ([`FuseInput::Default`]): stock uses it where the fuse reads zero.
 
 use super::gp100_perf_tables::{
-    Vfe, EQU_COMPARE, EQU_DISABLED, EQU_MINMAX, EQU_QUADRATIC, EQU_QUADRATIC_FXP, MAX_VARIABLES,
-    VAR_PRODUCT, VAR_SENSED_FUSE, VAR_SENSED_TEMP, VAR_VOLTAGE,
+    Equation, Variable, Vfe, EQU_QUADRATIC_FXP, MAX_VARIABLES, VAR_SENSED_FUSE,
 };
 use super::gp100_voltage::VoltageTables;
-use core::cmp::Ordering;
-
-const FRAC_BITS: u32 = 16;
-const ONE: i64 = 1 << FRAC_BITS;
-/// Largest fixed-point magnitude an evaluation may produce, as in
-/// `gv100_card_rail`.
-const LIMIT: i64 = 1 << 50;
-/// The reference's recursion bounds: equations nest up to 16, product
-/// variables up to 8.
-const MAX_EQUATION_DEPTH: u32 = 16;
-const MAX_VARIABLE_DEPTH: u32 = 8;
-/// Equations and variables one public call may evaluate. The known P100 tables
-/// have 100 equations; this catches highly shared or malformed chains.
-const MAX_WORK: u32 = 4096;
-const NO_EQUATION: u8 = 0xff;
-
-/// Why a VFE equation or variable could not be evaluated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// Variable index missing from the table (or a product of a later variable).
-    Variable(u8),
-    /// Variable type not evaluated.
-    VariableType(u8),
-    /// Equation index missing or disabled.
-    Equation(u8),
-    /// Equation type not evaluated.
-    EquationType(u8),
-    /// Type 4 (`EQU_QUADRATIC_FXP`) has no fixture or stock match for its
-    /// coefficient format; see the module documentation.
-    QuadraticFxp(u8),
-    /// A fuse variable was reached with no caller input (fuse variable index).
-    MissingFuse(u8),
-    /// A `COMPARE` equation's operator is not 0 (equal), 1 (at least) or 2
-    /// (greater than).
-    Compare(u8),
-    /// A coefficient is NaN or infinite, a range limit is NaN, or a range's
-    /// lower limit is above its upper limit (equation index). Infinite range
-    /// limits saturate instead.
-    Range(u8),
-    /// Integer or fixed-point arithmetic left the representable range.
-    Overflow,
-    /// The recursion depth or evaluation budget was exceeded.
-    Work,
-}
+pub use super::vfe_eval::Refusal;
+use super::vfe_eval::{self, Point, Rows, NO_EQUATION};
 
 /// The value of one `VAR_SENSED_FUSE` variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +62,7 @@ impl Inputs {
     }
 }
 
-/// One rail's evaluated VFE limits, whole microvolts rounded to the nearest.
+/// One rail's evaluated VFE limits in whole microvolts.
 /// `None` means the rail table has no equation for that limit (`0xff`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RailLimits {
@@ -160,6 +85,13 @@ pub struct Limits {
 /// Evaluate every rail limit and policy delta that the voltage tables name.
 pub fn rail_limits(vfe: &Vfe<'_>, voltage: &VoltageTables, inputs: &Inputs) -> Limits {
     let limit = |index: u8| (index != NO_EQUATION).then(|| evaluate_uv(vfe, index, inputs));
+    // Known VBIOS images use the whole-number type 4 here. The PMU does not calculate it.
+    let boot = |index: u8| match vfe.equation(index) {
+        Some(equation) if equation[0] == EQU_QUADRATIC_FXP => Some(
+            vfe_eval::boot_uv(vfe, index, |index, row| fuse(inputs, index, row)).map(i64::from),
+        ),
+        _ => limit(index),
+    };
     let mut rails = [RailLimits {
         reliability_uv: None,
         alternate_reliability_uv: None,
@@ -174,7 +106,7 @@ pub fn rail_limits(vfe: &Vfe<'_>, voltage: &VoltageTables, inputs: &Inputs) -> L
             reliability_uv: limit(equations[0]),
             alternate_reliability_uv: limit(equations[1]),
             over_voltage_uv: limit(equations[2]),
-            boot_uv: limit(equations[3]),
+            boot_uv: boot(equations[3]),
             vmin_uv: limit(equations[4]),
             margin_uv: limit(equations[5]),
         };
@@ -187,297 +119,31 @@ pub fn rail_limits(vfe: &Vfe<'_>, voltage: &VoltageTables, inputs: &Inputs) -> L
     }
 }
 
-/// Evaluate one VFE equation root, returning whole microvolts rounded to the
-/// nearest.
+/// Evaluate one VFE equation root in whole microvolts.
 pub fn evaluate_uv(vfe: &Vfe<'_>, root: u8, inputs: &Inputs) -> Result<i64, Refusal> {
-    evaluate_fixed(vfe, root, inputs).map(round_uv)
-}
-
-fn evaluate_fixed(vfe: &Vfe<'_>, root: u8, inputs: &Inputs) -> Result<i64, Refusal> {
-    let mut eval = Eval {
-        vfe,
-        inputs,
-        work: MAX_WORK,
+    let mut point = Point {
+        uv: inputs.volt_uv,
+        temp_c: inputs.temp_c,
+        fuse: |index, row: &Variable| fuse(inputs, index, row),
     };
-    eval.equation(root, 0)
+    vfe_eval::evaluate(vfe, root, &mut point).map(i64::from)
 }
 
-fn round_uv(value: i64) -> i64 {
-    let half = ONE / 2;
-    if value >= 0 {
-        (value + half) / ONE
-    } else {
-        -((-value + half) / ONE)
-    }
-}
-
-fn bounded(value: i128) -> Result<i64, Refusal> {
-    if !(-i128::from(LIMIT)..=i128::from(LIMIT)).contains(&value) {
-        Err(Refusal::Overflow)
-    } else {
-        Ok(value as i64)
-    }
-}
-
-fn float_is_nan(bits: u32) -> bool {
-    bits & 0x7f80_0000 == 0x7f80_0000 && bits & 0x007f_ffff != 0
-}
-
-/// Orders non-NaN IEEE single-precision bit patterns like their values, by the
-/// sign and magnitude bits (so limits wider than [`LIMIT`] keep their order).
-fn f32_order(bits: u32) -> i32 {
-    let magnitude = (bits & 0x7fff_ffff) as i32;
-    if bits >> 31 != 0 {
-        -magnitude
-    } else {
-        magnitude
-    }
-}
-
-/// `bits * value / 2^shift` in Q16.16, saturated to `[-LIMIT, LIMIT]`. The
-/// boolean is true when the exact result did not fit. The caller has already
-/// excluded NaN.
-fn scale_bits(bits: u32, value: i128, shift: u32) -> (i64, bool) {
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = i128::from(bits & 0x7f_ffff) | (i128::from(exponent != 0) << 23);
-    let signed = if bits >> 31 != 0 { -mantissa } else { mantissa };
-    let Some(product) = signed.checked_mul(value) else {
-        let negative = ((bits >> 31) != 0) ^ (value < 0);
-        return (if negative { -LIMIT } else { LIMIT }, true);
+fn fuse(inputs: &Inputs, index: u8, row: &Variable) -> Result<i64, Refusal> {
+    let input = inputs.fuses.get(usize::from(index)).copied().flatten();
+    let raw = match input.ok_or(Refusal::MissingFuse(index))? {
+        FuseInput::Raw(raw) => raw,
+        FuseInput::Default => vfe_eval::default_raw(row),
     };
-    let left = exponent.max(1) - 150 - shift as i32;
-    let result = if left <= 0 {
-        let right = (-left) as u32;
-        if right >= 127 {
-            if product < 0 {
-                -1
-            } else {
-                0
-            }
-        } else {
-            product >> right
-        }
-    } else {
-        let factor = match 1i128.checked_shl(left as u32) {
-            Some(factor) => factor,
-            None => return (if product < 0 { -LIMIT } else { LIMIT }, true),
-        };
-        match product.checked_mul(factor) {
-            Some(result) => result,
-            None => return (if product < 0 { -LIMIT } else { LIMIT }, true),
-        }
-    };
-    let limit = i128::from(LIMIT);
-    if result > limit {
-        (LIMIT, true)
-    } else if result < -limit {
-        (-LIMIT, true)
-    } else {
-        (result as i64, false)
-    }
+    Ok(vfe_eval::fuse_value(row, raw))
 }
 
-/// Orders the Q16.16 value `x` against the IEEE single-precision `bits` without
-/// rounding `bits` to Q16.16 first. The caller has already excluded NaN.
-fn order_fixed(x: i64, bits: u32) -> Ordering {
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = i128::from(bits & 0x7f_ffff) | (i128::from(exponent != 0) << 23);
-    let signed = if bits >> 31 != 0 { -mantissa } else { mantissa };
-    let left = exponent.max(1) - 150 + FRAC_BITS as i32;
-    let x = i128::from(x);
-    if left >= 0 {
-        // The threshold times 2^16 is an integer; if it does not fit in i128
-        // its sign alone decides the order against any bounded `x`.
-        return match 1i128
-            .checked_shl(left as u32)
-            .and_then(|factor| signed.checked_mul(factor))
-        {
-            Some(threshold) => x.cmp(&threshold),
-            None if signed > 0 => Ordering::Less,
-            None => Ordering::Greater,
-        };
+impl Rows for Vfe<'_> {
+    fn variable(&self, index: u8) -> Option<&Variable> {
+        Vfe::variable(self, index)
     }
-    // The threshold times 2^16 is `signed / 2^right`. `floor` is its floor and
-    // `exact` says whether the division left no remainder.
-    let right = (-left) as u32;
-    let (floor, exact) = if right >= 127 {
-        (if signed < 0 { -1 } else { 0 }, signed == 0)
-    } else {
-        (signed >> right, signed & ((1i128 << right) - 1) == 0)
-    };
-    match x.cmp(&floor) {
-        Ordering::Equal if !exact => Ordering::Less,
-        other => other,
-    }
-}
-
-/// An equation coefficient as Q16.16; a value outside the fixed-point range is
-/// refused rather than silently clamped.
-fn float(bits: u32, equation: u8) -> Result<i64, Refusal> {
-    if bits & 0x7f80_0000 == 0x7f80_0000 {
-        return Err(Refusal::Range(equation));
-    }
-    let (value, overflow) = scale_bits(bits, i128::from(ONE), 0);
-    if overflow {
-        return Err(Refusal::Overflow);
-    }
-    Ok(value)
-}
-
-fn scale(bits: u32, value: i128, shift: u32, equation: u8) -> Result<i64, Refusal> {
-    if float_is_nan(bits) || bits & 0x7f80_0000 == 0x7f80_0000 {
-        return Err(Refusal::Range(equation));
-    }
-    let (result, overflow) = scale_bits(bits, value, shift);
-    if overflow {
-        return Err(Refusal::Overflow);
-    }
-    Ok(result)
-}
-
-/// The equation's `[min, max]` range in Q16.16. Non-finite limits saturate to
-/// `[-LIMIT, LIMIT]` like `gv100_card_rail` so an unbounded `f32::MAX` range
-/// still works; NaN and an upside-down range are refused.
-fn range(low_bits: u32, high_bits: u32, equation: u8) -> Result<(i64, i64), Refusal> {
-    if float_is_nan(low_bits) || float_is_nan(high_bits) {
-        return Err(Refusal::Range(equation));
-    }
-    if f32_order(low_bits) > f32_order(high_bits) {
-        return Err(Refusal::Range(equation));
-    }
-    Ok((
-        scale_bits(low_bits, i128::from(ONE), 0).0,
-        scale_bits(high_bits, i128::from(ONE), 0).0,
-    ))
-}
-
-struct Eval<'a, 'r> {
-    vfe: &'a Vfe<'r>,
-    inputs: &'a Inputs,
-    work: u32,
-}
-
-impl Eval<'_, '_> {
-    fn spend(&mut self) -> Result<(), Refusal> {
-        self.work = self.work.checked_sub(1).ok_or(Refusal::Work)?;
-        Ok(())
-    }
-
-    fn variable(&mut self, index: u8, depth: u32) -> Result<i64, Refusal> {
-        self.spend()?;
-        if depth > MAX_VARIABLE_DEPTH {
-            return Err(Refusal::Work);
-        }
-        let variable = self.vfe.variable(index).ok_or(Refusal::Variable(index))?;
-        match variable[0] {
-            VAR_VOLTAGE => bounded(i128::from(self.inputs.volt_uv) * i128::from(ONE)),
-            VAR_SENSED_TEMP => bounded(i128::from(self.inputs.temp_c) * i128::from(ONE)),
-            VAR_SENSED_FUSE => self.fuse(index, variable),
-            VAR_PRODUCT => {
-                let first = self.variable(variable[9], depth + 1)?;
-                let second = self.variable(variable[10], depth + 1)?;
-                let product = i128::from(first)
-                    .checked_mul(i128::from(second))
-                    .ok_or(Refusal::Overflow)?;
-                bounded(product >> FRAC_BITS)
-            }
-            other => Err(Refusal::VariableType(other)),
-        }
-    }
-
-    fn fuse(&self, index: u8, variable: &[u8; 25]) -> Result<i64, Refusal> {
-        let input = self
-            .inputs
-            .fuses
-            .get(usize::from(index))
-            .copied()
-            .flatten()
-            .ok_or(Refusal::MissingFuse(index))?;
-        let raw_word = match input {
-            FuseInput::Raw(raw) => raw,
-            FuseInput::Default => crate::le::idx::u32(variable, 13),
-        };
-        let signed = variable[12] & 2 != 0;
-        let raw = if signed {
-            i128::from(raw_word as i32)
-        } else {
-            i128::from(raw_word)
-        };
-        let scale_word = i128::from(crate::le::idx::u32(variable, 17) as i32);
-        let offset = i128::from(crate::le::idx::u32(variable, 21) as i32);
-        // raw * scale / 4096 + offset, converted to Q16.16 exactly:
-        // raw * scale * 16 + offset * 2^16.
-        let scaled = raw
-            .checked_mul(scale_word)
-            .and_then(|product| product.checked_mul(16))
-            .ok_or(Refusal::Overflow)?;
-        let offset = offset
-            .checked_mul(i128::from(ONE))
-            .ok_or(Refusal::Overflow)?;
-        bounded(scaled.checked_add(offset).ok_or(Refusal::Overflow)?)
-    }
-
-    fn equation(&mut self, index: u8, depth: u32) -> Result<i64, Refusal> {
-        let mut sum = 0i64;
-        let mut next = index;
-        loop {
-            self.spend()?;
-            if depth > MAX_EQUATION_DEPTH {
-                return Err(Refusal::Work);
-            }
-            let equation = self.vfe.equation(next).ok_or(Refusal::Equation(next))?;
-            let value = match equation[0] {
-                EQU_DISABLED => return Err(Refusal::Equation(next)),
-                EQU_QUADRATIC => {
-                    let x = i128::from(self.variable(equation[1], 0)?);
-                    let square = x.checked_mul(x).ok_or(Refusal::Overflow)?;
-                    let constant = float(crate::le::idx::u32(equation, 11), next)?;
-                    let linear = scale(crate::le::idx::u32(equation, 15), x, 0, next)?;
-                    let quadratic =
-                        scale(crate::le::idx::u32(equation, 19), square, FRAC_BITS, next)?;
-                    let sum = i128::from(constant) + i128::from(linear) + i128::from(quadratic);
-                    bounded(sum)?
-                }
-                EQU_MINMAX => {
-                    let first = self.equation(equation[11], depth + 1)?;
-                    let second = self.equation(equation[12], depth + 1)?;
-                    if equation[13] & 1 != 0 {
-                        first.max(second)
-                    } else {
-                        first.min(second)
-                    }
-                }
-                EQU_COMPARE => {
-                    let x = self.variable(equation[1], 0)?;
-                    let critical = crate::le::idx::u32(equation, 11);
-                    if float_is_nan(critical) {
-                        return Err(Refusal::Range(next));
-                    }
-                    let order = order_fixed(x, critical);
-                    let holds = match equation[17] & 7 {
-                        0 => order == Ordering::Equal,
-                        1 => order != Ordering::Less,
-                        2 => order == Ordering::Greater,
-                        op => return Err(Refusal::Compare(op)),
-                    };
-                    let branch = if holds { equation[15] } else { equation[16] };
-                    self.equation(branch, depth + 1)?
-                }
-                EQU_QUADRATIC_FXP => return Err(Refusal::QuadraticFxp(next)),
-                other => return Err(Refusal::EquationType(other)),
-            };
-            let (low, high) = range(
-                crate::le::idx::u32(equation, 3),
-                crate::le::idx::u32(equation, 7),
-                next,
-            )?;
-            let clamped = value.clamp(low, high);
-            sum = bounded(i128::from(sum) + i128::from(clamped))?;
-            match equation[2] {
-                NO_EQUATION => return Ok(sum),
-                chain => next = chain,
-            }
-        }
+    fn equation(&self, index: u8) -> Option<&Equation> {
+        Vfe::equation(self, index)
     }
 }
 
@@ -486,6 +152,9 @@ mod tests {
     extern crate std;
 
     use super::super::gp100_perf_tables::Thermal;
+    use super::super::gp100_perf_tables::{
+        EQU_COMPARE, EQU_MINMAX, EQU_QUADRATIC, VAR_PRODUCT, VAR_SENSED_TEMP, VAR_VOLTAGE,
+    };
     use super::super::gp100_vbios_tables::fixture::{table, Image};
     use super::super::gp100_vbios_tables::Gp100Rom;
     use super::super::gp100_voltage as volt;
@@ -503,6 +172,8 @@ mod tests {
     ) -> [u8; VARIABLE_BYTES] {
         let mut record = [0u8; VARIABLE_BYTES];
         record[0] = kind;
+        record[1..5].copy_from_slice(&f32::MIN.to_le_bytes());
+        record[5..9].copy_from_slice(&f32::MAX.to_le_bytes());
         record[9..13].copy_from_slice(&param0);
         record[13..17].copy_from_slice(&default.to_le_bytes());
         record[17..21].copy_from_slice(&scale.to_le_bytes());
@@ -788,11 +459,13 @@ mod tests {
             assert_eq!(evaluate_uv(vfe, 5, &empty), Err(Refusal::MissingFuse(1)));
             assert_eq!(evaluate_uv(vfe, 11, &empty), Err(Refusal::MissingFuse(4)));
 
-            // Raw 3 with the 0.5 scale is 1.5; the fused product is 1_200_000
-            // and the delta equation (0.2265625 of it) is 271_875.
-            let mut inputs = defaults(vfe, 25);
-            inputs.fuses[1] = Some(FuseInput::Raw(3));
-            assert_eq!(evaluate_uv(vfe, 5, &inputs), Ok(271_875));
+            // A fuse is a whole number: raw 3 with the 0.5 scale is 1, raw 4 is 2. With 2 the delta equation
+            // would give 362_500, above its range.
+            for (raw, expected) in [(3, 181_250), (4, 300_000)] {
+                let mut inputs = defaults(vfe, 25);
+                inputs.fuses[1] = Some(FuseInput::Raw(raw));
+                assert_eq!(evaluate_uv(vfe, 5, &inputs), Ok(expected));
+            }
 
             // Raw 0xffff_ffff is -1 with the signed flag: -1 * 1 + 100.
             let mut inputs = defaults(vfe, 25);
@@ -809,6 +482,30 @@ mod tests {
             assert_eq!(evaluate_uv(vfe, 9, &inputs), Err(Refusal::QuadraticFxp(9)));
             assert_eq!(evaluate_uv(vfe, 10, &inputs), Err(Refusal::Equation(10)));
             assert_eq!(evaluate_uv(vfe, 200, &inputs), Err(Refusal::Equation(200)));
+        });
+    }
+
+    /// The boot voltage of a real P100 is an equation of type 4. Values: see `vfe_eval`'s tests.
+    #[test]
+    fn gp100_vfe_boot_limit_takes_the_whole_number_type() {
+        let mut image = fixture_image();
+        let at = equation_at(&image, 2);
+        image.rom[at..at + 2].copy_from_slice(&[EQU_QUADRATIC_FXP, 1]);
+        for (i, word) in [10_000_000, 12_000_000, 19_000_000, -4300i32, 0]
+            .iter()
+            .enumerate()
+        {
+            image.rom[at + 3 + 4 * i..at + 7 + 4 * i].copy_from_slice(&word.to_le_bytes());
+        }
+        with_tables(&image, |vfe, voltage| {
+            let mut inputs = Inputs::new(25, 800_000);
+            let missing = rail_limits(vfe, voltage, &inputs).rails[0].boot_uv;
+            assert_eq!(missing, Some(Err(Refusal::MissingFuse(1))));
+            inputs.fuses[1] = Some(FuseInput::Raw(3400));
+            for rail in rail_limits(vfe, voltage, &inputs).rails {
+                assert_eq!(rail.boot_uv, Some(Ok(730_625)));
+                assert_eq!(rail.over_voltage_uv, Some(Ok(1_125_000)));
+            }
         });
     }
 
@@ -851,7 +548,7 @@ mod tests {
             });
         }
 
-        // An unbounded f32 range still evaluates; its limits saturate.
+        // An unbounded f32 range still evaluates.
         let mut wide = fixture_image();
         let at = equation_at(&wide, 1);
         wide.rom[at + 3..at + 7].copy_from_slice(&f32::MIN.to_le_bytes());
@@ -894,7 +591,7 @@ mod tests {
 
     #[test]
     fn gp100_vfe_compare_threshold_is_exact() {
-        // 0x41c80001 is 25 plus one ulp, which Q16.16 would truncate to 25. At
+        // 0x41c80001 is 25 plus one ulp, which fixed-point numbers would cut to 25. At
         // 25 C the temperature is below the threshold; at 26 C it is above.
         let mut equations = base_equations();
         equations[7] = compare(
@@ -918,11 +615,16 @@ mod tests {
     }
 
     #[test]
-    fn gp100_vfe_refuses_overflow_and_work_limits() {
-        // A huge constant coefficient is outside the fixed-point range.
+    fn gp100_vfe_limits_large_values_and_refuses_overflow_and_work() {
+        // A huge constant coefficient: the range of the equation limits it.
         let mut huge = fixture_image();
         let at = equation_at(&huge, 1);
         huge.rom[at + 11..at + 15].copy_from_slice(&f32::MAX.to_le_bytes());
+        with_tables(&huge, |vfe, _| {
+            assert_eq!(evaluate_uv(vfe, 1, &defaults(vfe, 25)), Ok(1_200_000));
+        });
+        // With a second one the sum is infinite.
+        huge.rom[at + 15..at + 19].copy_from_slice(&f32::MAX.to_le_bytes());
         with_tables(&huge, |vfe, _| {
             assert_eq!(
                 evaluate_uv(vfe, 1, &defaults(vfe, 25)),
@@ -930,75 +632,23 @@ mod tests {
             );
         });
 
-        // A product whose intermediate value leaves the fixed-point range.
+        // A large product: the end of the equation's range.
         let image = fixture_image();
         with_tables(&image, |vfe, _| {
             let mut inputs = defaults(vfe, 25);
             inputs.volt_uv = u32::MAX;
             inputs.fuses[1] = Some(FuseInput::Raw(u32::MAX));
-            assert_eq!(evaluate_uv(vfe, 5, &inputs), Err(Refusal::Overflow));
+            assert_eq!(evaluate_uv(vfe, 5, &inputs), Ok(300_000));
         });
 
-        // Seventeen nested MINMAX equations exceed the depth limit; a shallow
-        // one still evaluates.
-        let mut deep = Image::new();
-        super::super::gp100_perf_tables::tests::install(&mut deep, 0x10);
-        install_voltage(&mut deep);
-        let mut equations = base_equations().to_vec();
-        let first_deep = equations.len() as u8;
-        let mut previous = 1u8;
-        for _ in 0..18 {
-            equations.push(minmax(
-                previous,
-                3,
-                true,
-                NO_EQUATION,
-                [0.0, 1_200_000.0],
-                2,
-            ));
-            previous = (equations.len() - 1) as u8;
-        }
-        install_vfe_with(&mut deep, &equations);
-        with_tables(&deep, |vfe, _| {
-            let inputs = defaults(vfe, 25);
-            assert_eq!(evaluate_uv(vfe, first_deep, &inputs), Ok(1_125_000));
-            assert_eq!(evaluate_uv(vfe, previous, &inputs), Err(Refusal::Work));
-        });
-
-        // Eight nested MINMAX levels put the quadratic leaf at equation depth 8.
-        // Its variable is read at depth 0, so the leaf still evaluates.
-        let mut boundary = Image::new();
-        super::super::gp100_perf_tables::tests::install(&mut boundary, 0x10);
-        install_voltage(&mut boundary);
-        let mut equations = base_equations().to_vec();
-        let mut previous = 1u8;
-        for _ in 0..8 {
-            equations.push(minmax(
-                previous,
-                3,
-                true,
-                NO_EQUATION,
-                [0.0, 1_200_000.0],
-                2,
-            ));
-            previous = (equations.len() - 1) as u8;
-        }
-        install_vfe_with(&mut boundary, &equations);
-        with_tables(&boundary, |vfe, _| {
-            assert_eq!(
-                evaluate_uv(vfe, previous, &defaults(vfe, 25)),
-                Ok(1_125_000)
-            );
-        });
-
-        // Twelve shared MINMAX branches double the work per level and exceed
-        // the budget before the depth limit.
+        // Seven shared MINMAX branches double the work per level and exceed
+        // the budget before the limit of eight levels.
         let mut shared = Image::new();
         super::super::gp100_perf_tables::tests::install(&mut shared, 0x10);
         install_voltage(&mut shared);
         let mut equations = base_equations().to_vec();
         let mut previous = 1u8;
-        for _ in 0..12 {
+        for _ in 0..7 {
             equations.push(minmax(
                 previous,
                 previous,

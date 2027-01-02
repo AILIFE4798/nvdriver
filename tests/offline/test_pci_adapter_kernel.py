@@ -307,6 +307,8 @@ MOCK_IO_H = """\
 #ifndef _MOCK_LINUX_IO_H
 #define _MOCK_LINUX_IO_H
 #include <linux/types.h>
+u8 readb(const volatile void __iomem *addr);
+void writeb(u8 val, volatile void __iomem *addr);
 u32 readl(const volatile void __iomem *addr);
 void writel(u32 val, volatile void __iomem *addr);
 void writel_relaxed(u32 val, volatile void __iomem *addr);
@@ -314,6 +316,7 @@ u64 readq(const volatile void __iomem *addr);
 void writeq(u64 val, volatile void __iomem *addr);
 void writeq_relaxed(u64 val, volatile void __iomem *addr);
 void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count);
+void memcpy_toio(volatile void __iomem *dst, const void *src, size_t count);
 void memset_io(volatile void __iomem *dst, int c, size_t count);
 void __iomem *ioremap_wc(resource_size_t phys_addr, unsigned long size);
 void iounmap(volatile void __iomem *addr);
@@ -402,6 +405,7 @@ struct pci_dev *vga_default_device(void);
 MOCK_PCI_H = """\
 #ifndef _MOCK_LINUX_PCI_H
 #define _MOCK_LINUX_PCI_H
+#include <linux/atomic.h>
 #include <linux/types.h>
 #include <linux/list.h>
 
@@ -456,6 +460,7 @@ struct device {
     u64 coherent_dma_mask;
     unsigned int max_seg_size;
     const struct bus_dma_region *dma_range_map;
+    struct { atomic_t usage_count; } power;
 };
 struct pci_driver { const char *name; };
 struct pci_host_bridge { bool preserve_config; };
@@ -639,6 +644,8 @@ static struct {
     int flr_exec_calls;
     bool flr_saw_witness_bit;
     bool flr_clears_scratch30;
+    int readb_calls;
+    int writeb_calls;
     int readl_calls;
     int writel_calls;
     int writel_relaxed_calls;
@@ -646,6 +653,7 @@ static struct {
     int writeq_calls;
     int writeq_relaxed_calls;
     int memcpy_fromio_calls;
+    int memcpy_toio_calls;
     int gsp_after_reset_ret;
     int gsp_after_reset_calls;
     int wait_pending_tx_ok;
@@ -932,6 +940,12 @@ int pci_save_state(struct pci_dev *p) {
 void pci_restore_state(struct pci_dev *p) { (void)p; }
 int pci_set_power_state(struct pci_dev *p, int state) { p->current_state = state; return 0; }
 int pci_wait_for_pending_transaction(struct pci_dev *p) { (void)p; return M.wait_pending_tx_ok; }
+u8 readb(const volatile void __iomem *addr)
+{
+    M.readb_calls++;
+    return *(const volatile u8 *)addr;
+}
+void writeb(u8 val, volatile void __iomem *addr) { M.writeb_calls++; *(volatile u8 *)addr = val; }
 u32 readl(const volatile void __iomem *addr)
 {
     assert_bar1_zero_holds_access();
@@ -946,6 +960,10 @@ void writeq_relaxed(u64 val, volatile void __iomem *addr) { M.writeq_relaxed_cal
 void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count) {
     M.memcpy_fromio_calls++;
     memcpy(dst, (const void *)src, count);
+}
+void memcpy_toio(volatile void __iomem *dst, const void *src, size_t count) {
+    M.memcpy_toio_calls++;
+    memcpy((void *)dst, src, count);
 }
 
 int pcie_reset_flr(struct pci_dev *p, bool probe) {
@@ -1362,6 +1380,8 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
 
 static void reset_mmio_counts(void)
 {
+    M.readb_calls = 0;
+    M.writeb_calls = 0;
     M.readl_calls = 0;
     M.writel_calls = 0;
     M.writel_relaxed_calls = 0;
@@ -1369,6 +1389,7 @@ static void reset_mmio_counts(void)
     M.writeq_calls = 0;
     M.writeq_relaxed_calls = 0;
     M.memcpy_fromio_calls = 0;
+    M.memcpy_toio_calls = 0;
 }
 
 static void assert_pte64_writes(int expected_count)
@@ -1453,7 +1474,34 @@ static void test_bar_mmio_and_config_access(void)
     reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read64(p, 0x48, &v64) == 0 && v64 == 0ULL);
     assert_wc_read64(1);
+
+    /* 4-byte-aligned WC byte copy: offset and length checks, then one memcpy_toio */
+    u8 src8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    reset_mmio_counts();
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, sizeof(src8)) == 0);
+    assert(M.memcpy_toio_calls == 1);
+    assert(g_bar1_mem[0x80] == 1 && g_bar1_mem[0x87] == 8 && g_bar1_mem[0x88] == 0);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x82, src8, 4) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, 6) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, NULL, 4) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x1ffc, src8, 8) == -ERANGE);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x2000, src8, 4) == -ERANGE);
+    reset_mmio_counts();
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, 0) == 0 && M.memcpy_toio_calls == 0);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x2000, src8, 0) == 0 && M.memcpy_toio_calls == 0);
     nv_rs_pci_bar1_wc_unmap(p);
+
+    /* Byte BAR0 accessors: width 1 allows any offset, bounds are checked against the BAR length */
+    reset_mmio_counts();
+    assert(nv_rs_pci_write8(p, 0x101, 0x1234u) == 0 && M.writeb_calls == 1);
+    assert(g_bar0_mem[0x101] == 0x34 && g_bar0_mem[0x100] == 0 && g_bar0_mem[0x102] == 0);
+    assert(nv_rs_pci_read8(p, 0x101, &v32) == 0 && v32 == 0x34u && M.readb_calls == 1);
+    assert(nv_rs_pci_read8(p, 0x102, &v32) == 0 && v32 == 0u);
+    assert(nv_rs_pci_read8(p, 0x3fff, &v32) == 0);
+    assert(nv_rs_pci_read8(p, 0x4000, &v32) == -ERANGE);
+    assert(nv_rs_pci_write8(p, 0x4000, 1u) == -ERANGE);
+    assert(nv_rs_pci_read32(p, 0x102, &v32) == -EINVAL);
+    assert(M.readb_calls == 3 && M.writeb_calls == 1 && M.readl_calls == 0 && M.writel_calls == 0);
 
     /* function_present & read_config32 validation */
     bool present = false;

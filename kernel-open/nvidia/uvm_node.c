@@ -46,6 +46,7 @@
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
 #include "entry_gate.h"
+#include "idle_power.h"
 #include "nv_rs_vm_flags.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
@@ -4120,10 +4121,15 @@ out_interrupted:
 static long nv_rs_uvm_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
 {
     long result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_uvm_ioctl(file, cmd, arg);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_uvm_ioctl(file, cmd, arg);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -4511,10 +4517,13 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 
 static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file)
 {
+    u32 awake;
     int result;
 
     nv_rs_gate_enter_release();
+    awake = nv_rs_idle_get_all();
     result = nv_rs_uvm_release(inode, file);
+    nv_rs_idle_put_all(awake);
     nv_rs_gate_exit();
     return result;
 }

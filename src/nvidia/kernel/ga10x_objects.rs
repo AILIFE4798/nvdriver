@@ -7611,7 +7611,7 @@ pub(crate) mod tests {
             let tracked_at_cap = g.mem.test_vas_page_count(root).unwrap();
             let used_at_cap = g.mem.int_used;
 
-            // 2a. `map4k_flags` (`pde_child_v3`) tracking-growth OOM returns `ENOMEM`, unwinds temp table, and
+            // 2a. `map4k_flags` (`v3_set_4k`) tracking-growth OOM returns `ENOMEM`, unwinds temp table, and
             //     keeps existing mappings and tracking intact.
             let va_fail_4k = va_keep + next_slot * 0x20_0000;
             crate::ga10x_mem::test_reset_pt_counters();
@@ -7688,6 +7688,115 @@ pub(crate) mod tests {
             client_free(g, 0xc1d0_3015);
             assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
             assert_eq!(crate::ga10x_mem::test_free_calls(), total_committed as u64);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert_eq!(g.mem.test_tracked_vas_count(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    /// Kernel-level MMU v3 `V3RootTables::release_table` + `settle_unmaps` coverage:
+    /// 1. Replacing an existing 4 KiB PT with a 2 MiB leaf PTE detaches the PT without freeing it
+    ///    until `settle_unmaps(root, true)` (failed invalidation leaves it detached and intact).
+    /// 2. Splitting the 2 MiB leaf PTE via a partial 4 KiB unmap allocates a 4 KiB PT with sibling
+    ///    translations intact, and clearing the whole 2 MiB slot detaches and reclaims that PT.
+    /// 3. Physical-address overflow past 40-bit `ADDRESS_VID` fails with `EINVAL` before writing.
+    #[test]
+    fn mmu_v3_2m_map_split_and_clear_detach_and_settle_page_tables() {
+        with_ram_backed_test_gpu(0x0007_006au32, 0x560_0000, 256, true, |g| {
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes v3");
+            let va = 0x1_0000_0000u64;
+            let pa_4k = 0x4000_0000u64;
+            let pa_2m = 0x4200_0000u64;
+
+            // Out-of-range VRAM PA (> 40-bit ADDRESS_VID) must fail cleanly before writing.
+            assert_eq!(
+                g.mem.map4k_range_vram_flags_tracked(
+                    root,
+                    va,
+                    (1u64 << 40) - 0x1000,
+                    2,
+                    6,
+                    false,
+                    false
+                ),
+                Err((EINVAL, 0))
+            );
+            assert_eq!(
+                g.mem.map4k_range_ctx(
+                    root,
+                    va,
+                    (1u64 << 40) - 0x1000,
+                    0x2000,
+                    false,
+                    false,
+                    false
+                ),
+                Err(EINVAL)
+            );
+
+            // Seed a 4 KiB page table in the 2 MiB slot.
+            g.mem
+                .map4k_flags(root, va + 0x3000, pa_4k, false, 6, false, false)
+                .expect("seed 4k pt");
+            let tracked_with_pt = g.mem.test_vas_page_count(root).unwrap();
+            let used_with_pt = g.mem.int_used;
+            assert_eq!(g.mem.probe4k(root, va + 0x3000).0, 5);
+
+            // Overwrite the whole 2 MiB slot with a 2 MiB leaf PTE: PT is detached, not yet freed.
+            crate::ga10x_mem::test_reset_pt_counters();
+            g.mem
+                .map4k_range_vram(root, va, pa_2m, 512, 6)
+                .expect("promote to 2m leaf");
+            let (lvl, hi, lo) = g.mem.probe4k(root, va);
+            assert_eq!(lvl, 4);
+            assert_eq!(hi, 0);
+            assert_eq!(lo, fw::v3_range_pte(pa_2m, false, 6, false, false));
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_with_pt - 1));
+            assert_eq!(g.mem.int_used, used_with_pt);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 0);
+
+            // Unsuccessful TLB invalidation keeps the detached PT allocated; successful settle frees it.
+            g.settle_unmaps(root, false);
+            assert_eq!(g.mem.int_used, used_with_pt);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 0);
+            g.settle_unmaps(root, true);
+            assert_eq!(g.mem.int_used, used_with_pt - 0x1000);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+
+            // Partial unmap splits the 2 MiB leaf PTE into a 4 KiB PT, keeping sibling pages mapped.
+            g.mem
+                .unmap4k_range_opt(root, va + 0x1000, 1, false)
+                .expect("split 2m leaf on partial unmap");
+            assert_eq!(g.mem.probe4k(root, va + 0x1000), (5, 0, 0));
+            assert_eq!(
+                g.mem.probe4k(root, va + 0x2000),
+                (5, fw::v3_range_pte(pa_2m + 0x2000, false, 6, false, false), 0)
+            );
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_with_pt));
+            assert_eq!(g.mem.int_used, used_with_pt);
+
+            // Clearing the whole 2 MiB slot detaches the split PT; settle reclaims it.
+            crate::ga10x_mem::test_reset_pt_counters();
+            g.mem
+                .unmap4k_range_opt(root, va, 512, false)
+                .expect("clear full 2m slot");
+            assert_eq!(g.mem.probe4k(root, va), (4, 0, 0));
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_with_pt - 1));
+            assert_eq!(g.mem.int_used, used_with_pt);
+            g.settle_unmaps(root, true);
+            assert_eq!(g.mem.int_used, used_with_pt - 0x1000);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+
+            // Full VAS teardown reclaims all remaining PD pages with zero leaks.
+            let remaining = (g.mem.int_used / 0x1000) as usize;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            crate::ga10x_mem::test_reset_pt_counters();
+            seed_test_vas_auto(g, 0xc1d0_3016, 0xfade_0016, 0xfade_3016, root, 9216);
+            client_free(g, 0xc1d0_3016);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), remaining as u64);
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.int_used, 0);
             assert_eq!(g.mem.test_tracked_vas_count(), 0);

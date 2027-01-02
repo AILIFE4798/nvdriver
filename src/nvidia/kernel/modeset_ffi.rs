@@ -1162,6 +1162,14 @@ unsafe fn try_handle_disp_ctrl(
             slice::from_raw_parts_mut(params_ptr, params_size as usize)
         };
         #[cfg(not(nv_rs_edu_guest))]
+        if cmd == nv_rs_core::gpu::display::display_channels::ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE {
+            // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            if let Some(status) = crate::rmapi_node::disp_get_scanline_live(disp_mut(), h_client, h_object, buf) {
+                return Some(status);
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         {
             if let Some(gid) = evo_gpu {
                 if let Some(status) =
@@ -1280,7 +1288,14 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
                 }
                 #[cfg(nv_rs_edu_guest)]
                 {
-                    let _ = (target_gpu_id, h_pb_ctx);
+                    let _ = h_pb_ctx;
+                }
+                if h_class == nv_rs_core::gpu::display::display_channels::NV04_DISPLAY_COMMON {
+                    // Record the owning GPU (from the parent device) so `disp_get_scanline_live`
+                    // can resolve this object; it is not in the generic table.
+                    if let Some(gpu) = target_gpu_id {
+                        disp_mut().set_channel_gpu_for(h_client, h_object_new, gpu);
+                    }
                 }
                 NV_OK
             }

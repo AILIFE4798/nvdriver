@@ -5,11 +5,7 @@
 //! equation shapes and coefficients. No identifiers and no fuse words (the
 //! ROM holds only the fuse defaults).
 //!
-//! The VFE evaluation here is test-only and partly inferred: nvgpu passes
-//! the coefficients to the PMU as raw words. Type 1 (quadratic) is read as
-//! IEEE single precision because a separate `QUADRATIC_FXP` type exists;
-//! fuse values follow nvgpu's `hw_correction_scale` (20.12 fixed, default
-//! 1 << 12) and `hw_correction_offset`.
+//! The equations are evaluated by `gp100_vfe`, with the fuse defaults.
 
 extern crate std;
 
@@ -36,94 +32,6 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 
 fn f32_at(bytes: &[u8], at: usize) -> f64 {
     f64::from(f32::from_bits(word(bytes, at)))
-}
-
-/// Inputs for the inferred evaluation.
-#[derive(Clone, Copy)]
-pub(super) struct Inputs {
-    pub temp_c: f64,
-    pub volt_uv: f64,
-}
-
-fn variable_value(vfe: &Vfe<'_>, index: u8, inputs: Inputs, depth: u8) -> Option<f64> {
-    let v = vfe.variable(index)?;
-    if depth > 8 {
-        return None;
-    }
-    match v[0] {
-        perf::VAR_VOLTAGE => Some(inputs.volt_uv),
-        perf::VAR_SENSED_TEMP => Some(inputs.temp_c),
-        perf::VAR_SENSED_FUSE => {
-            let signed = v[12] & 2 != 0;
-            let raw = word(v, 13);
-            let raw = if signed {
-                f64::from(raw as i32)
-            } else {
-                f64::from(raw)
-            };
-            let scale = f64::from(word(v, 17) as i32) / 4096.0;
-            let offset = f64::from(word(v, 21) as i32);
-            Some(raw * scale + offset)
-        }
-        perf::VAR_PRODUCT => Some(
-            variable_value(vfe, v[9], inputs, depth + 1)?
-                * variable_value(vfe, v[10], inputs, depth + 1)?,
-        ),
-        _ => None,
-    }
-}
-
-/// Value of one equation (without its `next` chain), clamped to its output
-/// range. `None` where the format is unknown (FXP) or an input is missing.
-fn equation_value(vfe: &Vfe<'_>, index: u8, inputs: Inputs, depth: u8) -> Option<f64> {
-    let e = vfe.equation(index)?;
-    if depth > 16 {
-        return None;
-    }
-    let raw = match e[0] {
-        perf::EQU_QUADRATIC => {
-            let x = variable_value(vfe, e[1], inputs, 0)?;
-            f32_at(e, 11) + f32_at(e, 15) * x + f32_at(e, 19) * x * x
-        }
-        perf::EQU_MINMAX => {
-            let a = chain_value(vfe, e[11], inputs, depth + 1)?;
-            let b = chain_value(vfe, e[12], inputs, depth + 1)?;
-            if e[13] & 1 != 0 {
-                a.max(b)
-            } else {
-                a.min(b)
-            }
-        }
-        perf::EQU_COMPARE => {
-            let x = variable_value(vfe, e[1], inputs, 0)?;
-            let crit = f32_at(e, 11);
-            let hit = match e[17] & 7 {
-                0 => x == crit,
-                1 => x >= crit,
-                2 => x > crit,
-                _ => return None,
-            };
-            chain_value(vfe, if hit { e[15] } else { e[16] }, inputs, depth + 1)?
-        }
-        _ => return None,
-    };
-    let (lo, hi) = (f32_at(e, 3), f32_at(e, 7));
-    Some(if lo <= hi { raw.clamp(lo, hi) } else { raw })
-}
-
-/// An equation plus its `next` chain, summed (inferred meaning of
-/// `equ_idx_next`).
-fn chain_value(vfe: &Vfe<'_>, index: u8, inputs: Inputs, depth: u8) -> Option<f64> {
-    let mut sum = 0.0;
-    let mut at = index;
-    for _ in 0..16 {
-        sum += equation_value(vfe, at, inputs, depth)?;
-        at = vfe.equation(at)?[2];
-        if at == 0xff {
-            return Some(sum);
-        }
-    }
-    None
 }
 
 fn kind(e: &perf::Equation) -> &'static str {
@@ -174,21 +82,6 @@ fn tree(vfe: &Vfe<'_>, root: u8) -> String {
                     word(e, 15),
                     word(e, 19)
                 );
-                // Unknown format; with 4 fraction bits the numbers come out
-                // as microvolts. Shown as a hypothesis only.
-                let q = |at| f64::from(word(e, at) as i32) / 16.0;
-                if let Some(x) = variable_value(
-                    vfe,
-                    e[1],
-                    Inputs {
-                        temp_c: 25.0,
-                        volt_uv: 8e5,
-                    },
-                    0,
-                ) {
-                    let y = q(11) + q(15) * x + q(19) * x * x;
-                    line += &format!(" | if /16: out [{},{}] value {y:.0}", q(3), q(7));
-                }
             }
             2 => {
                 line += &format!(
@@ -341,7 +234,7 @@ pub(super) fn report(card: &str, rom: &[u8]) -> String {
 }
 
 /// The equation trees behind the rail limits and the policy deltas, with
-/// the inferred evaluation at fuse defaults for 25 and 85 C and 0.8 V.
+/// their values at fuse defaults for 25 and 85 C and 0.8 V.
 pub(super) fn limits(rom: &[u8]) -> String {
     let image = Gp100Rom::new(rom).unwrap();
     let t = Gp100Tables::from_rom(&image).unwrap();
@@ -359,25 +252,29 @@ pub(super) fn limits(rom: &[u8]) -> String {
     roots.push(("policy delta min".into(), p.delta_min_equation));
     roots.push(("policy delta max".into(), p.delta_max_equation));
     for (name, root) in roots {
+        // The boot voltage has its own calculation (type 4).
+        let boot = t
+            .voltage
+            .rails()
+            .iter()
+            .position(|r| name == format!("rail{} boot", r.index));
         let at = |temp_c| {
-            chain_value(
-                &t.vfe,
-                root,
-                Inputs {
-                    temp_c,
-                    volt_uv: 800_000.0,
-                },
-                0,
-            )
+            let inputs = defaults(&t.vfe, temp_c);
+            match boot {
+                Some(rail) => vfe::rail_limits(&t.vfe, &t.voltage, &inputs).rails[rail]
+                    .boot_uv
+                    .unwrap(),
+                None => vfe::evaluate_uv(&t.vfe, root, &inputs),
+            }
         };
-        o += &format!(
-            " {name}: e{root} = {:?} (25C) {:?} (85C)\n",
-            at(25.0),
-            at(85.0)
-        );
+        o += &format!(" {name}: e{root} = {:?} (25C) {:?} (85C)\n", at(25), at(85));
         o += &tree(&t.vfe, root);
     }
     o
+}
+
+fn defaults(vfe: &Vfe<'_>, temp_c: i32) -> vfe::Inputs {
+    vfe::Inputs::new(temp_c, 800_000).with_vbios_defaults(vfe)
 }
 
 fn check(card: &str, rom: &[u8]) {
@@ -418,94 +315,18 @@ fn check(card: &str, rom: &[u8]) {
             "{card}"
         );
     }
-    // Inferred evaluation (single-precision coefficients): over-voltage
-    // limit 1.125 V on both rails, reliability limit 1.06875 V at 25 C and
-    // 1.0 V at 85 C, SRAM-minus-logic delta 0 to 181.25 mV.
-    let at = |e, temp_c| {
-        chain_value(
-            &t.vfe,
-            e,
-            Inputs {
-                temp_c,
-                volt_uv: 800_000.0,
-            },
-            0,
-        )
-    };
-    for rail in t.voltage.rails() {
-        let e = rail.vfe_equations;
-        assert_eq!(at(e[2], 25.0), Some(1_125_000.0), "{card}");
-        assert_eq!(
-            (at(e[0], 25.0), at(e[0], 85.0)),
-            (Some(1_068_750.0), Some(1_000_000.0))
-        );
-    }
-    assert_eq!(at(p.delta_min_equation, 25.0), Some(0.0), "{card}");
-    assert_eq!(at(p.delta_max_equation, 25.0), Some(181_250.0), "{card}");
-
-    // The production evaluator reproduces the known limits and every present
-    // rail or policy root the inferred evaluator above evaluates.
-    let defaults = |temp_c: i32| vfe::Inputs::new(temp_c, 800_000).with_vbios_defaults(&t.vfe);
-    for temp_c in [25i32, 85] {
-        let prod = vfe::rail_limits(&t.vfe, &t.voltage, &defaults(temp_c));
-        let mut roots: Vec<(&str, u8, Option<Result<i64, vfe::Refusal>>)> = Vec::new();
-        for (index, rail) in t.voltage.rails().iter().enumerate() {
-            let names = ["rel", "alt", "ov", "boot", "vmin", "margin"];
-            let produced = [
-                prod.rails[index].reliability_uv,
-                prod.rails[index].alternate_reliability_uv,
-                prod.rails[index].over_voltage_uv,
-                prod.rails[index].boot_uv,
-                prod.rails[index].vmin_uv,
-                prod.rails[index].margin_uv,
-            ];
-            for ((name, &root), ours) in names.iter().zip(&rail.vfe_equations).zip(produced) {
-                if root != 0xff {
-                    roots.push((name, root, ours));
-                }
-            }
-        }
-        for (name, root, ours) in [
-            ("delta min", p.delta_min_equation, prod.delta_min_uv),
-            ("delta max", p.delta_max_equation, prod.delta_max_uv),
-        ] {
-            if root != 0xff {
-                roots.push((name, root, ours));
-            }
-        }
-        for (name, root, ours) in roots {
-            let expected = chain_value(
-                &t.vfe,
-                root,
-                Inputs {
-                    temp_c: f64::from(temp_c),
-                    volt_uv: 800_000.0,
-                },
-                0,
-            );
-            match (expected, ours) {
-                (Some(expected), Some(Ok(uv))) => assert!(
-                    (uv as f64 - expected).abs() <= 0.5,
-                    "{card}: {name} at {temp_c} C: production {uv} uV, inferred {expected}"
-                ),
-                (None, Some(Err(_))) | (None, None) => {}
-                (Some(expected), other) => panic!(
-                    "{card}: {name} at {temp_c} C: inferred {expected}, production {other:?}"
-                ),
-                (None, Some(Ok(uv))) => {
-                    panic!("{card}: {name} at {temp_c} C: inferred None, production {uv} uV")
-                }
-            }
-        }
-    }
-    let prod = vfe::rail_limits(&t.vfe, &t.voltage, &defaults(25));
+    // Over-voltage limit 1.125 V on both rails, reliability limit 1.06875 V at 25 C and 1.0 V at 85 C,
+    // SRAM-minus-logic delta 0 to 181.25 mV. The boot voltage with the fuse default, 1716:
+    // (19_846_251 - 4459 * 1716) >> 4.
+    let prod = vfe::rail_limits(&t.vfe, &t.voltage, &defaults(&t.vfe, 25));
     for rail in &prod.rails {
         assert_eq!(rail.over_voltage_uv, Some(Ok(1_125_000)), "{card}");
         assert_eq!(rail.reliability_uv, Some(Ok(1_068_750)), "{card}");
+        assert_eq!(rail.boot_uv, Some(Ok(762_162)), "{card}");
     }
     assert_eq!(prod.delta_min_uv, Some(Ok(0)), "{card}");
     assert_eq!(prod.delta_max_uv, Some(Ok(181_250)), "{card}");
-    let prod = vfe::rail_limits(&t.vfe, &t.voltage, &defaults(85));
+    let prod = vfe::rail_limits(&t.vfe, &t.voltage, &defaults(&t.vfe, 85));
     for rail in &prod.rails {
         assert_eq!(rail.reliability_uv, Some(Ok(1_000_000)), "{card}");
     }

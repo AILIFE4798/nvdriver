@@ -1793,7 +1793,7 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             o.u8(e + 0x131, vb.b(v + 10)?)?;
         }
         if t == 0x04 {
-            o.u16(e + 0x148, vb.u16(v + 13)?)?;
+            o.u32(e + 0x148, vb.u32(v + 13)?)?; // the PMU reads 32 bits (0x1b918)
             o.u8(e + 0x14d, vb.b(v + 11)?)?;
             if vb.b(v + 12)? & 0x02 != 0 {
                 o.u8(e + 0x144, 1)?;

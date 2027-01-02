@@ -57,6 +57,8 @@ static void unmap_mapping_range(struct address_space *m, loff_t start, loff_t le
 static struct file *nv_rs_plat_io_try_get_file(struct file *f) { ++f->refs; return f; }
 static void fput(struct file *f) { --f->refs; }
 static int sleeps;
+static int wakes;
+static void nv_rs_idle_fault(u32 gpu_id) { assert(gpu_id == 0x100); ++wakes; }
 static void usleep_range(unsigned long min, unsigned long max)
 { (void)min; (void)max; ++sleeps; assert(!nv_rs_rmapi_io_lock && !nv_rs_rmapi_alloc_lock && !nv_rs_dyn_bar1_lock); }
 """
@@ -80,6 +82,7 @@ int main(void) {
     /* no page and no signal: the access is tried again, each time after a sleep without our locks */
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_NOPAGE && inserted == 0);
     assert(nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_NOPAGE && inserted == 0 && sleeps == 2);
+    assert(wakes == 2); /* and each one asks for a GPU in an idle sleep */
     /* the other GPU goes on */
     assert(nv_rs_rmapi_io_fault(&second_gpu) == VM_FAULT_NOPAGE && inserted == 0xabc);
 
@@ -102,7 +105,7 @@ int main(void) {
     map.revoked = true; nv_rs_rmapi_io_paused[0] = true;
     assert(nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_SIGBUS && inserted == 0);
     nv_rs_rmapi_pause_user_mappings(0x999, true); /* no such GPU */
-    assert(zaps == 2 && sleeps == 2); /* only a pause makes an access sleep */
+    assert(zaps == 2 && sleeps == 2 && wakes == 2); /* only a pause makes an access sleep */
     return 0;
 }
 """

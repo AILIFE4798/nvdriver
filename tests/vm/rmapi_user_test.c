@@ -269,7 +269,7 @@ static int batch_sample(int fd, unsigned pages, int mode, uint64_t *total)
         uint64_t end = batch_ns();
         if (alias == MAP_FAILED)
             return -1;
-        int bad = !start || end <= start;
+        int bad = !start || end < start;
         for (unsigned page = 0; page < pages; ++page)
             if (alias[page * 4096 + page] != pattern(page))
                 bad = 1;
@@ -277,7 +277,9 @@ static int batch_sample(int fd, unsigned pages, int mode, uint64_t *total)
             return -1;
         *total += end - start;
     }
-    return 0;
+    /* Two guest clock reads can share a tick. Check all eight mappings and
+     * require a positive total, as tools/vm/guest_results.py does. */
+    return *total ? 0 : -1;
 }
 static int page_batch_benchmark(int fd)
 {

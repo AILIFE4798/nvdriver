@@ -1,12 +1,14 @@
 //! GP107 voltage-frequency equations and variables for the legacy PERF unit.
 
-use super::{gp107_clock_thermal::ClockThermal, gp107_voltage, rom_bit};
+use super::{
+    gp107_clock_thermal::ClockThermal, gp107_vfe_boards::BoardEquations, gp107_voltage, rom_bit,
+};
 use crate::le;
 use nv_rs_abi::NvStatus;
 
 const VFE_HEADER_BYTES: usize = 7;
 const VBIOS_VARIABLE_BYTES: usize = 0x19;
-const VBIOS_EQUATION_BYTES: usize = 0x18;
+const VBIOS_EQUATION_BYTES: usize = super::gp107_vfe_boards::EQUATION_BYTES;
 // Bit 15 of the u16 dependency mask is RESOLVED, leaving 15 variable slots
 // (nvgpu@1ae0167 vfe_var.c:75 allows up to 32; GP102 VBIOS uses 10).
 const MAX_VARIABLES: usize = 15;
@@ -28,9 +30,9 @@ const FUSE: u8 = 4;
 const PRODUCT: u8 = 5;
 const SUM: u8 = 6;
 
-const QUADRATIC: u8 = 1;
+pub(super) const QUADRATIC: u8 = 1;
 const MINMAX: u8 = 2;
-const COMPARE: u8 = 3;
+pub(super) const COMPARE: u8 = 3;
 const INVALID_INDEX: u8 = u8::MAX;
 const RESOLVED: u16 = 1 << 15;
 
@@ -39,7 +41,9 @@ type Equation = [u8; VBIOS_EQUATION_BYTES];
 
 pub struct ClockVfe<'a> {
     variables: &'a [Variable],
-    equations: &'a [Equation],
+    /// The rows of the VBIOS. Use [`Self::equation`]: stock changes some of them for some boards.
+    vbios_equations: &'a [Equation],
+    board: BoardEquations,
     fields: &'a [[u8; 3]],
     field_registers: &'a [[u8; 13]],
     polling_period_ms: u8,
@@ -70,12 +74,6 @@ fn field_rows<const ROW_BYTES: usize>(
 
 fn equation_active(equation: &Equation) -> bool {
     matches!(equation[0], QUADRATIC | MINMAX | COMPARE)
-}
-
-fn has_active_equation(equations: &[Equation], index: u8) -> bool {
-    equations
-        .get(usize::from(index))
-        .is_some_and(equation_active)
 }
 
 fn branch_equations(equation: &Equation) -> Option<[u8; 2]> {
@@ -124,7 +122,8 @@ impl<'a> ClockVfe<'a> {
         }
         let vfe = Self {
             variables,
-            equations,
+            vbios_equations: equations,
+            board: BoardEquations::of(rom, equations).ok_or_else(unsupported)?,
             fields: field_rows(rom, le::idx::u16(virtual_tables, 0))?,
             field_registers: field_rows(rom, le::idx::u16(virtual_tables, 2))?,
             polling_period_ms,
@@ -141,8 +140,20 @@ impl<'a> ClockVfe<'a> {
         Ok(vfe)
     }
 
+    /// Equation `index` as the PMU gets it.
+    fn equation(&self, index: u8) -> Option<Equation> {
+        let mut row = *self.vbios_equations.get(usize::from(index))?;
+        self.board.apply(index, &mut row);
+        Some(row)
+    }
+
+    fn equations(&self) -> impl Iterator<Item = (usize, Equation)> + '_ {
+        (0..=u8::MAX).map_while(|index| Some((usize::from(index), self.equation(index)?)))
+    }
+
     pub(super) fn has_equation(&self, index: u8) -> bool {
-        has_active_equation(self.equations, index)
+        self.equation(index)
+            .is_some_and(|row| equation_active(&row))
     }
 
     pub fn serialize_equations(&self, out: &mut [u8]) -> Result<(), NvStatus> {
@@ -150,13 +161,14 @@ impl<'a> ClockVfe<'a> {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let slots = self
-            .equations
-            .iter()
-            .rposition(equation_active)
+            .equations()
+            .filter(|(_, row)| equation_active(row))
+            .last()
             .ok_or_else(unsupported)?
+            .0
             + 1;
         gp107_voltage::init_boardobj_header(out, 5, u8::MAX, 0x1a, slots as u16);
-        for (index, equation) in self.equations.iter().enumerate() {
+        for (index, equation) in self.equations() {
             let kind = match equation[0] {
                 QUADRATIC => 3,
                 MINMAX => 2,
@@ -176,7 +188,7 @@ impl<'a> ClockVfe<'a> {
             };
             row[8] = equation[0x17] & 0xf;
             le::idx::copy(&mut row[0x0c..0x14], &equation[3..0x0b]);
-            if let Some([first, second]) = branch_equations(equation) {
+            if let Some([first, second]) = branch_equations(&equation) {
                 row[0x1a] = first;
                 row[0x1c] = second;
                 if equation[0] == MINMAX {
@@ -318,13 +330,11 @@ impl<'a> ClockVfe<'a> {
         loop {
             let mut pending = false;
             let mut progress = false;
-            for (index, equation) in self.equations.iter().enumerate() {
-                if !equation_active(equation) || chains[index] != 0 {
+            for (index, equation) in self.equations() {
+                if !equation_active(&equation) || chains[index] != 0 {
                     continue;
                 }
-                if let Some(mut mask) =
-                    equation_dependencies(equation, self.equations, &leaves, &chains)?
-                {
+                if let Some(mut mask) = self.equation_dependencies(&equation, &leaves, &chains)? {
                     if equation[2] != INVALID_INDEX {
                         if !self.has_equation(equation[2]) {
                             return Err(unsupported());
@@ -370,13 +380,14 @@ impl<'a> ClockVfe<'a> {
                 }
             }
         }
-        for (index, equation) in self.equations.iter().enumerate() {
-            if !equation_active(equation) {
+        for (index, equation) in self.equations() {
+            if !equation_active(&equation) {
                 continue;
             }
             // The root's next equation tracks its own dependencies. Compare
             // and min/max nodes include complete chains for both branches.
-            let mask = equation_dependencies(equation, self.equations, &leaves, &chains)?
+            let mask = self
+                .equation_dependencies(&equation, &leaves, &chains)?
                 .ok_or_else(unsupported)?;
             for leaf in 0..self.variables.len() {
                 if mask & (1 << leaf) != 0 {
@@ -386,41 +397,41 @@ impl<'a> ClockVfe<'a> {
         }
         Ok(())
     }
-}
 
-fn equation_dependencies(
-    equation: &Equation,
-    equations: &[Equation],
-    leaves: &[u16; MAX_VARIABLES],
-    chains: &[u16; MAX_EQUATIONS],
-) -> Result<Option<u16>, NvStatus> {
-    if equation[2] != INVALID_INDEX && usize::from(equation[2]) >= equations.len() {
-        return Err(unsupported());
-    }
-    let mut mask = 0;
-    if equation[0] != MINMAX {
-        mask = *leaves
-            .get(usize::from(equation[1]))
-            .ok_or_else(unsupported)?;
-        if mask == 0 {
+    fn equation_dependencies(
+        &self,
+        equation: &Equation,
+        leaves: &[u16; MAX_VARIABLES],
+        chains: &[u16; MAX_EQUATIONS],
+    ) -> Result<Option<u16>, NvStatus> {
+        if equation[2] != INVALID_INDEX && usize::from(equation[2]) >= self.vbios_equations.len() {
             return Err(unsupported());
         }
-    }
-    if let Some([first, second]) = branch_equations(equation) {
-        if [first, second]
-            .into_iter()
-            .any(|branch| !has_active_equation(equations, branch))
-        {
-            return Err(unsupported());
+        let mut mask = 0;
+        if equation[0] != MINMAX {
+            mask = *leaves
+                .get(usize::from(equation[1]))
+                .ok_or_else(unsupported)?;
+            if mask == 0 {
+                return Err(unsupported());
+            }
         }
-        let first = chains[usize::from(first)];
-        let second = chains[usize::from(second)];
-        if first == 0 || second == 0 {
-            return Ok(None);
+        if let Some([first, second]) = branch_equations(equation) {
+            if [first, second]
+                .into_iter()
+                .any(|branch| !self.has_equation(branch))
+            {
+                return Err(unsupported());
+            }
+            let first = chains[usize::from(first)];
+            let second = chains[usize::from(second)];
+            if first == 0 || second == 0 {
+                return Ok(None);
+            }
+            mask |= first | second;
         }
-        mask |= first | second;
+        Ok(Some(mask & !RESOLVED))
     }
-    Ok(Some(mask & !RESOLVED))
 }
 
 fn variable_row(out: &mut [u8], index: usize) -> &mut [u8] {

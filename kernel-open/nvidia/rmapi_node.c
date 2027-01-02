@@ -149,6 +149,7 @@ static inline int nv_rs_rmapi_dma_map_sgt(struct device *dev, struct sg_table *s
 #include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
 #include "entry_gate.h"
+#include "idle_power.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
 #include "nv_rs_vm_flags.h"
@@ -2127,6 +2128,24 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     return 0;
 }
 
+/* Why an open GPU did not sleep is else hard to find out: stock does not say it. */
+static void nv_rs_idle_print(struct seq_file *m, const struct nv_rs_idle_status *idle)
+{
+    static const char *const names[] = { "CUDA program", "dma-buf export", "display", "mapped KMS buffer",
+                                         "not supported", "video memory in use", "GPU busy", "runtime PM held",
+                                         "another GPU asleep" };
+    unsigned int i;
+
+    seq_printf(m, "Idle Sleeps:                %llu\n", (unsigned long long)idle->sleeps);
+    seq_puts(m, "Idle Sleep Blocked By:     ");
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+        if (idle->blockers & BIT(i))
+            seq_printf(m, " [%s]", names[i]);
+    if (idle->used)
+        seq_puts(m, " [recent use]");
+    seq_puts(m, idle->blockers || idle->used ? "\n\n" : " nothing\n\n");
+}
+
 static const char *nv_rs_idle_pstate_mode_str(int mode)
 {
     if (!nv_rs_idle_pstate())
@@ -2163,11 +2182,14 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
     s64 cap_mw = node ? atomic64_read(&node->power_cap_mw) : 0;
     struct nv_rs_laptop_tgp_snapshot tgp;
+    struct nv_rs_idle_status idle = { 0 };
+    bool fine = node && nv_rs_idle_status(READ_ONCE(node->gpu_id), &idle);
 
     (void)v;
+    /* RmGetDynamicPowerManagementStatus (580.178.04 dynamic-power.c) */
     seq_printf(m, "Runtime D3 status:          %s\n",
-               rtd3 ? "Enabled (coarse-grained)" : "Not supported");
-    seq_puts(m, "Video Memory:               Active\n");
+               fine && !(idle.blockers & NV_RS_IDLE_BLOCK_UNSUPPORTED) ? "Enabled (fine-grained)" : rtd3 ? "Enabled (coarse-grained)" : "Not supported");
+    seq_printf(m, "Video Memory:               %s\n", idle.asleep ? "Off" : "Active");
     seq_puts(m, "\nGPU Hardware Support:\n");
     seq_printf(m, " Video Memory Self Refresh: %s\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GC6));
     seq_printf(m, " Video Memory Off:          %s\n\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GCOFF));
@@ -2176,6 +2198,8 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     seq_puts(m, " Status:                    Disabled\n\n");
     seq_printf(m, "Notebook Dynamic Boost:     %s\n\n",
                nv_rs_supported_str(nv_rs_acpi_nvpcf_present()));
+    if (fine)
+        nv_rs_idle_print(m, &idle);
     seq_printf(m, "Idle P-State Governor:      %s\n", nv_rs_idle_pstate_mode_str(mode));
     seq_printf(m, "Idle P-State Transitions:   %lld\n", (long long)transitions);
     seq_printf(m, "Idle P-State Total Seconds: %lld\n", (long long)idle_secs);
@@ -2908,10 +2932,15 @@ static ssize_t nv_rs_proc_gpu_prio_write_entry(struct file *file, const char __u
                                                loff_t *ppos)
 {
     ssize_t result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_proc_gpu_prio_write(file, ubuf, count, ppos);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_proc_gpu_prio_write(file, ubuf, count, ppos);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -3054,14 +3083,12 @@ static inline void nv_rs_pool_claim_release_locked(enum nv_rs_pool_kind kind, u6
     }
 }
 
+/* The Dual MIT/GPL EDU guest checks WC in the linear map, vmap and user mappings (SD-5243). */
 static inline bool nv_rs_pat_wc_supported(void)
 {
-#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
-#ifdef KBUILD_MODNAME
-    return false; /* pat_enabled() is EXPORT_SYMBOL_GPL */
-#else
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL) && \
+    (!defined(KBUILD_MODNAME) || defined(NV_RS_PCI_TEST_EDU))
     return pat_enabled();
-#endif
 #else
     return false;
 #endif
@@ -4357,8 +4384,8 @@ bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
 }
 bool nv_rs_rmapi_os_pages_wc(struct page **pages, u64 count)
 {
-#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
-    return false; /* pat_enabled() is EXPORT_SYMBOL_GPL */
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL) && defined(NV_RS_PCI_TEST_EDU)
+    return nv_rs_pat_wc_supported() && count <= INT_MAX && set_pages_array_wc(pages, (int)count) == 0;
 #else
     (void)pages;
     (void)count;
@@ -6515,10 +6542,19 @@ EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt);
  * so `vm_insert_pages` avoids per-page compound folio refcount RMWs. */
 static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
 {
+#ifdef NV_RS_PCI_TEST_EDU
+    /* The guest exercises multi-page contiguous DMA and frees the pages individually. */
+    struct page *head = alloc_pages(base_gfp | __GFP_ZERO, order);
+
+    if (head && order > 0)
+        split_page(head, order);
+    return head;
+#else
     /* Non-GPL: split_page() is EXPORT_SYMBOL_GPL; only allocate order-0 pages. */
     if (order > 0)
         return NULL;
     return alloc_page(base_gfp | __GFP_ZERO);
+#endif
 }
 
 static void nv_rs_rmapi_unreserve_alloc_parts(u64 page_res, u64 map_pages,
@@ -7540,12 +7576,12 @@ void nv_rs_rmapi_os_release_retained(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
-/* Write-combined protection for `prot`. x86 uses pgprot_noncached() because pgprot_writecombine() is
+/* Write-combined protection for `prot`. Production x86 uses pgprot_noncached() because pgprot_writecombine() is
  * EXPORT_SYMBOL_GPL there; other architectures keep true write-combining (on arm64 pgprot_noncached()
  * selects Device-nGnRnE, which disables write merging and requires strict alignment). */
 static pgprot_t nv_rs_rmapi_wc_prot(pgprot_t prot)
 {
-#ifdef CONFIG_X86
+#if defined(CONFIG_X86) && !defined(NV_RS_PCI_TEST_EDU)
     return pgprot_noncached(prot);
 #else
     return pgprot_writecombine(prot);
@@ -7898,6 +7934,8 @@ struct nv_rs_dma_check_ctx {
  * On Linux 5.15, `dma_need_sync()` returns true for coherent, trusted IOMMU devices simply
  * because `iommu_dma_ops` installs sync callbacks, even though those callbacks are no-ops
  * when `dev_is_dma_coherent(dev)` and the IOVA resolves directly to `page_to_phys(page)`. */
+static bool nv_rs_dev_dma_skip_sync_safe(struct device *dev);
+
 static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t dma_addr,
                                       struct page *page, u64 in_page_off)
 {
@@ -7925,6 +7963,17 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t dma_addr,
             }
         }
     }
+#endif
+#if defined(__KERNEL__) && !defined(NV_RS_GPL_IOMMU) && defined(NV_RS_HAVE_DMA_DEV_NEED_SYNC)
+    /* Without NV_RS_GPL_IOMMU we cannot inspect translating IOMMU domains via
+     * iommu_iova_to_phys(), and IOVAs never equal page_to_phys(page). Treating
+     * every IOVA as needing sync marks shared mappings needs_sync=true, which
+     * breaks cross-process CUDA IPC event shm mapping and PRIME dmabuf export
+     * (nv_rs_rmapi_sgt_needs_sync). On Linux 6.10+, nv_rs_dev_dma_skip_sync_safe()
+     * checks coherence, !swiotlb_force_bounce, !untrusted, and !dma_dev_need_sync()
+     * without GPL-only symbols. */
+    if (nv_rs_dev_dma_skip_sync_safe(dev))
+        return false;
 #endif
     return (dma_addr & PAGE_MASK) != (dma_addr_t)expected_page_phys;
 }
@@ -8047,6 +8096,18 @@ static bool nv_rs_dev_dma_skip_sync_safe(struct device *dev)
 #endif
 }
 
+static bool nv_rs_dma_mapped_addr_needs_sync(const struct nv_rs_rmapi_dma_map *dm,
+                                             const struct nv_rs_rmapi_alloc *alloc,
+                                             u64 pg, dma_addr_t addr, u64 in_page_off)
+{
+#if defined(__KERNEL__) && !defined(NV_RS_GPL_IOMMU)
+    if (dm->needs_sync)
+        return true;
+#endif
+    return pg >= alloc->count ||
+           nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[pg], in_page_off);
+}
+
 /* Checks whether any active non-coherent / bounced (SWIOTLB) streaming DMA mapping
  * of `dm` covering `[ctx->offset, ctx->offset + ctx->length)` requires explicit sync. */
 static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
@@ -8104,8 +8165,8 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
         while (nv_rs_dma_sg_walk_next(&walk)) {
             u64 pg = walk.offset >> PAGE_SHIFT;
 
-            if (pg >= alloc->count ||
-                nv_rs_dma_addr_needs_sync(dm->dev, walk.addr, alloc->pages[pg], walk.offset & ~PAGE_MASK)) {
+            if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, pg, walk.addr,
+                                                 walk.offset & ~PAGE_MASK)) {
                 ctx->needs_sync = true;
                 return;
             }
@@ -8128,8 +8189,7 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
                 u64 in_page_off = ov_start - page_base;
                 dma_addr_t addr = base + (dma_addr_t)ov_start;
 
-                if (p >= alloc->count ||
-                    nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[p], in_page_off)) {
+                if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, p, addr, in_page_off)) {
                     ctx->needs_sync = true;
                     return;
                 }
@@ -8155,8 +8215,7 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
                 u64 in_page_off = ov_start - page_base;
                 dma_addr_t addr = (dma_addr_t)(dm->encoded[p] - 1) + (dma_addr_t)in_page_off;
 
-                if (p >= alloc->count ||
-                    nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[p], in_page_off)) {
+                if (nv_rs_dma_mapped_addr_needs_sync(dm, alloc, p, addr, in_page_off)) {
                     ctx->needs_sync = true;
                     return;
                 }
@@ -12749,10 +12808,11 @@ static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
  * keeps its thread from using a CPU for that long (stock divergence SD-190). It is short because the fault holds the
  * lock of the mapping or of the address space: mmap() waits no longer than it, and for an access from user mode neither
  * do signals and the freezer. Called without our locks. */
-static vm_fault_t nv_rs_rmapi_io_paused_fault(u8 paused)
+static vm_fault_t nv_rs_rmapi_io_paused_fault(int minor, u8 paused)
 {
     if (paused == NV_RS_IO_GONE)
         return VM_FAULT_SIGBUS;
+    nv_rs_idle_fault(READ_ONCE(nv_rs_rmapi_gpu_nodes[minor].gpu_id)); /* ends the pause of an idle sleep */
     usleep_range(1000, 2000);
     return VM_FAULT_NOPAGE;
 }
@@ -14169,9 +14229,19 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
             /* cmd=0x20809037 (6,024 B) with size=1 -> 0x1f is skipped for any caller: nvidia-powerd
              * 580.178.04 has a sampler that sends it about once a second. */
-            if (st == 0x56u &&
-                ((request.command == 0x2b && (id == 0xc639u || id == 0xc640u)) ||
-                 (request.command == 0x2a && (id == 0x2080a61du || id == 0x2080852fu)))) {
+            /* Per-second monitoring polls query controls that not every SKU implements:
+             * 0x20802096 (PERF20), 0x20801344 (FB), 0x20809038 (CLK_GET_FLAG_7F6),
+             * 0x20810110/0x20810111 (SUBBIN) and 0xc0e10105 (class C0E1) answer 0x56 on
+             * GV100 as well (REA-verified), and 0x90e70113 (INFOROM_BBX_GET_FLUSH_INFO)
+             * is 0x55 (NOT_READY) where the InfoROM black box is absent. NVML renders
+             * these as "N/A", so sample them like the #2354 pairs. */
+            if ((st == 0x56u &&
+                 ((request.command == 0x2b && (id == 0xc639u || id == 0xc640u)) ||
+                  (request.command == 0x2a && (id == 0x2080a61du || id == 0x2080852fu ||
+                                               id == 0x20802096u || id == 0x20801344u ||
+                                               id == 0x20809038u || id == 0x20810110u ||
+                                               id == 0x20810111u || id == 0xc0e10105u)))) ||
+                (request.command == 0x2a && id == 0x90e70113u && st == 0x55u)) {
                 /* #2354: sample the noisy pairs without consuming the normal failure budget.
                  * The rm_op trace retains individual failures, including non-poll callers. */
                 static DEFINE_RATELIMIT_STATE(noisy_unsupported, 60 * HZ, 1);
@@ -14186,7 +14256,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                      id != 0x2080a637 && id != 0x20808165 &&
                      !(id == 0x00000215u && st == 0x1fu && *(u32 *)(top + 24) == 128u) &&
                      !(id == 0x20809037u && st == 0x1fu && *(u32 *)(top + 24) == 1u) &&
-                     !((id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
+                     !((id == 0x00003d0eu || id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
                      !((id == 0x90960101u || id == 0x90960102u ||
                         id == 0x90960104u || id == 0x90960105u) && st == 0x80u))
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_CONTROL cmd=0x%x status=0x%x size=%u\n", current->comm, current->pid,
@@ -14291,10 +14361,15 @@ out:
 static long nv_rs_rmapi_ioctl_entry(struct file *file, unsigned int command, unsigned long argument)
 {
     long result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_rmapi_ioctl(file, command, argument);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_ioctl(file, command, argument);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -14805,15 +14880,17 @@ static vm_fault_t nv_rs_dyn_bar1_fault(struct vm_fault *vmf)
     struct vm_area_struct *vma = vmf->vma;
     struct nv_rs_dyn_bar1_map *map = vma->vm_private_data;
     vm_fault_t result = VM_FAULT_SIGBUS;
+    int minor;
     u8 paused;
 
     if (!map)
         return VM_FAULT_SIGBUS;
     mutex_lock(&nv_rs_dyn_bar1_lock);
-    paused = map->revoked ? 0 : READ_ONCE(nv_rs_rmapi_io_paused[map->minor]);
+    minor = map->minor;
+    paused = map->revoked ? 0 : READ_ONCE(nv_rs_rmapi_io_paused[minor]);
     if (paused) {
         mutex_unlock(&nv_rs_dyn_bar1_lock);
-        return nv_rs_rmapi_io_paused_fault(paused);
+        return nv_rs_rmapi_io_paused_fault(minor, paused);
     }
     if (!map->revoked && vmf->pgoff >= map->pgoff &&
         nv_rs_rmapi_dyn_bar1_faultable(map->minor, map->generation)) {
@@ -16413,7 +16490,7 @@ static vm_fault_t nv_rs_rmapi_io_fault(struct vm_fault *vmf)
     paused = nv_rs_rmapi_io_paused[context->gpu];
     if (paused) {
         mutex_unlock(&nv_rs_rmapi_io_lock);
-        return nv_rs_rmapi_io_paused_fault(paused);
+        return nv_rs_rmapi_io_paused_fault(context->gpu, paused);
     }
     off = (u64)(vmf->pgoff - context->io_pgoff) << PAGE_SHIFT;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -16611,8 +16688,10 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             put_device(plat_dev);
             return rc;
         }
-        if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu])) {
-            rc = 0; /* the pages come with the faults after the pause */
+        /* A pause finds the pages of a mapping only once mmap() has returned, and an idle sleep can come at any time. */
+        if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu]) ||
+            nv_rs_idle_maps_by_fault(READ_ONCE(nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id))) {
+            rc = 0; /* the pages come with the faults */
         } else if (mapping.alloc_ptr) {
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
             unsigned long cur_addr = vma->vm_start;
@@ -17218,10 +17297,15 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
 {
     int result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
@@ -17232,30 +17316,43 @@ static int nv_rs_rmapi_gpu_misc_open_entry(struct inode *inode, struct file *fil
 {
     struct nv_rs_rmapi_gpu_node *node = container_of(file->private_data, struct nv_rs_rmapi_gpu_node, misc);
     int result = nv_rs_gate_try_enter();
+    u32 awake;
 
     if (result)
         return result;
     file->private_data = NULL;
-    result = nv_rs_rmapi_gpu_open_index((int)(node - nv_rs_rmapi_gpu_nodes), inode, file);
+    result = nv_rs_idle_enter(&awake); /* a wake-up needs no misc_mtx */
+    if (!result) {
+        result = nv_rs_rmapi_gpu_open_index((int)(node - nv_rs_rmapi_gpu_nodes), inode, file);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
 static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *file)
 {
     int result = nv_rs_gate_enter();
+    u32 awake;
 
     if (result)
         return result;
-    result = nv_rs_rmapi_gpu_cdev_open(inode, file);
+    result = nv_rs_idle_enter(&awake);
+    if (!result) {
+        result = nv_rs_rmapi_gpu_cdev_open(inode, file);
+        nv_rs_idle_put_all(awake);
+    }
     nv_rs_gate_exit();
     return result;
 }
 static int nv_rs_rmapi_release_entry(struct inode *inode, struct file *file)
 {
+    u32 awake;
     int result;
 
     nv_rs_gate_enter_release();
+    awake = nv_rs_idle_get_all();
     result = nv_rs_rmapi_release(inode, file);
+    nv_rs_idle_put_all(awake);
     nv_rs_gate_exit();
     return result;
 }
@@ -18175,6 +18272,30 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
     return result;
 }
 
+/* The KMS module's own open says only that its device exists, and its operations wake the GPU themselves
+ * (nv_rs_idle_get): an idle sleep may lend the reference. Undone before the close, with the GPU awake. */
+void nv_rs_rmapi_kernel_open_lendable(u32 gpu_id, bool lendable)
+{
+    struct nv_rs_pci *pci = NULL;
+    int minor;
+
+    if (!nv_rs_rmapi_state)
+        return;
+    nv_rs_rmapi_lock_acquire();
+    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, (gpu_id >> 16) & 0xffffU, (u8)(gpu_id >> 8), (u8)gpu_id);
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS)
+        pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[minor].owner);
+    nv_rs_rmapi_node_unlock();
+    if (!pci)
+        return;
+    if (lendable)
+        nv_rs_pci_pm_lendable_add(pci);
+    else
+        nv_rs_pci_pm_lendable_remove(pci);
+    nv_rs_pci_put(pci);
+}
+EXPORT_SYMBOL(nv_rs_rmapi_kernel_open_lendable);
+
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;
@@ -18344,7 +18465,7 @@ void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
     switch (kind) {
     case 1u:
         pr_err_ratelimited(
-            "nvidia_rs: GV100 IRQ storm quarantine (PCI:%04x:%02x:%02x.0): stuck_mask=0x%x active_mask=0x%x err=0x%x pmc0=0x%x\n",
+            "nvidia_rs: IRQ storm quarantine (PCI:%04x:%02x:%02x.0): stuck_mask=0x%x active_mask=0x%x err=0x%x pmc0=0x%x\n",
             dom, bus, dev, a, b, c, d);
         break;
     case 2u:
@@ -18354,12 +18475,12 @@ void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
         break;
     case 3u:
         pr_err_ratelimited(
-            "nvidia_rs: GV100 PFIFO error (PCI:%04x:%02x:%02x.0): fifo=0x%x sched=0x%x bind=0x%x chsw_lb=0x%x\n",
+            "nvidia_rs: PFIFO error (PCI:%04x:%02x:%02x.0): fifo=0x%x sched=0x%x bind=0x%x chsw_lb=0x%x\n",
             dom, bus, dev, a, b, c, d);
         break;
     case 4u:
         pr_warn_ratelimited(
-            "nvidia_rs: GV100 PGRAPH event (PCI:%04x:%02x:%02x.0): gr_intr=0x%x ex=0x%x detail=0x%x sm_global_esr=0x%x\n",
+            "nvidia_rs: PGRAPH event (PCI:%04x:%02x:%02x.0): gr_intr=0x%x ex=0x%x detail=0x%x sm_global_esr=0x%x\n",
             dom, bus, dev, a, b, c, d);
         break;
     case 5u:

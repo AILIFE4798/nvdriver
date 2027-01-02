@@ -2196,6 +2196,10 @@ static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file);
 static int g_gate_depth;
 static void nv_rs_gate_enter_release(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); g_gate_depth++; }
 static void nv_rs_gate_exit(void) { assert(g_gate_depth > 0); g_gate_depth--; }
+/* may wait for the GPU, whose wake-up takes these locks */
+static u32 nv_rs_idle_get_all(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); return 1; }
+static void nv_rs_idle_put_all(u32 taken) { assert(taken == 1); }
+static int nv_rs_idle_enter(u32 *taken) { *taken = nv_rs_idle_get_all(); return 0; }
 static void mmdrop(struct mm_struct *mm) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && mm->mm_count > 0);
     mm->mm_count--;

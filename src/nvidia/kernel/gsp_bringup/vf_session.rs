@@ -13,7 +13,8 @@ use crate::ga10x::{self, Ga10xGpu, is_ga10x_ambiguous_staged};
 use crate::ga10x_gsp::{EBUSY, EIO, ENOMEM, ETIMEDOUT, Regs};
 #[cfg(not(test))]
 use crate::gsp_quarantine::NodeLockGuard;
-use crate::{ga10x_mem, rmapi_node};
+use crate::ga10x_mem::{self, Ga10xMem};
+use crate::rmapi_node;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
@@ -21,6 +22,7 @@ use nv_rs_core::{
     gpu::{
         bar0_poll::is_pri_fault_word,
         chip_arch::ArchFamily,
+        gsp_rpc::func,
         kchan::copy_engine_nv2080_type,
         registers::RegisterIo,
         sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
@@ -43,6 +45,7 @@ pub(crate) const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
 pub(crate) const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
 pub(crate) const GA100_RUNLIST_CFG: u32 = 0x280;
 pub(crate) const GA10X_RUNLIST_CFG: u32 = 0x300;
+pub(crate) const VF_INVALIDATE_GFID: u32 = 0x0010_0e68;
 pub(crate) const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
 pub(crate) const COPY_PDES_BYTES: usize = 184;
 pub(crate) const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
@@ -2110,9 +2113,118 @@ pub(crate) fn populate_vgpu_static_blobs(
     true
 }
 
+fn invalidate_tlb(mem: &Ga10xMem, pdb: u64) -> Result<(), i32> {
+    const MMU_INVALIDATE: u32 = 0x0010_0cbc;
+    let wait = || {
+        if crate::ga10x_gsp::poll_busy(100_000, || mem.regs.rd(MMU_INVALIDATE) & (1 << 31) == 0) {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
+    };
+    wait()?;
+    if pdb == 0 {
+        mem.regs.wr_checked(MMU_INVALIDATE, 0x8000_00c3)?;
+    } else {
+        mem.regs.wr_checked(0x0010_0cb8, (((pdb >> 12) as u32) & 0x0fff_ffff) << 4)?;
+        mem.regs.wr_checked(0x0010_0cec, ((pdb >> 40) & 0xf_ffff) as u32)?;
+        mem.regs.wr_checked(MMU_INVALIDATE, 0x8000_00c1)?;
+    }
+    wait()?;
+    mem.tlb_invalidate(pdb)
+}
+
+pub(crate) fn vf_tlb_invalidate(mem: &Ga10xMem, gfid: Gfid, pdb: u64) -> Result<(), i32> {
+    // Arm the PF PRI MMU GFID selector for the 0x100cbc invalidate; clear it on every path.
+    // A selector-clear failure takes precedence over an invalidate error because leaving
+    // `VF_INVALIDATE_GFID` armed would misroute subsequent PF invalidations.
+    let armed = mem.regs.wr_checked(VF_INVALIDATE_GFID, gfid.get() << 26);
+    let result = armed.and_then(|()| invalidate_tlb(mem, pdb));
+    mem.regs.wr_checked(VF_INVALIDATE_GFID, 0).and(result)
+}
+
+fn idle_channels_payload_len(payload: &[u8]) -> Result<(usize, usize), NvStatus> {
+    if payload.len() < 12 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let count = rd32(payload, 8) as usize;
+    if count > (payload.len() - 12) / 12 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok((count, 12 + count * 12))
+}
+
+fn rewrite_idle_channels_payload(
+    vf: &VfSession, gfid: Gfid, payload: &[u8], out: &mut [u8],
+) -> Result<usize, NvStatus> {
+    if vf.slot(gfid).is_none() {
+        return Err(status::INVALID_STATE);
+    }
+    let (count, total) = idle_channels_payload_len(payload)?;
+    if out.len() < total {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    copy(&mut out[..total], &payload[..total]);
+    for off in (0..count).map(|i| 12 + i * 12) {
+        let client = vf.firmware_client(gfid, rd32(out, off))?;
+        vf.active_client(gfid, client)?;
+        wr32(out, off, client);
+    }
+    Ok(total)
+}
+
+#[inline(never)]
+pub(crate) fn vf_idle_channels_gsp(gpu_id: u32, gfid: Gfid, payload: &[u8]) -> Option<NvStatus> {
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    let gpu = pf(gpu_id)?;
+    if gpu.vf.slot(gfid).is_none() {
+        return Some(status::INVALID_STATE);
+    }
+    let total = match idle_channels_payload_len(payload) {
+        Ok((_, total)) => total,
+        Err(st) => return Some(st),
+    };
+    let (p, vf) = match gpu.scratch_with_vf(total) {
+        Ok(request) => request,
+        Err(e) => return Some(rm_status(Err(e))),
+    };
+    if let Err(st) = rewrite_idle_channels_payload(vf, gfid, &payload[..total], p) {
+        return Some(st);
+    }
+    Some(rm_status(gpu.rpc_scratch(func::IDLE_CHANNELS, total).map(|(st, _)| st)))
+}
+
+// stock divergence SD-5452: while a page-directory hold is active, invalidate every PDB (PDB 0)
+// instead of the guest-requested PDB, so no translation cached under the held directory survives.
+fn effective_invalidate_pdb(slot: &VfVmmuSlot, pdb_gpa: u64, reg_val: u32) -> Result<u64, NvStatus> {
+    let pdb = slot.invalidate_pdb(pdb_gpa, reg_val)?;
+    Ok(if slot.page_directory_hold.is_some() { 0 } else { pdb })
+}
+
+#[inline(never)]
+pub(crate) fn vf_invalidate_tlb_gsp(
+    gpu_id: u32, gfid: Gfid, pdb_gpa: u64, reg_val: u32,
+) -> Option<NvStatus> {
+    #[cfg(not(test))]
+    let _lock = NodeLockGuard::acquire();
+    let gpu = pf(gpu_id)?;
+    let Some(slot) = gpu.vf.slot(gfid) else {
+        return Some(status::INVALID_STATE);
+    };
+    let pdb = match effective_invalidate_pdb(slot, pdb_gpa, reg_val) {
+        Ok(pdb) => pdb,
+        Err(st) => return Some(st),
+    };
+    let st = vf_tlb_invalidate(&gpu.mem, gfid, pdb);
+    trace(gpu, 67, pdb_gpa as u32, reg_val);
+    Some(rm_status(st.map(|()| 0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ga10x_gsp::fixture_gsp_regs;
     use nv_rs_core::gpu::{
         chip_arch::ArchFamily, registers::RegisterIo, sriov_vgpu::MAX_VF_VMMU_GFIDS,
     };
@@ -3459,5 +3571,183 @@ mod tests {
         vf.clients[ci].root_lifetime = RmObjectLifetime::FreeUnconfirmed;
         assert!(vf.channel_for_doorbell(G1, 2, 4).is_some());
         assert!(vf.channel_for_token(G1, tok).is_none());
+    }
+
+    #[test]
+    fn vf_idle_channels_payload_rewriting_and_validation() {
+        assert_eq!(vf_idle_channels_gsp(0xdead_beef, G1, &[]), None);
+        let (mut vf, mut out, mut payload) = (empty_session(), [0u8; 64], [0u8; 36]);
+        for (off, v) in [(0, 0x1111), (4, 0x2222), (8, 2)] {
+            wr32(&mut payload, off, v);
+        }
+
+        // Unreserved GFID is rejected before touching payload.
+        assert_eq!(rewrite_idle_channels_payload(&vf, G1, &payload, &mut out), Err(status::INVALID_STATE));
+        vf.slots[G1] = ready_slot();
+
+        // Short payload or count exceeding payload (including overflow) is rejected.
+        assert_eq!(rewrite_idle_channels_payload(&vf, G1, &payload[..11], &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        for bad_count in [3, u32::MAX] {
+            wr32(&mut payload, 8, bad_count);
+            assert_eq!(rewrite_idle_channels_payload(&vf, G1, &payload, &mut out), Err(NvStatus::INVALID_ARGUMENT));
+        }
+
+        // Zero entries succeeds without touching client slots.
+        wr32(&mut payload, 8, 0);
+        assert_eq!(rewrite_idle_channels_payload(&vf, G1, &payload[..12], &mut out), Ok(12));
+
+        // Unknown or inactive client handles fail closed; valid entries rewrite to firmware handles.
+        let c0 = vf.record_client_alloc(0, G1, 0x11, 0xc1e0_0001, Ok(0)).unwrap();
+        let _c1 = vf.record_client_alloc(1, G1, 0x22, 0xc1e0_0002, Ok(0)).unwrap();
+        for (off, v) in [(8, 2), (12, 0x11), (16, 0xaa), (20, 0xbb), (24, 0x99), (28, 0xcc), (32, 0xdd)] {
+            wr32(&mut payload, off, v);
+        }
+        assert_eq!(rewrite_idle_channels_payload(&vf, G1, &payload, &mut out), Err(status::INVALID_CLIENT));
+
+        wr32(&mut payload, 24, 0x22);
+        vf.clients[c0].root_lifetime = RmObjectLifetime::FreeUnconfirmed;
+        assert_eq!(rewrite_idle_channels_payload(&vf, G1, &payload, &mut out), Err(status::INVALID_STATE));
+        vf.clients[c0].root_lifetime = RmObjectLifetime::Live;
+
+        assert_eq!(rewrite_idle_channels_payload(&vf, G1, &payload, &mut out), Ok(36));
+        assert_eq!((rd32(&out, 0), rd32(&out, 4), rd32(&out, 8)), (0x1111, 0x2222, 2));
+        assert_eq!((rd32(&out, 12), rd32(&out, 16), rd32(&out, 20)), (0xc1e0_0001, 0xaa, 0xbb));
+        assert_eq!((rd32(&out, 24), rd32(&out, 28), rd32(&out, 32)), (0xc1e0_0002, 0xcc, 0xdd));
+    }
+
+    #[test]
+    fn vf_invalidate_tlb_gsp_unknown_gpu_and_pdb_hold() {
+        assert_eq!(vf_invalidate_tlb_gsp(0xdead_beef, G1, 0x1000, 0x8001_0005), None);
+
+        let mut slot = ready_slot();
+        assert_ne!(slot.base, 0);
+        assert_eq!(effective_invalidate_pdb(&slot, 0x1000, 0x8001_0005), Ok(0x1000));
+        assert_eq!(effective_invalidate_pdb(&slot, 0x1000, 0x8001_0007), Ok(0));
+        assert_eq!(effective_invalidate_pdb(&slot, 0, 0x8001_0005), Ok(0));
+        assert_eq!(effective_invalidate_pdb(&slot, slot.bytes, 0x8001_0005), Err(status::INVALID_ADDRESS));
+
+        // Active page-directory hold forces full PDB=0 invalidation; invalid GPAs still fail.
+        slot.page_directory_hold = Some(VfPageDirectoryHold {
+            client: 0xc1e0_0001,
+            device: 0x80,
+            vaspace: 0x30,
+            all_channels: true,
+            ch_id: 0,
+            late_reply: None,
+            free_pending: false,
+        });
+        assert_eq!(effective_invalidate_pdb(&slot, 0x1000, 0x8001_0005), Ok(0));
+        assert_eq!(effective_invalidate_pdb(&slot, slot.bytes, 0x8001_0005), Err(status::INVALID_ADDRESS));
+    }
+
+    #[test]
+    fn vf_tlb_invalidate_issues_pf_and_vf_invalidate_and_clears_the_gfid() {
+        unsafe extern "C" {
+            fn fixture_access_reset();
+            fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
+            fn fixture_tlb_invalidate_stuck(stuck: bool);
+            fn fixture_gsp_reg_touched(offset: u64) -> bool;
+            fn fixture_irq_regs(
+                model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+            );
+        }
+        struct FixtureGuard;
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                // SAFETY: fixture switches without pointer args; kernel-unit tests run single-threaded.
+                unsafe {
+                    fixture_irq_regs(None);
+                    fixture_tlb_invalidate_stuck(false);
+                    fixture_gsp_regs(false);
+                }
+            }
+        }
+        fn logged_writes() -> std::vec::Vec<(u64, u32)> {
+            let mut out = std::vec::Vec::new();
+            let (mut i, mut kind, mut off, mut val) = (0u32, 0u32, 0u64, 0u32);
+            // SAFETY: reads bounded fixture log entries into stack locals.
+            while unsafe { fixture_access(i, &mut kind, &mut off, &mut val) } {
+                if kind == u32::from(b'w') {
+                    out.push((off, val));
+                }
+                i += 1;
+            }
+            out
+        }
+        // SAFETY: fixture switch without arguments; kernel-unit tests run single-threaded.
+        unsafe { fixture_gsp_regs(true) };
+        let _guard = FixtureGuard;
+        // SAFETY: an all-zero Ga10xMem is valid (as in the ga10x_mem TLB test); only the registers are used.
+        let mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+
+        // SAFETY: resets the single-threaded fixture access log.
+        unsafe { fixture_access_reset() };
+        vf_tlb_invalidate(&mem, G1, 0).unwrap();
+        let w1 = logged_writes();
+        let arm1 = w1.iter().position(|&e| e == (u64::from(VF_INVALIDATE_GFID), G1.get() << 26)).unwrap();
+        let pf1 = w1.iter().position(|&e| e == (0x0010_0cbc, 0x8000_00c3)).unwrap();
+        let clr1 = w1.iter().rposition(|&e| e == (u64::from(VF_INVALIDATE_GFID), 0)).unwrap();
+        assert!(arm1 < pf1 && pf1 < clr1);
+        assert_eq!(mem.regs.rd(0x0010_0cbc), 0xc3);
+        assert_eq!(mem.regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE), 0xc3);
+        assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
+
+        // SAFETY: resets the single-threaded fixture access log.
+        unsafe { fixture_access_reset() };
+        vf_tlb_invalidate(&mem, G2, 0x1000).unwrap();
+        let w2 = logged_writes();
+        let arm2 = w2.iter().position(|&e| e == (u64::from(VF_INVALIDATE_GFID), G2.get() << 26)).unwrap();
+        let pf2 = w2.iter().position(|&e| e == (0x0010_0cbc, 0x8000_00c1)).unwrap();
+        let clr2 = w2.iter().rposition(|&e| e == (u64::from(VF_INVALIDATE_GFID), 0)).unwrap();
+        assert!(arm2 < pf2 && pf2 < clr2);
+        assert_eq!(mem.regs.rd(0x0010_0cb8), 0x10);
+        assert_eq!(mem.regs.rd(0x0010_0cec), 0);
+        assert_eq!(mem.regs.rd(0x0010_0cbc), 0xc1);
+        assert_eq!(mem.regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE), 0xc1);
+        assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
+
+        // Timeout path: PF invalidate stays busy -> returns ETIMEDOUT, skips VF invalidate, and clears GFID.
+        // SAFETY: re-initializes the single-threaded fixture register window and enables stuck-TLB mode.
+        unsafe {
+            fixture_gsp_regs(false);
+            fixture_gsp_regs(true);
+            fixture_tlb_invalidate_stuck(true);
+            fixture_access_reset();
+        }
+        assert_eq!(vf_tlb_invalidate(&mem, G2, 0), Err(ETIMEDOUT));
+        let wt = logged_writes();
+        let armt = wt.iter().position(|&e| e == (u64::from(VF_INVALIDATE_GFID), G2.get() << 26)).unwrap();
+        let pft = wt.iter().position(|&e| e == (0x0010_0cbc, 0x8000_00c3)).unwrap();
+        assert!(armt < pft);
+        // SAFETY: queries the single-threaded fixture touch table.
+        assert!(!unsafe { fixture_gsp_reg_touched(u64::from(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE)) });
+        assert_eq!(mem.regs.rd(VF_INVALIDATE_GFID), 0);
+
+        // Simultaneous PF timeout + selector-clear write failure: selector-clear error wins and VF window is untouched.
+        unsafe extern "C" fn stuck_and_clear_fails(
+            _pci: *mut c_void,
+            offset: u64,
+            value: *mut u32,
+            is_write: bool,
+        ) -> i32 {
+            if offset == u64::from(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE) {
+                panic!("VF invalidate must not run after PF invalidate timeout");
+            }
+            if is_write && offset == u64::from(VF_INVALIDATE_GFID) {
+                // SAFETY: `nv_rs_pci_write32_irq_after` passes a non-null aligned pointer to its stack `value`.
+                let written = unsafe { *value };
+                if written == 0 {
+                    return EIO;
+                }
+            }
+            if !is_write && offset == 0x0010_0cbc {
+                // SAFETY: `nv_rs_pci_read32_irq` passes a non-null aligned pointer to its output `u32`.
+                unsafe { *value = 1 << 31 };
+            }
+            0
+        }
+        // SAFETY: installs single-threaded register model callback cleared by `FixtureGuard`.
+        unsafe { fixture_irq_regs(Some(stuck_and_clear_fails)) };
+        assert_eq!(vf_tlb_invalidate(&mem, G2, 0), Err(EIO));
     }
 }

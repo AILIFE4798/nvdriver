@@ -2394,6 +2394,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return 0;
     }
+    void nv_rs_pci_pm_lendable_add(struct nv_rs_pci *pci) { (void)pci; }
+    void nv_rs_pci_pm_lendable_remove(struct nv_rs_pci *pci) { (void)pci; }
     void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold) {
         if (hold && hold->active) {
             nv_rs_pci_power_put_autosuspend(hold->pci);

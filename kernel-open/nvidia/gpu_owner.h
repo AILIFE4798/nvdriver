@@ -129,6 +129,8 @@ bool nv_rs_v100_pmu_power(void);
 bool nv_rs_v100_power_balance(void);
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c);
 u32 nv_rs_force_pcie_gen(void);
+u32 nv_rs_p4_gpc_ndiv(void);
+void nv_rs_p4_clock_log(struct nv_rs_pci *pci, const char *what, u32 first, u32 second, bool hex);
 bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);
@@ -215,6 +217,7 @@ int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
 u32 nv_rs_gddr5x_timing_profile(void);
 u32 nv_rs_gm107_cg(void);
 u32 nv_rs_gm107_gddr5_profile(void);
+u32 nv_rs_gp104_mclk_p0(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 unsigned int nv_rs_gp102_events(void);

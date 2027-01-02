@@ -14,30 +14,30 @@ const DWORDS: [u32; 11] = [
 ];
 /// The timing registers of dwords 13 to 16 on Pascal.
 const MORE: [u32; 4] = [0x390, 0x394, 0x508, 0x2f4];
-const INFO: usize = 0x400;
-const CLOCK: usize = 0x800;
-const TWEAK: usize = 0x1000;
+pub(super) const INFO: usize = 0x400;
+pub(super) const CLOCK: usize = 0x800;
+pub(super) const TWEAK: usize = 0x1000;
 const PLL: usize = 0x1800;
 /// The Memory Clock Table: header, row without strap entries, strap entry.
-const HEADER: usize = 0x1a;
+pub(super) const HEADER: usize = 0x1a;
 const BASE: usize = 20;
 const STRAP: usize = 11;
 
 /// One PLL of the PLL Info Table: id, reference MHz, VCO and input range in MHz, then M, N and P ranges.
-struct Pll(u8, u16, [u16; 4], [u8; 6]);
+pub(super) struct Pll(u8, u16, [u16; 4], [u8; 6]);
 
 /// The limits of the fixtures in `test_memprog.py` of vbios-lab. No recording holds them, and those of the GTX
 /// 1070, 1070 Ti and 1080 Ti boards are not known: the P40's give their recorded words.
-const PASCAL: [Pll; 2] = [
+pub(super) const PASCAL: [Pll; 2] = [
     Pll(0x0c, 27, [800, 1620, 12, 38], [1, 255, 28, 255, 1, 31]),
     Pll(0x04, 250, [2500, 5000, 250, 300], [1, 255, 8, 255, 1, 2]),
 ];
-const GM107: [Pll; 2] = [
+pub(super) const GM107: [Pll; 2] = [
     Pll(0x0c, 27, [800, 1600, 25, 50], [1, 255, 8, 255, 1, 63]),
     Pll(0x04, 200, [1500, 3000, 100, 250], [1, 255, 8, 255, 1, 63]),
 ];
 
-struct Script {
+pub(super) struct Script {
     name: &'static str,
     mhz: u32,
     /// What the recorded PLL coefficients give.
@@ -47,16 +47,16 @@ struct Script {
     words: &'static [(u32, u32)],
 }
 
-struct Board {
-    chip: u32,
-    strap: u32,
+pub(super) struct Board {
+    pub(super) chip: u32,
+    pub(super) strap: u32,
     /// The memory type and byte 3 of the information entry (`memprog.md`: 2 on the P40, else 3).
-    kind: u8,
-    info3: u8,
+    pub(super) kind: u8,
+    pub(super) info3: u8,
     /// The clock limit of the information entry (`memprog.md`: only the GTX 1070 has one).
-    limit: u16,
-    pll: &'static [Pll; 2],
-    scripts: &'static [Script],
+    pub(super) limit: u16,
+    pub(super) pll: &'static [Pll; 2],
+    pub(super) scripts: &'static [Script],
 }
 
 #[rustfmt::skip]
@@ -354,21 +354,21 @@ const P4: Board = Board {
 };
 
 /// Where the parts of a made image are: rows of the clock table, one per clock, in the order given.
-struct Rom {
-    bytes: Vec<u8>,
+pub(super) struct Rom {
+    pub(super) bytes: Vec<u8>,
     /// The strap entries per clock row, and the one that the board's strap selects.
     straps: usize,
     group: usize,
 }
 
 impl Rom {
-    fn put(&mut self, at: usize, bytes: &[u8]) {
+    pub(super) fn put(&mut self, at: usize, bytes: &[u8]) {
         for (to, byte) in self.bytes[at..].iter_mut().zip(bytes) {
             *to = *byte;
         }
     }
 
-    fn put16(&mut self, at: usize, value: u16) {
+    pub(super) fn put16(&mut self, at: usize, value: u16) {
         self.put(at, &value.to_le_bytes());
     }
 
@@ -401,7 +401,7 @@ impl Rom {
 
     /// BIT with tokens M (version 2), P (version 2) and C (version 1), and the tables of `board` with `rows` clock
     /// rows of which `group` of `straps` strap entries is the board's.
-    fn new(board: &Board, rows: usize, straps: usize, group: usize) -> Self {
+    pub(super) fn new(board: &Board, rows: usize, straps: usize, group: usize) -> Self {
         // Bit 6 of the filler is clear, so that a flag read at a wrong offset is off.
         let bytes = (0..0x2000usize)
             .map(|i| (i * 37 + 11) as u8 & 0xbf)
@@ -592,7 +592,11 @@ fn compare(board: &Board, known: fn(u32) -> u32) -> usize {
         let form = form(fbpa, board.kind == 8, script.mhz > 1620);
         for &(address, mask) in &form {
             let word = words.words().iter().find(|w| w.address == address);
-            assert_eq!(word.expect(name).mask & mask, mask, "{name}: {address:#x}");
+            let has = word.map_or(0, |w| w.mask & mask);
+            // These bits are there only if a row of the board has strap byte 6.
+            if has != 0 || address != fbpa + 0x344 {
+                assert_eq!(has, mask, "{name}: {address:#x}");
+            }
         }
         let dram = words.words().iter().any(|w| w.address == 0x13_2004);
         assert_eq!(dram, script.mhz > 1620, "{name}");
@@ -669,6 +673,18 @@ fn the_row_is_chosen_by_its_maximum() {
         assert_eq!(row(mhz), Some(expected), "{mhz}");
     }
     assert_eq!(rows(&[(0, 0)]).run(0x132, 0, 405), Err(Refusal::NoClockRow));
+}
+
+/// [`rows`] gives strap byte 6 the number of the row.
+#[test]
+fn strap_byte_6_counts_if_a_row_has_it() {
+    let bits = |rom: Rom| {
+        let words = rom.run(0x132, 0, 405).unwrap();
+        let word = words.words().iter().find(|w| w.address == 0x9a_0344);
+        word.map_or(0, |w| w.mask) & 0xff0
+    };
+    assert_eq!(bits(rows(&[(0, 405)])), 0);
+    assert_eq!(bits(rows(&[(0, 405), (0, 810)])), 0xff0);
 }
 
 #[test]
@@ -768,6 +784,38 @@ fn the_clock_limit_counts_above_itself_only() {
     assert_eq!((limit(405), limit(406)), (Some(0), Some(0xc00)));
 }
 
+/// Stock 580.178.04, run offline with the VBIOS of a Tesla P40 and memory strap 1 (limit 3800 MHz), writes `0x000040ec` at
+/// 3615 MHz, `0x000018ec` at 501 MHz and `0x220018ec` at 500 and 405 MHz. With strap 0 (no limit) the first word is
+/// `0x230040ec`, as in the recording.
+#[test]
+fn the_clock_limit_fixes_the_top_byte_of_a_timing_word() {
+    let word = |board: &Board, limit, mhz| {
+        let rom = Rom::board(&Board { limit, ..*board });
+        let words = rom.run(board.chip, board.strap, mhz).unwrap();
+        value(&words, 0x9a_029c).or(value(&words, 0x10_f29c))
+    };
+    assert_eq!(word(P40, 3800, 3615), Some(0x0000_40ec));
+    assert_eq!(word(P40, 3615, 3615), Some(0x0000_40ec));
+    assert_eq!(word(P40, 3614, 3615), Some(0x2300_40ec));
+    assert_eq!(word(P40, 0, 3615), Some(0x2300_40ec));
+    assert_eq!(word(P40, 3800, 405), Some(0x2200_18ec));
+    // The row of 405 MHz, with a maximum that covers the first clock above 500 MHz.
+    let at = |mhz| {
+        let mut rom = Rom::board(&Board {
+            limit: 3800,
+            ..*P40
+        });
+        rom.set_row(1, 100, 600, 0);
+        value(&rom.run(0x132, 0, mhz).unwrap(), 0x9a_029c)
+    };
+    assert_eq!((at(500), at(501)), (Some(0x2200_18ec), Some(0x0000_18ec)));
+
+    // The same run for our GTX 750 Ti at 2700 MHz, with a limit put into the driver's copy of the memory entry.
+    let gm107 = RECORDED.iter().find(|board| board.chip == 0x117).unwrap();
+    assert_eq!(word(gm107, 3800, 2700), Some(0x2200_31cc));
+    assert_eq!(word(gm107, 0, 2700), Some(0x2300_31cc));
+}
+
 /// Two stock words that the captures lack: `test_gm107_stock_words` and `test_spread_without_width` of
 /// `test_memprog.py`. The first is a GTX 750 Ti whose spread step is 1.
 #[test]
@@ -829,6 +877,8 @@ fn what_the_tables_do_not_allow_is_refused() {
         (|r| r.put(CLOCK + 3, &[8]), 405, StrapIndex),
         (|r| r.put(CLOCK + 4, &[3]), 405, StrapIndex),
         (|r| r.put(r.strap_entry(1), &[0xff]), 405, NoTiming),
+        // An all-zero timing entry, as in a GTX 1050 Ti image with strap 2, where stock 580.178.04 builds no script.
+        (|r| r.put(r.timing(1), &[0; 48]), 405, NoTiming),
         (|r| r.put(r.strap_entry(1), &[3]), 405, TimingIndex),
         (|r| r.put(0x11c, b"X"), 405, PllPointer(VbiosError::Absent)),
         (|r| r.put(0x11d, &[3]), 405, PllPointer(VbiosError::Absent)),

@@ -701,6 +701,29 @@ pub const fn legacy_board_vram_window(
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// GK104 VRAM below this belongs to the display; the client heap starts here.
+pub const KEPLER_DISPLAY_VRAM_END: u64 = 64 << 20;
+/// Where the GK104 display keeps its instance block, push buffer and scanout,
+/// as `(start, length)`.
+pub const KEPLER_DISPLAY_VRAM: (u64, u64) = (16 << 20, KEPLER_DISPLAY_VRAM_END - (16 << 20));
+
+/// First byte of the client video heap on a pre-GSP GPU.
+#[must_use]
+pub const fn legacy_video_base(chip: ChipId) -> u64 {
+    match chip {
+        ChipId::Gk104 => KEPLER_DISPLAY_VRAM_END,
+        _ => 0,
+    }
+}
+
+#[test]
+fn only_gk104_reserves_display_vram_below_the_heap() {
+    assert_eq!(legacy_video_base(ChipId::Gk104), 64 << 20);
+    assert_eq!(legacy_video_base(ChipId::Gp100), 0);
+    let (start, bytes) = KEPLER_DISPLAY_VRAM;
+    assert_eq!(start + bytes, legacy_video_base(ChipId::Gk104));
+}
+
 #[test]
 fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
     use crate::gpu::chip_arch::ArchFamily;

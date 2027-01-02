@@ -12,6 +12,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 #include "acpi_power_adapter.h"
+#include "idle_power.h"
 #include "nv_rs_nongpl.h"
 #include "nv_rs_pci_id.h"
 #include "nv_rs_wq.h"
@@ -41,6 +42,9 @@ extern void nv_rs_ga10x_nvpcf_event(void);
 #define NV_RS_ACPI_POWER_SOURCE_CHANGE     0x80u
 #define NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1   0xd1u
 #define NV_RS_ACPI_NOTIFY_POWER_LEVEL_D5   0xd5u
+/* ACPI 6.5 B.6: an output was switched by the user, and a display was plugged in or out. */
+#define NV_RS_ACPI_NOTIFY_DISPLAY_SWITCH   0x80u
+#define NV_RS_ACPI_NOTIFY_DISPLAY_CHANGE   0x81u
 #define NV_RS_ACPI_NVPCF_EVENT_CHANGE      0xc0u
 #define NV_RS_NVPCF_DSM_REV                0x200u
 
@@ -332,6 +336,9 @@ static void nv_rs_acpi_dev_notify(acpi_handle handle, u32 event_type, void *data
         slot->dnot_retries = 0;
         nv_rs_mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
         spin_unlock_irqrestore(&slot->dnot_lock, flags);
+    } else if (event_type == NV_RS_ACPI_NOTIFY_DISPLAY_SWITCH || event_type == NV_RS_ACPI_NOTIFY_DISPLAY_CHANGE) {
+        /* A GPU in an idle sleep sees no monitor come or go; once it is back, DRM looks at its connectors. */
+        nv_rs_idle_fault(slot->gpu_id);
     }
 }
 

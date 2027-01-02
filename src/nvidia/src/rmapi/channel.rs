@@ -43,19 +43,24 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
+pub const CLASS_CHANNEL_KEPLER: u32 = 0xa06f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
+pub const CLASS_COMPUTE_KEPLER_A: u32 = 0xa0c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
 pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
 pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
 pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
 pub const CLASS_COPY: u32 = 0xc3b5;
+pub const CLASS_COPY_KEPLER: u32 = 0xa0b5;
 pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
+pub const CLASS_3D_KEPLER: u32 = 0xa097;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
+pub const CLASS_I2M_KEPLER: u32 = 0xa040;
 pub const CLASS_TWOD: u32 = 0x902d;
 /// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
 pub const CLASS_I2M: u32 = 0xa140;
@@ -78,6 +83,7 @@ pub const fn is_compute_class(class: u32) -> bool {
     matches!(
         class,
         CLASS_COMPUTE
+            | CLASS_COMPUTE_KEPLER_A
             | CLASS_COMPUTE_MAXWELL_A
             | CLASS_COMPUTE_MAXWELL_B
             | CLASS_COMPUTE_PASCAL_A
@@ -98,14 +104,22 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
+    is_compute_class(class)
+        || matches!(
+            class,
+            CLASS_3D_KEPLER | CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M_KEPLER | CLASS_I2M
+        )
 }
 
 #[inline]
 pub const fn is_copy_class(class: u32) -> bool {
     matches!(
         class,
-        CLASS_COPY | CLASS_COPY_MAXWELL | CLASS_COPY_PASCAL_A | CLASS_COPY_PASCAL_B
+        CLASS_COPY
+            | CLASS_COPY_KEPLER
+            | CLASS_COPY_MAXWELL
+            | CLASS_COPY_PASCAL_A
+            | CLASS_COPY_PASCAL_B
     )
 }
 /// Internal classes the constructors allocate themselves: the two graphics context
@@ -603,6 +617,9 @@ pub trait Engine {
     /// write and BAR2 TLB invalidate), 512 zero bytes, unmap; not BAR1, PRAMIN or a copy
     /// engine (REA notes Q3.2). Never skipped for framebuffer USERD on a GV100. Level 4.
     fn userd_clear(&mut self, gpu: u32, address: u64, bytes: u32) -> NvStatus;
+
+    /// Optional pre-bind hook for Kepler (`GK104`) `NV_PCCSR_CHANNEL` (`0x800004`) bits 19:16.
+    fn set_channel_runlist(&mut self, _gpu: u32, _channel: u32, _runlist: u32) {}
 
     /// `kfifoChannelBind` slot OBJFIFO+0x360 (`_nv027684rm`): W `0x800000 + 8 * channel`
     /// = `word` (`fifo::ccsr_binding`: `0x80000000 | target << 28 | instance >> 12`).
@@ -3595,7 +3612,12 @@ impl<A: RmAlloc> Table<A> {
         owner_of: &dyn Fn(u32) -> Option<u64>,
         request: &mut ChannelRequest,
     ) -> NvStatus {
-        if request.params.len() < CHANNEL_PARAMS {
+        let min_params = if request.class == CLASS_CHANNEL_KEPLER {
+            super::r470_compat::CHANNEL_ALLOC_SIZE
+        } else {
+            CHANNEL_PARAMS
+        };
+        if request.params.len() < min_params {
             return status::INVALID_ARGUMENT;
         }
         let flags = word(request.params, 0x14);
@@ -3639,7 +3661,12 @@ impl<A: RmAlloc> Table<A> {
             let mut group_params = [0u8; GROUP_PARAMS];
             put(&mut group_params, 0, error);
             put(&mut group_params, 8, space_handle);
-            put(&mut group_params, 12, word(request.params, 0x16c));
+            let engine_type = if request.params.len() >= 0x170 {
+                word(request.params, 0x16c)
+            } else {
+                word(request.params, 0x80)
+            };
+            put(&mut group_params, 12, engine_type);
             let result = self.group_alloc(
                 engine,
                 resolver,
@@ -3872,7 +3899,10 @@ impl<A: RmAlloc> Table<A> {
         let mut pascal_bar1_userd = false;
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
             if userd_memory == 0 {
-                if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                if matches!(
+                    request.class,
+                    CLASS_CHANNEL_KEPLER | CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+                ) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
                     let (base, userd) = match engine.pascal_userd_slot(request.gpu, id) {
                         Ok(Some(slot)) => {
@@ -4130,7 +4160,8 @@ impl<A: RmAlloc> Table<A> {
         put(request.params, 0x84, cid);
         // Reserved output fields: hPhysChannelGroup, internalFlags, the two notifier
         // descriptors, ProcessID, SubProcessID and the confidential-compute words.
-        for byte in request.params[0xf0..0x168].iter_mut() {
+        let zero_end = request.params.len().min(0x168);
+        for byte in request.params[0xf0..zero_end].iter_mut() {
             *byte = core::hint::black_box(0);
         }
         status::OK
@@ -4270,6 +4301,7 @@ impl<A: RmAlloc> Table<A> {
             channel.flag_3b0 = false;
             channel.number_start();
         }
+        engine.set_channel_runlist(channel.gpu, channel.id, channel.runlist);
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
             if let Some(gr_obj) = joined_gr.as_ref() {
@@ -5440,11 +5472,23 @@ impl<A: RmAlloc> Table<A> {
         params: &[u8],
         target: Option<u32>,
     ) -> NvStatus {
-        let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
-            return status::INVALID_PARAM_STRUCT;
-        };
         let Some(group) = self.group(client, handle) else {
-            return status::INVALID_OBJECT;
+            return if params.len() < 3 {
+                status::INVALID_PARAM_STRUCT
+            } else {
+                status::INVALID_OBJECT
+            };
+        };
+        let Some((enable, skip_submit, skip_enable)) =
+            schedule_param_values(params).or_else(|| {
+                if params.len() == super::r470_compat::GPFIFO_SCHEDULE_SIZE {
+                    Some((params[0] != 0, params[1] != 0, false))
+                } else {
+                    None
+                }
+            })
+        else {
+            return status::INVALID_PARAM_STRUCT;
         };
         if group.compute_preemption_unverified {
             return status::INVALID_STATE;
@@ -5596,6 +5640,7 @@ impl<A: RmAlloc> Table<A> {
                     bind_err = Some(status::INVALID_STATE);
                     break;
                 };
+                engine.set_channel_runlist(channel.gpu, channel.id, channel.runlist);
                 let result = engine.bind(channel.gpu, channel.id, word);
                 if result != status::OK {
                     bind_err = Some(result);
@@ -6279,7 +6324,15 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
+        let Some((enable, skip_submit, skip_enable)) =
+            schedule_param_values(params).or_else(|| {
+                if params.len() == super::r470_compat::GPFIFO_SCHEDULE_SIZE {
+                    Some((params[0] != 0, params[1] != 0, false))
+                } else {
+                    None
+                }
+            })
+        else {
             return status::INVALID_PARAM_STRUCT;
         };
         let Some(group) = self.group(client, group_handle) else {
@@ -11594,6 +11647,87 @@ mod unit_tests {
         assert_eq!(
             table.group(client, group).unwrap().schedule_pending,
             SchedulePending::None
+        );
+    }
+
+    #[test]
+    fn kepler_r470_short_channel_and_schedule_buffers_are_accepted() {
+        use crate::rmapi::memory::NoOs;
+
+        assert!(is_compute_class(CLASS_COMPUTE_KEPLER_A));
+        assert!(is_gr_class(CLASS_3D_KEPLER));
+        assert!(is_gr_class(CLASS_I2M_KEPLER));
+        assert!(is_copy_class(CLASS_COPY_KEPLER));
+
+        let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xa06f_0001u32);
+        let resolver = DummyResolver;
+        let mut os = NoOs;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut eng = ScheduleRetryEngine::new(None);
+
+        // R470 NVA06C/NVA06F GPFIFO_SCHEDULE is 2 bytes (`{ bEnable, bSkipSubmit }`) on Kepler.
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &[1u8, 0]),
+            status::OK
+        );
+        assert_eq!(
+            table.channel_schedule(&mut eng, &resolver, client, channel, &[1u8, 0]),
+            status::OK
+        );
+        assert_eq!(
+            table.channel_schedule(&mut eng, &resolver, client, channel, &[1u8]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // 1-byte buffer is still rejected.
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &[1u8]),
+            status::INVALID_PARAM_STRUCT
+        );
+
+        let no_internal = |_: u32, _: u32| None;
+        let no_owner = |_: u32| None;
+        // Kepler `0xa06f` rejects buffers shorter than 304 bytes.
+        let mut short_kepler = [0u8; 300];
+        let mut req_short = ChannelRequest {
+            class: CLASS_CHANNEL_KEPLER,
+            client,
+            handle: 0xa06f_0002,
+            parent: group,
+            parent_is_group: true,
+            va_mode: 0,
+            gpu: 0,
+            admin: false,
+            allow_sysmem_userd: false,
+            owner: IsolationId(1),
+            userd_owner: UserdFileOwner(1),
+            params: &mut short_kepler,
+            internal: &no_internal,
+        };
+        assert_eq!(
+            table.channel_alloc(&mut eng, &mut os, &resolver, &no_owner, &mut req_short),
+            status::INVALID_ARGUMENT
+        );
+        // Same 304-byte buffer on non-Kepler `CLASS_CHANNEL` fails the length check directly.
+        let mut r470_volta = [0u8; 304];
+        let mut req_volta = ChannelRequest {
+            class: CLASS_CHANNEL,
+            client,
+            handle: 0xc36f_0002,
+            parent: group,
+            parent_is_group: true,
+            va_mode: 0,
+            gpu: 0,
+            admin: false,
+            allow_sysmem_userd: false,
+            owner: IsolationId(1),
+            userd_owner: UserdFileOwner(1),
+            params: &mut r470_volta,
+            internal: &no_internal,
+        };
+        assert_eq!(
+            table.channel_alloc(&mut eng, &mut os, &resolver, &no_owner, &mut req_volta),
+            status::INVALID_ARGUMENT
         );
     }
 }

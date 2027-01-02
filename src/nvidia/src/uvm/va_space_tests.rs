@@ -926,6 +926,34 @@ fn map_offset<const R: usize, const C: usize>(
     ioctl::get32(&block, route.status)
 }
 
+/// UVM_MAP_EXTERNAL_ALLOCATION on an R470 file: the `0x4b0` B block with 32 GPU slots, the
+/// GPU count at `+0x498` and the RM handles at `+0x4a0..+0x4ac`. Offset 0.
+fn map_r470<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    base: u64,
+    length: u64,
+    entries: &[Vec<u8>],
+    count: u64,
+) -> u32 {
+    let route = ioctl::route_for_file_ext(false, true, ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base);
+    put64(&mut block, 8, length);
+    for (index, entry) in entries.iter().enumerate() {
+        block[0x18 + 0x24 * index..0x18 + 0x24 * (index + 1)].copy_from_slice(entry);
+    }
+    put64(&mut block, 0x498, count);
+    put32(&mut block, 0x4a0, 8);
+    put32(&mut block, 0x4a4, 0xc1d0_0001);
+    put32(&mut block, 0x4a8, 0x5c00_0052);
+    assert_eq!(
+        file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm),
+        Ok(0)
+    );
+    ioctl::get32(&block, route.status)
+}
+
 fn pool(
     file: &mut TestFile,
     mock: &mut Mock,
@@ -5981,6 +6009,42 @@ fn external_object_finds_the_rm_memory_of_a_mapped_range() {
     assert_eq!(file.external_object(0x1000, 0x1000), None);
     assert_eq!(file.external_object(0x2_0000_0000, 0), None);
     assert_eq!(file.external_object(u64::MAX - 0xfff, 0x2000), None);
+}
+
+/// An R470 file maps with the 32-GPU `0x4b0` B layout: the count, the RM handles and the status
+/// are read from the R470 offsets, and 33 GPUs is over the R470 limit.
+#[test]
+fn r470_external_mapping_parses_the_32_gpu_layout() {
+    let (mut file, mut mock): (TestFile, Mock) = (TestFile::open(), Mock::default());
+    file.set_r470_uvm(true);
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    mock.taken();
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0000_0000,
+            0x40_0000
+        ),
+        0
+    );
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    assert_eq!(
+        map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 33),
+        ARGUMENT
+    );
+    assert_eq!(
+        map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
+        0
+    );
+    assert_eq!(
+        file.external_object(0x2_0000_0000, 0x40_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0))
+    );
 }
 
 /// A partial UVM_UNMAP_EXTERNAL splits a mapping (`uvm_ext_gpu_map_split`): each piece keeps the RM memory, and the
