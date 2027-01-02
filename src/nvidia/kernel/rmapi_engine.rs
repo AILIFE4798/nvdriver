@@ -13983,7 +13983,9 @@ impl LiveEngine {
             )
         {
             let reset_rc = self.request_gr_reset();
-            if reset_rc == 0 || reset_rc == ERR_GR_RESET_BROKEN {
+            // The signed runtime's reset keeps the golden context in VRAM, so its host copy stays
+            // valid; without the copy no new context can be made.
+            if reset_rc == ERR_GR_RESET_BROKEN || reset_rc == 0 && !self.has_gp107_graphics() {
                 self.golden_shadow.clear_and_free();
             }
             if reset_rc == ERR_EBUSY || reset_rc == ERR_EINPROGRESS {
