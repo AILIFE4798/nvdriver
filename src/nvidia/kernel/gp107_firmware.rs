@@ -2323,8 +2323,9 @@ impl RuntimeClockControl<'_, '_> {
 /// GR engine reset for RC recovery on the parked GP107 runtime (stock `grHaltAndReset`,
 /// `_nv033167rm`: engine reset, GR StateLoad `_nv033298rm`, ACR bootstrap of FECS and GPCCS
 /// `_nv033633rm`; the GV100 counterpart is `pmu_bringup::runtime_gr_reset_and_reload`). GP107
-/// replays its own bring-up steps of `start_graphics`: only the GR PMC bit is cycled (FIFO
-/// keeps the live channels), `NonContextInit::initialize` reloads the non-context state, ACR
+/// replays its own bring-up steps of `start_graphics`: the pipe is halted, the PMC bits of GR, BLG
+/// and PERFMON are cycled (FIFO keeps the live channels), `NonContextInit::initialize` reloads the
+/// non-context state, ACR
 /// re-bootstraps FECS/GPCCS from the WPR it still holds (through SEC2 on the Linux ACR path,
 /// through the PMU session on the clock path), and context switching is reset. The golden
 /// image and the global buffers in VRAM are kept, as stock keeps its golden context.
@@ -2456,8 +2457,44 @@ fn gr_reset_steps(
     resources: &Gp107RuntimeResources,
 ) -> Result<(), GrResetFailure> {
     let graphics_mask = engine_pmc_mask(aperture.guard, 0).map_err(GrResetFailure::Before)?;
+    halt_graphics(aperture.guard).map_err(GrResetFailure::Before)?;
     gr_reset_cycle(aperture, bootstrap, graphics, resources, graphics_mask)
         .map_err(GrResetFailure::After)
+}
+
+/// Halts the graphics pipe before the reset (stock `_nv033484rm`, nvgpu `gr_gk20a_halt_pipe`), so
+/// that no memory request of the stopped context is left behind. As in stock, a pipe that does not
+/// halt is reset all the same; only then `MMU_ENGINE_STOP` is left out. Stock 580.178.04 writes that
+/// pair once per GR reset after a fault and at no other time (register trace of a Quadro P400, unit
+/// bit 0 = graphics); its name is not public.
+fn halt_graphics(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    const METHOD_DATA: u32 = FECS + 0x500;
+    const METHOD_PUSH: u32 = FECS + 0x504;
+    const MAILBOX1: u32 = FECS + 0x804;
+    const HALT_PIPELINE: u32 = 4;
+    const PASS: u32 = 1;
+    const MMU_ENGINE_STOP: u32 = 0x10_0cac;
+    const MMU_ENGINE_STOP_TRIGGER: u32 = 0x10_0cb0;
+    const HALT_TIMEOUT_NS: u64 = 250_000_000;
+    let pci = guard.pci_token();
+    guard.write(MAILBOX1, 0)?;
+    guard.write(METHOD_DATA, u32::MAX)?;
+    guard.write(METHOD_PUSH, HALT_PIPELINE)?;
+    let mut clock = crate::clock::LinuxClock;
+    let start = clock.monotonic_ns();
+    let reply = loop {
+        let reply = guard.read(MAILBOX1)?;
+        if reply != 0 || clock.monotonic_ns().wrapping_sub(start) >= HALT_TIMEOUT_NS {
+            break reply;
+        }
+        unsafe { nv_rs_os_schedule_tick() };
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d5, reply) };
+    if reply == PASS {
+        guard.write(MMU_ENGINE_STOP, 1)?;
+        guard.write(MMU_ENGINE_STOP_TRIGGER, 1 << 31)?;
+    }
+    Ok(())
 }
 
 /// `gr_reset_steps` from the GR PMC cycle on: every failure here leaves GR cycled.
@@ -2468,11 +2505,16 @@ fn gr_reset_cycle(
     resources: &Gp107RuntimeResources,
     graphics_mask: u32,
 ) -> Result<(), i32> {
+    // Stock takes GR down first, then BLG and PERFMON, and brings all three up in one write.
+    const BLG_PERFMON: u32 = 1 << 27 | 1 << 28;
     let pci = aperture.guard.pci_token();
-    masked_write(aperture.guard, PMC_ENABLE, graphics_mask, 0)?;
-    let _ = aperture.guard.read(PMC_ENABLE)?;
-    unsafe { nv_rs_os_busy_us(2) };
-    masked_write(aperture.guard, PMC_ENABLE, graphics_mask, graphics_mask)?;
+    let before = read_pri_status(aperture.guard, PMC_ENABLE)?;
+    for down in [graphics_mask, graphics_mask | BLG_PERFMON] {
+        aperture.guard.write(PMC_ENABLE, before & !down)?;
+        let _ = aperture.guard.read(PMC_ENABLE)?;
+        unsafe { nv_rs_os_busy_us(2) };
+    }
+    aperture.guard.write(PMC_ENABLE, before | graphics_mask)?;
     let enabled = aperture.guard.read(PMC_ENABLE)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_01d1, enabled) };
     if enabled & graphics_mask != graphics_mask {
