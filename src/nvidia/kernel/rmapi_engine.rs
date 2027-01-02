@@ -774,12 +774,15 @@ impl GrResetOutcome {
     /// `gp107_firmware::GR_RESET_BROKEN` (`-ENOTRECOVERABLE`).
     const ERR_BROKEN: i32 = -131;
 
-    fn of(reset_rc: i32, allow_gr0_reset: bool) -> Self {
+    /// `keeps_golden`: the reset leaves the golden context in VRAM (the signed GP10x runtime,
+    /// `gp107_firmware::GrReset`), so its host copy stays valid. Without the copy every new context
+    /// reads the image back through PRAMIN, 0.7 s on a Tesla P40 (1.3 MB).
+    fn of(reset_rc: i32, allow_gr0_reset: bool, keeps_golden: bool) -> Self {
         let in_flight = reset_rc == Self::ERR_EBUSY || reset_rc == Self::ERR_EINPROGRESS;
         let broken = reset_rc == Self::ERR_BROKEN;
         let fallback_pulse = reset_rc != 0 && !in_flight && !broken && allow_gr0_reset;
         Self {
-            discard_golden: reset_rc == 0 || in_flight || broken,
+            discard_golden: broken || !keeps_golden && (reset_rc == 0 || in_flight),
             in_flight,
             fallback_pulse,
             clear_pgraph: reset_rc == 0 || fallback_pulse,
@@ -9636,7 +9639,7 @@ impl LiveEngine {
                 };
             }
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01df, reset_rc as u32) };
-            let outcome = GrResetOutcome::of(reset_rc, allow_gr0_reset);
+            let outcome = GrResetOutcome::of(reset_rc, allow_gr0_reset, self.has_gp107_graphics());
             if outcome.discard_golden {
                 self.golden_shadow.clear_and_free();
             }
@@ -16746,7 +16749,7 @@ mod tests {
             let mock = MockPraminGuard::install();
             // Runlists 0 (graphics) and 4 read disabled.
             let mut eng = pascal_engine_with_mmu_fault(&mock, &[(SCHED_DISABLE_REG, 0x11)]);
-            eng.apply_gr_reset_fence(GrResetOutcome::of(first, false), first, 1);
+            eng.apply_gr_reset_fence(GrResetOutcome::of(first, false, true), first, 1);
             eng.restore_runlist_scheduling(1);
             // A second recovery on the same runlist that requests no reset.
             eng.restore_runlist_scheduling(1);
@@ -16754,9 +16757,9 @@ mod tests {
             eng.restore_runlist_scheduling(1 << 4);
             assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [0x11, 0x11, 0x01], "after {first}");
             // A refused reset (GR untouched) does not lift it; a completed one does.
-            eng.apply_gr_reset_fence(GrResetOutcome::of(-95, false), -95, 1);
+            eng.apply_gr_reset_fence(GrResetOutcome::of(-95, false, true), -95, 1);
             eng.restore_runlist_scheduling(1);
-            eng.apply_gr_reset_fence(GrResetOutcome::of(0, false), 0, 1);
+            eng.apply_gr_reset_fence(GrResetOutcome::of(0, false, true), 0, 1);
             eng.restore_runlist_scheduling(1);
             assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [0x11, 0x11, 0x01, 0x11, 0x10], "after {first}");
             eng.clear_and_free();
@@ -16769,7 +16772,7 @@ mod tests {
     fn gr_reset_fence_ends_with_its_runtime() {
         let mock = MockPraminGuard::install();
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(SCHED_DISABLE_REG, 0x1)]);
-        eng.apply_gr_reset_fence(GrResetOutcome::of(-131, false), -131, 1);
+        eng.apply_gr_reset_fence(GrResetOutcome::of(-131, false, true), -131, 1);
         eng.restore_runlist_scheduling(1);
         eng.clear_retired_runtime();
         eng.restore_runlist_scheduling(1);
@@ -16801,7 +16804,7 @@ mod tests {
                 nv_rs_test_set_gr_reset(-115, in_flight);
                 nv_rs_test_set_gr_reset_seq(seq, done_seq, done_rc);
             }
-            eng.apply_gr_reset_fence(GrResetOutcome::of(-115, false), -115, 1);
+            eng.apply_gr_reset_fence(GrResetOutcome::of(-115, false, true), -115, 1);
             (mock, eng)
         };
         // Still running: fenced, waiting for request 5. It completes; the next pass lifts the
@@ -16866,14 +16869,14 @@ mod tests {
         }
         let mock = MockPraminGuard::install();
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(SCHED_DISABLE_REG, 0x1)]);
-        eng.apply_gr_reset_fence(GrResetOutcome::of(-131, false), -131, 1);
+        eng.apply_gr_reset_fence(GrResetOutcome::of(-131, false, true), -131, 1);
         unsafe {
             nv_rs_test_set_gr_reset(-95, false);
             nv_rs_test_set_gr_reset_seq(3, 3, 0);
         }
         let polls = PGRAPH_POLL_REQUESTS.with(core::cell::Cell::get);
         // Recorded only: the lift waits for the end of RC's cleanup.
-        eng.apply_gr_reset_fence(GrResetOutcome::of(0, false), 0, 1);
+        eng.apply_gr_reset_fence(GrResetOutcome::of(0, false, true), 0, 1);
         assert_eq!((eng.gr_sched_fence, eng.gr_fence_seq), (1, 3));
         assert!(mock_writes_to(SCHED_DISABLE_REG).is_empty());
         mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
@@ -16945,7 +16948,7 @@ mod tests {
             m.plain_regs.insert(0x40_9b00, 0x8000_0000 | (FAULT_INST >> 12) as u32);
             m.plain_regs.insert(SCHED_DISABLE_REG, 0);
         });
-        eng.apply_gr_reset_fence(GrResetOutcome::of(-131, false), -131, 1);
+        eng.apply_gr_reset_fence(GrResetOutcome::of(-131, false, true), -131, 1);
         unsafe {
             nv_rs_test_set_gr_reset(0, false);
             nv_rs_test_set_gr_reset_seq(5, 5, 0);
@@ -17059,12 +17062,15 @@ mod tests {
             (-16, false, (true, true, false, false, false)),
             (-115, false, (true, true, false, false, true)),
         ] {
-            let o = of(rc, allow);
+            let o = of(rc, allow, false);
             assert_eq!(
                 (o.discard_golden, o.in_flight, o.fallback_pulse, o.clear_pgraph, o.keep_fenced),
                 want,
                 "rc {rc} allow {allow}"
             );
+            // A reset that keeps the golden context in VRAM costs the host copy only when GR broke.
+            let kept = of(rc, allow, true);
+            assert_eq!(kept, GrResetOutcome { discard_golden: rc == -131, ..o }, "rc {rc} allow {allow}");
         }
     }
 
