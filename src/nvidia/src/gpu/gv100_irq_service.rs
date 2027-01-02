@@ -355,6 +355,16 @@ fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
     }
 }
 
+/// Whether the chip has GP10x's SM error registers (else Volta's); an error when `PMC_BOOT_0`
+/// can't be read or answers with a bus or PRI error word.
+fn read_gp10x_sm_layout(io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
+    let boot0 = io.read32(PMC_BOOT_0)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(boot0) {
+        return Err(NvStatus(0x0000_0065));
+    }
+    Ok(crate::gpu::chip_arch::BootId::decode(boot0, 0).is_gp10x())
+}
+
 const fn is_pri_error(value: u32) -> bool {
     value >> 16 == 0xbadf
 }
@@ -389,10 +399,23 @@ fn clear_pgraph_exceptions_impl(
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { ex };
-    let gp10x = (eff & PGRAPH_EX_GPC) != 0
-        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
+    // Which SM error registers this chip has. Without a readable `PMC_BOOT_0` neither layout is
+    // safe: GP10x's report mask reads as an ECC error in Volta's, and a clear hits other registers.
+    // A strict capture fails here, before anything is cleared; a tolerant sweep leaves the SM
+    // registers alone, clears the rest and fails at the end.
+    let gp10x = if (eff & PGRAPH_EX_GPC) != 0 {
+        read_gp10x_sm_layout(io)
+    } else {
+        Ok(false)
+    };
+    if strict_capture && let Err(status) = gp10x {
+        return Err(PgraphClearPhaseError::CaptureFailed(status));
+    }
 
-    if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
+    if let Ok(gp10x) = gp10x
+        && ex != u32::MAX
+        && (ex & PGRAPH_EX_GPC) != 0
+    {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
         if gpc_mask != 0 {
             // GP10x: which TPC `gpc_detail` names. The first TPC with fatal evidence (a warp ESR
@@ -543,7 +566,7 @@ fn clear_pgraph_exceptions_impl(
     if (eff & PGRAPH_EX_GPC) != 0 {
         // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE). GP10x
         // has other SM registers at these offsets.
-        if !gp10x {
+        if gp10x == Ok(false) {
             for reg in BCAST_SM_ECC_STATUS_REGS {
                 io.write32(reg, PGRAPH_HWW_RESET_BIT30)
                     .map_err(PgraphClearPhaseError::CleanupFailed)?;
@@ -570,7 +593,12 @@ fn clear_pgraph_exceptions_impl(
             (0x0041_9fb4, u32::MAX),
             (0x0041_9e14, u32::MAX),
         ];
-        for &(reg, value) in if gp10x { GP10X_SM } else { GV100_SM } {
+        let sm_esrs = match gp10x {
+            Ok(true) => GP10X_SM,
+            Ok(false) => GV100_SM,
+            Err(_) => &[],
+        };
+        for &(reg, value) in sm_esrs {
             io.write32(reg, value)
                 .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
@@ -591,7 +619,9 @@ fn clear_pgraph_exceptions_impl(
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
     }
 
-    Ok(())
+    gp10x
+        .map(|_| ())
+        .map_err(PgraphClearPhaseError::CleanupFailed)
 }
 
 /// Clears GV100 PGRAPH HWW and SM/GPC/FECS ECC exception status registers matching
@@ -1647,6 +1677,73 @@ mod tests {
             summary.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         );
+    }
+
+    /// Without a readable `PMC_BOOT_0` the SM registers are neither read nor cleared as Volta's: a
+    /// strict capture fails before it clears anything, and a forced sweep clears the rest and
+    /// reports the failure.
+    #[test]
+    fn an_unreadable_boot0_fails_the_capture() {
+        struct NoBoot0 {
+            base: FakeGpu,
+            boot0: Result<u32, NvStatus>,
+            writes: std::vec::Vec<u32>,
+        }
+        impl RegisterIo for NoBoot0 {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_BOOT_0 {
+                    return self.boot0;
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push(offset);
+                self.base.write32(offset, value)
+            }
+        }
+        for (boot0, status) in [
+            (Err(NvStatus(0x28)), NvStatus(0x28)),
+            (Ok(u32::MAX), NvStatus(0x65)),
+            (Ok(0xbadf_1100), NvStatus(0x65)),
+        ] {
+            let mut gpu = NoBoot0 {
+                base: FakeGpu::new(),
+                boot0,
+                writes: std::vec::Vec::new(),
+            };
+            gpu.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            gpu.base.set(PGRAPH_EXCEPTION1, 1);
+            gpu.base.set(0x0050_4508, 2);
+            // A GP107's misaligned store: read as Volta's, the report mask is an ECC error.
+            gpu.base.set(0x0050_4648, 0x0100_000f);
+            gpu.base.set(0x0050_464c, 0x17f);
+            let mut summary = PgraphExceptionSummary::default();
+            for force_all in [false, true] {
+                assert_eq!(
+                    clear_pgraph_exceptions_capturing(&mut gpu, force_all, &mut summary),
+                    Err(PgraphClearPhaseError::CaptureFailed(status))
+                );
+            }
+            assert_eq!(clear_pgraph_exceptions(&mut gpu, false), Err(status));
+            assert!(gpu.writes.is_empty(), "{:x?}", gpu.writes);
+
+            assert_eq!(
+                clear_pgraph_exceptions_into(&mut gpu, true, &mut summary),
+                Err(status)
+            );
+            assert_eq!(summary.fatal_xid_code(), None);
+            assert_eq!(gpu.base.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
+            assert_eq!(gpu.base.get(0x0040_8944), PGRAPH_HWW_RESET_BIT30);
+            let sm = BCAST_SM_ECC_STATUS_REGS.into_iter().chain([
+                0x0041_9f30,
+                0x0041_9fb0,
+                BCAST_TPC_BASE + GP10X_SM_HWW_WARP_ESR,
+                BCAST_TPC_BASE + GP10X_SM_HWW_GLOBAL_ESR,
+            ]);
+            for reg in sm {
+                assert!(!gpu.writes.contains(&reg), "{reg:x}");
+            }
+        }
     }
 
     /// A misaligned store on a GP107, with the values stock 580.196.07 logs for it: Xid 13 with
