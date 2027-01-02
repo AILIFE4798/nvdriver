@@ -14748,7 +14748,7 @@ unsafe fn rc_recover_fault_inner(
                             &|inst| {
                                 has_live_owner && table.same_group_instance(gpu_id, inst, inst_ptr)
                             },
-                            &|inst| table.has_live_instance(gpu_id, inst),
+                            &|inst| table.live_instance_tsg(gpu_id, inst),
                             Some(&mut follow_up_faults),
                         )
                     };
