@@ -237,8 +237,12 @@ pub enum ControlPlan {
 /// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`),
 /// so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
 /// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+/// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
+/// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
+/// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640)
+    matches!(class, 0xc639 | 0xc640 | super::gpu::CLASS_DEBUGGER)
+        || super::channel::is_gr_class(class)
 }
 
 /// Validated destination/source authorization and `resCanCopy` state produced by
@@ -905,21 +909,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if object == app || self.object(app, object).is_none() {
             return status::INVALID_OBJECT_PARENT;
         }
-        if !self.may_dup_from(caller, app, object) {
+        // RS_ACCESS_DEBUG on the object, not the right to duplicate it, which nobody has on a compute object
+        // (`is_non_copyable_class`).
+        let target = self
+            .resource_slot(app, object)
+            .and_then(|slot| self.resources[slot]);
+        if !self.may_share_from(caller, app, target.as_ref()) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
         status::OK
     }
 
     /// Returns `true` when `(client, handle)` resolves to a live resource whose class has
-    /// `resCanCopy == NV_FALSE` (`0xc639`/`0xc640`).
+    /// `resCanCopy == NV_FALSE`.
     pub(crate) fn is_non_copyable_resource(&self, client: u32, handle: u32) -> bool {
         self.resource_slot(client, handle)
             .and_then(|slot| self.resources[slot])
             .is_some_and(|r| is_non_copyable_class(r.class))
     }
     /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
-    /// this table holds it. Declines non-copyable host-side classes (`0xc639`/`0xc640`) so
+    /// this table holds it. Declines non-copyable host-side classes so
     /// GSP forwarding falls through to `ControlNode::dup_object` / `validate_dup`.
     pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
         let src = self

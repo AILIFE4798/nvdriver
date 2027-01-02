@@ -8334,6 +8334,24 @@ mod rc_fault_owner {
         assert_eq!(read(&mut world, &old), (0, 0, 0));
     }
 
+    /// Stock refuses a copy of a compute object and of a debugger session (`resCanCopy_IMPL`). A copy
+    /// of the object would leave a session made on it without the fault of its group.
+    #[test]
+    fn a_compute_object_and_its_session_cannot_be_duplicated() {
+        let mut world = World::new();
+        let a = context(&mut world, 0x5c00_0200);
+        let (who, client) = (world.who, world.client);
+        for source in [a.group + 3, a.debugger] {
+            let mut top = [0u8; 28];
+            let words = [client, DEVICE, 0x5c00_0280, client, source];
+            for (at, value) in words.into_iter().enumerate() {
+                put(&mut top, at * 4, value);
+            }
+            let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+            assert_eq!((rc, word(&reply, 24)), (0, status::INVALID_ARGUMENT.0));
+        }
+    }
+
     /// Only GP10x records a warp ESR, so other chips keep their status for the clear.
     #[test]
     fn other_chips_keep_their_clear_status() {
