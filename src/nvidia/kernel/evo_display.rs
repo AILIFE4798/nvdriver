@@ -1641,8 +1641,25 @@ pub(crate) unsafe fn retry_retained_pci_lease(gpu_id: u32) -> bool {
     }
 }
 
+/// Whether the EVO runtime drives the display of a GPU with `PMC_BOOT_0` architecture `arch`.
+/// GP100 (`0x130`) and GV100 (`0x140`) have none here: a slot for them would take their display
+/// allocations away from the local display allocator and then refuse them.
+///
+/// On Maxwell the EVO setup binds BAR1 to its own identity map, the only way for the CPU to reach a
+/// framebuffer there. Where the legacy runtime has bound BAR1 already (`userd_bar1`, the channels'
+/// USERD pool of a GM107), that would take the doorbells of every channel away, so such a GPU stays
+/// without EVO until both can share one BAR1 address space. Pascal leaves a bound BAR1 alone.
+const fn has_evo_runtime(arch: u32, userd_bar1: bool) -> bool {
+    match arch {
+        0x110..=0x12f => !userd_bar1,
+        0x132..=0x13f => true,
+        _ => false,
+    }
+}
+
 /// Initializes pre-GSP VBIOS DCB 4.x display topology, Maxwell BAR1 identity mapping, and EVO
-/// v02_05 Display Instance Memory when display hardware is not fused off.
+/// v02_05 Display Instance Memory when display hardware is not fused off. `userd_bar1`: the legacy
+/// runtime has bound BAR1 to its USERD pool.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock`, and `pci` is a live mapped PCI device token for `gpu_id`.
@@ -1654,13 +1671,14 @@ pub(crate) unsafe fn configure_pre_gsp_display(
     opt_display_fuse: u32,
     vram_bytes: u64,
     bar1_size: u64,
+    userd_bar1: bool,
 ) {
     unsafe {
         if pci.is_null() || (opt_display_fuse & 1) != 0 {
             return;
         }
         let arch = (boot0 >> 20) & 0x1ff;
-        if !(0x110..=0x14f).contains(&arch) {
+        if !has_evo_runtime(arch, userd_bar1) {
             return;
         }
         let family = family_from_boot0(boot0);
@@ -3398,6 +3416,40 @@ mod gop_takeover_tests {
             assert!(carve(0x1_ff00_0000).is_none());
             slot.rt.reset();
             slot.owner_gpu_id = None;
+        }
+    }
+
+    /// A GPU without an EVO runtime gets no slot, so its display allocations stay with the local
+    /// allocator, and the BAR1 binding of a GM107's USERD pool is not touched.
+    #[test]
+    fn only_a_gpu_with_an_evo_runtime_gets_a_slot() {
+        let _slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        const GPU: u32 = 0x604;
+        for (arch, userd_bar1, evo) in [
+            (0x117, false, true),  // GM107 whose USERD pool was refused
+            (0x117, true, false),  // GM107
+            (0x120, false, true),  // GM200
+            (0x126, false, true),  // GM206
+            (0x130, true, false),  // GP100
+            (0x130, false, false),
+            (0x132, false, true),  // GP102
+            (0x134, true, true),   // GP104
+            (0x137, true, true),   // GP107
+            (0x140, false, false), // GV100
+            (0x162, false, false), // TU102
+        ] {
+            assert_eq!(has_evo_runtime(arch, userd_bar1), evo, "{arch:#x} {userd_bar1}");
+            if !evo {
+                // SAFETY: `SLOTS` serializes the tests that use `EVO_SLOTS`. The token is never
+                // used: a refused GPU is left before the first access.
+                unsafe {
+                    let pci = ptr::dangling_mut::<u32>().cast::<c_void>();
+                    configure_pre_gsp_display(
+                        GPU, pci, arch << 20 | 0xa1, 0, 0x1_0000_0000, 0x1000_0000, userd_bar1,
+                    );
+                    assert!(slot_for_gpu_mut(GPU).is_none() && !has_gpu(GPU), "{arch:#x}");
+                }
+            }
         }
     }
 

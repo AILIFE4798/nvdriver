@@ -13898,6 +13898,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_opt_display,
             total_vram,
             legacy_bar1_size,
+            has_pascal_userd_bar1,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
