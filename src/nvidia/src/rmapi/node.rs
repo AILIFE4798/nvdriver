@@ -6126,9 +6126,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             internal_class,
             high_priority,
             entry,
-            mem,
+            mem: None,
             rusd_ref,
         });
+        // Stored on its own: in one piece the value is large enough for a `memcpy` call, which the
+        // kernel object must not make.
+        if let Some(exported) = &mut self.exports.slots[slot_idx] {
+            exported.mem = mem;
+        }
         status::OK
     }
 
