@@ -108,7 +108,7 @@ unsafe extern "C" {
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_gr_reset_seq(pci: *mut c_void) -> u32;
-    fn nv_rs_runtime_wait_gr_reset(pci: *mut c_void, seq: u32, timeout_ms: u32) -> i32;
+    fn nv_rs_runtime_wait_gr_reset(pci: *mut c_void, seq: u32) -> i32;
     fn nv_rs_runtime_gr_reset_outcome(
         pci: *mut c_void,
         seq: u32,
@@ -760,9 +760,11 @@ struct GrResetOutcome {
     keep_fenced: bool,
 }
 
-/// How long RC keeps waiting, holding the node lock, for a GP107 runtime GR reset that is still
-/// running after the request's own deadline (`nv_rs_runtime_request_gr_reset`, 2 x 5 s).
-const GR_RESET_OVERDUE_WAIT_MS: u32 = 30_000;
+/// `NV_PFIFO_ENGINE_STATUS_CTX_STATUS` (bits 15:13) is INVALID: the engine has no context, and none
+/// is being loaded, saved or switched.
+const fn engine_has_no_context(status: u32) -> bool {
+    (status >> 13) & 7 == 0
+}
 
 /// How often a failed scheduling restore of a successfully reset GR asks for another service pass
 /// before it waits for the next poll (a register that keeps failing means the device is gone).
@@ -9419,8 +9421,9 @@ impl LiveEngine {
     /// triggered unit is cleared, so a unit the RC ring has no room for, one that faults meanwhile,
     /// and every unit when the bitmap cannot be read stay pending for the RC poll. The triggered
     /// unit (fault id 0, GRAPHICS) is cleared only when its record names a channel of the TSG under
-    /// recovery (`is_recovering`), which the trigger's record does: a real GR fault of another
-    /// channel that lands there meanwhile is queued instead, and an unreadable record stays pending.
+    /// recovery (`is_recovering`), which the trigger's record does, or is shown to be an old one: a
+    /// real GR fault of another channel that lands there meanwhile is queued instead, and an
+    /// unreadable record stays pending.
     #[inline(never)]
     /// The four words (INST, VA_LO, VA_HI, INFO) of a Pascal MMU fault unit record at `record`;
     /// `None` when one of them reads as a PRI error.
@@ -9435,6 +9438,18 @@ impl LiveEngine {
         ])
     }
 
+    /// Whether the unit 0 (GRAPHICS) record the trigger left behind, which names a live channel
+    /// that isn't under recovery, is no new fault of that channel: RC was given this very record
+    /// just before the trigger (`already_queued`), or GR has no context. A context that faults
+    /// stays on its engine until RC takes it off, so a new fault always shows one there.
+    fn unit0_record_is_old(&self, already_queued: bool) -> bool {
+        let gr = self.read_pri_register(nv_rs_core::fifo::load::ENGINE_STATUS);
+        let old = already_queued || gr.is_some_and(engine_has_no_context);
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01d8, gr.unwrap_or(u32::MAX)) };
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01d9, u32::from(old)) };
+        old
+    }
+
     fn rc_trigger_engine_mmu_fault(
         &self,
         eng_reg: u64,
@@ -9444,12 +9459,15 @@ impl LiveEngine {
         const TRIGGER: u32 = 0x100;
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
         let pascal = self.arch_mode.is_pascal();
-        let uncaptured = if pascal { self.queue_pascal_mmu_faults() } else { 0 };
+        let (captured, uncaptured) =
+            if pascal { self.capture_pascal_mmu_faults() } else { (0, 0) };
         let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
         // The unit's fault record before the trigger. The record of a triggered fault names the
         // engine's bound context; with none bound (GR right after a reset) the hardware leaves
-        // the previous record, which can be an old fault of a long-gone channel (seen: a VFIO
-        // guest's 0xdead0000 test record, reported again as a host Xid 31 on channel 0).
+        // the previous record, all of it or all but INFO, which can be an old fault of a long-gone
+        // channel (seen: a VFIO guest's 0xdead0000 test record, reported again as a host Xid 31
+        // on channel 0). An unchanged record alone doesn't show that: another live channel can
+        // fault twice in the same way.
         let before = if pascal { self.pascal_fault_record(record) } else { None };
         self.wr32(eng_reg, TRIGGER);
         for _ in 0..10_000 {
@@ -9458,16 +9476,18 @@ impl LiveEngine {
                     && fault_id & triggered_unit != 0
                 {
                     if uncaptured & triggered_unit == 0 {
-                        let unchanged =
-                            before.is_some() && self.pascal_fault_record(record) == before;
-                        // The trigger's own fault: the record left unchanged, the recovering
-                        // context's, or one naming no live channel (an old record, also from an
-                        // earlier driver load, that the trigger only rewrote in part).
+                        // The trigger's own fault: the recovering context's record, one naming
+                        // no live channel (an old record, also from an earlier driver load), or an
+                        // old record of a live channel's instance block.
                         match self.read_pri_register(record) {
                             Some(inst)
-                                if unchanged
-                                    || is_recovering(u64::from(inst & 0x0fff_ffff) << 12)
-                                    || !is_live_instance(u64::from(inst & 0x0fff_ffff) << 12) =>
+                                if is_recovering(u64::from(inst & 0x0fff_ffff) << 12)
+                                    || !is_live_instance(u64::from(inst & 0x0fff_ffff) << 12)
+                                    || self.unit0_record_is_old(
+                                        captured & triggered_unit != 0
+                                            && before.is_some()
+                                            && self.pascal_fault_record(record) == before,
+                                    ) =>
                             {
                                 self.wr32(0x259c, triggered_unit);
                             }
@@ -9625,16 +9645,16 @@ impl LiveEngine {
                 || (self.rd32(0x2640) & 0x8000_0000) != 0)
         {
             let mut reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
-            // The GP107 runtime's reset borrows the PRAMIN window on the assumption that RC holds
-            // the node lock until it ends: a reset past the request's deadline is waited for here
-            // (bounded; every step of `GrReset` has its own timeout), so RM never uses the window
-            // while the runtime still does. Only a reset that outlasts this too stays fenced.
+            // The GP107 runtime's reset borrows the PRAMIN window while RC holds the node lock, so
+            // RC keeps the lock until the reset has handed the window back: a reset past the
+            // request's deadline is waited for without a bound, like a clock request
+            // (`nv_rs_runtime_request_clock`, same thread and locks). Every step of `GrReset` has
+            // its own timeout, and the runtime thread completes each request it claimed.
             if reset_rc == GrResetOutcome::ERR_EINPROGRESS && self.gp107_gr_reset_available() {
                 reset_rc = unsafe {
                     nv_rs_runtime_wait_gr_reset(
                         self.pci,
                         nv_rs_runtime_gr_reset_seq(self.pci),
-                        GR_RESET_OVERDUE_WAIT_MS,
                     )
                 };
             }
@@ -9771,11 +9791,17 @@ impl LiveEngine {
     /// poll, so the worker queues it again.
     #[inline(never)]
     fn queue_pascal_mmu_faults(&self) -> u32 {
+        self.capture_pascal_mmu_faults().1
+    }
+
+    /// [`Self::queue_pascal_mmu_faults`]: the units queued for RC, and those left pending.
+    #[inline(never)]
+    fn capture_pascal_mmu_faults(&self) -> (u32, u32) {
         let Some(units) = self.read_pri_register(0x259c) else {
-            return u32::MAX;
+            return (0, u32::MAX);
         };
         if units == 0 {
-            return 0;
+            return (0, 0);
         }
         let mut queued = 0u32;
         for unit in 0..32u32 {
@@ -9820,7 +9846,7 @@ impl LiveEngine {
         if queued != 0 {
             let _ = self.write_pascal_register(0x259c, queued);
         }
-        units & !queued
+        (queued, units & !queued)
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
@@ -16426,6 +16452,9 @@ mod tests {
         eng.clear_and_free();
     }
 
+    /// `NV_PFIFO_ENGINE_STATUS(0)`: CTX_STATUS VALID, as with a context that faulted on GR.
+    const GR_HOLDS_A_CONTEXT: u32 = 1 << 13;
+
     /// Engine on a mock GP10x with an MMU fault pending on unit 3: `0x2100` bit 28, `0x259c` bit 3 and
     /// the unit's record at `0x2830` (INST pointer 0x12345 in 4 KiB units, VA 0x0_dead0000, INFO 0x80).
     fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {
@@ -16441,6 +16470,7 @@ mod tests {
                 (0x283c, 0x80),
             ]
             .into_iter()
+            .chain([(0x2640, GR_HOLDS_A_CONTEXT)])
             .chain(overrides.iter().copied())
             {
                 p.plain_regs.insert(reg, val);
@@ -16553,7 +16583,13 @@ mod tests {
     /// recovering [`RECOVERING_INST`]; returns the `0x259c` writes. The unit-0 record is new
     /// (written after the trigger): before it, the record names another, older instance.
     fn trigger_engine_mmu_fault_writes(reads: &[u32], ring_full: bool, unit0_inst: u64) -> Vec<u32> {
-        trigger_engine_mmu_fault_writes_with(reads, ring_full, unit0_inst, Some(0x6_0000_000))
+        trigger_engine_mmu_fault_writes_with(
+            reads,
+            ring_full,
+            unit0_inst,
+            Some(0x6_0000_000),
+            GR_HOLDS_A_CONTEXT,
+        )
     }
 
     /// As [`trigger_engine_mmu_fault_writes`]; `previous` is the instance the unit-0 record named
@@ -16563,13 +16599,20 @@ mod tests {
         ring_full: bool,
         unit0_inst: u64,
         previous: Option<u64>,
+        gr_status: u32,
     ) -> Vec<u32> {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(ring_full));
         let unit0 = 0x1000_0000 | (unit0_inst >> 12) as u32;
         let eng = pascal_engine_with_mmu_fault(
             &mock,
-            &[(0x259c, 0), (0x2800, unit0), (0x2804, 0x4000), (0x280c, 0x10100)],
+            &[
+                (0x259c, 0),
+                (0x2640, gr_status),
+                (0x2800, unit0),
+                (0x2804, 0x4000),
+                (0x280c, 0x10100),
+            ],
         );
         MOCK_PRAMIN.with(|m| {
             let mut b = m.borrow_mut();
@@ -16625,18 +16668,51 @@ mod tests {
     }
 
     /// With no context bound (GR right after a reset) the trigger leaves the unit-0 record as it
-    /// was, here an old fault of a long-gone channel: that is the trigger's own fault, cleared and
-    /// not reported again as an Xid 31.
+    /// was, here an old fault at an instance block a live channel now has: that is the trigger's
+    /// own fault, cleared and not reported as an Xid 31 of that channel.
     #[test]
-    fn rc_isolate_step_clears_its_fault_when_the_record_is_left_unchanged() {
+    fn rc_isolate_step_clears_an_old_record_when_gr_has_no_context() {
         let stale = 0x7_7836_000;
-        assert_eq!(trigger_engine_mmu_fault_writes_with(&[0, 1, 1], false, stale, None), [1]);
-        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        // BUSY and FAULTED say nothing about a context.
+        for gr_status in [0, 0xc000_0000] {
+            let writes = trigger_engine_mmu_fault_writes_with(&[0, 1, 1], false, stale, None, gr_status);
+            assert_eq!(writes, [1]);
+            assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        }
+    }
+
+    /// A live, unrelated channel that faults again exactly as the old record says is not taken for
+    /// the trigger's fault: its context is still on GR (or GR's status can't be read), so the
+    /// fault goes to RC.
+    #[test]
+    fn rc_isolate_step_queues_an_identical_second_fault_of_a_live_channel() {
+        let other = 0x5_0000_000;
+        // VALID, CTXSW_LOAD, CTXSW_SAVE, CTXSW_SWITCH, and a PRI error.
+        for gr_status in [1 << 13, 5 << 13, 6 << 13, 7 << 13, 0xbadf_5040] {
+            trigger_engine_mmu_fault_writes_with(&[0, 1, 1], false, other, None, gr_status);
+            assert_eq!(
+                SCHEDULED_RC.with(|v| v.borrow().clone()),
+                vec![(other, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0x4000, 0x10100)],
+                "status {gr_status:x}"
+            );
+        }
+    }
+
+    /// A live channel's fault that was pending before the trigger is queued once: the unit that
+    /// shows up again with the same record is not reported a second time.
+    #[test]
+    fn rc_isolate_step_queues_a_pending_unit0_fault_once() {
+        let other = 0x5_0000_000;
+        let writes =
+            trigger_engine_mmu_fault_writes_with(&[1, 1, 1], false, other, None, GR_HOLDS_A_CONTEXT);
+        assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
+        assert_eq!(writes, [1, 1]);
     }
 
     /// A record the trigger rewrote only in part (INFO changed, a Tesla P40 after a stock run on
     /// the same boot) still names an old instance block. With no live channel on it, it is the
-    /// trigger's and cleared without a report; on a live channel's block it is reported.
+    /// trigger's and cleared without a report; on a live channel's block it is reported, as long
+    /// as GR has a context.
     #[test]
     fn rc_isolate_step_clears_a_partly_rewritten_record_of_no_live_channel() {
         for (live, reported) in [(false, false), (true, true)] {
@@ -16665,7 +16741,7 @@ mod tests {
     }
 
     /// The stale-record check reads VA_LO as data: an unchanged record whose fault address reads
-    /// 0xbad00000 is still recognised as unchanged and not reported again.
+    /// 0xbad00000 is still recognised as the one queued before the trigger and not reported again.
     #[test]
     fn rc_isolate_step_reads_a_bad_looking_fault_address_as_data() {
         let mock = MockPraminGuard::install();
@@ -16675,23 +16751,24 @@ mod tests {
             &[(0x259c, 0), (0x2800, unit0), (0x2804, 0xbad0_0000), (0x280c, 0x10100)],
         );
         MOCK_PRAMIN.with(|m| {
-            m.borrow_mut().as_mut().unwrap().read_seq.insert(0x259c, [0, 1, 1].into_iter().collect());
+            m.borrow_mut().as_mut().unwrap().read_seq.insert(0x259c, [1, 1, 1].into_iter().collect());
         });
         eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| true);
-        assert_eq!(mock_writes_to(0x259c), [1]);
-        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert_eq!(mock_writes_to(0x259c), [1, 1]);
+        assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
         let mut eng = eng;
         eng.clear_and_free();
     }
 
-    /// The same through RC itself: a recovery whose reset request returns `GR_RESET_BROKEN` or
-    /// `-EINPROGRESS` leaves the graphics runlist disabled, a second recovery that requests no
-    /// reset (or finds it still in flight) leaves it disabled too, and a recovery whose reset
-    /// completes re-enables it.
+    /// The same through RC itself: a recovery whose reset request returns `GR_RESET_BROKEN`, at
+    /// once or after an overdue reset was waited for, leaves the graphics runlist disabled, a
+    /// second recovery that requests no reset (or finds one in flight) leaves it disabled too, and
+    /// a recovery whose reset completes re-enables it.
     #[test]
     fn gr_reset_fence_holds_across_rc_recoveries() {
         unsafe extern "C" {
             fn nv_rs_test_set_gr_reset(rc: i32, in_flight: bool);
+            fn nv_rs_test_set_gr_reset_seq(seq: u32, done_seq: u32, done_rc: i32);
         }
         const FAULT_INST: u64 = 0x7_7900_0000;
         let faulting = |inst: u64| inst == FAULT_INST;
@@ -16713,8 +16790,13 @@ mod tests {
                 m.plain_regs.insert(0x40_0700, 1);
                 m.plain_regs.insert(0x40_9b00, fecs_faulting);
             });
-            unsafe { nv_rs_test_set_gr_reset(first, false) };
+            unsafe {
+                nv_rs_test_set_gr_reset(first, false);
+                // What the wait for an overdue reset returns.
+                nv_rs_test_set_gr_reset_seq(4, 3, GrResetOutcome::ERR_BROKEN);
+            }
             eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| true, None);
+            unsafe { nv_rs_test_set_gr_reset_seq(0, 0, 0) };
             // Second recovery: no reset requested (GR idle on another context), or still in flight.
             mock.with(|m| {
                 m.plain_regs.insert(0x40_0700, 0);
@@ -16893,16 +16975,17 @@ mod tests {
         eng.clear_and_free();
     }
 
-    /// On GP107, a reset still running past the request's deadline is waited for while RC holds the
-    /// node lock (the runtime borrows the PRAMIN window): one that then succeeds sets no fence,
-    /// one that outlasts the wait stays fenced.
+    /// On GP107, a reset still running past the request's deadline is waited for until the runtime
+    /// hands the PRAMIN window back, whatever its result: RC (which holds the node lock) and with
+    /// it RM access no PRAMIN register before that, and RC never reports it as in flight.
     #[test]
     fn rc_waits_for_an_overdue_gp107_reset() {
         unsafe extern "C" {
             fn nv_rs_test_set_gr_reset(rc: i32, in_flight: bool);
             fn nv_rs_test_set_gr_reset_seq(seq: u32, done_seq: u32, done_rc: i32);
+            fn nv_rs_test_take_gr_reset_waits() -> u32;
         }
-        for (done_seq, fenced) in [(4, 0), (3, 1)] {
+        for (done_rc, fenced) in [(0, 0), (GrResetOutcome::ERR_BROKEN, 1)] {
             let mock = MockPraminGuard::install();
             let mut eng = LiveEngine::new();
             arm_verified_gp107(&mut eng, mock.pci(), 76, 9, 6, 44);
@@ -16912,17 +16995,15 @@ mod tests {
                 m.plain_regs.insert(0x40_9b00, 0);
             });
             unsafe {
-                nv_rs_test_set_gr_reset(-115, false);
-                nv_rs_test_set_gr_reset_seq(4, done_seq, 0);
+                nv_rs_test_set_gr_reset(GrResetOutcome::ERR_EINPROGRESS, false);
+                nv_rs_test_set_gr_reset_seq(4, 3, done_rc);
+                nv_rs_test_take_gr_reset_waits();
             }
-            eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| true, None);
-            assert_eq!(eng.gr_sched_fence, fenced, "done {done_seq}");
-            // Only a reset that ended hands GR back to RC, which then preempts the runlist.
-            assert_eq!(
-                !mock_writes_to(RUNLIST_PREEMPT_REG).is_empty(),
-                fenced == 0,
-                "done {done_seq}"
-            );
+            let diag = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| true, None);
+            assert_eq!(unsafe { nv_rs_test_take_gr_reset_waits() }, 1);
+            assert!(!diag.3, "rc {done_rc}");
+            assert_eq!(eng.gr_sched_fence, fenced, "rc {done_rc}");
+            assert!(!mock_writes_to(RUNLIST_PREEMPT_REG).is_empty(), "rc {done_rc}");
             unsafe {
                 nv_rs_test_set_gr_reset(-95, false);
                 nv_rs_test_set_gr_reset_seq(0, 0, 0);

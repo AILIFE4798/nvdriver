@@ -1885,13 +1885,15 @@ bool nv_rs_runtime_gr_reset_outcome(struct nv_rs_pci *pci, u32 seq, int *rc, boo
     return done;
 }
 
-/* Waits, up to `timeout_ms`, for GR reset request `seq` to complete and returns its result;
- * -EINPROGRESS while it still runs, -EBUSY when a later request superseded it. For a requester
- * that got -EINPROGRESS and must keep the RM lock until the reset hands the PRAMIN window back. */
-int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci, u32 seq, unsigned int timeout_ms)
+/* Waits for GR reset request `seq` to complete and returns its result; -EBUSY when a later request
+ * superseded it. For a requester that got -EINPROGRESS: the worker borrows the PRAMIN window under
+ * the requester's RM lock, so the lock must not be dropped before the worker hands it back. Without
+ * a bound for that reason. It ends, because the worker claimed the request, always completes a
+ * claimed one, and each of its hardware steps has its own timeout (also with the device gone). */
+int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci, u32 seq)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
-    unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+    unsigned long warn = jiffies + msecs_to_jiffies(30000);
     if (!owner)
         return -ENODEV;
     for (;;) {
@@ -1901,8 +1903,10 @@ int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci, u32 seq, unsigned int tim
             return rc;
         if (superseded)
             return -EBUSY;
-        if (time_after(jiffies, deadline))
-            return -EINPROGRESS;
+        if (time_after(jiffies, warn)) {
+            pr_warn("nvidia-rs: GR reset %u still holds the PRAMIN window; RM waits for it\n", seq);
+            warn = jiffies + msecs_to_jiffies(30000);
+        }
         wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(100));
     }
 }
