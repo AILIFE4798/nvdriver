@@ -2240,12 +2240,13 @@ impl PmuBootstrap<'_> {
     }
 }
 
-/// `GrReset::run` failed after the GR PMC cycle: FECS/GPCCS are not running again and GR is
+/// `GrReset::run` failed after it halted or cycled GR: FECS/GPCCS are not running again and GR is
 /// unusable until unload, so RC keeps the graphics runlist's scheduling disabled
-/// (`ENOTRECOVERABLE`). Failures before the cycle return their own errno: GR was not touched.
+/// (`ENOTRECOVERABLE`). Failures before that return their own errno: GR was not touched.
 pub(crate) const GR_RESET_BROKEN: i32 = -131;
 
-/// Where `gr_reset_steps` failed: before the GR PMC cycle (GR untouched) or after it.
+/// Where `gr_reset_steps` failed: before GR was touched, or from the pipe halt on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrResetFailure {
     Before(i32),
     After(i32),
@@ -2457,7 +2458,8 @@ fn gr_reset_steps(
     resources: &Gp107RuntimeResources,
 ) -> Result<(), GrResetFailure> {
     let graphics_mask = engine_pmc_mask(aperture.guard, 0).map_err(GrResetFailure::Before)?;
-    halt_graphics(aperture.guard).map_err(GrResetFailure::Before)?;
+    let reply = halt_graphics(aperture.guard)?;
+    unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_01d5, reply) };
     gr_reset_cycle(aperture, bootstrap, graphics, resources, graphics_mask)
         .map_err(GrResetFailure::After)
 }
@@ -2467,7 +2469,13 @@ fn gr_reset_steps(
 /// halt is reset all the same; only then `MMU_ENGINE_STOP` is left out. Stock 580.178.04 writes that
 /// pair once per GR reset after a fault and at no other time (register trace of a Quadro P400, unit
 /// bit 0 = graphics); its name is not public.
-fn halt_graphics(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+///
+/// Returns FECS's reply, 0 after a timeout. From the halt method on, a failed access leaves a pipe that
+/// may be halted: that is a failure after GR was touched, so RC keeps work off GR.
+fn halt_graphics(
+    io: &mut impl nv_rs_core::gpu::registers::RegisterIo,
+) -> Result<u32, GrResetFailure> {
+    use GrResetFailure::{After, Before};
     const METHOD_DATA: u32 = FECS + 0x500;
     const METHOD_PUSH: u32 = FECS + 0x504;
     const MAILBOX1: u32 = FECS + 0x804;
@@ -2476,25 +2484,23 @@ fn halt_graphics(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     const MMU_ENGINE_STOP: u32 = 0x10_0cac;
     const MMU_ENGINE_STOP_TRIGGER: u32 = 0x10_0cb0;
     const HALT_TIMEOUT_NS: u64 = 250_000_000;
-    let pci = guard.pci_token();
-    guard.write(MAILBOX1, 0)?;
-    guard.write(METHOD_DATA, u32::MAX)?;
-    guard.write(METHOD_PUSH, HALT_PIPELINE)?;
+    io.write32(MAILBOX1, 0).map_err(|_| Before(-5))?;
+    io.write32(METHOD_DATA, u32::MAX).map_err(|_| Before(-5))?;
+    io.write32(METHOD_PUSH, HALT_PIPELINE).map_err(|_| After(-5))?;
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     let reply = loop {
-        let reply = guard.read(MAILBOX1)?;
+        let reply = io.read32(MAILBOX1).map_err(|_| After(-5))?;
         if reply != 0 || clock.monotonic_ns().wrapping_sub(start) >= HALT_TIMEOUT_NS {
             break reply;
         }
         unsafe { nv_rs_os_schedule_tick() };
     };
-    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d5, reply) };
     if reply == PASS {
-        guard.write(MMU_ENGINE_STOP, 1)?;
-        guard.write(MMU_ENGINE_STOP_TRIGGER, 1 << 31)?;
+        io.write32(MMU_ENGINE_STOP, 1).map_err(|_| After(-5))?;
+        io.write32(MMU_ENGINE_STOP_TRIGGER, 1 << 31).map_err(|_| After(-5))?;
     }
-    Ok(())
+    Ok(reply)
 }
 
 /// `gr_reset_steps` from the GR PMC cycle on: every failure here leaves GR cycled.
@@ -2758,6 +2764,56 @@ fn acr_framebuffer_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipe halt that fails once the halt method may have reached FECS counts as a touched GR
+    /// (`GR_RESET_BROKEN`, graphics stays fenced); only a failure before it leaves GR as it was.
+    #[test]
+    fn a_failed_halt_counts_as_a_touched_gr() {
+        struct Fecs {
+            accesses: usize,
+            fail_at: usize,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl Fecs {
+            fn access(&mut self) -> Result<(), nv_rs_abi::NvStatus> {
+                self.accesses += 1;
+                if self.accesses == self.fail_at { Err(nv_rs_abi::NvStatus(0xffff)) } else { Ok(()) }
+            }
+        }
+        impl nv_rs_core::gpu::registers::RegisterIo for Fecs {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                assert_eq!(offset, FECS + 0x804);
+                self.access().map(|()| 1)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                self.writes.push((offset, value));
+                self.access()
+            }
+        }
+        let halt = |fail_at| {
+            let mut fecs = Fecs { accesses: 0, fail_at, writes: std::vec::Vec::new() };
+            (halt_graphics(&mut fecs), fecs.writes)
+        };
+        for fail_at in [1, 2] {
+            assert_eq!(halt(fail_at).0, Err(GrResetFailure::Before(-5)), "access {fail_at}");
+        }
+        // The method push itself, the reply, and the two writes after it.
+        for fail_at in 3..=6 {
+            assert_eq!(halt(fail_at).0, Err(GrResetFailure::After(-5)), "access {fail_at}");
+        }
+        let (reply, writes) = halt(0);
+        assert_eq!(reply, Ok(1));
+        assert_eq!(
+            writes,
+            [
+                (FECS + 0x804, 0),
+                (FECS + 0x500, u32::MAX),
+                (FECS + 0x504, 4),
+                (0x10_0cac, 1),
+                (0x10_0cb0, 1 << 31),
+            ]
+        );
+    }
 
     #[test]
     fn gr_fifo_readback_is_classified_not_trusted() {
