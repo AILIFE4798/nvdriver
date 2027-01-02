@@ -2903,13 +2903,6 @@ pub struct GpuProps {
     pub rc_clean_err_hist: [u8; 2],
     /// `perf+0x337`: stateful perf flag (`0x2080a030` `_nv058385rm` / `0x2080a031` `_nv058522rm`).
     pub perf_flag_337: bool,
-    /// Latest Xid 31 MMU fault status (`_nv041130rm` -> `0x83de030c` `mmuFaultInfo`).
-    pub last_mmu_fault_valid: bool,
-    pub last_mmu_fault_info: u32,
-    /// Instance block of the context that took that fault.
-    pub last_mmu_fault_inst: u64,
-    /// `HWW_WARP_ESR` of the latest fault if it was a GP10x SM exception (Xid 13), else `0`.
-    pub last_sm_warp_esr: u32,
     /// Per-GPU HWPM & SM debugger (`0x83de`/`0x83df`/`0xb0cc`) state.
     pub hwpm: crate::gpu::hwpm::HwpmState,
     /// Compact live InfoROM cache populated from SPI/PROM (`inforom_spi`).
@@ -2929,30 +2922,6 @@ pub struct GpuProps {
     /// Per-GPU RC watchdog (`rc_watchdog`) and eDP panel power sequencer (`edp_power`).
     pub rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog,
     pub edp_power: crate::gpu::edp_power::EdpPowerSequencer,
-}
-
-impl GpuProps {
-    /// Records an RC fault for `0x83de030c` (`mmuFaultInfo`): an MMU fault (Xid 31) becomes the
-    /// reported fault together with its context's instance block; a fault of another kind in
-    /// another context makes the recorded MMU fault stale, so later contexts don't inherit it.
-    /// A new context that reuses the instance block address of the last MMU-faulted one would
-    /// still see that fault.
-    pub fn note_rc_fault(&mut self, xid: u32, inst_ptr: u64, warp_esr: u32) {
-        self.last_sm_warp_esr = if xid == crate::gpu::rc_recovery::xid::GR_EXCEPTION {
-            warp_esr
-        } else {
-            0
-        };
-        if xid == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
-            self.last_mmu_fault_valid = true;
-            self.last_mmu_fault_inst = inst_ptr;
-            // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-            // | replayable(bit 7) | fault_type=PDE(0).
-            self.last_mmu_fault_info = 0x8012_0080;
-        } else if self.last_mmu_fault_inst != inst_ptr {
-            self.last_mmu_fault_valid = false;
-        }
-    }
 }
 
 impl GpuProps {
@@ -2979,10 +2948,6 @@ impl GpuProps {
             unlock_nvenc_sessions: true,
             rc_clean_err_hist: [0; 2],
             perf_flag_337: false,
-            last_mmu_fault_valid: false,
-            last_mmu_fault_info: 0,
-            last_mmu_fault_inst: 0,
-            last_sm_warp_esr: 0,
             hwpm: crate::gpu::hwpm::HwpmState::new(),
             inforom_valid: false,
             inforom_obd_valid: false,
@@ -5649,6 +5614,8 @@ pub struct Entry {
     /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object.
     pub dma_offset: u64,
     pub dma_limit: u64,
+    /// `0x83de` (`GT200_DEBUGGER`): `channel::Object::serial` of the debugged compute object, 0 when none.
+    pub debug_target: u64,
     /// Device default VA space root page directory (for split-VAS GSP-RM `hVASpace == 0`).
     pub default_pdb: Option<PageDir>,
     /// Unique VA-space identity for this Device's default VA space.
@@ -7949,6 +7916,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: None,
             default_space_id: 0,
             ctxdma_flags: 0,
@@ -9552,6 +9520,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             default_va_geometry,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb,
             default_space_id,
             ctxdma_flags: 0,
@@ -9594,6 +9563,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: None,
             default_space_id: 0,
             ctxdma_flags: 0,
@@ -11413,6 +11383,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: None,
             default_space_id: 0,
             ctxdma_flags: 0,
@@ -11621,6 +11592,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: None,
             default_space_id: 0,
             ctxdma_flags: 0,
@@ -11832,8 +11804,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 st
             }
+            // `ksmdbgssnConstruct_IMPL`: `hAppClient` (+4, 0 = the caller's client), `hClass3dObject` (+8).
+            CLASS_DEBUGGER => {
+                let app = match crate::le::u32(params, 4) {
+                    0 => object.client,
+                    app => app,
+                };
+                let target = self.classes.channels.object(app, crate::le::u32(params, 8));
+                let st = self.child(object, Kind::BinaryApi);
+                if st == status::OK
+                    && let Some(entry) = self.classes.find_mut(object.client, object.handle)
+                {
+                    entry.debug_target = target.map_or(0, |target| target.serial);
+                }
+                st
+            }
             CLASS_BINARY_API
-            | CLASS_DEBUGGER
             | CLASS_DEBUGGER_V2
             | CLASS_GF100_PROFILER
             | CLASS_MAXWELL_PROFILER
@@ -13448,18 +13434,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::OK;
                 }
                 clear(&mut params[8..0x12c8]);
+                // Only what stopped the debugged object's own group (stock keeps the MMU fault in
+                // its graphics context, `_nv041130rm`), and nothing once that object is freed.
+                let group = self.classes.channels.group_of_object(entry.debug_target);
+                let fault = group.and_then(|group| group.mmu_fault);
+                let info = fault.unwrap_or(0);
                 // smErrorStateArray[0].hwwWarpEsr
-                put(params, 0xc, gpu.props.last_sm_warp_esr);
-                if gpu.props.last_mmu_fault_valid {
-                    let info = gpu.props.last_mmu_fault_info;
-                    put(params, 0x12c8, info);
-                    put(params, 0x12cc, 1);
-                    put(params, 0x12d0, info);
-                } else {
-                    put(params, 0x12c8, 0);
-                    put(params, 0x12cc, 0);
-                    put(params, 0x12d0, 0);
-                }
+                put(params, 0xc, group.map_or(0, |group| group.warp_esr));
+                put(params, 0x12c8, info);
+                put(params, 0x12cc, u32::from(fault.is_some()));
+                put(params, 0x12d0, info);
                 status::OK
             }
             // NV83DE_CTRL_CMD_DEBUG_CLEAR_ALL_SM_ERROR_STATES. CUDA sends it after reading the SM
@@ -13470,7 +13454,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     && (1..=100).contains(&get(params, 4))
                     && crate::gpu::chip_arch::BootId::decode(gpu.boot0, 0).is_gp10x() =>
             {
-                gpu.props.last_sm_warp_esr = 0;
+                self.classes.channels.clear_rc_fault(entry.debug_target);
                 status::OK
             }
             CMD_GPU_ECC_STATUS => {
@@ -15074,6 +15058,7 @@ mod waiter_tests {
             default_va_geometry: true,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: pdb,
             default_space_id: sid,
             ctxdma_flags: 0,
@@ -15096,6 +15081,7 @@ mod waiter_tests {
             default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: None,
             default_space_id: 0,
             ctxdma_flags: 0,
@@ -15384,6 +15370,7 @@ mod waiter_tests {
             default_va_geometry: true,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: pdb,
             default_space_id: sid,
             ctxdma_flags: 0,
@@ -15585,6 +15572,7 @@ mod lowest_indexed_slot_tests {
             default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: None,
             default_space_id: 0,
             ctxdma_flags: 0,
@@ -15777,6 +15765,7 @@ mod lowest_indexed_slot_tests {
             default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb: Some(pdb_a),
             default_space_id: 77,
             ctxdma_flags: 0,

@@ -2198,6 +2198,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             default_va_geometry: false,
             dma_offset: 0,
             dma_limit: 0,
+            debug_target: 0,
             default_pdb,
             default_space_id,
             ctxdma_flags: 0,
@@ -5810,7 +5811,7 @@ unsafe fn rc_recover_fault_inner(
                     let gp10x =
                         nv_rs_core::gpu::chip_arch::BootId::decode(gpu.boot0, 0).is_gp10x();
                     let warp_esr = if gp10x { warp_esr } else { 0 };
-                    gpu.props.note_rc_fault(xid_code, inst_ptr, warp_esr);
+                    node.classes.channels.note_rc_fault(gpu_id, inst_ptr, xid_code, warp_esr);
                 }
                 let mut os = KernelOs;
                 // Signal adaptive HBM2 stability backoff only on genuine FB/DRAM ECC Xids

@@ -8197,3 +8197,149 @@ fn gp102_device_parent_copy_channel_preempts_its_implicit_tsg_before_removal() {
         }
     }
 }
+
+/// The fault a debugger session reads (`0x83de030c`: `hwwWarpEsr`, and `mmuFaultInfo` with its
+/// valid word) and clears (`0x83de0310`) is that of its own compute object's group.
+mod rc_fault_owner {
+    use super::*;
+    use crate::rmapi::gpu::{CLASS_DEBUGGER, CMD_DEBUG_READ_ALL_SM_ERROR_STATES};
+
+    const CLEAR: u32 = 0x83de_0310;
+    const MMU: u32 = crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+    const SM: u32 = crate::gpu::rc_recovery::xid::GR_EXCEPTION;
+    const MMU_INFO: u32 = 0x8012_0080;
+    const WARP: u32 = 0x0b00_000f;
+
+    /// A group of its own with one channel, a compute object and a debugger session on that
+    /// object, as one CUDA context makes them. Every handle is derived from `base`.
+    struct Context {
+        group: u32,
+        debugger: u32,
+        instance: u64,
+    }
+
+    fn context(world: &mut World, base: u32) -> Context {
+        context_with_session(world, base, base + 4)
+    }
+
+    fn context_with_session(world: &mut World, base: u32, debugger: u32) -> Context {
+        let [group, share, ch, compute] = [0, 1, 2, 3].map(|i| base + i);
+        world.compute_group(group, share);
+        let params = ChannelParams::workload(0, 0, share);
+        assert_eq!(world.channel(group, ch, &params).0, 0);
+        let object = world.alloc(ch, compute, channel::CLASS_COMPUTE, &[0; 16]);
+        assert_eq!(object.0, 0);
+        let mut session = [0u8; 12];
+        put(&mut session, 8, compute);
+        assert_eq!(world.alloc(DEVICE, debugger, CLASS_DEBUGGER, &session).0, 0);
+        let channel = world.node.classes.channels.channel(world.client, ch);
+        Context {
+            group,
+            debugger,
+            instance: channel.unwrap().instance.address,
+        }
+    }
+
+    fn sms(len: usize) -> Vec<u8> {
+        let mut params = std::vec![0u8; len];
+        put(&mut params, 4, 4);
+        params
+    }
+
+    /// `(hwwWarpEsr, mmuFaultInfo, its valid word)`.
+    fn read(world: &mut World, context: &Context) -> (u32, u32, u32) {
+        let cmd = CMD_DEBUG_READ_ALL_SM_ERROR_STATES;
+        let (status, reply) = world.control(context.debugger, cmd, &sms(0x12d8));
+        assert_eq!(status, 0);
+        (
+            word(&reply, 0xc),
+            word(&reply, 0x12c8),
+            word(&reply, 0x12cc),
+        )
+    }
+
+    /// Only a GP10x accepts the clear; the objects of this world are a GV100's.
+    fn clear(world: &mut World, context: &Context) -> u32 {
+        let gv100 = world.node.gpus.facts_mut(GPU).unwrap().boot0;
+        world.node.gpus.facts_mut(GPU).unwrap().boot0 = 0x1370_00a1;
+        let (status, _) = world.control(context.debugger, CLEAR, &sms(8));
+        world.node.gpus.facts_mut(GPU).unwrap().boot0 = gv100;
+        status
+    }
+
+    fn fault(world: &mut World, instance: u64, xid: u32, warp_esr: u32) {
+        let channels = &mut world.node.classes.channels;
+        channels.note_rc_fault(GPU, instance, xid, warp_esr);
+    }
+
+    /// Two contexts fault one after the other before either reads: each gets its own fault, and
+    /// one's clear leaves the other's.
+    #[test]
+    fn interleaved_contexts_read_their_own_fault() {
+        let mut world = World::new();
+        let a = context(&mut world, 0x5c00_0200);
+        let b = context(&mut world, 0x5c00_0300);
+        assert_ne!(a.instance, b.instance);
+        fault(&mut world, a.instance, SM, WARP);
+        fault(&mut world, b.instance, SM, 0x0100_0010);
+        assert_eq!(read(&mut world, &a), (WARP, 0, 0));
+        assert_eq!(read(&mut world, &b), (0x0100_0010, 0, 0));
+
+        // B's clear leaves A's warp ESR for A to read.
+        assert_eq!(clear(&mut world, &b), 0);
+        assert_eq!(read(&mut world, &b), (0, 0, 0));
+        assert_eq!(read(&mut world, &a), (WARP, 0, 0));
+
+        // An MMU fault of B replaces B's record only.
+        fault(&mut world, b.instance, MMU, WARP);
+        assert_eq!(read(&mut world, &b), (0, MMU_INFO, 1));
+        assert_eq!(read(&mut world, &a), (WARP, 0, 0));
+        assert_eq!(clear(&mut world, &a), 0);
+        assert_eq!(read(&mut world, &a), (0, 0, 0));
+        assert_eq!(read(&mut world, &b), (0, MMU_INFO, 1));
+    }
+
+    /// A later SM exception of the same context keeps its MMU fault, which may be the cause.
+    #[test]
+    fn a_context_keeps_its_mmu_fault_over_a_later_exception() {
+        let mut world = World::new();
+        let a = context(&mut world, 0x5c00_0200);
+        fault(&mut world, a.instance, MMU, 0);
+        fault(&mut world, a.instance, SM, WARP);
+        assert_eq!(read(&mut world, &a), (WARP, MMU_INFO, 1));
+    }
+
+    /// A context made after the faulted one is gone, at the same instance block address and with
+    /// the same handles, starts without its fault; so does a session left from the old context.
+    #[test]
+    fn a_reused_instance_address_has_no_old_fault() {
+        let mut world = World::new();
+        let old = context(&mut world, 0x5c00_0200);
+        fault(&mut world, old.instance, MMU, 0);
+        assert_eq!(read(&mut world, &old), (0, MMU_INFO, 1));
+        assert_eq!(world.free(old.group), 0);
+        // The session outlives its object: nothing to report any more.
+        assert_eq!(read(&mut world, &old), (0, 0, 0));
+        // A late report for the retired context is not recorded anywhere.
+        fault(&mut world, old.instance, SM, WARP);
+
+        // The old session's handle stays in use, the others are given out again.
+        let new = context_with_session(&mut world, 0x5c00_0200, 0x5c00_0210);
+        let (client, ch) = (world.client, 0x5c00_0202);
+        let channels = &mut world.node.classes.channels;
+        channels.set_instance_address(client, ch, old.instance);
+        assert_eq!(read(&mut world, &new), (0, 0, 0));
+        fault(&mut world, old.instance, SM, WARP);
+        assert_eq!(read(&mut world, &new), (WARP, 0, 0));
+        assert_eq!(read(&mut world, &old), (0, 0, 0));
+    }
+
+    /// Only GP10x records a warp ESR, so other chips keep their status for the clear.
+    #[test]
+    fn other_chips_keep_their_clear_status() {
+        let mut world = World::new();
+        let a = context(&mut world, 0x5c00_0200);
+        let status = world.control(a.debugger, CLEAR, &sms(8)).0;
+        assert_eq!(status, status::NOT_SUPPORTED.0);
+    }
+}

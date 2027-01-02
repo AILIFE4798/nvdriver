@@ -1914,6 +1914,12 @@ pub struct Group {
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
     /// 0x9067 children of the group; 0 outside legacy mode.
     pub legacy_shares: [u32; 2],
+    /// `mmuFaultInfo` of the MMU fault (Xid 31) that stopped this group, for `0x83de030c`. Stock
+    /// keeps it in the group's graphics context (`_nv041130rm`), so it goes with the group: a
+    /// later context that reuses the instance block address has none.
+    pub mmu_fault: Option<u32>,
+    /// `hwwWarpEsr` of the SM exception (Xid 13) that stopped this group, 0 when none did.
+    pub warp_esr: u32,
     /// The group state word's "in use" bit (`*(group+0x1b0)[sd]` bit 1): set by the enable
     /// path of a schedule. A channel that joins such a group is scheduled at once.
     pub in_use: bool,
@@ -2073,6 +2079,9 @@ impl Channel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object {
+    /// Never given out twice, unlike the handle: names this object for a debugger session, which
+    /// can outlive it.
+    pub serial: u64,
     pub client: u32,
     pub handle: u32,
     pub channel: u32,
@@ -2195,6 +2204,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// OBJSYS+0x180 `currentChannelUniqueId`: pre-incremented for every channel (`cid`)
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
+    /// The last [`Object::serial`] given out.
+    object_serial: u64,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
     roots: Slab<DynVec<(u64, bool), A>, 0, A>,
@@ -2330,6 +2341,7 @@ impl<A: RmAlloc> Table<A> {
             channels: Slab::new(),
             objects: Slab::new(),
             unique: 0,
+            object_serial: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
             roots: Slab::new(),
@@ -2513,6 +2525,60 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
+    /// The group of the engine object with this [`Object::serial`], `None` once that object is freed.
+    pub fn group_of_object(&self, serial: u64) -> Option<Group> {
+        let object = self
+            .objects
+            .iter()
+            .flatten()
+            .find(|object| object.serial == serial)?;
+        let channel = self.channels.iter().flatten().find(|channel| {
+            !channel.retire_pending
+                && channel.client == object.client
+                && channel.handle == object.channel
+        })?;
+        self.group(channel.client, channel.group)
+    }
+    /// Keeps an RC fault in the group of the live channel with this instance block, where a
+    /// debugger session on that group reads it: an MMU fault (Xid 31), or the warp ESR of an SM
+    /// exception (Xid 13). Other groups' records stay as they are.
+    pub fn note_rc_fault(&mut self, gpu: u32, instance_address: u64, xid: u32, warp_esr: u32) {
+        use crate::gpu::rc_recovery::xid::{FIFO_MMU_FAULT, GR_EXCEPTION};
+        let Some((client, group)) = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .map(|ch| (ch.client, ch.group))
+        else {
+            return;
+        };
+        let Some(group) = self.group_mut(client, group) else {
+            return;
+        };
+        group.warp_esr = if xid == GR_EXCEPTION { warp_esr } else { 0 };
+        if xid == FIFO_MMU_FAULT {
+            // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
+            // | replayable(bit 7) | fault_type=PDE(0).
+            group.mmu_fault = Some(0x8012_0080);
+        }
+    }
+    /// Moves a channel's instance block to `address`, as an allocator that gives a freed one out again.
+    #[cfg(test)]
+    pub fn set_instance_address(&mut self, client: u32, handle: u32, address: u64) {
+        self.channel_mut(client, handle).unwrap().instance.address = address;
+    }
+    /// Forgets the fault a debugger session on this [`Object::serial`] reads (`_nv056711rm`).
+    pub fn clear_rc_fault(&mut self, serial: u64) {
+        let Some((client, handle)) = self.group_of_object(serial).map(|g| (g.client, g.handle))
+        else {
+            return;
+        };
+        if let Some(group) = self.group_mut(client, handle) {
+            group.mmu_fault = None;
+            group.warp_esr = 0;
+        }
+    }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {
         self.channels.iter().flatten().filter(move |channel| {
@@ -2664,6 +2730,8 @@ impl<A: RmAlloc> Table<A> {
             context,
             graphics_context,
             legacy_shares: [0; 2],
+            mmu_fault: None,
+            warp_esr: 0,
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
@@ -3810,7 +3878,9 @@ impl<A: RmAlloc> Table<A> {
                 return result;
             }
         }
+        self.object_serial += 1;
         self.objects[slot_idx] = Some(Object {
+            serial: self.object_serial,
             client: request.client,
             handle: request.handle,
             channel: request.parent,
@@ -6940,6 +7010,8 @@ mod unit_tests {
                 context: 0,
                 graphics_context: 0,
                 legacy_shares: [0; 2],
+                mmu_fault: None,
+                warp_esr: 0,
                 in_use: false,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
@@ -7400,6 +7472,8 @@ mod unit_tests {
             context: 0,
             graphics_context: 0,
             legacy_shares: [0; 2],
+            mmu_fault: None,
+            warp_esr: 0,
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
@@ -7750,6 +7824,7 @@ mod unit_tests {
         member.on_runlist = true;
         let slot = table.objects.alloc_slot().unwrap();
         table.objects[slot] = Some(Object {
+            serial: 1,
             client,
             handle: 9,
             channel,
@@ -7861,6 +7936,7 @@ mod unit_tests {
         });
         let slot = table.objects.alloc_slot().unwrap();
         table.objects[slot] = Some(Object {
+            serial: 1,
             client,
             handle: 9,
             channel,
@@ -7955,6 +8031,7 @@ mod unit_tests {
         seed_group_and_channel(&mut table, client, group, channel);
         let slot = table.objects.alloc_slot().unwrap();
         table.objects[slot] = Some(Object {
+            serial: 1,
             client,
             handle: 0xc1c0_0001,
             channel,
@@ -8298,6 +8375,7 @@ mod unit_tests {
         });
         let obj_slot = table.objects.alloc_slot().unwrap();
         table.objects[obj_slot] = Some(Object {
+            serial: 1,
             client,
             handle: 0xc1c0_0001,
             channel: sibling_b,
@@ -8577,6 +8655,7 @@ mod unit_tests {
         seed_group_and_channel(&mut table, client, group, channel);
         let slot = table.objects.alloc_slot().unwrap();
         table.objects[slot] = Some(Object {
+            serial: 1,
             client,
             handle: 0xc1c0_0001,
             channel,
@@ -9048,6 +9127,8 @@ mod unit_tests {
                 context: 0,
                 graphics_context: 0,
                 legacy_shares: [0; 2],
+                mmu_fault: None,
+                warp_esr: 0,
                 in_use: true,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
@@ -9308,6 +9389,8 @@ mod unit_tests {
             context: 0,
             graphics_context: 0,
             legacy_shares: [0; 2],
+            mmu_fault: None,
+            warp_esr: 0,
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
@@ -9706,6 +9789,8 @@ mod unit_tests {
             context: 0,
             graphics_context: 0,
             legacy_shares: [0; 2],
+            mmu_fault: None,
+            warp_esr: 0,
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
@@ -9932,6 +10017,8 @@ mod unit_tests {
                 context: 0,
                 graphics_context: 0,
                 legacy_shares: [0; 2],
+                mmu_fault: None,
+                warp_esr: 0,
                 in_use: true,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
