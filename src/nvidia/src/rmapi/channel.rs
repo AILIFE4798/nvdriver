@@ -5357,9 +5357,15 @@ impl<A: RmAlloc> Table<A> {
     /// Returns `true` if a live (non-retiring) channel on `gpu` currently owns
     /// `instance_address` and resolves to an active TSG.
     pub fn has_live_instance(&self, gpu: u32, instance_address: u64) -> bool {
-        self.channels.iter().flatten().any(|ch| {
+        self.live_instance_tsg(gpu, instance_address).is_some()
+    }
+
+    /// Hardware id of the TSG that [`Self::has_live_instance`] found.
+    pub fn live_instance_tsg(&self, gpu: u32, instance_address: u64) -> Option<u32> {
+        self.channels.iter().flatten().find_map(|ch| {
             Self::is_live_rc_channel(ch, gpu, instance_address)
-                && self.group(ch.client, ch.group).is_some()
+                .then(|| self.group(ch.client, ch.group))?
+                .map(|group| group.id)
         })
     }
 

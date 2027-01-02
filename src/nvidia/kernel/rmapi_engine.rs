@@ -760,10 +760,18 @@ struct GrResetOutcome {
     keep_fenced: bool,
 }
 
-/// `NV_PFIFO_ENGINE_STATUS_CTX_STATUS` (bits 15:13) is INVALID: the engine has no context, and none
-/// is being loaded, saved or switched.
-const fn engine_has_no_context(status: u32) -> bool {
-    (status >> 13) & 7 == 0
+/// Whether this `NV_PFIFO_ENGINE_STATUS` word shows that group `tsg` is not on the engine: no context
+/// (`CTX_STATUS`, bits 15:13, INVALID), or only that of another group (`ID_TYPE:ID`, 12:0; while a
+/// context loads, `NEXT_ID`, 28:16). A bare channel id names no group and shows nothing.
+const fn engine_lacks_group(status: u32, tsg: u32) -> bool {
+    const IS_TSG: u32 = 1 << 12;
+    let context = match (status >> 13) & 7 {
+        0 => return true,
+        1 | 6 | 7 => status,
+        5 => status >> 16,
+        _ => return false,
+    };
+    context & IS_TSG != 0 && context & 0xfff != tsg
 }
 
 /// How often a failed scheduling restore of a successfully reset GR asks for another service pass
@@ -9439,12 +9447,13 @@ impl LiveEngine {
     }
 
     /// Whether the unit 0 (GRAPHICS) record the trigger left behind, which names a live channel
-    /// that isn't under recovery, is no new fault of that channel: RC was given this very record
-    /// just before the trigger (`already_queued`), or GR has no context. A context that faults
-    /// stays on its engine until RC takes it off, so a new fault always shows one there.
-    fn unit0_record_is_old(&self, already_queued: bool) -> bool {
+    /// (of group `tsg`) that isn't under recovery, is no new fault of that channel: RC was given this
+    /// very record just before the trigger (`already_queued`), or the group is not on GR. A context
+    /// that faults stays on its engine until RC takes it off. GR need not be empty for an old
+    /// record: a Quadro P400 kept one while it saved the context under recovery (`0xd000d000`).
+    fn unit0_record_is_old(&self, tsg: u32, already_queued: bool) -> bool {
         let gr = self.read_pri_register(nv_rs_core::fifo::load::ENGINE_STATUS);
-        let old = already_queued || gr.is_some_and(engine_has_no_context);
+        let old = already_queued || gr.is_some_and(|status| engine_lacks_group(status, tsg));
         unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01d8, gr.unwrap_or(u32::MAX)) };
         unsafe { nv_rs_bringup_note(self.pci, 0x4c47_01d9, u32::from(old)) };
         old
@@ -9454,7 +9463,7 @@ impl LiveEngine {
         &self,
         eng_reg: u64,
         is_recovering: &dyn Fn(u64) -> bool,
-        is_live_instance: &dyn Fn(u64) -> bool,
+        live_instance_tsg: &dyn Fn(u64) -> Option<u32>,
     ) {
         const TRIGGER: u32 = 0x100;
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
@@ -9482,12 +9491,15 @@ impl LiveEngine {
                         match self.read_pri_register(record) {
                             Some(inst)
                                 if is_recovering(u64::from(inst & 0x0fff_ffff) << 12)
-                                    || !is_live_instance(u64::from(inst & 0x0fff_ffff) << 12)
-                                    || self.unit0_record_is_old(
-                                        captured & triggered_unit != 0
-                                            && before.is_some()
-                                            && self.pascal_fault_record(record) == before,
-                                    ) =>
+                                    || live_instance_tsg(u64::from(inst & 0x0fff_ffff) << 12)
+                                        .is_none_or(|tsg| {
+                                            self.unit0_record_is_old(
+                                                tsg,
+                                                captured & triggered_unit != 0
+                                                    && before.is_some()
+                                                    && self.pascal_fault_record(record) == before,
+                                            )
+                                        }) =>
                             {
                                 self.wr32(0x259c, triggered_unit);
                             }
@@ -9536,7 +9548,7 @@ impl LiveEngine {
         allow_gr0_reset: bool,
         skip_inst_ptr: u64,
         is_faulting_context: &dyn Fn(u64) -> bool,
-        is_live_instance: &dyn Fn(u64) -> bool,
+        live_instance_tsg: &dyn Fn(u64) -> Option<u32>,
         mut follow_up: Option<&mut FatalFaultBatch>,
     ) -> (u32, u32, u32, bool) {
         if !self.active || self.pci.is_null() {
@@ -9607,7 +9619,7 @@ impl LiveEngine {
         self.rc_trigger_engine_mmu_fault(
             eng_reg,
             &|inst| inst == skip_inst_ptr || is_faulting_context(inst),
-            is_live_instance,
+            live_instance_tsg,
         );
         self.wr32(0x2140, saved_intr_en);
 
@@ -16452,9 +16464,6 @@ mod tests {
         eng.clear_and_free();
     }
 
-    /// `NV_PFIFO_ENGINE_STATUS(0)`: CTX_STATUS VALID, as with a context that faulted on GR.
-    const GR_HOLDS_A_CONTEXT: u32 = 1 << 13;
-
     /// Engine on a mock GP10x with an MMU fault pending on unit 3: `0x2100` bit 28, `0x259c` bit 3 and
     /// the unit's record at `0x2830` (INST pointer 0x12345 in 4 KiB units, VA 0x0_dead0000, INFO 0x80).
     fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {
@@ -16470,7 +16479,7 @@ mod tests {
                 (0x283c, 0x80),
             ]
             .into_iter()
-            .chain([(0x2640, GR_HOLDS_A_CONTEXT)])
+            .chain([(0x2640, GR_HOLDS_OTHER)])
             .chain(overrides.iter().copied())
             {
                 p.plain_regs.insert(reg, val);
@@ -16578,6 +16587,11 @@ mod tests {
     /// The instance the RC isolate tests recover; the trigger's record (unit 0) names it.
     const RECOVERING_INST: u64 = 0x7_7918_000;
 
+    /// Group of the live channel that the RC isolate tests do not recover.
+    const OTHER_TSG: u32 = 1;
+    /// `NV_PFIFO_ENGINE_STATUS(0)`, VALID and with [`OTHER_TSG`], as after a fault of that group.
+    const GR_HOLDS_OTHER: u32 = 1 << 13 | 1 << 12 | OTHER_TSG;
+
     /// Runs the RC isolate step on a mock GP10x whose `0x259c` reads return `reads` in turn
     /// (then 0), with the unit-3 record and a unit-0 record naming `unit0_inst`, while
     /// recovering [`RECOVERING_INST`]; returns the `0x259c` writes. The unit-0 record is new
@@ -16588,7 +16602,7 @@ mod tests {
             ring_full,
             unit0_inst,
             Some(0x6_0000_000),
-            GR_HOLDS_A_CONTEXT,
+            GR_HOLDS_OTHER,
         )
     }
 
@@ -16623,7 +16637,7 @@ mod tests {
                 p.read_seq.insert(0x2800, [0x1000_0000 | (previous >> 12) as u32].into_iter().collect());
             }
         });
-        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| true);
+        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| Some(OTHER_TSG));
         RC_RING_FULL.with(|f| f.set(false));
         let writes = mock_writes_to(0x259c);
         let mut eng = eng;
@@ -16667,14 +16681,16 @@ mod tests {
         );
     }
 
-    /// With no context bound (GR right after a reset) the trigger leaves the unit-0 record as it
-    /// was, here an old fault at an instance block a live channel now has: that is the trigger's
-    /// own fault, cleared and not reported as an Xid 31 of that channel.
+    /// The trigger can leave the unit-0 record as it was, here an old fault at an instance block a
+    /// live channel now has. With no context on GR (right after a reset), or only that of another
+    /// group, that is the trigger's own fault, cleared and not reported as an Xid 31 of that channel.
     #[test]
-    fn rc_isolate_step_clears_an_old_record_when_gr_has_no_context() {
+    fn rc_isolate_step_clears_an_old_record_of_a_group_that_is_not_on_gr() {
         let stale = 0x7_7836_000;
-        // BUSY and FAULTED say nothing about a context.
-        for gr_status in [0, 0xc000_0000] {
+        // BUSY and FAULTED say nothing about a context. A Quadro P400 showed the last two: saving
+        // group 0, which was under recovery, and stale ids after the reset.
+        let loading_0 = 5 << 13 | 1 << 12 | OTHER_TSG | 1 << 28;
+        for gr_status in [0, 0xc000_0000, loading_0, 0xd000_d000, 0x5000_1000] {
             let writes = trigger_engine_mmu_fault_writes_with(&[0, 1, 1], false, stale, None, gr_status);
             assert_eq!(writes, [1]);
             assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
@@ -16687,8 +16703,11 @@ mod tests {
     #[test]
     fn rc_isolate_step_queues_an_identical_second_fault_of_a_live_channel() {
         let other = 0x5_0000_000;
-        // VALID, CTXSW_LOAD, CTXSW_SAVE, CTXSW_SWITCH, and a PRI error.
-        for gr_status in [1 << 13, 5 << 13, 6 << 13, 7 << 13, 0xbadf_5040] {
+        // VALID, CTXSW_LOAD, CTXSW_SAVE, CTXSW_SWITCH, a context named by its channel, a PRI error.
+        let group = 1 << 12 | OTHER_TSG;
+        let [save, switch] = [6, 7].map(|state| state << 13 | group);
+        let load = 5 << 13 | 1 << 12 | group << 16;
+        for gr_status in [GR_HOLDS_OTHER, load, save, switch, 1 << 13, 0xbadf_5040] {
             trigger_engine_mmu_fault_writes_with(&[0, 1, 1], false, other, None, gr_status);
             assert_eq!(
                 SCHEDULED_RC.with(|v| v.borrow().clone()),
@@ -16704,7 +16723,7 @@ mod tests {
     fn rc_isolate_step_queues_a_pending_unit0_fault_once() {
         let other = 0x5_0000_000;
         let writes =
-            trigger_engine_mmu_fault_writes_with(&[1, 1, 1], false, other, None, GR_HOLDS_A_CONTEXT);
+            trigger_engine_mmu_fault_writes_with(&[1, 1, 1], false, other, None, GR_HOLDS_OTHER);
         assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
         assert_eq!(writes, [1, 1]);
     }
@@ -16729,7 +16748,7 @@ mod tests {
                 // The snapshot before the trigger reads the old INFO once.
                 p.read_seq.insert(0x280c, [0x1_0100].into_iter().collect());
             });
-            eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| live);
+            eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| live.then_some(OTHER_TSG));
             assert_eq!(!SCHEDULED_RC.with(|v| v.borrow().is_empty()), reported, "live {live}");
             if !reported {
                 assert_eq!(mock_writes_to(0x259c), [1]);
@@ -16753,7 +16772,7 @@ mod tests {
         MOCK_PRAMIN.with(|m| {
             m.borrow_mut().as_mut().unwrap().read_seq.insert(0x259c, [1, 1, 1].into_iter().collect());
         });
-        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| true);
+        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST, &|_| Some(OTHER_TSG));
         assert_eq!(mock_writes_to(0x259c), [1, 1]);
         assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
         let mut eng = eng;
@@ -16795,7 +16814,7 @@ mod tests {
                 // What the wait for an overdue reset returns.
                 nv_rs_test_set_gr_reset_seq(4, 3, GrResetOutcome::ERR_BROKEN);
             }
-            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| true, None);
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| Some(OTHER_TSG), None);
             unsafe { nv_rs_test_set_gr_reset_seq(0, 0, 0) };
             // Second recovery: no reset requested (GR idle on another context), or still in flight.
             mock.with(|m| {
@@ -16803,7 +16822,7 @@ mod tests {
                 m.plain_regs.insert(0x40_9b00, 0x8000_1234);
             });
             unsafe { nv_rs_test_set_gr_reset(-95, second_in_flight) };
-            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| true, None);
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| Some(OTHER_TSG), None);
             assert!(
                 mock.with(|m| gr0_writes(m)).iter().all(|&bit| bit == 1),
                 "after {first}: {:?}",
@@ -16815,7 +16834,7 @@ mod tests {
                 m.plain_regs.insert(0x40_9b00, fecs_faulting);
             });
             unsafe { nv_rs_test_set_gr_reset(0, false) };
-            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| true, None);
+            eng.rc_clear_engine_faults(0, false, false, 0, &faulting, &|_| Some(OTHER_TSG), None);
             assert_eq!(mock.with(|m| gr0_writes(m)).last(), Some(&0), "after {first} and a reset");
             unsafe { nv_rs_test_set_gr_reset(-95, false) };
             eng.clear_and_free();
@@ -16999,7 +17018,7 @@ mod tests {
                 nv_rs_test_set_gr_reset_seq(4, 3, done_rc);
                 nv_rs_test_take_gr_reset_waits();
             }
-            let diag = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| true, None);
+            let diag = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| Some(OTHER_TSG), None);
             assert_eq!(unsafe { nv_rs_test_take_gr_reset_waits() }, 1);
             assert!(!diag.3, "rc {done_rc}");
             assert_eq!(eng.gr_sched_fence, fenced, "rc {done_rc}");
@@ -17034,7 +17053,7 @@ mod tests {
             nv_rs_test_set_gr_reset(0, false);
             nv_rs_test_set_gr_reset_seq(5, 5, 0);
         }
-        eng.rc_clear_engine_faults(0, false, false, 0, &|inst| inst == FAULT_INST, &|_| true, None);
+        eng.rc_clear_engine_faults(0, false, false, 0, &|inst| inst == FAULT_INST, &|_| Some(OTHER_TSG), None);
         assert_eq!(eng.gr_sched_fence, 0);
         let writes = mock.with(|m| m.reg_writes.clone());
         let fecs_clear = writes.iter().rposition(|&(off, _)| off == 0x40_9b00).unwrap();
@@ -17117,9 +17136,9 @@ mod tests {
             nv_rs_test_set_gr_reset(0, false);
             let _ = nv_rs_test_take_gr_reset_requests();
         }
-        eng.rc_clear_engine_faults(4, false, false, 0, &|_| false, &|_| true, None);
+        eng.rc_clear_engine_faults(4, false, false, 0, &|_| false, &|_| Some(OTHER_TSG), None);
         assert_eq!(unsafe { nv_rs_test_take_gr_reset_requests() }, 0);
-        eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| true, None);
+        eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, &|_| Some(OTHER_TSG), None);
         assert_eq!(unsafe { nv_rs_test_take_gr_reset_requests() }, 1);
         unsafe { nv_rs_test_set_gr_reset(-95, false) };
         eng.clear_and_free();
@@ -26709,7 +26728,7 @@ mod tests {
         let mut eng = active_pri_error_engine(&mock, &[0x10_0e60]);
 
         // cancel_mmu_faults = true: master's step 5 path, where the 0x100e60 clear lives now.
-        eng.rc_clear_engine_faults(3, true, false, 0, &|_| false, &|_| true, None);
+        eng.rc_clear_engine_faults(3, true, false, 0, &|_| false, &|_| Some(OTHER_TSG), None);
         mock.with(|m| {
             assert_eq!(
                 m.reg_writes.iter().filter(|&&(off, _)| off == 0x10_0e60).count(),
