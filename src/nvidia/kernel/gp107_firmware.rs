@@ -1083,6 +1083,13 @@ fn select_wpr(guard: &mut LockedGpuRegisters, selector: u32) -> Result<u32, i32>
     Ok(raw)
 }
 
+/// Whether the `(first, last)` bounds of a WPR region protect anything. An inactive one reads as
+/// zeros or with the last address below the first, and its bounds need not be the same before the
+/// ACR load and after the unload (a Quadro P620 on which the stock driver never ran).
+const fn wpr_is_active((lo, hi): (u64, u64)) -> bool {
+    hi >= lo && (hi != 0 || lo != 0)
+}
+
 fn wpr_bounds_with_restore(
     guard: &mut LockedGpuRegisters,
     saved_selector: &mut Option<u32>,
@@ -2707,6 +2714,20 @@ mod tests {
     const ENCODER_END: u64 = ENCODER_ADDRESS + ENCODER_BYTES as u64;
 
     #[test]
+    fn gp107_wpr_region_is_inactive_as_zeros_or_inverted() {
+        for (bounds, active) in [
+            ((0, 0), false),
+            ((0x7804_0000, 0), false),
+            ((0x1ff_ffe0_0000, 0x1000), false),
+            ((0x7804_0000, 0x7804_0000), true),
+            ((0x7804_0000, 0x7808_0000), true),
+            ((0, 0x2_0000), true),
+        ] {
+            assert_eq!(wpr_is_active(bounds), active, "{bounds:x?}");
+        }
+    }
+
+    #[test]
     fn gp107_snapshot_checks_only_suspicious_words_and_matching_bus_reads() {
         let reg = PRAMIN + 0x1234;
         let check = |reads: &[(u32, Result<u32, i32>)]| {
@@ -2824,7 +2845,6 @@ struct ActiveAcrCycle {
     unload_image: ImageBuffer,
     page_tables: ImageBuffer,
     original: ImageBuffer,
-    before: [(u64, u64); 2],
     sec2_mask: u32,
     sec2_pmc: u32,
     state: AcrState,
@@ -2915,10 +2935,7 @@ impl ActiveAcrCycle {
             acr_framebuffer_end(shadow, scratch, fb_bytes, encoder_bytes)?;
 
         let before = wpr_bounds_with_restore(aperture.guard, &mut aperture.original_wpr_selector)?;
-        if before
-            .iter()
-            .any(|&(lo, hi)| hi >= lo && (hi != 0 || lo != 0))
-        {
+        if before.iter().any(|&region| wpr_is_active(region)) {
             return Err(Gp107ClockRunError::Fatal(-16));
         }
         avoid_protected(aperture, shadow, end)?;
@@ -2975,7 +2992,6 @@ impl ActiveAcrCycle {
             unload_image,
             page_tables,
             original,
-            before,
             sec2_mask,
             sec2_pmc,
             state: AcrState::default(),
@@ -3151,7 +3167,6 @@ impl ActiveAcrCycle {
             &unload,
             &self.unload_image,
             &self.original,
-            self.before,
             self.sec2_mask,
             &mut self.state,
         )?;
@@ -3369,7 +3384,6 @@ fn restore_acr_transaction(
     unload: &AcrFirmware<'_>,
     unload_image: &ImageBuffer,
     original: &ImageBuffer,
-    before: [(u64, u64); 2],
     sec2_mask: u32,
     state: &mut AcrState,
 ) -> Result<(), i32> {
@@ -3399,7 +3413,8 @@ fn restore_acr_transaction(
     }
 
     let pci = aperture.guard.pci_token();
-    if wpr_bounds_with_restore(aperture.guard, &mut state.original_wpr_selector)? != before {
+    let after = wpr_bounds_with_restore(aperture.guard, &mut state.original_wpr_selector)?;
+    if after.iter().any(|&region| wpr_is_active(region)) {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_003f, 1) };
         return Err(-5);
     }
