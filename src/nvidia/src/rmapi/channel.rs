@@ -3075,6 +3075,18 @@ impl<A: RmAlloc> Table<A> {
             })
     }
 
+    /// Calls `each` with the runlist and the instance block address of every channel of the group.
+    pub fn for_each_group_instance(&self, client: u32, group: u32, mut each: impl FnMut(u32, u64)) {
+        for member in self.members(client, group) {
+            each(member.runlist, member.instance.address);
+        }
+    }
+
+    /// Whether a channel of another group is on `runlist`, so that a graphics reset may hit it.
+    pub fn runlist_is_shared(&self, gpu: u32, runlist: u32, client: u32, group: u32) -> bool {
+        self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group)))
+    }
+
     #[inline(always)]
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
         self.channel_ref(client, handle).copied()

@@ -4748,6 +4748,13 @@ pub(crate) unsafe fn stop_retained_channel_context(
 /// Stops channel `(client, handle)` on its live engine and evicts its context: the first failed
 /// disable in its group, else the status of `LiveEngine::evict_ctx_checked`, or `None` when RM
 /// knows no such channel or its GPU has no active engine.
+///
+/// On the signed GP107 runtime a preempt that runs out recovers the engine here, while the whole
+/// group is off, and is then tried again. UVM stops every channel of a dying process before RM frees
+/// the first one, and `TSG_PREEMPT` is one register: with the recovery left to the free, each group
+/// of the process waited its own 4 s behind the stuck one (20 to 36 s for a killed CUDA process),
+/// and the memory was unmapped under the running kernel. Graphics is reset under the same rule as
+/// in the free: only when it is stuck on a context of this group, or nobody else uses it.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn stop_live_channel(
     channels: &mut nv_rs_core::rmapi::channel::Table<kernel_alloc::KernelAlloc>,
@@ -4763,8 +4770,30 @@ pub(crate) fn stop_live_channel(
     // channel's WFI pointer, only an explicit rebind may enable it again.
     // Preserve the group error for UVM independently of that decision.
     let mut evicted = false;
+    let mut instances = crate::kernel_vec::AutoKernelVec::<u64>::new();
+    let mut runlist = None;
+    if eng.has_gp107_graphics() {
+        channels.for_each_group_instance(client, group, |rl, instance| {
+            runlist = Some(rl);
+            // One that is missing here only makes the recovery refuse a shared reset.
+            let _ = instances.0.push(instance);
+        });
+    }
+    let shared = runlist.is_some_and(|rl| channels.runlist_is_shared(info.gpu, rl, client, group));
     let (stopped, _) = channels.with_group_disabled(eng, client, group, |eng| {
-        let result = eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance);
+        use nv_rs_core::rmapi::channel::Engine;
+        let mut result = eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance);
+        if result == NvStatus(0x65)
+            && let Some(runlist) = runlist
+            && eng.rc_recover_preempt_timeout_for_context(
+                info.gpu,
+                runlist,
+                runlist != 0 || !shared,
+                &|instance| instances.0.as_slice().contains(&instance),
+            )
+        {
+            result = eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance);
+        }
         evicted = result == nv_rs_core::rmapi::status::OK;
         result
     });

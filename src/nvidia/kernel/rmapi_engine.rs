@@ -25212,6 +25212,54 @@ mod tests {
         pool.clear_and_free();
     }
 
+    /// UVM's stop of a channel whose group does not leave graphics resets it at once, and then the
+    /// stop is complete. Stuck on the context of another group it stays as it is.
+    #[test]
+    fn gp107_uvm_stop_resets_graphics_that_is_stuck_on_its_group() {
+        let _host_time = HostTimeStopped::new();
+        for own in [true, false] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut table = RmTable::new_in();
+            activate_gv100(&mut pool, &mock, &table);
+            open_tsg(&mut table, &mut pool, 0x100, 2);
+            open_tsg(&mut table, &mut pool, 0x200, 1);
+            pool.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+            pool.engines[0].gp107_graphics =
+                Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+            // The sibling of the stopped channel runs the kernel, or the other group does.
+            let busy = table.channel(1, if own { 0x102 } else { 0x201 }).unwrap().instance.address;
+            // The preempt ends shortly after its first 4 s: here time takes the place of the reset.
+            let end = crate::clock::LinuxClock.monotonic_ns() + 4_010_000_000;
+            mock.with(|m| {
+                m.busy_until.insert(TSG_PREEMPT_REG, (end, TSG_PREEMPT_PENDING));
+                m.busy_until.insert(RUNLIST_PREEMPT_REG, (end, 1));
+                m.plain_regs.extend([
+                    (0x40_9b00, 0x8000_0000 | (busy >> 12) as u32),
+                    (0x40_0700, 0x0124_2081),
+                    (0x40_0100, 0),
+                    (0x2640, 0),
+                    (0x2284, 0),
+                    (u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000),
+                    (MMU_INVALIDATE_REG, 0),
+                    (RUNLIST_PREEMPT_REG, 0),
+                ]);
+            });
+            // SAFETY: host-test-only GR reset hooks, serialized by `MockPraminGuard`.
+            unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+            let stopped = crate::rmapi_node::stop_live_channel(&mut table, &mut pool, 1, 0x101);
+            // SAFETY: as above.
+            let resets = unsafe { nv_rs_test_gr_reset_calls() };
+            // SAFETY: as above.
+            unsafe { nv_rs_test_gr_reset_arm(false, 0) };
+            let expected = if own { (status::OK, 1) } else { (status::TIMEOUT, 0) };
+            assert_eq!((stopped.unwrap(), resets), expected, "own {own}");
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 0, "own {own}");
+            pool.engines[0].gp107_graphics = None;
+            pool.clear_and_free();
+        }
+    }
+
     #[test]
     fn gp107_sibling_disable_failure_keeps_evicted_channel_off_until_rebind() {
         let mock = MockPraminGuard::install();
