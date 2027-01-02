@@ -41,6 +41,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_gp102_events() -> u32;
+    fn nv_rs_gp102_events_lock() -> usize;
+    fn nv_rs_gp102_events_unlock(flags: usize);
 }
 
 const ENODEV: i32 = -19;
@@ -76,6 +78,26 @@ impl Bar0 for Io {
     }
     fn failed(&self) -> bool {
         self.failed
+    }
+}
+
+/// Makes one step of a change to an [`Entry`]'s `nonstall` mask and to the enables that follow it
+/// (`PMC_INTR_EN_{SET,CLEAR}_NONSTALL`). Without it the top half can mask a stuck source between another
+/// path's read of the mask and its enable write, which then arms the source for good. A leaf
+/// `spin_lock_irqsave`: nothing is called under it but register accesses.
+struct MaskLock(usize);
+
+impl MaskLock {
+    fn acquire() -> Self {
+        // SAFETY: released with the returned IRQ flags in `Drop`.
+        Self(unsafe { nv_rs_gp102_events_lock() })
+    }
+}
+
+impl Drop for MaskLock {
+    fn drop(&mut self) {
+        // SAFETY: the flags are those of the matching lock call.
+        unsafe { nv_rs_gp102_events_unlock(self.0) };
     }
 }
 
@@ -423,6 +445,7 @@ unsafe extern "C" fn gp102_mask(ctx: *mut c_void) -> i32 {
 unsafe extern "C" fn gp102_unmask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Entry>();
+        let _mask = MaskLock::acquire();
         let m = e.nonstall.load(Ordering::Acquire);
         if e.tripped.load(Ordering::Acquire) || m | e.owned_stall() == 0 {
             return ENODEV;
@@ -464,6 +487,7 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
         );
         e.win_start.store(start, Ordering::Relaxed);
         e.win_count.store(count, Ordering::Relaxed);
+        let mask = MaskLock::acquire();
         if trip && !e.tripped.swap(true, Ordering::SeqCst) {
             e.clear_owned(&mut io);
             e.nonstall.store(0, Ordering::Release);
@@ -482,6 +506,7 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
             e.nonstall.fetch_and(!t.stuck, Ordering::AcqRel);
             e.stuck.fetch_or(t.stuck, Ordering::Relaxed);
         }
+        drop(mask);
         if t.foreign != 0 {
             e.foreign.fetch_or(t.foreign, Ordering::Relaxed);
         }
@@ -813,7 +838,7 @@ pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
 /// rebuilds (`StormGuardedServicer::mask_all`) and re-enables only the stall bits it owns. The
 /// non-stall bits are this service's: put them back, or every GL/Vulkan fence after an RC
 /// recovery waits for its timeout (glxgears at 1 FPS after a recovered Xid 13). Callable from
-/// the IRQ unmask path (atomics and one register write).
+/// the IRQ unmask path.
 pub(crate) fn reassert_nonstall(pci: *mut c_void) {
     if pci.is_null() {
         return;
@@ -821,6 +846,7 @@ pub(crate) fn reassert_nonstall(pci: *mut c_void) {
     let Some(e) = find(pci) else {
         return;
     };
+    let _mask = MaskLock::acquire();
     let m = e.nonstall.load(Ordering::Acquire);
     ns::rearm_nonstall(&mut Io::new(pci), m, || e.rearm_state());
 }
@@ -848,9 +874,12 @@ pub(crate) fn rearm_after_gr_reset(pci: *mut c_void) {
     if gr == 0 {
         return;
     }
-    e.stuck.fetch_and(!gr, Ordering::AcqRel);
-    e.nonstall.fetch_or(gr, Ordering::AcqRel);
-    ns::rearm_nonstall(&mut Io::new(pci), gr, || e.rearm_state());
+    {
+        let _mask = MaskLock::acquire();
+        e.stuck.fetch_and(!gr, Ordering::AcqRel);
+        e.nonstall.fetch_or(gr, Ordering::AcqRel);
+        ns::rearm_nonstall(&mut Io::new(pci), gr, || e.rearm_state());
+    }
     unsafe { nv_rs_bringup_note(pci, 0x4c47_01d4, gr) };
     e.recheck_parked_stall();
 }
@@ -876,5 +905,70 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
             post_now(gpu, p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::vec::Vec;
+
+    unsafe extern "C" {
+        fn nv_rs_test_gp102_events_locked() -> bool;
+        fn nv_rs_test_set_irq_regs(regs: Option<unsafe extern "C" fn(u64, *mut u32, bool)>);
+    }
+
+    const GR: u32 = 1 << 12;
+    std::thread_local! {
+        /// Non-stall enable writes: register, value, whether the mask lock was held.
+        static ENABLES: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// GR's PMC non-stall bit is up and nothing else, so the top half calls GR stuck.
+    unsafe extern "C" fn stuck_gr(offset: u64, value: *mut u32, write: bool) {
+        let offset = offset as u32;
+        unsafe {
+            if !write {
+                *value = if offset == ns::PMC_INTR_NONSTALL { GR } else { 0 };
+            } else if [ns::PMC_INTR_EN_SET_NONSTALL, ns::PMC_INTR_EN_CLEAR_NONSTALL].contains(&offset) {
+                let locked = nv_rs_test_gp102_events_locked();
+                ENABLES.with(|e| e.borrow_mut().push((offset, *value, locked)));
+            }
+        }
+    }
+
+    /// The top half masks a stuck source and every path that enables one again reads the mask under
+    /// the same lock as its register write, so a source that is stuck stays off.
+    #[test]
+    fn a_stuck_source_is_masked_and_enabled_under_one_lock() {
+        let mut token = 0u8;
+        let pci = core::ptr::from_mut(&mut token).cast::<c_void>();
+        let e = claim(pci).unwrap();
+        e.gr_bit.store(12, Ordering::Relaxed);
+        e.owned_nonstall.store(GR, Ordering::Relaxed);
+        e.nonstall.store(GR, Ordering::Relaxed);
+        let ctx = core::ptr::from_ref(e).cast_mut().cast::<c_void>();
+        let took = || ENABLES.with(|e| core::mem::take(&mut *e.borrow_mut()));
+        let (set, clear) = (ns::PMC_INTR_EN_SET_NONSTALL, ns::PMC_INTR_EN_CLEAR_NONSTALL);
+        unsafe {
+            nv_rs_test_set_irq_regs(Some(stuck_gr));
+            assert_eq!(gp102_unmask(ctx), 0);
+            assert_eq!(took(), [(set, GR, true)]);
+            reassert_nonstall(pci);
+            assert_eq!(took(), [(set, GR, true)]);
+
+            gp102_top(ctx, 0);
+            assert_eq!(took(), [(clear, GR, true)]);
+            reassert_nonstall(pci);
+            assert_eq!(took(), []);
+
+            // Only GR's reset makes it usable again.
+            rearm_after_gr_reset(pci);
+            assert_eq!(took(), [(set, GR, true)]);
+            assert!(!nv_rs_test_gp102_events_locked());
+            nv_rs_test_set_irq_regs(None);
+        }
+        release(e);
     }
 }

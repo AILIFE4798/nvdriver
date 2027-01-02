@@ -92,6 +92,8 @@ struct nv_rs_gpu_owner {
     int runtime_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
+/* Leaf lock: gp102_events.rs, also from the hard IRQ handler. */
+static DEFINE_SPINLOCK(gp102_events_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
 
@@ -2495,6 +2497,10 @@ bool nv_rs_rm_api_trylock(void) { return mutex_trylock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
 void nv_rs_gsp_sessions_lock(void) { mutex_lock(&gsp_sessions_lock); }
 void nv_rs_gsp_sessions_unlock(void) { mutex_unlock(&gsp_sessions_lock); }
+unsigned long nv_rs_gp102_events_lock(void)
+{ unsigned long flags;spin_lock_irqsave(&gp102_events_lock,flags);return flags; }
+void nv_rs_gp102_events_unlock(unsigned long flags)
+{ spin_unlock_irqrestore(&gp102_events_lock,flags); }
 unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)

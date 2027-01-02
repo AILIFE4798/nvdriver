@@ -26,6 +26,32 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
+static pthread_mutex_t gp102_events_lock = PTHREAD_MUTEX_INITIALIZER;
+size_t nv_rs_gp102_events_lock(void)
+{
+    if (pthread_mutex_lock(&gp102_events_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_gp102_events_unlock(size_t flags)
+{
+    if (flags || pthread_mutex_unlock(&gp102_events_lock))
+        abort();
+}
+
+bool nv_rs_test_gp102_events_locked(void)
+{
+    if (pthread_mutex_trylock(&gp102_events_lock))
+        return true;
+    pthread_mutex_unlock(&gp102_events_lock);
+    return false;
+}
+
+/* Registers of the interrupt path for a test's own PCI token. */
+static _Thread_local void (*irq_regs)(u64 offset, u32 *value, bool write);
+void nv_rs_test_set_irq_regs(void (*regs)(u64, u32 *, bool)) { irq_regs = regs; }
+
 u64 nv_rs_clock_monotonic_ns(void)
 {
     struct timespec now;
@@ -530,6 +556,10 @@ static u32 *gsp_reg(u64 offset)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
+    if (irq_regs) {
+        irq_regs(offset, value, false);
+        return 0;
+    }
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -539,6 +569,10 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (irq_regs) {
+        irq_regs(offset, &value, true);
+        return 0;
+    }
     if (pci)
         abort();
     if (gsp_regs_on) {
