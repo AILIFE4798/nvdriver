@@ -4095,11 +4095,7 @@ fn poll_and_publish_board_power(
 /// size for chip word 0x20 is `0x20_7a00`, as for GP104.
 #[cfg(not(nv_rs_edu_guest))]
 const fn pascal_pmu_i2c_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
-    match id {
-        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
-        | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 => true,
-        _ => false,
-    }
+    nv_rs_core::gpu::pmu_i2c::uses_carve(id)
 }
 
 /// Chips routed through the Pascal PMU Devinit cold-POST path (`devinit_bringup::gp104_runtime_vram`).

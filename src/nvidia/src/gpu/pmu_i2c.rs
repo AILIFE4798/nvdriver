@@ -1,5 +1,6 @@
 //! PMU `RM_PMU_UNIT_I2C` (`0x01`) FBQ RPC encoding matching 580.178.04 `_nv013725rm` (`0x9b04f0`)
 //! and `_nv013723rm` (`0x9afd20`).
+use super::legacy_hal::chip::ChipId;
 use super::pmgr_i2c::{ina3221_read_board_power_with, I2cError, Ina3221Reading};
 use super::pmu_fbq::{self, Queue, Transport};
 use crate::mmu::{gp106_sec2, K4};
@@ -118,6 +119,16 @@ pub const GOLDEN_BUNDLE_OFFSET: u64 = 0x21_0000;
 pub const GOLDEN_BUNDLE_BYTES: u64 = 0x3000;
 pub const GOLDEN_PAGEPOOL_BYTES: u64 = 0x2_0000;
 pub const GOLDEN_ATTRIB_ALLOC_BYTES: u64 = 0x62_8000;
+
+/// Chips whose runtime keeps an LS PMU session in the carve.
+pub const fn uses_carve(chip: ChipId) -> bool {
+    matches!(chip, ChipId::Gp104 | ChipId::Gp106)
+}
+
+/// Lowest address of the two carves: the golden-context carve, directly below the LS PMU one.
+pub const fn carves_base(vram_bytes: u64) -> u64 {
+    (vram_bytes & !0x1f_ffff).saturating_sub(CARVE_BYTES + GOLDEN_CARVE_BYTES)
+}
 
 /// A physical VRAM interval `[base, base + bytes)` that must not overlap the GP104/GP106 LS PMU carve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -606,6 +617,7 @@ mod tests {
         // Golden scratch carve sits 12 MiB below `layout.base` inside the 48 MiB top guard.
         let gbase = layout.golden_base(vram, &[], &[]).unwrap();
         assert_eq!(gbase, layout.base - GOLDEN_CARVE_BYTES);
+        assert_eq!(gbase, carves_base(vram));
         assert!(layout.golden_base(layout.base - K4, &[], &[]).is_none());
         let shifted = CarveLayout {
             base: vram - 40 * 1024 * 1024,

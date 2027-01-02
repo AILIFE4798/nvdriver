@@ -17,9 +17,9 @@ use nv_rs_core::gpu::display::nvdisp_pushbuf::{SOR_PROTOCOL_DP_A, SOR_PROTOCOL_D
 use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_checked_into;
 use nv_rs_core::gpu::evo_v0205::{
     bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_inst_mem0_reg,
-    evo_pbbase_reg, mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem,
+    evo_pbbase_reg, evo_vram_base, mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem,
     v1_pte_vidmem, EvoAperture, EvoRuntimeState, EvoVpllCoeffs, GopTakeover, PreGspDisplayTopology,
-    EVO_INSTMEM_BYTES, MMU_CTRL_INVALIDATE_DONE, MMU_INVALIDATE_BAR1, REG_PBUS_BAR0_WINDOW,
+    EVO_BAR1_TABLES_BYTES, EVO_BAR1_TABLES_OFFSET, EVO_INSTMEM_BYTES, MMU_CTRL_INVALIDATE_DONE, MMU_INVALIDATE_BAR1, REG_PBUS_BAR0_WINDOW,
     REG_PBUS_BAR1_BLOCK, REG_PBUS_BIND_STATUS, REG_PDISP_CHNCTL_BASE0, REG_PDISP_CHNCTL_CORE,
     REG_PDISP_CHNCTL_CURS0, REG_PDISP_CLIENT_ID_CORE, REG_PDISP_CLK_REM_SOR0,
     REG_PDISP_CLK_REM_VPLL0, REG_PDISP_DSI_INST_MEM0, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN,
@@ -35,6 +35,8 @@ use nv_rs_core::gpu::evo_v0205::{
 use nv_rs_core::gpu::evo_v0205::{
     gp10x_sv3_or_route, gp10x_sv3_other_route, gp10x_tmds_link_route, gp10x_vpll_coeffs,
 };
+use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+use nv_rs_core::gpu::pmu_i2c::ReservedRange;
 use nv_rs_core::gpu::registers::RegisterIo;
 
 unsafe extern "C" {
@@ -139,6 +141,22 @@ unsafe fn slot_for_gpu_mut(gpu_id: u32) -> Option<&'static mut EvoGpuSlot> {
         }
         None
     }
+}
+
+/// The VRAM the display of `gpu_id` uses now: instance memory and BAR1 tables. A part it does not
+/// have is empty. Nothing else may be placed there (`legacy_pmu_i2c_carve_constraints`).
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`.
+pub(crate) unsafe fn vram_ranges(gpu_id: u32) -> [ReservedRange; 2] {
+    // SAFETY: the lock above guards the slots.
+    let (instmem, tables) = unsafe { slot_for_gpu_mut(gpu_id) }
+        .map_or((0, 0), |slot| (slot.rt.instmem_phys, slot.rt.bar1_inst_phys));
+    let range = |base: u64, bytes: u64| ReservedRange {
+        base,
+        bytes: if base != 0 { bytes } else { 0 },
+    };
+    [range(instmem, EVO_INSTMEM_BYTES), range(tables, EVO_BAR1_TABLES_BYTES)]
 }
 
 #[inline(never)]
@@ -338,6 +356,7 @@ unsafe fn setup_maxwell_bar1(
     rt: &mut EvoRuntimeState,
     bar1_attempted: &mut bool,
     bar1_identity_bytes: &mut u64,
+    chip: ChipId,
     vram_bytes: u64,
     bar1_size: u64,
 ) {
@@ -367,8 +386,8 @@ unsafe fn setup_maxwell_bar1(
         let entries_per_pde = (pde_span / page_bytes) as usize;
         let num_pdes = ((mapped + pde_span - 1) / pde_span).min(2) as usize;
 
-        // Place BAR1 tables at vram_top - 1 MiB (well outside [0..256 MiB) framebuffer space).
-        let base = (vram_bytes & !0x000f_ffff).saturating_sub(0x0010_0000);
+        // Near the top of VRAM (well outside [0..256 MiB) framebuffer space).
+        let base = evo_vram_base(chip, vram_bytes) + EVO_BAR1_TABLES_OFFSET;
         let inst_phys = base;
         let pdb_phys = base + 0x1000;
         let pt_base = base + 0x4000; // 16 KiB stride per PT (covers both 8K and 16K PTs)
@@ -1060,13 +1079,14 @@ unsafe fn display_note(pci: *mut c_void, code: u32, value: u32) {
 /// Pascal (MMU v2) BAR1 identity map for CPU framebuffer access: BAR1 VA `[0, n)` -> VRAM
 /// `[0, n)`, `n = min(BAR1, 256 MiB)`, 64 KiB pages. Only when BAR1 is unbound (the legacy
 /// runtime binds a USERD BAR1 table on GP100/GP104 only; GP107 leaves `0x1704` invalid).
-/// Tables at VRAM top - 1 MiB: instance block, PD3, PD2, PD1, PD0 (dual entries), then
+/// Tables at [`evo_vram_base`]: instance block, PD3, PD2, PD1, PD0 (dual entries), then
 /// the big-page tables packed 256 bytes apart (PDE big address is `addr >> 8`).
 unsafe fn setup_pascal_bar1(
     pci: *mut c_void,
     rt: &mut EvoRuntimeState,
     bar1_attempted: &mut bool,
     bar1_identity_bytes: &mut u64,
+    chip: ChipId,
     vram_bytes: u64,
     bar1_size: u64,
 ) {
@@ -1086,7 +1106,7 @@ unsafe fn setup_pascal_bar1(
         if vram_bytes < 0x2000_0000 || mapped < 0x0200_0000 {
             return;
         }
-        let base = (vram_bytes & !0x000f_ffff).saturating_sub(0x0010_0000);
+        let base = evo_vram_base(chip, vram_bytes) + EVO_BAR1_TABLES_OFFSET;
         let inst = base;
         let pd3 = base + 0x1000;
         let pd2 = base + 0x2000;
@@ -1254,7 +1274,7 @@ unsafe fn claim_display_from_firmware(pci: *mut c_void) -> bool {
     }
 }
 
-unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes: u64) {
+unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, chip: ChipId, vram_bytes: u64) {
     unsafe {
         if vram_bytes < 0x2000_0000 {
             return;
@@ -1403,7 +1423,7 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
             wr32(pci, 0x6101a0, sys_cap);
         }
 
-        let instmem_phys = (vram_bytes & !0x000f_ffff).saturating_sub(0x0018_0000);
+        let instmem_phys = evo_vram_base(chip, vram_bytes);
         if pramin_zero_vram(pci, instmem_phys, EVO_INSTMEM_BYTES).is_err() {
             return;
         }
@@ -1647,6 +1667,10 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         let boot42_arch = (arch & 0x1f0) >> 4;
         let boot42_impl = arch & 0xf;
         let prof = DisplayProfile::for_chip(family, boot42_arch, boot42_impl);
+        let Some(chip) = nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot0, 0).map(|p| p.id)
+        else {
+            return;
+        };
         let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
             return;
         };
@@ -1740,11 +1764,12 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                     &mut slot.rt,
                     &mut slot.bar1_attempted,
                     &mut slot.bar1_identity_bytes,
+                    chip,
                     vram_bytes,
                     bar1_size,
                 );
                 display_note(pci, 0x4556_0005, (slot.bar1_identity_bytes >> 20) as u32);
-                init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                init_evo_pdisp(pci, &mut slot.rt, chip, vram_bytes);
                 let gop_dpys = pascal_gop_dp_outputs(&slot.rt, &slot.topo);
                 slot.topo.gop_dp_mask = gop_dpys;
                 slot.topo.gop_sor_mask = slot.rt.gop_takeover().map_or(0, |g| g.sors);
@@ -1760,11 +1785,12 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                     &mut slot.rt,
                     &mut slot.bar1_attempted,
                     &mut slot.bar1_identity_bytes,
+                    chip,
                     vram_bytes,
                     bar1_size,
                 );
                 if slot.bar1_identity_bytes != 0 || !slot.rt.bar1_bound {
-                    init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                    init_evo_pdisp(pci, &mut slot.rt, chip, vram_bytes);
                 }
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;
@@ -3336,6 +3362,44 @@ mod gop_takeover_tests {
 
     const BOOT_GPU: u32 = 0x601;
     const COLD_GPU: u32 = 0x602;
+
+    /// The ranges the LS PMU session has to keep clear of.
+    #[test]
+    fn vram_ranges_follow_the_slot() {
+        let _slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        const GPU: u32 = 0x603;
+        // SAFETY: `SLOTS` serializes the tests that use `EVO_SLOTS`.
+        unsafe {
+            assert!(vram_ranges(GPU).iter().all(|r| r.bytes == 0));
+            let slot = alloc_slot_for_gpu_mut(GPU).unwrap();
+            slot.owner_gpu_id = Some(GPU);
+            slot.rt.instmem_phys = 0x1_feb8_0000;
+            assert_eq!(
+                vram_ranges(GPU).map(|r| (r.base, r.bytes)),
+                [(0x1_feb8_0000, EVO_INSTMEM_BYTES), (0, 0)]
+            );
+            slot.rt.bar1_inst_phys = 0x1_fec0_0000;
+            assert_eq!(
+                vram_ranges(GPU).map(|r| (r.base, r.bytes)),
+                [(0x1_feb8_0000, EVO_INSTMEM_BYTES), (0x1_fec0_0000, EVO_BAR1_TABLES_BYTES)]
+            );
+            // The PMU session gets both, and refuses a carve over them.
+            let mut reserved = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+            assert!(crate::rmapi_node::push_evo_vram_ranges(GPU, &mut reserved.0));
+            let carve = |vram: u64| {
+                nv_rs_core::gpu::pmu_i2c::CarveLayout::from_vram(
+                    Some(vram),
+                    vram,
+                    &[],
+                    reserved.0.as_slice(),
+                )
+            };
+            assert!(carve(0x2_0000_0000).is_some());
+            assert!(carve(0x1_ff00_0000).is_none());
+            slot.rt.reset();
+            slot.owner_gpu_id = None;
+        }
+    }
 
     fn armed() -> GopTakeover {
         GopTakeover {

@@ -13,9 +13,12 @@ use crate::gpu::display::display_channels::{
 };
 use crate::gpu::display::DisplayProfile;
 use crate::gpu::display_outputs::{BoardDisplayInfo, DisplayOutput, MAX_BOARD_OUTPUTS};
+use crate::gpu::legacy_hal::chip::ChipId;
 use crate::gpu::pmgr_i2c::{self, EDID_BLOCK_BYTES, PMGR_I2C_MAX_PORTS};
+use crate::gpu::pmu_i2c;
 use crate::gpu::registers::RegisterIo;
 use crate::le::idx;
+use crate::mmu::vram::legacy_vram_window;
 use crate::uvm::status::INVALID_LIMIT;
 
 /// `NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS` (`0x0073011e`, 8 bytes).
@@ -992,6 +995,28 @@ pub const REG_PDISP_USER_BASE: u32 = 0x640000;
 
 /// EVO v02_05 Display Instance Memory total size (32 KiB, 64 KiB aligned; `_nv037476rm`).
 pub const EVO_INSTMEM_BYTES: u64 = 0x8000;
+/// What the EVO display keeps in VRAM: instance memory at `+0`, the BAR1 tables at
+/// [`EVO_BAR1_TABLES_OFFSET`].
+const EVO_VRAM_BYTES: u64 = 0x18_0000;
+pub const EVO_BAR1_TABLES_OFFSET: u64 = 0x8_0000;
+/// Instance block, directories and page tables of a 256 MiB BAR1 map: `0xd000` bytes on Pascal,
+/// `0xc000` on Maxwell.
+pub const EVO_BAR1_TABLES_BYTES: u64 = 0x1_0000;
+
+/// Where that region starts: at the top of VRAM, or below the LS PMU and golden-context carves on
+/// a chip that has them. A top guard too small for all three (GP104/GP106 limited to 512 MiB) leaves
+/// it at the top, and the PMU session, which is told the ranges, does not start then.
+pub const fn evo_vram_base(chip: ChipId, vram_bytes: u64) -> u64 {
+    if pmu_i2c::uses_carve(chip) {
+        let below = pmu_i2c::carves_base(vram_bytes).saturating_sub(EVO_VRAM_BYTES);
+        let (allocator_end, ..) = legacy_vram_window(chip, vram_bytes);
+        if below >= allocator_end {
+            return below;
+        }
+    }
+    (vram_bytes & !0x000f_ffff).saturating_sub(EVO_VRAM_BYTES)
+}
+
 /// EVO v02_05 Hash Table entries (512 × 8 bytes = 4 KiB at instmem `+0x0000`).
 pub const EVO_HASH_ENTRIES: usize = 512;
 /// First 16-byte index in EVO instmem for ContextDMA descriptors (`0x1000 >> 4 = 0x100`).
@@ -2199,6 +2224,60 @@ mod tests {
             self.prev_scl = scl;
             self.prev_sda = sda;
             Ok(())
+        }
+    }
+
+    /// The EVO display shares the top of VRAM with the LS PMU and golden-context carves.
+    #[test]
+    fn evo_vram_is_clear_of_the_pmu_carves_and_the_allocator() {
+        use crate::gpu::pmu_i2c::{CarveLayout, ReservedRange, GOLDEN_CARVE_BYTES};
+        const MIB: u64 = 1 << 20;
+        let ranges = |base: u64| {
+            [
+                ReservedRange {
+                    base,
+                    bytes: EVO_INSTMEM_BYTES,
+                },
+                ReservedRange {
+                    base: base + EVO_BAR1_TABLES_OFFSET,
+                    bytes: EVO_BAR1_TABLES_BYTES,
+                },
+            ]
+        };
+        for (chip, mib) in [
+            (ChipId::Gp104, 8192),
+            (ChipId::Gp104, 7680),
+            (ChipId::Gp104, 7679), // not 2 MiB aligned
+            (ChipId::Gp104, 640),
+            (ChipId::Gp104, 528),
+            (ChipId::Gp106, 6144),
+            (ChipId::Gp106, 3072),
+            (ChipId::Gp106, 5120),
+        ] {
+            let vram = mib * MIB;
+            let base = evo_vram_base(chip, vram);
+            assert_eq!(base & 0xffff, 0, "the register takes 64 KiB units");
+            assert!(base >= legacy_vram_window(chip, vram).0, "{chip:?} {mib}");
+            let layout = CarveLayout::from_vram(Some(vram), vram, &[], &ranges(base)).unwrap();
+            let golden = layout.golden_base(vram, &[], &ranges(base)).unwrap();
+            assert_eq!(golden, layout.base - GOLDEN_CARVE_BYTES);
+            assert!(base + EVO_VRAM_BYTES <= golden, "{chip:?} {mib}");
+        }
+        // No room for all: the display stays at the top, and the PMU session is refused.
+        let vram = 512 * MIB;
+        let base = evo_vram_base(ChipId::Gp104, vram);
+        assert_eq!(base, vram - EVO_VRAM_BYTES);
+        assert!(CarveLayout::from_vram(Some(vram), vram, &[], &ranges(base)).is_none());
+        // Chips without the carves, among them a GM107 with a guard of only a few MiB.
+        for (chip, mib) in [
+            (ChipId::Gp107, 2048),
+            (ChipId::Gm107, 2048),
+            (ChipId::Gm200, 12288),
+        ] {
+            let vram = mib * MIB;
+            let base = evo_vram_base(chip, vram);
+            assert_eq!(base, vram - EVO_VRAM_BYTES);
+            assert!(base >= legacy_vram_window(chip, vram).0);
         }
     }
 

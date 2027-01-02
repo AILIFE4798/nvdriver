@@ -12371,8 +12371,22 @@ pub(crate) unsafe fn legacy_pmu_i2c_carve_constraints(
             )
         };
         nv_rs_rmapi_node_unlock();
-        ok
+        // The display was set up before this session and is not in the node's facts.
+        ok && push_evo_vram_ranges(gpu_id, reserved_ranges)
     }
+}
+
+/// # Safety
+/// Caller holds the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn push_evo_vram_ranges(
+    gpu_id: u32,
+    reserved_ranges: &mut crate::kernel_vec::KernelVec<nv_rs_core::gpu::pmu_i2c::ReservedRange>,
+) -> bool {
+    // SAFETY: the caller's lock guards the display slots.
+    unsafe { crate::evo_display::vram_ranges(gpu_id) }
+        .into_iter()
+        .all(|range| reserved_ranges.push(range).is_some())
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
