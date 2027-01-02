@@ -1867,7 +1867,7 @@ u32 nv_rs_runtime_gr_reset_seq(struct nv_rs_pci *pci)
 }
 
 /* Whether GR reset request `seq` has completed, with its result in *rc. A later request
- * supersedes it: then *superseded is set and false is returned. */
+ * supersedes it, completed or not: then *superseded is set and false is returned. */
 bool nv_rs_runtime_gr_reset_outcome(struct nv_rs_pci *pci, u32 seq, int *rc, bool *superseded)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1876,17 +1876,17 @@ bool nv_rs_runtime_gr_reset_outcome(struct nv_rs_pci *pci, u32 seq, int *rc, boo
     if (!owner || seq == 0)
         return false;
     spin_lock(&owner->runtime_gr_reset_spin);
-    done = owner->runtime_gr_reset_done_seq == seq;
+    *superseded = owner->runtime_gr_reset_seq != seq;
+    done = !*superseded && owner->runtime_gr_reset_done_seq == seq;
     if (done)
         *rc = owner->runtime_gr_reset_done_rc;
-    else
-        *superseded = owner->runtime_gr_reset_seq != seq;
     spin_unlock(&owner->runtime_gr_reset_spin);
     return done;
 }
 
 /* Waits for GR reset request `seq` to complete and returns its result; -EBUSY when a later request
- * superseded it. For a requester that got -EINPROGRESS: the worker borrows the PRAMIN window under
+ * superseded it, -EINVAL for no request (0), -ENODEV once the runtime worker has exited, which
+ * uses no window any more. The caller's PCI lease keeps `owner` itself alive. For a requester that got -EINPROGRESS: the worker borrows the PRAMIN window under
  * the requester's RM lock, so the lock must not be dropped before the worker hands it back. Without
  * a bound for that reason. It ends, because the worker claimed the request, always completes a
  * claimed one, and each of its hardware steps has its own timeout (also with the device gone). */
@@ -1894,11 +1894,13 @@ int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci, u32 seq)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long warn = jiffies + msecs_to_jiffies(30000);
-    if (!owner)
-        return -ENODEV;
+    if (seq == 0)
+        return -EINVAL;
     for (;;) {
         int rc = -EIO;
         bool superseded;
+        if (!owner || find_runtime_owner(pci) != owner)
+            return -ENODEV;
         if (nv_rs_runtime_gr_reset_outcome(pci, seq, &rc, &superseded))
             return rc;
         if (superseded)
@@ -1915,6 +1917,8 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
+    u32 previous;
+    bool cancelled;
     int rc;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
@@ -1931,7 +1935,8 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     }
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
-    owner->runtime_gr_reset_seq = owner->runtime_gr_reset_seq + 1 ?: 1;
+    previous = owner->runtime_gr_reset_seq;
+    owner->runtime_gr_reset_seq = previous + 1 ?: 1;
     atomic_set_release(&owner->runtime_gr_reset_state, 1);
     spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
@@ -1939,8 +1944,14 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     if (left == 0) {
         /* Cancel unstarted work so the worker never executes a stale GR reset
          * after recovery has timed out. If the worker already claimed the
-         * request (state == 2), drain it before returning. */
-        if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1) {
+         * request (state == 2), drain it before returning. A cancelled request
+         * did not touch GR, so it doesn't supersede the one before it. */
+        spin_lock(&owner->runtime_gr_reset_spin);
+        cancelled = atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1;
+        if (cancelled)
+            owner->runtime_gr_reset_seq = previous;
+        spin_unlock(&owner->runtime_gr_reset_spin);
+        if (cancelled) {
             mutex_unlock(&owner->runtime_gr_reset_lock);
             return -ETIMEDOUT;
         }

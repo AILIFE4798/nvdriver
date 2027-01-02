@@ -474,9 +474,10 @@ int nv_rs_runtime_wait_gr_reset(void *pci, unsigned seq)
 }
 bool nv_rs_runtime_gr_reset_outcome(void *pci, unsigned seq, int *rc, bool *superseded)
 {
-    bool done = seq != 0 && test_gr_reset_done_seq == seq;
+    bool done;
     (void)pci;
-    *superseded = !done && test_gr_reset_seq != seq;
+    *superseded = seq != 0 && test_gr_reset_seq != seq;
+    done = seq != 0 && !*superseded && test_gr_reset_done_seq == seq;
     if (done)
         *rc = test_gr_reset_done_rc;
     return done;
