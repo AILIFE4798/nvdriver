@@ -2188,18 +2188,21 @@ bool nv_rs_runtime_gr_broken(struct nv_rs_pci *pci)
     return owner && READ_ONCE(owner->runtime_gr_broken);
 }
 
-/* Waits up to `timeout_ms` for the GR reset a requester got -EINPROGRESS for and returns its
- * result, or -EINPROGRESS while it still runs. The requester keeps the RM lock, so no other
- * request can follow and the reset can hand its PRAMIN window back before RM uses it again. */
-int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci, unsigned int timeout_ms)
+/* Waits for the GR reset a requester got -EINPROGRESS for and returns its result. The worker borrows
+ * the PRAMIN window under the requester's RM lock, so the requester keeps the lock until the worker
+ * has handed the window back, without a bound. It ends: the worker claimed the request, always
+ * completes a claimed one, and each of its hardware steps has its own timeout (also with the device
+ * gone). No other request can follow meanwhile. */
+int nv_rs_runtime_wait_gr_reset(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     int rc;
     if (!owner)
         return -ENODEV;
-    wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(timeout_ms));
+    while (!wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(30000)))
+        pr_warn("nvidia_rs: a GR reset still holds the PRAMIN window; RM waits for it\n");
     spin_lock(&owner->runtime_gr_reset_spin);
-    rc = atomic_read(&owner->runtime_gr_reset_state) ? -EINPROGRESS : owner->runtime_gr_reset_rc;
+    rc = owner->runtime_gr_reset_rc;
     spin_unlock(&owner->runtime_gr_reset_spin);
     return rc;
 }

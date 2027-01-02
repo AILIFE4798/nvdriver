@@ -1847,14 +1847,10 @@ static void test_runtime_kthread_and_requests(void)
      * cancelled. Its wake must not be answered after the slot is reused. */
     nv_rs_runtime_set_clock_available(&pci, true);
     assert(nv_rs_runtime_request_clock(&pci, 1, 2, 0, 0, false) == 0x65);
-    /* The requester can wait on for the reset and then gets its result. */
-    assert(nv_rs_runtime_wait_gr_reset(&pci, 1) == -EINPROGRESS);
+    /* The requester waits on until the reset has ended and gets its result. */
     M.gr_reset_rc = -ENOTRECOVERABLE;
     complete(&M.worker_allow_gr_done);
-    int overdue_rc = -EINPROGRESS;
-    for (int i = 0; i < 100 && overdue_rc == -EINPROGRESS; i++)
-        overdue_rc = nv_rs_runtime_wait_gr_reset(&pci, 20);
-    assert(overdue_rc == -ENOTRECOVERABLE && nv_rs_runtime_gr_broken(&pci));
+    assert(nv_rs_runtime_wait_gr_reset(&pci) == -ENOTRECOVERABLE && nv_rs_runtime_gr_broken(&pci));
     M.gr_reset_rc = 0;
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == false);
     __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);

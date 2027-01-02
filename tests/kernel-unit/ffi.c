@@ -1476,9 +1476,9 @@ static bool test_gr_broken = false;
 bool nv_rs_runtime_gr_broken(void *pci) { (void)pci; return test_gr_broken; }
 static int test_gr_reset_overdue_rc = -115;
 void nv_rs_test_gr_reset_set_overdue_rc(int rc) { test_gr_reset_overdue_rc = rc; }
-int nv_rs_runtime_wait_gr_reset(void *pci, unsigned int timeout_ms)
+int nv_rs_runtime_wait_gr_reset(void *pci)
 {
-    (void)pci; (void)timeout_ms;
+    (void)pci;
     if (test_gr_reset_overdue_rc == 0 || test_gr_reset_overdue_rc == -131)
         test_gr_broken = test_gr_reset_overdue_rc != 0;
     return test_gr_reset_overdue_rc;
