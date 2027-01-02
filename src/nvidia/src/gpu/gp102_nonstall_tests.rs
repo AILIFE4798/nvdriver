@@ -557,6 +557,50 @@ fn rearm_stall_clears_owned_enables_when_on_flips_false_before_write() {
     );
 }
 
+/// A trip, `stop` or loss just before the SET write leaves no non-stall enable armed; without one
+/// the enable stays, and a service that is already off gets no write at all.
+#[test]
+fn rearm_nonstall_takes_the_enable_back_when_the_service_went_off() {
+    let mask = routing().nonstall_mask();
+    let live = RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+    };
+    let off = [
+        RearmState { on: false, ..live },
+        RearmState {
+            tripped: true,
+            ..live
+        },
+        RearmState { lost: true, ..live },
+    ];
+    let run = |states: [RearmState; 2]| {
+        let mut mock = Mock::default();
+        let mut reads = 0;
+        rearm_nonstall(&mut mock, mask, || {
+            reads += 1;
+            states[reads - 1]
+        });
+        mock
+    };
+    let mut kept = run([live, live]);
+    assert_eq!(kept.rd(PMC_INTR_EN_NONSTALL) & mask, mask);
+    assert_eq!(kept.writes, [(PMC_INTR_EN_SET_NONSTALL, mask)]);
+    for state in off {
+        let mut raced = run([live, state]);
+        assert_eq!(raced.rd(PMC_INTR_EN_NONSTALL) & mask, 0, "{state:?}");
+        assert_eq!(
+            raced.writes,
+            [
+                (PMC_INTR_EN_SET_NONSTALL, mask),
+                (PMC_INTR_EN_CLEAR_NONSTALL, mask)
+            ]
+        );
+        assert!(run([state, state]).writes.is_empty(), "{state:?}");
+    }
+}
+
 #[test]
 fn rearm_stall_honours_lost_when_stop_abandons_before_write() {
     let r = routing();

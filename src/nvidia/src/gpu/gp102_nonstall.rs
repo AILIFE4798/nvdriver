@@ -452,6 +452,26 @@ pub fn rearm_stall(
     true
 }
 
+/// Enables `mask` in `PMC_INTR_EN_SET_NONSTALL` unless the service is stopped, storm-tripped or
+/// lost, then re-checks the live state: a trip or `stop` between the first check and the write has
+/// already cleared the owned enables, and nothing would clear `mask` again. Unlike `rearm_stall`
+/// this also takes the write back when the GPU was given up meanwhile, because `stop` then leaves
+/// the enables alone. Clearing bits that are already clear is harmless.
+pub fn rearm_nonstall(io: &mut impl Bar0, mask: u32, mut read_state: impl FnMut() -> RearmState) {
+    let mut off = || {
+        let state = read_state();
+        !state.on || state.tripped || state.lost
+    };
+    if mask == 0 || off() {
+        return;
+    }
+    io.wr(PMC_INTR_EN_SET_NONSTALL, mask);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if off() {
+        io.wr(PMC_INTR_EN_CLEAR_NONSTALL, mask);
+    }
+}
+
 /// Minimum interval between parked GR stall rechecks (`100 ms`, matching `STORM_WINDOW_NS`).
 pub const STALL_RECHECK_INTERVAL_NS: u64 = STORM_WINDOW_NS;
 
