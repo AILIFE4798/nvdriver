@@ -9929,6 +9929,33 @@ impl LiveEngine {
             && (eng_rl & (1 << 20)) == 0
     }
 
+    /// Triggers an MMU fault on graphics before its reset on the signed GP107 runtime, as
+    /// `rc_clear_engine_faults` does after a real fault and nvgpu does for every recovery
+    /// (`gk20a_fifo_trigger_mmu_fault`). It ends the memory requests of the context: a kernel that
+    /// is still storing when GR loses its PMC enable kept the fresh GR busy for good, and every later
+    /// reset failed too (a Quadro P620, kill of a store loop).
+    #[inline(never)]
+    fn fault_gr_before_reset(&self, is_faulting_context: Option<&dyn Fn(u64) -> bool>) {
+        const PFIFO_INTR_EN: u64 = 0x2140;
+        const MMU_FAULT: u32 = 1 << 28;
+        const GR_TRIGGER: u64 = 0x2a30;
+        if !self.has_gp107_graphics() {
+            return;
+        }
+        let Some(enabled) = self.read_pri_register(PFIFO_INTR_EN as u32) else {
+            return;
+        };
+        self.wr32(PFIFO_INTR_EN, enabled & !MMU_FAULT);
+        self.rc_trigger_engine_mmu_fault(
+            GR_TRIGGER,
+            &|instance| is_faulting_context.is_some_and(|faulting| faulting(instance)),
+            // Which other channels live is not known here, so a changed record of one is reported.
+            &|_| true,
+        );
+        self.wr32(GR_TRIGGER, 0);
+        self.wr32(PFIFO_INTR_EN, enabled);
+    }
+
     /// Pascal (`GP100`/`GP102`/`GP104`/`GP106`/`GP107`) preempt-timeout recovery for GR0
     /// (`runlist == 0`) and copy-engine runlists (`runlist != 0`).
     #[inline(never)]
@@ -9987,6 +10014,7 @@ impl LiveEngine {
                 let _ = self.restore_runlist_after_rc(0, orig_disabled);
                 return false;
             }
+            self.fault_gr_before_reset(is_faulting_context);
             let reset_rc = self.request_gr_reset();
             if reset_rc != 0 {
                 if reset_rc == ERR_EBUSY
@@ -25238,6 +25266,8 @@ mod tests {
                     (0x40_9b00, 0x8000_0000 | (busy >> 12) as u32),
                     (0x40_0700, 0x0124_2081),
                     (0x40_0100, 0),
+                    (0x2140, 0x7fff_ffff),
+                    (0x259c, 0),
                     (0x2640, 0),
                     (0x2284, 0),
                     (u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL), 0x0001_8000),
@@ -25254,6 +25284,12 @@ mod tests {
             unsafe { nv_rs_test_gr_reset_arm(false, 0) };
             let expected = if own { (status::OK, 1) } else { (status::TIMEOUT, 0) };
             assert_eq!((stopped.unwrap(), resets), expected, "own {own}");
+            // The engine is faulted before the reset, so none of its requests outlives the reset, with
+            // the PFIFO fault interrupt off meanwhile.
+            assert_eq!(mock_writes_to(0x2a30).first(), own.then_some(&0x100), "own {own}");
+            assert_eq!(mock_writes_to(0x2a30).last(), own.then_some(&0), "own {own}");
+            let intr_en: &[u32] = if own { &[0x6fff_ffff, 0x7fff_ffff] } else { &[] };
+            assert_eq!(mock_writes_to(0x2140), intr_en, "own {own}");
             assert_eq!(mock.with(|m| m.sched_disabled & 1), 0, "own {own}");
             pool.engines[0].gp107_graphics = None;
             pool.clear_and_free();

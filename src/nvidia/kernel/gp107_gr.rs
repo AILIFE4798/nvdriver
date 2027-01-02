@@ -103,6 +103,11 @@ impl NonContextInit {
                 break;
             }
             if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+                let pci = guard.pci_token();
+                for (note, register) in [(0x4c47_01e6, GR_STATUS), (0x4c47_01e7, GR_ACTIVITY)] {
+                    let value = guard.read(register)?;
+                    unsafe { nv_rs_bringup_note(pci, note, value) };
+                }
                 return Err(-110);
             }
             unsafe { nv_rs_os_schedule_tick() };
