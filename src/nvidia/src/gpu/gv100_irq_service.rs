@@ -711,9 +711,15 @@ fn clear_pgraph_exceptions_impl(
                             base + GP10X_SM_HWW_WARP_ESR,
                             strict_tpc,
                         )?;
-                        let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
                         // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
                         let warp = if is_pri_error(warp) { 0 } else { warp };
+                        // Without a warp error the global ESR is the only fatal evidence (a
+                        // `BPT_PAUSE` trap): losing it to a failed read must fail the capture.
+                        let global = read_required_snapshot_reg(
+                            io,
+                            base + GP10X_SM_HWW_GLOBAL_ESR,
+                            strict_tpc && (warp & 0xffff) == 0,
+                        )?;
                         let global = if is_pri_error(global) { 0 } else { global };
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
                         let mut fatal_here = (warp & 0xffff) != 0
@@ -3028,6 +3034,54 @@ mod tests {
             summary.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         );
+    }
+
+    /// A GP10x trap without a warp error shows only in the global ESR. If that read fails, a strict
+    /// capture fails before it clears anything; with a warp error at hand it is not needed.
+    #[test]
+    fn a_gp10x_global_esr_that_is_the_only_evidence_must_be_readable() {
+        struct NoGlobalEsr {
+            base: FakeGpu,
+            global: Result<u32, NvStatus>,
+            writes: std::vec::Vec<u32>,
+        }
+        impl RegisterIo for NoGlobalEsr {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == 0x0050_4650 {
+                    return self.global;
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push(offset);
+                self.base.write32(offset, value)
+            }
+        }
+        for (global, status) in [(Err(NvStatus(0x28)), 0x28), (Ok(u32::MAX), 0x65)] {
+            // No warp error, none readable (a PRI error), and a misaligned access.
+            for (warp, fails) in [(0, true), (0xbadf_1300, true), (0x0100_000f, false)] {
+                let mut gpu = NoGlobalEsr {
+                    base: FakeGpu::new(),
+                    global,
+                    writes: std::vec::Vec::new(),
+                };
+                gpu.base.set(PMC_BOOT_0, 0x1370_00a1);
+                gpu.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+                gpu.base.set(PGRAPH_EXCEPTION1, 1);
+                gpu.base.set(0x0050_4508, 2);
+                gpu.base.set(0x0050_4648, warp);
+                let mut summary = PgraphExceptionSummary::default();
+                let result = clear_pgraph_exceptions_capturing(&mut gpu, false, &mut summary);
+                if fails {
+                    let failed = PgraphClearPhaseError::CaptureFailed(NvStatus(status));
+                    assert_eq!(result, Err(failed), "warp {warp:x}");
+                    assert!(gpu.writes.is_empty(), "{:x?}", gpu.writes);
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(summary.warp_esr, warp);
+                }
+            }
+        }
     }
 
     /// A misaligned store on a GP107, with the values stock 580.196.07 logs for it: Xid 13 with
