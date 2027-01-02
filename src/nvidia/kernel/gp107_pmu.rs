@@ -1312,19 +1312,23 @@ impl Session {
 pub(super) const NVDEC: u32 = nv_rs_core::gpu::nvdec_hs_run::NVDEC_BASE;
 
 /// Starts NVDEC after its ACR bootstrap: BOOT_0 into +0x084, the IRQ mask and destination, the DMA
-/// base of the image and STARTCPU, with the values NVIDIA 580.196.07 leaves on a Quadro P620.
-/// `pmu_bringup.rs` starts the GV100 NVDEC with similar steps (no BOOT_0 copy, plus the high DMA
-/// base), inline, with its own register I/O and no error path; sharing them would change that
-/// GV100 path, which this change does not test.
+/// base of the image and STARTCPU. These are the writes of stock 580.178.04 in a register trace of
+/// its first H.264 decode on a Quadro P400 (protected region at 0x7fac0000, DMA base 0x7fac1000),
+/// and they leave the values of 580.196.07 on a Quadro P620.
+/// `pmu_bringup.rs` starts the GV100 NVDEC with similar steps (no BOOT_0 copy), inline, with its own
+/// register I/O and no error path; sharing them would change that GV100 path, which this change
+/// does not test.
 fn start_nvdec_falcon(guard: &mut LockedGpuRegisters, wpr: u64) -> Result<(), i32> {
     let image = wpr + u64::from(nv_rs_core::gpu::gp107_wpr::NVDEC_IMAGE_OFFSET);
     let boot0 = guard.read(0)?;
     guard.write(NVDEC + 0x084, boot0)?;
     guard.write(NVDEC + 0x010, 0xffd2)?;
     guard.write(NVDEC + 0x01c, 0xfff2)?;
+    guard.write(NVDEC + 0x040, 1)?;
     // The ACR loader leaves the WPR start and its last offsets here, but the firmware loads its
     // overlays relative to the image.
     guard.write(NVDEC + 0x110, (image >> 8) as u32)?;
+    guard.write(NVDEC + 0x128, (image >> 40) as u32)?;
     guard.write(NVDEC + 0x114, 0)?;
     guard.write(NVDEC + 0x11c, 0)?;
     let start = if guard.read(NVDEC + 0x100)? & 0x40 != 0 { 0x130 } else { 0x100 };

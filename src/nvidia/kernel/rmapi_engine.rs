@@ -11671,9 +11671,9 @@ impl Engine for LiveEngine {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
         if checked {
-            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
+            // 580.178.04 `_nv027695rm` selects the context slot by engine: 0x290 for NVENC0
+            // (0xe97b6c00), 0x270 for NVDEC (0x8f99e100..=0x8f99e102).
             // Keep scheduling disabled on an ambiguous write to either half.
-            // NVIDIA 580.196.07 on a Quadro P620 uses slot 0x270 for NVDEC0.
             let slot = instance.address + if nvdec0 { 0x270 } else { 0x290 };
             let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
             if let Err((st, may_have_stored)) = self.pramin_write64_checked(slot, pointer) {
